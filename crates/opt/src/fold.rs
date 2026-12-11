@@ -1,7 +1,7 @@
 use crate::util::{Repl, def_data, iconst, iconst_of, invert_cc};
 use nanorust_ir::{
-    BinaryOp, BlockCall, Body, CastOp, DataInit, FloatCC, Inst, InstData, IntCC, Lanes, MemFlags, Module, OverflowOp, Type, UnaryOp, Value,
-    VectorOp,
+    BinaryOp, Block, BlockCall, Body, CastOp, DataInit, FloatCC, Inst, InstData, IntCC, Lanes, MemFlags, Module, OverflowOp, Type, UnaryOp,
+    Value, VectorOp,
 };
 use nanorust_sim_core::{Canary, armed};
 
@@ -1222,10 +1222,7 @@ impl Folder<'_> {
                     );
                 }
                 let default_block = body.block_call(body.jump_tables[table].default).block;
-                let default_dead = {
-                    let insts = &body.blocks[default_block].insts;
-                    insts.len() == 1 && matches!(body.insts[insts[0]], InstData::Unreachable)
-                };
+                let default_dead = unreachable_only(body, default_block);
                 if default_dead && !body.jump_tables[table].cases.is_empty() {
                     let data = &mut body.jump_tables[table];
                     let (last_key, last_call) = data.cases.pop().expect("non-empty");
@@ -2751,6 +2748,12 @@ impl Folder<'_> {
             let dest = if imm != 0 { then_dest } else { else_dest };
             return self.mutate(body, inst, InstData::Jump { dest });
         }
+        let then_dead = unreachable_only(body, body.block_call(then_dest).block);
+        let else_dead = unreachable_only(body, body.block_call(else_dest).block);
+        if then_dead != else_dead {
+            let dest = if then_dead { else_dest } else { then_dest };
+            return self.mutate(body, inst, InstData::Jump { dest });
+        }
         if let Some(InstData::Select { args: picks }) = def_data(body, cond)
             && let (Some(a), Some(b)) = (iconst_of(body, picks[1]), iconst_of(body, picks[2]))
         {
@@ -3303,4 +3306,14 @@ fn edge_decides(body: &Body, cond: Value, taken: bool, pick: Value) -> Option<bo
     } else {
         None
     }
+}
+
+fn unreachable_only(body: &Body, block: Block) -> bool {
+    let insts = &body.blocks[block].insts;
+    if armed(Canary::FoldDropsTrappingEdge) {
+        return insts
+            .last()
+            .is_some_and(|inst| matches!(body.insts[*inst], InstData::Unreachable | InstData::Trap));
+    }
+    insts.len() == 1 && matches!(body.insts[insts[0]], InstData::Unreachable)
 }

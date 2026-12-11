@@ -597,7 +597,7 @@ pub fn run_with_readonly(module: &Module, body: &mut Body, noalias: &[Option<u32
                         }
                         let loc_clean = !block_had_unknown
                             && !(block_had_call && memory.call_clobbers(loc))
-                            && !st.block_writes.iter().any(|w| memory.may_alias(*w, loc));
+                            && (armed(Canary::GvnPreIgnoresJoinStores) || !st.block_writes.iter().any(|w| memory.may_alias(*w, loc)));
                         if loc_clean && phis_added < PHI_PROMOTE_MAX && join_preds {
                             let preds = cfg.preds(block);
                             let mut pred_vals = [Value(0); MERGE_PREDS_MAX];
@@ -849,10 +849,8 @@ pub fn run_with_readonly(module: &Module, body: &mut Body, noalias: &[Option<u32
                                 store: None,
                             },
                         );
-                        block_had_trap = true;
                     }
                     InstData::Store { flags, offset, args } if !flags.volatile => {
-                        block_had_trap = true;
                         let ty = body.value_type(args[0]);
                         let (root, base) = root_of(body, args[1], i64::from(offset));
                         let loc = Loc {

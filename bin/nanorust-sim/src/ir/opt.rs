@@ -161,6 +161,7 @@ pub fn check(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
     check_packed_cursor(seed, stats)?;
     check_hash_loop_inline(seed, stats)?;
     check_chunk_site_inline(seed, stats)?;
+    check_dead_edge_fold(seed, stats)?;
     stats.ir_modules += 1;
     stats.ir_calls += expected.len() as u64;
     Ok(())
@@ -1499,6 +1500,90 @@ fn check_chunk_site_inline(seed: u64, stats: &mut Stats) -> Result<(), Violation
             "ChunkSiteNotInlined",
             seed,
             format!("{} keep their calls to push_chunks", kept.join(", ")),
+            &optimized,
+        ));
+    }
+    stats.ir_calls += expected.len() as u64;
+    Ok(())
+}
+
+pub const DEAD_EDGE_MODULE: &str = r#"func f0 "die" local default c () -> () {
+block0:
+    trap
+}
+func f1 "pick_call" export default c (i64) -> (i64) {
+block0(v0: i64):
+    v1 = iconst.i64 10
+    v2 = icmp ult v0, v1
+    brif v2, block1, block2
+block1:
+    return v0
+block2:
+    call f0()
+    unreachable
+}
+func f2 "pick_trap" export default c (i64) -> (i64) {
+block0(v0: i64):
+    v1 = iconst.i64 10
+    v2 = icmp ult v0, v1
+    brif v2, block1, block2
+block1:
+    return v0
+block2:
+    trap
+}
+func f3 "pick_dead" export default c (i64) -> (i64) {
+block0(v0: i64):
+    v1 = iconst.i64 10
+    v2 = icmp ult v0, v1
+    brif v2, block1, block2
+block1:
+    v3 = iconst.i64 3
+    v4 = imul.i64 v0, v3
+    return v4
+block2:
+    unreachable
+}
+"#;
+
+fn check_dead_edge_fold(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
+    let module = parse_module(DEAD_EDGE_MODULE).expect("valid dead edge module");
+    verify_module(&module).expect("dead edge module verifies");
+    let inputs = [3, 20, u128::from(seed % 20), u128::from(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15))];
+    let calls: Vec<(String, Vec<u128>)> = ["pick_call", "pick_trap"]
+        .iter()
+        .flat_map(|name| inputs.iter().map(|&input| (name.to_string(), vec![input])))
+        .chain([3, u128::from(seed % 10)].map(|input| ("pick_dead".to_string(), vec![input])))
+        .collect();
+    let expected = interpret(&module, &calls);
+    if expected.iter().filter(|call| call.result.is_err()).count() < 2 {
+        return Err(violation(
+            "DeadEdgeNoTrap",
+            seed,
+            "dead edge module did not reach its trapping paths".to_string(),
+            &module,
+        ));
+    }
+    let mut optimized = module.clone();
+    nanorust_opt::optimize(&mut optimized);
+    compare(seed, "dead-edge", &module, &optimized, &calls, &expected)?;
+    let entry = optimized
+        .funcs
+        .iter()
+        .find(|function| function.name == "pick_dead")
+        .and_then(|function| function.body.as_ref())
+        .expect("pick_dead keeps its body");
+    let branches = entry
+        .layout
+        .iter()
+        .flat_map(|&block| entry.blocks[block].insts.iter())
+        .filter(|&&inst| matches!(entry.insts[inst], InstData::Brif { .. }))
+        .count();
+    if branches != 0 {
+        return Err(violation(
+            "DeadEdgeKept",
+            seed,
+            format!("pick_dead keeps {branches} branches, its edge to unreachable was not folded"),
             &optimized,
         ));
     }

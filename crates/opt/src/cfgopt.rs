@@ -1670,7 +1670,7 @@ fn thread(body: &mut Body, repair: bool, demoted_any: &mut bool) -> bool {
         }
         let insts = &body.blocks[block].insts;
         let Some((term, rest)) = insts.split_last() else { continue };
-        if rest.iter().any(|inst| !crate::util::is_pure(&body.insts[*inst])) {
+        if rest.iter().any(|inst| !threadable(&body.insts[*inst])) {
             continue;
         }
         let only_terminator = rest.is_empty();
@@ -1772,6 +1772,10 @@ fn thread(body: &mut Body, repair: bool, demoted_any: &mut bool) -> bool {
     }
     *demoted_any |= !demoted.is_empty();
     changed
+}
+
+fn threadable(data: &InstData) -> bool {
+    crate::util::is_pure(data) || matches!(data, InstData::Load { flags, .. } if !flags.volatile)
 }
 
 fn demote(body: &mut Body, block: Block) -> Vec<(Value, StackSlot)> {

@@ -302,15 +302,22 @@ fn simplify(
     if !branchy(body) {
         return;
     }
+    let mut threaded = false;
     for _ in 0..SIMPLIFY_ROUNDS {
-        let changed = step(module, body, Pass::Cfg, observer, noalias)
-            | step(module, body, Pass::Cond, observer, noalias)
-            | step(module, body, Pass::Thread, observer, noalias)
+        let cfg_changed = step(module, body, Pass::Cfg, observer, noalias) | step(module, body, Pass::Cond, observer, noalias);
+        let thread_changed = step(module, body, Pass::Thread, observer, noalias);
+        threaded |= thread_changed;
+        let changed = cfg_changed
+            | thread_changed
             | step(module, body, Pass::Fold, observer, noalias)
             | step(module, body, Pass::Dce, observer, noalias);
         if !changed {
             break;
         }
+    }
+    if threaded && step(module, body, Pass::Gvn, observer, noalias) {
+        step(module, body, Pass::Fold, observer, noalias);
+        step(module, body, Pass::Dce, observer, noalias);
     }
 }
 

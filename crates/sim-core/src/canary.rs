@@ -223,6 +223,8 @@ pub enum Canary {
     CondIgnoresNonzeroRange,
     AllocatorReloadKeepsClobbered,
     SimplifySkipsUnroll,
+    GvnPreIgnoresJoinStores,
+    FoldDropsTrappingEdge,
 }
 
 impl Check {
@@ -471,6 +473,8 @@ impl Canary {
         Canary::CondIgnoresNonzeroRange,
         Canary::AllocatorReloadKeepsClobbered,
         Canary::SimplifySkipsUnroll,
+        Canary::GvnPreIgnoresJoinStores,
+        Canary::FoldDropsTrappingEdge,
     ];
 
     pub fn name(self) -> &'static str {
@@ -678,6 +682,8 @@ impl Canary {
             Canary::CondIgnoresNonzeroRange => "cond-ignores-nonzero-range",
             Canary::AllocatorReloadKeepsClobbered => "allocator-reload-keeps-clobbered",
             Canary::SimplifySkipsUnroll => "simplify-skips-unroll",
+            Canary::GvnPreIgnoresJoinStores => "gvn-pre-ignores-join-stores",
+            Canary::FoldDropsTrappingEdge => "fold-drops-trapping-edge",
         }
     }
 
@@ -751,7 +757,9 @@ impl Canary {
             | Canary::FoldKeepsEdgeDecidedSelect
             | Canary::FoldKeepsPtrDelta
             | Canary::CondIgnoresNonzeroRange
-            | Canary::SimplifySkipsUnroll => Check::Opt,
+            | Canary::SimplifySkipsUnroll
+            | Canary::GvnPreIgnoresJoinStores
+            | Canary::FoldDropsTrappingEdge => Check::Opt,
             Canary::StoreKeyIgnoresInput
             | Canary::RootPrefixOfLongerDir
             | Canary::ManifestDropsEnv
