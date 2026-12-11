@@ -3,7 +3,7 @@ use crate::inst::{
     AddOp, Barrier, BarrierOption, BitfieldOp, CselOp, Extend, FpBinOp, FpToIntOp, FpUnOp, Inst, LogicImmOp, LogicOp, MemOp, MemSize,
     MulOp, Op1, Op2, Shift,
 };
-use crate::lower::{Fused, Lower, Lowered, MemAddr, RelocTarget, Vals, fp_of, load_op, size_of, store_op, unsupported};
+use crate::lower::{Fused, Lower, Lowered, MemAddr, RelocTarget, Vals, fp_of, load_op, mov_imm_single, size_of, store_op, unsupported};
 use crate::minst::{CallTarget, MInst, PairLoopOp, RmwKind, def, use_, v, x};
 use crate::regs::{Cond, Reg as Hw, Size};
 use nanorust_codegen::{Reg, RegClass, VReg};
@@ -1968,7 +1968,10 @@ impl Lower<'_> {
                         return Ok(());
                     }
                     let rhs_uses = self.use_counts[self.resolve(args[1])];
-                    if magnitude < (1 << 24) && (rhs_uses == 1 || (magnitude >= 65536 && rhs_uses <= 2)) {
+                    if magnitude < (1 << 24)
+                        && !mov_imm_single(imm as u64 & bits_mask(ty), size)
+                        && (rhs_uses == 1 || (magnitude >= 65536 && rhs_uses <= 2))
+                    {
                         let hi = (magnitude >> 12) as u16;
                         let lo = (magnitude & 0xfff) as u16;
                         let mid = self.int();

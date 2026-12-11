@@ -4244,6 +4244,21 @@ pub fn fmov_imm8(ty: Type, bits: u64) -> Option<u8> {
     Some((sign << 7) | (b << 6) | (cd << 4) | fraction)
 }
 
+pub fn mov_imm_single(value: u64, size: Size) -> bool {
+    let value = if size == Size::W { value & 0xffff_ffff } else { value };
+    let chunks = if size == Size::W { 2 } else { 4 };
+    let all_halves: [u16; 4] = std::array::from_fn(|i| (value >> (16 * i)) as u16);
+    let halves = &all_halves[..chunks];
+    let zeros = halves.iter().filter(|&&h| h == 0).count();
+    let ones = halves.iter().filter(|&&h| h == 0xffff).count();
+    if zeros >= chunks - 1 || ones >= chunks - 1 || logical_immediate(value, size).is_some() {
+        return true;
+    }
+    size == Size::X
+        && value <= u64::from(u32::MAX)
+        && (all_halves[0] == 0xffff || all_halves[1] == 0xffff || logical_immediate(value, Size::W).is_some())
+}
+
 pub struct LoweredFunction {
     pub outgoing_bytes: u32,
     pub outgoing_align: u32,
