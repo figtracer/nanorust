@@ -1792,6 +1792,30 @@ impl Lower<'_> {
         Ok(())
     }
 
+    /// `stack_addr + c` and `stack_addr - c` as a single slot address, so the
+    /// frame offset and the constant fold into one `add xd, sp, #total`.
+    fn stack_addr_plus_const(&self, op: BinaryOp, ty: Type, args: [Value; 2]) -> Option<(u32, i64)> {
+        if !matches!(ty, Type::I64 | Type::Ptr) {
+            return None;
+        }
+        let constant = |value: Value| -> Option<i64> {
+            let raw = self.const_of(value)?;
+            i64::try_from(self.value_type(value).sign_extend(raw)).ok()
+        };
+        let (base, imm) = match op {
+            BinaryOp::Iadd => match constant(args[1]) {
+                Some(imm) => (args[0], imm),
+                None => (args[1], constant(args[0])?),
+            },
+            BinaryOp::Isub => (args[0], constant(args[1])?.checked_neg()?),
+            _ => return None,
+        };
+        let InstData::StackAddr { slot, offset } = *self.defining(base)? else {
+            return None;
+        };
+        Some((slot.0, i64::from(offset).checked_add(imm)?))
+    }
+
     fn lower_binary(&mut self, inst: IrInst, op: BinaryOp, args: [Value; 2]) -> Lowered<()> {
         let ty = self.value_type(args[0]);
         if op.is_float() {
@@ -1803,6 +1827,16 @@ impl Lower<'_> {
         let size = size_of(ty);
         let bits = ty.bits() as u8;
         let dst = self.result(inst, 0).one();
+        if self.fused_of(inst).is_none()
+            && let Some((slot, offset)) = self.stack_addr_plus_const(op, ty, args)
+        {
+            self.push(MInst::SlotAddr {
+                dst: Reg::Virtual(dst),
+                slot,
+                offset,
+            });
+            return Ok(());
+        }
         if let Some(fused) = self.fused_of(inst) {
             match fused {
                 Fused::Madd { a, b, c } => {
