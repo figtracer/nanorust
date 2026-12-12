@@ -64,6 +64,8 @@ pub struct Ctx {
     pub ctor_fns: FastMap<(u32, Ty), FuncId>,
     pub fn_by_name: FastMap<String, FuncId>,
     pub precompiled: std::collections::BTreeMap<String, nanorust_backend::Precompiled>,
+    pub drop_glue_started: std::collections::BTreeSet<String>,
+    pub drop_glue_failed: std::collections::BTreeSet<String>,
     pub file_names: Vec<String>,
 }
 
@@ -88,6 +90,8 @@ impl Ctx {
             ctor_fns: FastMap::default(),
             fn_by_name: FastMap::default(),
             precompiled: std::collections::BTreeMap::new(),
+            drop_glue_started: std::collections::BTreeSet::new(),
+            drop_glue_failed: std::collections::BTreeSet::new(),
             file_names,
         }
     }
@@ -754,12 +758,16 @@ impl<'a> Lower<'a> {
         let drop_in_place = self.world.lang_def("drop_glue").or_else(|| self.world.lang_def("drop_in_place"));
         let args = self.world.tys.tuple(&[ty]);
         let has_ext_mono = drop_in_place.is_some_and(|d| self.world.ext_mono(d, args).is_some());
-        if !has_ext_mono && state.depth < 16 && state.budget > 0 && !state.visiting.contains(&ty) {
-            state.budget -= 1;
-            state.visiting.push(ty);
-            let handled = self.drop_glue_inline(addr, ty, kind, state)?;
-            state.visiting.pop();
-            if handled {
+        if !has_ext_mono {
+            if state.depth < 16 && state.budget > 0 && !state.visiting.contains(&ty) {
+                state.budget -= 1;
+                state.visiting.push(ty);
+                let handled = self.drop_glue_inline(addr, ty, kind, state)?;
+                state.visiting.pop();
+                if handled {
+                    return Ok(());
+                }
+            } else if self.try_call_local_drop_glue(addr, ty, kind, state.pad)? {
                 return Ok(());
             }
         }
@@ -782,6 +790,110 @@ impl<'a> Lower<'a> {
             }
         }
         Ok(())
+    }
+
+    fn hash_ty_into(&self, ty: Ty, hash: &mut u64, depth: u8) {
+        let mix = |h: &mut u64, bytes: &[u8]| {
+            for &b in bytes {
+                *h ^= b as u64;
+                *h = h.wrapping_mul(0x100000001b3);
+            }
+        };
+        if depth > 16 {
+            mix(hash, &[0xff]);
+            return;
+        }
+        let k = self.world.tys.kind(ty);
+        mix(hash, &[k as u8]);
+        match k {
+            K::Adt | K::FnDef | K::Alias => {
+                let def = self.world.tys.a(ty);
+                let p = self.world.path(def);
+                mix(hash, p.as_bytes());
+                mix(hash, &[0]);
+                for &a in self.world.tys.args_of(ty) {
+                    self.hash_ty_into(a, hash, depth + 1);
+                }
+            }
+            K::Closure => {
+                mix(hash, &self.world.tys.a(ty).to_le_bytes());
+                for &a in self.world.tys.args_of(ty) {
+                    self.hash_ty_into(a, hash, depth + 1);
+                }
+            }
+            K::Array => {
+                mix(hash, &self.world.tys.b(ty).to_le_bytes());
+                self.hash_ty_into(self.world.tys.inner(ty), hash, depth + 1);
+            }
+            K::Ref | K::RefMut | K::Ptr | K::PtrMut | K::Slice => {
+                self.hash_ty_into(self.world.tys.inner(ty), hash, depth + 1);
+            }
+            K::Tuple | K::FnPtr => {
+                for &a in self.world.tys.args_of(ty) {
+                    self.hash_ty_into(a, hash, depth + 1);
+                }
+            }
+            _ => {
+                mix(hash, &self.world.tys.a(ty).to_le_bytes());
+                mix(hash, &self.world.tys.b(ty).to_le_bytes());
+            }
+        }
+    }
+
+    fn try_call_local_drop_glue(&mut self, addr: Value, ty: Ty, kind: K, pad: Option<Block>) -> R<bool> {
+        let mut h: u64 = 0xcbf29ce484222325;
+        self.hash_ty_into(ty, &mut h, 0);
+        let sym = format!("__front_drop_glue_{h:016x}");
+        if self.ctx.drop_glue_failed.contains(&sym) {
+            return Ok(false);
+        }
+        let drop_sig = Signature::new(&[Type::Ptr], &[]);
+        let drop_id = self
+            .ctx
+            .get_or_declare_func(self.module, &sym, drop_sig.clone(), Linkage::Local, Visibility::Default);
+        if !self.ctx.drop_glue_started.contains(&sym) {
+            self.ctx.drop_glue_started.insert(sym.clone());
+            let saved_b = std::mem::replace(&mut self.b, FunctionBuilder::new(&drop_sig));
+            let entry = self.b.entry_block();
+            let ptr = self.b.block_params(entry)[0];
+            let mut inner = stdlib::DropState {
+                depth: 0,
+                budget: 64,
+                visiting: vec![ty],
+                pad: None,
+            };
+            let res = self.drop_glue_inline(ptr, ty, kind, &mut inner);
+            match res {
+                Ok(true) => {
+                    if !self.dead() {
+                        self.b.ret(&[]);
+                    }
+                    let finished = std::mem::replace(&mut self.b, saved_b).finish();
+                    self.module.funcs[drop_id.index()].body = Some(finished);
+                }
+                Ok(false) => {
+                    self.b = saved_b;
+                    self.ctx.drop_glue_failed.insert(sym);
+                    return Ok(false);
+                }
+                Err(e) => {
+                    self.b = saved_b;
+                    return Err(e);
+                }
+            }
+        }
+        match pad {
+            Some(p) => {
+                let next = self.b.create_block();
+                self.b
+                    .invoke(nanorust_ir::Callee::Direct(drop_id), &[addr], &[], (next, &[]), (p, &[]));
+                self.b.switch_to_block(next);
+            }
+            None => {
+                self.b.call(drop_id, &[addr], &[]);
+            }
+        }
+        Ok(true)
     }
 
     fn alloc_flag(&mut self, init: u128) -> StackSlot {
@@ -4774,7 +4886,7 @@ impl<'a> Lower<'a> {
         self.read(Place::Mem(addr, None), ty)
     }
 
-    fn lower_clone_value(&mut self, ptr: Value, ty: Ty, clone_def: u32, expr: u32) -> R<V> {
+    pub(super) fn lower_clone_value(&mut self, ptr: Value, ty: Ty, clone_def: u32, expr: u32) -> R<V> {
         if self.is_bitwise_copy(ty) {
             return self.read(Place::Mem(ptr, None), ty);
         }
@@ -4820,6 +4932,9 @@ impl<'a> Lower<'a> {
             }
             self.b.switch_to_block(exit);
             return self.read(Place::Mem(out, None), ty);
+        }
+        if self.world.tys.kind(ty) == K::Closure && !self.needs_drop(ty)? {
+            return self.read(Place::Mem(ptr, None), ty);
         }
         if self.world.tys.kind(ty) == K::Tuple {
             let elems = self.world.tys.args_small(ty);
@@ -6635,6 +6750,12 @@ impl<'a> Lower<'a> {
                 && self.world.tys.kind(cur_inner) == K::Adt
                 && self.world.prelude_def("String", true) == Some(self.world.tys.a(cur_inner))
                 && let Some(fp) = self.fmt_string_thunk(cur_inner, fmt_method, trait_def, arg_node)?
+            {
+                fp
+            } else if matches!(trait_path, "core::fmt::Display" | "core::fmt::Debug")
+                && self.world.tys.kind(cur_inner) == K::Adt
+                && self.world.path(self.world.tys.a(cur_inner)) == "alloc::borrow::Cow"
+                && let Some(fp) = self.fmt_cow_str_thunk(cur_inner, fmt_method, trait_def, arg_node)?
             {
                 fp
             } else if trait_path == "core::fmt::Debug"
@@ -11312,6 +11433,68 @@ impl<'a> Lower<'a> {
         Ok(Some((ptr_off, cap_off, len_off, elem_ty)))
     }
 
+    pub(super) fn vec_deque_field_offsets(&mut self, ty: Ty) -> R<Option<(u64, u64, u64, u64, Ty)>> {
+        if self.world.tys.kind(ty) != K::Adt {
+            return Ok(None);
+        }
+        let adt = self.world.tys.a(ty);
+        if self.world.path(adt) != "alloc::collections::vec_deque::VecDeque" {
+            return Ok(None);
+        }
+        let Some(&elem_ty) = self.world.tys.args_of(ty).first() else {
+            return Ok(None);
+        };
+        self.world.load_adt(adt);
+        let (vlay, vftys) = self.field_layout(ty, NONE)?;
+        if vlay.size != 32 {
+            return Ok(None);
+        }
+        let vfields = self.world.def_fields[adt as usize].clone();
+        let Some(head_idx) = vfields.iter().position(|f| self.world.syms.str(f.name) == "head") else {
+            return Ok(None);
+        };
+        let Some(len_idx) = vfields.iter().position(|f| self.world.syms.str(f.name) == "len") else {
+            return Ok(None);
+        };
+        let Some(buf_idx) = vfields.iter().position(|f| self.world.syms.str(f.name) == "buf") else {
+            return Ok(None);
+        };
+        let head_off = vlay.offsets[head_idx];
+        let len_off = vlay.offsets[len_idx];
+        let mut buf_ty = vftys[buf_idx];
+        let mut buf_off = vlay.offsets[buf_idx];
+        let mut ptr_off = None;
+        let mut cap_off = None;
+        for _ in 0..4 {
+            if self.world.tys.kind(buf_ty) != K::Adt {
+                break;
+            }
+            let bdef = self.world.tys.a(buf_ty);
+            self.world.load_adt(bdef);
+            let (blay, bftys) = self.field_layout(buf_ty, NONE)?;
+            let bfields = self.world.def_fields[bdef as usize].clone();
+            if let Some(inner_idx) = bfields.iter().position(|f| self.world.syms.str(f.name) == "inner") {
+                buf_off += blay.offsets[inner_idx];
+                buf_ty = bftys[inner_idx];
+                continue;
+            }
+            if let Some(p_idx) = bfields.iter().position(|f| self.world.syms.str(f.name) == "ptr") {
+                ptr_off = Some(buf_off + blay.offsets[p_idx]);
+            }
+            if let Some(c_idx) = bfields.iter().position(|f| self.world.syms.str(f.name) == "cap") {
+                cap_off = Some(buf_off + blay.offsets[c_idx]);
+            }
+            break;
+        }
+        let (Some(ptr_off), Some(cap_off)) = (ptr_off, cap_off) else {
+            return Ok(None);
+        };
+        if head_off + 8 > vlay.size || len_off + 8 > vlay.size || ptr_off + 8 > vlay.size || cap_off + 8 > vlay.size {
+            return Ok(None);
+        }
+        Ok(Some((head_off, len_off, ptr_off, cap_off, elem_ty)))
+    }
+
     fn try_inline_deref(&mut self, addr: Value, cur_ty: Ty, target: Ty) -> R<Option<V>> {
         let target_kind = self.world.tys.kind(target);
         if self.world.tys.kind(cur_ty).is_ref() && self.world.tys.inner(cur_ty) == target {
@@ -11351,6 +11534,15 @@ impl<'a> Lower<'a> {
             }
             let ptr = self.b.load(Type::Ptr, MemFlags::aligned(8), v_addr, 0);
             return Ok(Some(V::Scalar(ptr)));
+        }
+        if matches!(target_kind, K::Slice | K::Str)
+            && self.world.tys.kind(cur_ty) == K::Adt
+            && self.world.path(self.world.tys.a(cur_ty)) == "alloc::borrow::Cow"
+        {
+            let cow_ref_ty = self.world.tys.reference(cur_ty, false);
+            if let Some((ptr, len, _)) = self.extract_slice_pair(V::Scalar(addr), cow_ref_ty, cur_ty)? {
+                return Ok(Some(V::Pair(ptr, len)));
+            }
         }
         if let Some(v) = self.try_inline_sync_guard_deref(addr, cur_ty, target)? {
             return Ok(Some(v));

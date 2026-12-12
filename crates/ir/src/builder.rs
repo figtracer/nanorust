@@ -131,6 +131,10 @@ impl FunctionBuilder {
         self.body.blocks[block.index()].cold = true;
     }
 
+    pub fn is_cold(&self, block: Block) -> bool {
+        self.body.blocks[block.index()].cold
+    }
+
     pub fn set_catch(&mut self, block: Block) {
         self.body.blocks[block.index()].catch = true;
     }

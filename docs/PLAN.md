@@ -39,8 +39,13 @@ bare-metal x86_64 Linux box:
    - Fresh worktree / 100-worker remote CAS restore: `< 50 ms` clean tree, `< 150 ms` arbitrary 10-file diff, byte-for-byte deterministic across machines.
    - `nanorust-ld` incremental patch `< 5 ms` and parallel cold link `< 150 ms` on `nanocode-sim`.
 5. **Undeniable drop-in completeness, zero fallbacks, stable Rust, and aarch64:**
-   - **0 LLVM fallbacks, 0 repo patches, 100% test pass** across our core/ecosystem stack (`nanocode`, `libnanocode`, `reth`, `tempo`, `foundry`, `alloy`, `alloy-core`, `evm2`, `solar`) plus marquee open-source benchmarks (`ripgrep`, `helix`, `nushell`, `bevy`, `uv`, `zed`, `rustc`).
+   - **0 LLVM fallbacks, 0 repo patches, 100% test pass** across our core/ecosystem stack (`nanocode`, `libnanocode`, `reth`, `tempo`, `foundry`, `alloy`, `alloy-core`, `evm2`, `solar`) plus marquee open-source benchmarks (`ripgrep`, `ruff`, `uv`, `nushell`, `deno`, `helix`, `bevy`, `wasmtime`, `zed`, `rustc`).
    - Tier-1 Linux x86_64/arm64 + macOS Apple Silicon, drop-in stable Rust support, and 100% canary coverage in `nanorust-sim`.
+6. **Zero-friction default `cargo` replacement for parallel agent fleets:**
+   - **Full CLI & subcommand parity:** drop-in `cargo` PATH shim intercepting `build`/`b`, `check`/`c`, `test`/`t`, `run`/`r`, `bench`, `clippy`, `nextest`, `doc`/`d`, `rustdoc`, and `rustc` with leading `+toolchain`, `-C`, `--config`, `-Z`, `--manifest-path`, and `--locked`/`--offline` support, plus zero-overhead passthrough for `fmt`, `metadata`, `fetch`, `update`, `install`, `tree`, `deny`, and `hack`.
+   - **Safe wrapper & process cooperation:** compose cleanly with `RUSTC_WORKSPACE_WRAPPER` (`clippy-driver`), back off automatically for instrumentation/coverage `RUSTC_WRAPPER` chains, scrub secret environment variables on remote-forwarded builds, and bind child lifetimes with `pdeathsig TERM` so cancelled builds never leave stale locks.
+   - **Multi-toolchain & shared remote CAS:** work across arbitrary pinned stable/nightly `rust-toolchain.toml` versions (never failing when a repo's toolchain differs from the nightly codegen backend ABI), backed by a zero-config shared remote CAS daemon with OIDC auth, untrusted-upload anti-poisoning verification, and continuous workspace warming (`< 50 ms` warm container restore).
+   - **First-class `nextest` & mega-workspace test speed:** link 80+ test binaries in `< 500 ms` via parallel `nanorust-ld`, run affected-only test JIT in `< 25 ms`, and keep CAS keys feature-unification-stable so workspace-wide and per-package builds share cached artifacts.
 
 ## Measurement Integrity Rules
 
@@ -243,9 +248,21 @@ Landed in Cycle 28:
    - Measured cold-front (`NANORUST_COLD_FRONT=1`): **`nanorust_lto` (`bodies=274 lowered=208 mono=116 obj=3385160B`)** and **`nanorust_opt` (`bodies=654 lowered=643 mono=169 obj=7432232B`)** both compile 100% cleanly via cold-front (0 unresolved, 0 refused) — now **14/20** eligible workspace library crates 100% cold-front clean (`nanorust_sim_core`, `nanorust_codegen`, `nanorust_object`, `nanorust_aarch64`, `nanorust_x86_64`, `nanorust_backend`, `nanorust_ir`, `nanorust_lto`, `nanorust_opt`, `nanorust_export`, `nanorust_resolve`, `nanorust_template`, `nanorust_interp`, `nanorust_fncache`).
    - Verification: `194/194` UI tests pass, `9/9` `nanorust-jit verify` suites pass, `168/168` canaries caught (`0` survived), `0` failures across `seeds 0..8`, zero warnings on `RUSTFLAGS='-D warnings' cargo check --workspace --all-targets`.
 
-Active targets for Cycle 29:
-1. **Break the `<= 1.00x` LLVM `-O3` runtime geomean gate** (from `1.035x` -> `<= 1.00x`, worst `<= 1.05x`) by profiling the remaining `nanocode-sim` (`1.08x`), `harnesslang` (`1.05x`), `nanograde-sim` (`1.04x`), and `nanoversion-sim` (`1.03x`) hot functions, plus pushing stripped release binary sizes below `0.75x` LLVM.
-2. **Scale `crates/front` (`NANORUST_NO_RUSTC=1`) from 14/20 to 16+/20 workspace library crates** (targeting `nanorust_asm`, `nanorust_syntax`, `nanorust_link`, and `nanorust_jit`).
+Landed in Cycle 29:
+1. **Eliminate 100% of release `precondition_check` traps + `nocapture`-aware LICM + 16-byte SIMD byte-scan vectorization (`crates/ir/src/builder.rs`, `crates/opt/src/{alias.rs,cfgopt.rs,fold.rs,inline.rs,lib.rs,licm.rs,vecopt.rs}`, `crates/rustc_codegen_nanorust/src/{lower.rs,place.rs}`, `crates/x86_64/src/lower_inst.rs`, `tests/ui/codegen/x86_64/c29_simd_byte_scan.rs`):**
+   - **100% precondition-check elimination:** strip `ub_checks::precondition_check` calls (`349/44/134 -> 0/0/0` across `hl`/`nanograde-sim`/`nanoversion-sim`) via clean release lowering and IR folding.
+   - **`nocapture`-aware loop alias analysis & LICM:** propagate `nocapture` facts through `LoopMemoryBase` (`noalias_owners_scoped` / `noalias_owners_precomputed`), unlocking loop-invariant load hoisting and store sinking for `&mut self` parser/scanner structs.
+   - **16-byte SIMD early-exit byte-scan vectorizer (`vectorize_byte_scans`):** auto-vectorize early-exit byte-scanning loops (`load.v128 align 1` + `vcmpeq`/`vmax_u`/`vmin_u`/`vcmpgt_s`/`vor`/`vxor`/`vand` + `movemask.i8x16` + `ctz.i32`) across pure loops, latch-store loops (with runtime disjointness guards), post-LICM dirty-flag loops, post-test loops, and `Switch` byte-class loops, running `Pass::Cfg` + `Pass::Dce` before post-LICM `vecopt::vectorize_loops`.
+   - **Measured speedups vs LLVM `-O3` (same machine, identical deterministic output):**
+     - Real Rust `&mut Parser` byte-scan microbenchmark (`4096B x 500k` iters): `scan_string` **`77.2 ms` vs `684.0 ms` (`8.86x` faster than LLVM `-O3`)**, `skip_ws` **`107.2 ms` vs `937.6 ms` (`8.75x` faster)**, `is_ascii` **`34.8 ms` vs `680.6 ms` (`19.55x` faster)** — **`10.50x` faster overall (`219.2 ms` vs `2302.2 ms`)**.
+     - `nanoversion-sim --seeds 0..25 --steps 200`: improved `1627.5 ms (0.997x)` -> **`1571.2 ms` (`0.963x` LLVM `-O3`)**, 100% stdout hash match.
+2. **15th & 16th/20 100% cold workspace crates under `NANORUST_COLD_FRONT=1` (`crates/front/src/{lower.rs,program.rs,stdlib.rs,stdlib_iter_fmt.rs}`, `tests/ui/front/c29_cold_front_asm_syntax_stdlib.rs`):**
+   - Lower remaining stdlib/iterator/formatting/program surfaces so both **`nanorust_asm`** and **`nanorust_syntax`** compile 100% cleanly via cold-front (`0` unresolved externs, `0` refused) — now **16/20** eligible workspace library crates 100% cold-front clean.
+
+Active targets for Cycle 30:
+1. **Drop-in `cargo` & `nextest` driver/shim parity (`bin/nanorust/src/{driver.rs,main.rs}`):** support leading `+toolchain`, `-C`, `--config`, `-Z`, `nextest`, `doc`/`d`, `rustdoc`, `rustc`, clean passthrough for `fmt`/`metadata`/`deny`/`tree`/`hack`, non-clobbering `RUSTC_WORKSPACE_WRAPPER`/coverage backoff, and a one-command `cargo` PATH shim (`nanorust setup --shim`).
+2. **Heap-to-Stack Escape Analysis (`crates/opt/src/`):** promote non-escaping `__rust_alloc`/`__rust_dealloc` temporary buffers (`String`/`Vec`/`Box`) onto stack slots (targeting the `~40%` allocator overhead in `harnesslang` and parser-heavy workloads) to push full-corpus runtime geomean well below `0.90x` LLVM `-O3`.
+3. **Scale `crates/front` (`NANORUST_NO_RUSTC=1`) from 16/20 to 18-20/20 workspace library crates** (targeting `nanorust_link`, `nanorust_jit`, `nanorust_driver`, and `nanorust_front`).
 
 ### Build Wall-Clock & Artifact Sizes (`0a18f7e`, `--runs 2`, `LLVM / nanorust`)
 

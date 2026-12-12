@@ -1144,7 +1144,7 @@ fn round(module: &Module, body: &mut Body, noalias: &[Option<u32>], readonly: &[
         },
     );
     let has_any_escape = escaped_all.iter().any(|&e| e) || call_arg_blocks.iter().any(|v| !v.is_empty());
-    let mem_base = LoopMemoryBase::new(module, body, &cfg, noalias, slot_owner, has_any_escape);
+    let mem_base = LoopMemoryBase::new(module, body, &cfg, noalias, nocapture, slot_owner, has_any_escape);
 
     LICM_SCRATCH.with(|cell| {
         let mut sc = cell.borrow_mut();
@@ -1184,7 +1184,7 @@ fn round(module: &Module, body: &mut Body, noalias: &[Option<u32>], readonly: &[
                 .zip(call_arg_blocks.iter())
                 .map(|(esc, carg)| esc.iter().any(|block| reaches[block.index()]) || carg.iter().any(|block| in_loop[block.index()]))
                 .collect();
-            let memory = mem_base.for_loop(early_slots, &reaches, body, &cfg, noalias);
+            let memory = mem_base.for_loop(early_slots, &reaches, in_loop, body, &cfg, noalias, nocapture);
             ordered_blocks.clear();
             ordered_blocks.extend_from_slice(&lp.blocks);
             ordered_blocks.sort_unstable_by_key(|b| cfg.order[b.index()]);

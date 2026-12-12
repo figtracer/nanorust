@@ -351,6 +351,40 @@ impl Lower<'_> {
                 });
                 return Ok(cc);
             }
+            if bits == 64 {
+                let c64 = c as u64;
+                let shift_cond = match cond {
+                    IntCC::Ule if c64 != u64::MAX && (c64 + 1).is_power_of_two() => Some(((c64 + 1).trailing_zeros() as u8, Cond::E)),
+                    IntCC::Ult if c64 != 0 && c64.is_power_of_two() => Some((c64.trailing_zeros() as u8, Cond::E)),
+                    IntCC::Ugt if c64 != u64::MAX && (c64 + 1).is_power_of_two() => Some(((c64 + 1).trailing_zeros() as u8, Cond::Ne)),
+                    IntCC::Uge if c64 != 0 && c64.is_power_of_two() => Some((c64.trailing_zeros() as u8, Cond::Ne)),
+                    _ => None,
+                };
+                if let Some((shift, cc)) = shift_cond
+                    && (31..63).contains(&shift)
+                {
+                    let tmp = self.int();
+                    if let Some((offset, addr)) = self.folded_load_of(args[0]) {
+                        let src = self.amode(addr, offset)?;
+                        self.push(MInst::Load {
+                            width: Width::W64,
+                            extend: Extend::None,
+                            dst: virt(tmp),
+                            src,
+                        });
+                    } else {
+                        let left = self.get_one(args[0])?;
+                        self.copy(RegClass::Int, tmp, left);
+                    }
+                    self.push(MInst::Shift {
+                        op: crate::inst::ShiftOp::Shr,
+                        width: Width::W64,
+                        dst: virt(tmp),
+                        amount: shift,
+                    });
+                    return Ok(cc);
+                }
+            }
         }
         let width = int_width(ty);
         let folded_left = self.folded_load_of(args[0]).is_some();

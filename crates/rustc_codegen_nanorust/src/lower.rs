@@ -357,10 +357,31 @@ fn assert_always_succeeds<'tcx>(fx: &FunctionCx<'_, 'tcx>, cond: &Operand<'tcx>,
     }
 }
 
+fn assume_const_value<'tcx>(fx: &FunctionCx<'_, 'tcx>, op: &Operand<'tcx>) -> Option<bool> {
+    match op {
+        Operand::Constant(constant) => eval_const_bits(fx, constant).map(|bits| bits != 0),
+        Operand::RuntimeChecks(check) => Some(check.value(fx.tcx.sess)),
+        _ => None,
+    }
+}
+
+fn block_has_const_assume_false<'tcx>(fx: &FunctionCx<'_, 'tcx>, data: &BasicBlockData<'tcx>) -> bool {
+    data.statements.iter().any(|stmt| {
+        matches!(
+            &stmt.kind,
+            StatementKind::Intrinsic(intrinsic)
+                if matches!(&**intrinsic, NonDivergingIntrinsic::Assume(op) if assume_const_value(fx, op) == Some(false))
+        )
+    })
+}
+
 fn push_block_succs<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, bb: BasicBlock, succ_data: &mut Vec<BasicBlock>) {
     let mir = fx.mir;
     let unwind = fx.mcx.unwind;
     let data = &mir.basic_blocks[bb];
+    if block_has_const_assume_false(fx, data) {
+        return;
+    }
     let term = data.terminator();
     match &term.kind {
         TerminatorKind::SwitchInt { .. } => {
@@ -1162,10 +1183,16 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
             if cold[bb.index()] {
                 self.b.set_cold(block);
             }
+            let mut terminated = false;
             for statement in &data.statements {
-                self.lower_statement(statement)?;
+                if self.lower_statement(statement, cold[bb.index()])? {
+                    terminated = true;
+                    break;
+                }
             }
-            self.lower_terminator(data)?;
+            if !terminated {
+                self.lower_terminator(data)?;
+            }
             let start_edge = succ_offsets[bb.index() * 2] as usize;
             let end_edge = succ_offsets[bb.index() * 2 + 1] as usize;
             for &succ in &succ_data[start_edge..end_edge] {
@@ -1208,32 +1235,88 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
         self.locals[local]
     }
 
-    fn lower_statement(&mut self, statement: &Statement<'tcx>) -> R<()> {
+    pub fn emit_assume_nonnull(&mut self, ptr: Value) {
+        if self.const_u64(ptr).is_some() {
+            return;
+        }
+        let is_cold = self.b.current_block().is_some_and(|b| self.b.is_cold(b));
+        let zero = self.b.iconst(Type::Ptr, 0);
+        let cond = self.b.icmp(IntCC::Ne, ptr, zero);
+        let cont_bb = self.b.create_block();
+        let unreach_bb = self.b.create_block();
+        self.b.set_cold(unreach_bb);
+        self.b.brif(cond, cont_bb, &[], unreach_bb, &[]);
+        self.b.seal_block(unreach_bb);
+        self.b.switch_to_block(unreach_bb);
+        self.b.unreachable();
+        self.b.seal_block(cont_bb);
+        self.b.switch_to_block(cont_bb);
+        if is_cold {
+            self.b.set_cold(cont_bb);
+        }
+    }
+
+    fn lower_statement(&mut self, statement: &Statement<'tcx>, is_cold: bool) -> R<bool> {
         match &statement.kind {
             StatementKind::Assign(assign) => {
                 let (place, rvalue) = &**assign;
                 if place.projection.is_empty() {
                     if self.const_locals.get(place.local.index()).copied().flatten().is_some() {
-                        return Ok(());
+                        return Ok(false);
                     }
                     if let Rvalue::Use(Operand::Copy(src) | Operand::Move(src), _) = rvalue
                         && *src == *place
                     {
-                        return Ok(());
+                        return Ok(false);
                     }
                 }
                 let dest = self.lower_place(*place)?;
                 if dest.layout.is_zst() && is_pure_zst_rvalue(rvalue) {
-                    return Ok(());
+                    return Ok(false);
                 }
-                self.lower_rvalue(dest, rvalue)
+                self.lower_rvalue(dest, rvalue)?;
+                Ok(false)
             }
             StatementKind::SetDiscriminant { place, variant_index } => {
                 let place = self.lower_place(**place)?;
-                self.set_discriminant(place, *variant_index)
+                self.set_discriminant(place, *variant_index)?;
+                Ok(false)
             }
             StatementKind::Intrinsic(intrinsic) => match &**intrinsic {
-                NonDivergingIntrinsic::Assume(_) => Ok(()),
+                NonDivergingIntrinsic::Assume(op) => {
+                    match assume_const_value(self, op) {
+                        Some(false) => {
+                            self.b.unreachable();
+                            return Ok(true);
+                        }
+                        Some(true) => return Ok(false),
+                        None => {}
+                    }
+                    if self.mcx.fast_debug {
+                        return Ok(false);
+                    }
+                    let cond = self.lower_operand(op)?.load_scalar(self)?;
+                    if let Some(bits) = self.const_u64(cond) {
+                        if bits == 0 {
+                            self.b.unreachable();
+                            return Ok(true);
+                        }
+                        return Ok(false);
+                    }
+                    let cont_bb = self.b.create_block();
+                    let unreach_bb = self.b.create_block();
+                    self.b.set_cold(unreach_bb);
+                    self.b.brif(cond, cont_bb, &[], unreach_bb, &[]);
+                    self.b.seal_block(unreach_bb);
+                    self.b.switch_to_block(unreach_bb);
+                    self.b.unreachable();
+                    self.b.seal_block(cont_bb);
+                    self.b.switch_to_block(cont_bb);
+                    if is_cold {
+                        self.b.set_cold(cont_bb);
+                    }
+                    Ok(false)
+                }
                 NonDivergingIntrinsic::CopyNonOverlapping(mir::CopyNonOverlapping { src, dst, count }) => {
                     let dst = self.lower_operand(dst)?;
                     let Some(pointee) = dst.layout.ty.builtin_deref(true) else {
@@ -1245,14 +1328,14 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
                     let src = self.lower_operand(src)?.load_scalar(self)?;
                     let count = self.lower_operand(count)?.load_scalar(self)?;
                     if elem_size == 0 {
-                        return Ok(());
+                        return Ok(false);
                     }
                     let count = self.convert_int(count, Type::Ptr, false)?;
                     if let Some(c) = self.const_u64(count)
                         && let Some(total) = c.checked_mul(elem_size)
                         && crate::intrinsics::emit_inline_copy(self, src, dst, total)
                     {
-                        return Ok(());
+                        return Ok(false);
                     }
                     let bytes = if elem_size == 1 {
                         count
@@ -1264,7 +1347,7 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
                         self.b.binary(BinaryOp::Imul, count, size)
                     };
                     self.b.memcpy(dst, src, bytes);
-                    Ok(())
+                    Ok(false)
                 }
             },
             StatementKind::StorageLive(_)
@@ -1275,7 +1358,7 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
             | StatementKind::PlaceMention(..)
             | StatementKind::BackwardIncompatibleDropHint { .. }
             | StatementKind::AscribeUserType(..)
-            | StatementKind::Coverage(..) => Ok(()),
+            | StatementKind::Coverage(..) => Ok(false),
         }
     }
 

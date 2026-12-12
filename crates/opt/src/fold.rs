@@ -6,6 +6,144 @@ use nanorust_sim_core::{Canary, armed};
 
 pub const ADDRESS_CHAIN_MAX: u32 = 16;
 
+fn fold_overflow_bound(body: &mut Body, out: &mut Vec<Inst>, op: BinaryOp, a: Value, b: Value) -> Option<Result<InstData, u128>> {
+    for (flag_side, cmp_side) in [(a, b), (b, a)] {
+        let ovf_val = match op {
+            BinaryOp::Band => match def_data(body, flag_side) {
+                Some(InstData::Icmp { cond: IntCC::Eq, args }) => {
+                    if iconst_of(body, args[1]) == Some(0) {
+                        args[0]
+                    } else if iconst_of(body, args[0]) == Some(0) {
+                        args[1]
+                    } else {
+                        continue;
+                    }
+                }
+                Some(InstData::Binary { op: BinaryOp::Bxor, args }) => {
+                    if iconst_of(body, args[1]) == Some(1) {
+                        args[0]
+                    } else if iconst_of(body, args[0]) == Some(1) {
+                        args[1]
+                    } else {
+                        continue;
+                    }
+                }
+                _ => continue,
+            },
+            BinaryOp::Bor => match def_data(body, flag_side) {
+                Some(InstData::Icmp { cond: IntCC::Ne, args }) => {
+                    if iconst_of(body, args[1]) == Some(0) {
+                        args[0]
+                    } else if iconst_of(body, args[0]) == Some(0) {
+                        args[1]
+                    } else {
+                        flag_side
+                    }
+                }
+                _ => flag_side,
+            },
+            _ => return None,
+        };
+        let ovf_val = body.resolve(ovf_val);
+        let nanorust_ir::ValueDef::Result(ovf_inst, 1) = body.values[ovf_val.index()].def else {
+            continue;
+        };
+        let InstData::Overflow {
+            op: ovf_op,
+            args: ovf_args,
+        } = body.insts[ovf_inst.index()]
+        else {
+            continue;
+        };
+        let Some(InstData::Icmp { cond, args: cmp_args }) = def_data(body, cmp_side) else {
+            continue;
+        };
+        let (cond, res_val, raw_c) = if let Some(c) = iconst_of(body, cmp_args[1]) {
+            (cond, body.resolve(cmp_args[0]), c)
+        } else if let Some(c) = iconst_of(body, cmp_args[0]) {
+            (swap_cond(cond), body.resolve(cmp_args[1]), c)
+        } else {
+            continue;
+        };
+        if body.values[res_val.index()].def != nanorust_ir::ValueDef::Result(ovf_inst, 0) {
+            continue;
+        }
+        let val_ty = body.value_type(res_val);
+        let mask = val_ty.mask();
+        let c = raw_c & mask;
+        let max_res = match (op, cond) {
+            (BinaryOp::Band, IntCC::Ule) => c,
+            (BinaryOp::Band, IntCC::Ult) => {
+                if c == 0 {
+                    return Some(Err(0));
+                }
+                c - 1
+            }
+            (BinaryOp::Bor, IntCC::Ugt) => c,
+            (BinaryOp::Bor, IntCC::Uge) => {
+                if c == 0 {
+                    return Some(Err(1));
+                }
+                c - 1
+            }
+            _ => continue,
+        };
+        let (x, limit) = match ovf_op {
+            OverflowOp::Uadd => {
+                let lhs = body.resolve(ovf_args[0]);
+                let rhs = body.resolve(ovf_args[1]);
+                if lhs == rhs {
+                    (lhs, max_res / 2)
+                } else if let Some(k) = iconst_of(body, rhs) {
+                    let k = k & mask;
+                    if max_res < k {
+                        return Some(Err(if op == BinaryOp::Band { 0 } else { 1 }));
+                    }
+                    (lhs, max_res - k)
+                } else if let Some(k) = iconst_of(body, lhs) {
+                    let k = k & mask;
+                    if max_res < k {
+                        return Some(Err(if op == BinaryOp::Band { 0 } else { 1 }));
+                    }
+                    (rhs, max_res - k)
+                } else {
+                    continue;
+                }
+            }
+            OverflowOp::Umul => {
+                let lhs = body.resolve(ovf_args[0]);
+                let rhs = body.resolve(ovf_args[1]);
+                if let Some(k) = iconst_of(body, rhs) {
+                    let k = k & mask;
+                    if k < 2 {
+                        continue;
+                    }
+                    (lhs, max_res / k)
+                } else if let Some(k) = iconst_of(body, lhs) {
+                    let k = k & mask;
+                    if k < 2 {
+                        continue;
+                    }
+                    (rhs, max_res / k)
+                } else {
+                    continue;
+                }
+            }
+            _ => continue,
+        };
+        if limit == mask {
+            return Some(Err(if op == BinaryOp::Band { 1 } else { 0 }));
+        }
+        let lim_val = iconst(body, out, val_ty, limit);
+        let new_cond = if op == BinaryOp::Band { IntCC::Ule } else { IntCC::Ugt };
+        return Some(Ok(InstData::Icmp {
+            cond: new_cond,
+            args: [x, lim_val],
+        }));
+    }
+    None
+}
+
 fn abi_param_compat(a: nanorust_ir::AbiParam, b: nanorust_ir::AbiParam) -> bool {
     a.ty == b.ty
         && match (a.kind, b.kind) {
@@ -1767,6 +1905,14 @@ impl Folder<'_> {
                     }
                 }
                 BinaryOp::Bor | BinaryOp::Bxor => {
+                    if op == BinaryOp::Bor && ty == Type::I8 {
+                        if let Some(folded) = fold_overflow_bound(body, out, op, a, b) {
+                            return match folded {
+                                Ok(data) => self.mutate(body, inst, data),
+                                Err(c) => self.const_result(body, inst, Type::I8, c),
+                            };
+                        }
+                    }
                     if op == BinaryOp::Bor {
                         if let Some(InstData::Binary {
                             op: BinaryOp::Bor,
@@ -1862,6 +2008,14 @@ impl Folder<'_> {
                     }
                 }
                 BinaryOp::Band => {
+                    if ty == Type::I8 {
+                        if let Some(folded) = fold_overflow_bound(body, out, op, a, b) {
+                            return match folded {
+                                Ok(data) => self.mutate(body, inst, data),
+                                Err(c) => self.const_result(body, inst, Type::I8, c),
+                            };
+                        }
+                    }
                     if let Some(InstData::Binary {
                         op: BinaryOp::Band,
                         args: aa,

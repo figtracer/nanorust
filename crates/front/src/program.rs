@@ -1428,6 +1428,7 @@ struct WorkerWaveDelta {
     precompiled: BTreeMap<String, nanorust_backend::Precompiled>,
     results: Vec<WorkerJobResult>,
     closures: Vec<WorkerClosureEmission>,
+    local_helpers: Vec<(String, FuncId, Body)>,
     mono_reqs: Vec<WorkerMonoReq>,
     delta: Option<WorkerWorldDelta>,
     unresolved_extern_calls: usize,
@@ -1573,6 +1574,15 @@ fn collect_worker_wave_delta(
         }
     }
 
+    let mut local_helpers: Vec<(String, FuncId, Body)> = Vec::new();
+    for (idx, f) in module.funcs.iter_mut().enumerate() {
+        if f.linkage == Linkage::Local
+            && let Some(body) = f.body.take()
+        {
+            local_helpers.push((f.name.clone(), FuncId::new(idx), body));
+        }
+    }
+
     let mut mono_reqs: Vec<WorkerMonoReq> = Vec::with_capacity(ctx.mono_queue.len() - *prev_mono);
     for (def, subst, abi) in &ctx.mono_queue[*prev_mono..] {
         let symbol = module.funcs[abi.func.index()].name.clone();
@@ -1604,6 +1614,7 @@ fn collect_worker_wave_delta(
         precompiled: ctx.precompiled.clone(),
         results,
         closures,
+        local_helpers,
         mono_reqs,
         delta,
         unresolved_extern_calls,
@@ -1804,6 +1815,25 @@ fn merge_wave_deltas(
             ret_cast: cl.ret_cast.clone(),
         });
         to_verify.push((main_func, cid, 2));
+    }
+
+    let mut flat_helpers: Vec<(String, usize, usize)> = Vec::new();
+    for (wi, wd) in deltas.iter().enumerate() {
+        for (hi, (sym, _, _)) in wd.local_helpers.iter().enumerate() {
+            flat_helpers.push((sym.clone(), wi, hi));
+        }
+    }
+    flat_helpers.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    for (_, wi, hi) in flat_helpers {
+        let maps = &worker_maps[wi];
+        let (_, fid, body) = &mut deltas[wi].local_helpers[hi];
+        let main_func = maps.func_map[fid.index()];
+        if module.funcs[main_func.index()].body.is_none() {
+            let mut body = std::mem::take(body);
+            remap_body_ids(&mut body, &maps.func_map, &maps.data_map, &maps.sig_map);
+            module.funcs[main_func.index()].linkage = Linkage::Local;
+            module.funcs[main_func.index()].body = Some(body);
+        }
     }
 
     let mut translated_monos: Vec<(u32, String, Vec<Ty>, WorkerMonoReq)> = Vec::new();

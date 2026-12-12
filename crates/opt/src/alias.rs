@@ -102,6 +102,7 @@ pub(crate) struct LoopMemoryBase {
     noalias_owner_base: Vec<u32>,
     noalias_base_captured: u64,
     noalias_block_captured: Vec<u64>,
+    noalias_block_call_arg: Vec<u64>,
     noalias_wide: bool,
 }
 
@@ -111,6 +112,7 @@ impl LoopMemoryBase {
         body: &Body,
         cfg: &Cfg,
         noalias: &[Option<u32>],
+        nocapture: &[u64],
         slot_owner: Vec<u32>,
         has_any_escape: bool,
     ) -> LoopMemoryBase {
@@ -123,13 +125,13 @@ impl LoopMemoryBase {
         let data_entries = resolve_body_datas(module, body, cfg);
         let entry = body.entry();
         let param_count = body.blocks[entry.index()].params.len();
-        let (noalias_owner_base, noalias_base_captured, noalias_block_captured, noalias_wide) = if !has_noalias {
-            (Vec::new(), 0, Vec::new(), false)
+        let (noalias_owner_base, noalias_base_captured, noalias_block_captured, noalias_block_call_arg, noalias_wide) = if !has_noalias {
+            (Vec::new(), 0, Vec::new(), Vec::new(), false)
         } else if param_count > 64 {
-            (Vec::new(), 0, Vec::new(), true)
+            (Vec::new(), 0, Vec::new(), Vec::new(), true)
         } else {
-            let (base, base_cap, block_cap) = noalias_owners_precomputed(body, cfg, noalias);
-            (base, base_cap, block_cap, false)
+            let (base, base_cap, block_cap, block_call) = noalias_owners_precomputed(body, cfg, noalias, nocapture);
+            (base, base_cap, block_cap, block_call, false)
         };
         LoopMemoryBase {
             slot_owner,
@@ -139,13 +141,24 @@ impl LoopMemoryBase {
             noalias_owner_base,
             noalias_base_captured,
             noalias_block_captured,
+            noalias_block_call_arg,
             noalias_wide,
         }
     }
 
-    pub(crate) fn for_loop(&self, escaped: Vec<bool>, reaches: &[bool], body: &Body, cfg: &Cfg, noalias: &[Option<u32>]) -> Memory {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn for_loop(
+        &self,
+        escaped: Vec<bool>,
+        reaches: &[bool],
+        in_loop: &[bool],
+        body: &Body,
+        cfg: &Cfg,
+        noalias: &[Option<u32>],
+        nocapture: &[u64],
+    ) -> Memory {
         let owner = if self.noalias_wide {
-            noalias_owners_scoped(body, cfg, noalias, Some(reaches))
+            noalias_owners_scoped(body, cfg, noalias, Some(reaches), Some(in_loop), nocapture)
         } else if self.noalias_owner_base.is_empty() {
             Vec::new()
         } else {
@@ -155,6 +168,9 @@ impl LoopMemoryBase {
                     let bi = block.index();
                     if reaches[bi] {
                         captured |= self.noalias_block_captured[bi];
+                    }
+                    if in_loop[bi] {
+                        captured |= self.noalias_block_call_arg[bi];
                     }
                 }
             } else {
@@ -231,7 +247,7 @@ impl Memory {
         };
         let data_entries = resolve_body_datas(module, body, cfg);
         let owner = if has_noalias {
-            noalias_owners_scoped(body, cfg, noalias, Some(reaches))
+            noalias_owners_scoped(body, cfg, noalias, Some(reaches), None, &[])
         } else {
             Vec::new()
         };
@@ -837,10 +853,17 @@ pub(crate) fn escapes_with_owners_nc(
 }
 
 fn noalias_owners(body: &Body, cfg: &Cfg, noalias: &[Option<u32>]) -> Vec<u32> {
-    noalias_owners_scoped(body, cfg, noalias, None)
+    noalias_owners_scoped(body, cfg, noalias, None, None, &[])
 }
 
-fn noalias_owners_scoped(body: &Body, cfg: &Cfg, noalias: &[Option<u32>], reaches: Option<&[bool]>) -> Vec<u32> {
+fn noalias_owners_scoped(
+    body: &Body,
+    cfg: &Cfg,
+    noalias: &[Option<u32>],
+    reaches: Option<&[bool]>,
+    in_loop: Option<&[bool]>,
+    nocapture: &[u64],
+) -> Vec<u32> {
     let entry = body.entry();
     let params = &body.blocks[entry.index()].params;
     if !(0..params.len()).any(|index| noalias.get(index).copied().flatten().is_some()) {
@@ -988,9 +1011,30 @@ fn noalias_owners_scoped(body: &Body, cfg: &Cfg, noalias: &[Option<u32>], reache
                         }
                     });
                 }
-                InstData::Invoke { args, .. } => {
-                    for &arg in body.list(args) {
-                        capture(&owner, arg, &mut captured);
+                InstData::Call { callee, args } | InstData::TailCall { callee, args } => {
+                    let nc_mask = match callee {
+                        nanorust_ir::Callee::Direct(func) => nocapture.get(func.index()).copied().unwrap_or(0),
+                        nanorust_ir::Callee::Indirect(_) => 0,
+                    };
+                    let block_in_loop = in_loop.is_none_or(|il| il[block.index()]);
+                    for (arg_idx, &arg) in body.list(args).iter().enumerate() {
+                        let is_nc = arg_idx < 64 && ((nc_mask >> arg_idx) & 1) != 0;
+                        if !is_nc || block_in_loop {
+                            capture(&owner, arg, &mut captured);
+                        }
+                    }
+                }
+                InstData::Invoke { callee, args, .. } => {
+                    let nc_mask = match callee {
+                        nanorust_ir::Callee::Direct(func) => nocapture.get(func.index()).copied().unwrap_or(0),
+                        nanorust_ir::Callee::Indirect(_) => 0,
+                    };
+                    let block_in_loop = in_loop.is_none_or(|il| il[block.index()]);
+                    for (arg_idx, &arg) in body.list(args).iter().enumerate() {
+                        let is_nc = arg_idx < 64 && ((nc_mask >> arg_idx) & 1) != 0;
+                        if !is_nc || block_in_loop {
+                            capture(&owner, arg, &mut captured);
+                        }
                     }
                     crate::cfg::for_each_successor(body, inst, |call| {
                         let target = body.block_call(call).block;
@@ -1027,11 +1071,11 @@ fn noalias_owners_scoped(body: &Body, cfg: &Cfg, noalias: &[Option<u32>], reache
     owner
 }
 
-fn noalias_owners_precomputed(body: &Body, cfg: &Cfg, noalias: &[Option<u32>]) -> (Vec<u32>, u64, Vec<u64>) {
+fn noalias_owners_precomputed(body: &Body, cfg: &Cfg, noalias: &[Option<u32>], nocapture: &[u64]) -> (Vec<u32>, u64, Vec<u64>, Vec<u64>) {
     let entry = body.entry();
     let params = &body.blocks[entry.index()].params;
     if !(0..params.len()).any(|index| noalias.get(index).copied().flatten().is_some()) {
-        return (Vec::new(), 0, Vec::new());
+        return (Vec::new(), 0, Vec::new(), Vec::new());
     }
     let mut owner = init_owner_lattice(body, cfg);
     for (index, param) in params.iter().enumerate() {
@@ -1105,7 +1149,7 @@ fn noalias_owners_precomputed(body: &Body, cfg: &Cfg, noalias: &[Option<u32>]) -
         }
     }
     if !converged {
-        return (Vec::new(), 0, Vec::new());
+        return (Vec::new(), 0, Vec::new(), Vec::new());
     }
     for slot in owner.iter_mut() {
         if *slot >= NONE {
@@ -1113,6 +1157,7 @@ fn noalias_owners_precomputed(body: &Body, cfg: &Cfg, noalias: &[Option<u32>]) -
         }
     }
     let mut block_captured = vec![0u64; body.blocks.len()];
+    let mut block_call_arg = vec![0u64; body.blocks.len()];
     let capture_bit = |owner: &[u32], value: Value, mask: &mut u64| {
         let index = owner[value.index()];
         if index < NONE {
@@ -1121,6 +1166,7 @@ fn noalias_owners_precomputed(body: &Body, cfg: &Cfg, noalias: &[Option<u32>]) -
     };
     for &block in &cfg.rpo {
         let mut mask = 0u64;
+        let mut call_arg_mask = 0u64;
         for &inst in &body.blocks[block.index()].insts {
             let data = body.insts[inst.index()];
             match data {
@@ -1173,9 +1219,30 @@ fn noalias_owners_precomputed(body: &Body, cfg: &Cfg, noalias: &[Option<u32>]) -
                         }
                     });
                 }
-                InstData::Invoke { args, .. } => {
-                    for &arg in body.list(args) {
-                        capture_bit(&owner, arg, &mut mask);
+                InstData::Call { callee, args } | InstData::TailCall { callee, args } => {
+                    let nc_mask = match callee {
+                        nanorust_ir::Callee::Direct(func) => nocapture.get(func.index()).copied().unwrap_or(0),
+                        nanorust_ir::Callee::Indirect(_) => 0,
+                    };
+                    for (arg_idx, &arg) in body.list(args).iter().enumerate() {
+                        if arg_idx < 64 && ((nc_mask >> arg_idx) & 1) != 0 {
+                            capture_bit(&owner, arg, &mut call_arg_mask);
+                        } else {
+                            capture_bit(&owner, arg, &mut mask);
+                        }
+                    }
+                }
+                InstData::Invoke { callee, args, .. } => {
+                    let nc_mask = match callee {
+                        nanorust_ir::Callee::Direct(func) => nocapture.get(func.index()).copied().unwrap_or(0),
+                        nanorust_ir::Callee::Indirect(_) => 0,
+                    };
+                    for (arg_idx, &arg) in body.list(args).iter().enumerate() {
+                        if arg_idx < 64 && ((nc_mask >> arg_idx) & 1) != 0 {
+                            capture_bit(&owner, arg, &mut call_arg_mask);
+                        } else {
+                            capture_bit(&owner, arg, &mut mask);
+                        }
                     }
                     crate::cfg::for_each_successor(body, inst, |call| {
                         let target = body.block_call(call).block;
@@ -1201,8 +1268,9 @@ fn noalias_owners_precomputed(body: &Body, cfg: &Cfg, noalias: &[Option<u32>]) -
             }
         }
         block_captured[block.index()] = mask;
+        block_call_arg[block.index()] = call_arg_mask;
     }
-    (owner, base_captured, block_captured)
+    (owner, base_captured, block_captured, block_call_arg)
 }
 
 pub fn is_readonly_import(name: &str) -> bool {

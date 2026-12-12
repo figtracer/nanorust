@@ -61,6 +61,13 @@ fn inst_cost(body: &Body, inst: Inst) -> u32 {
         InstData::Switch { table, .. } => 1 + (body.jump_tables[table.index()].cases.len() as u32) / 2,
         InstData::Memcpy { .. } | InstData::Memmove { .. } => 3,
         InstData::Return { .. } => 0,
+        InstData::Brif { then_dest, else_dest, .. } => {
+            let is_unreach = |call: BlockCall| {
+                let insts = &body.blocks[body.block_call(call).block.index()].insts;
+                insts.len() == 1 && matches!(body.insts[insts[0].index()], InstData::Unreachable)
+            };
+            if is_unreach(then_dest) || is_unreach(else_dest) { 0 } else { 1 }
+        }
         _ => 1,
     }
 }

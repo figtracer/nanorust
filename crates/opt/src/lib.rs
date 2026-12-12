@@ -564,6 +564,16 @@ fn late(
             ran_thread_cleanup = true;
             cyc = has_cycle(body);
         }
+        if cfgopt::fold_unreachable_branches(body) {
+            changed = true;
+            if size_opt {
+                cfgopt::run_for_size(module, body, noalias);
+            } else {
+                step_ro(module, body, Pass::Cfg, observer, noalias, readonly);
+            }
+            step_ro(module, body, Pass::Dce, observer, noalias, readonly);
+            cyc = has_cycle(body);
+        }
         if cyc {
             if memcmp::run_byte_loops(module, body, noalias, byte_loop_max) {
                 changed = true;
@@ -615,7 +625,9 @@ fn late(
                     changed = true;
                 }
                 if !size_opt {
-                    if !loop_xformed && vecopt::vectorize_loops(body) {
+                    step_ro(module, body, Pass::Cfg, observer, noalias, readonly);
+                    step_ro(module, body, Pass::Dce, observer, noalias, readonly);
+                    if vecopt::vectorize_loops(body) {
                         loop_xformed = true;
                         changed = true;
                     }
@@ -629,6 +641,9 @@ fn late(
                 }
             }
         }
+    }
+    if cfgopt::fold_unreachable_branches(body) {
+        changed = true;
     }
     let sret_val = sret_param_of(module, func, body);
     let fwd_changed = if !changed && !body.slots.is_empty() {
@@ -667,6 +682,7 @@ fn late(
             }
             step_ro(module, body, Pass::Dce, observer, noalias, readonly);
         }
+        let _ = cfgopt::fold_unreachable_branches(body);
         let cfg_changed = if size_opt {
             cfgopt::run_for_size(module, body, noalias)
         } else {
@@ -707,8 +723,17 @@ fn late(
         }
         post_changed = true;
     }
-    if branchy(body) && cfgopt::sink_constants(body) {
-        post_changed = true;
+    if branchy(body) {
+        cfgopt::mark_cold(module, body);
+        if cfgopt::split_brif_logic(body) {
+            post_changed = true;
+        }
+        if cfgopt::sink_to_succ(body) {
+            post_changed = true;
+        }
+        if cfgopt::sink_constants(body) {
+            post_changed = true;
+        }
     }
     if post_changed {
         step_ro(module, body, Pass::Compact, observer, noalias, readonly);
