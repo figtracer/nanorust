@@ -54,6 +54,7 @@ struct Fixup {
     end: u32,
     label: Label,
     addend: i32,
+    inst_end: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -298,6 +299,7 @@ impl Encoder {
             end: base,
             label: target,
             addend: 0,
+            inst_end: false,
         });
     }
 
@@ -341,8 +343,20 @@ impl Encoder {
         self.added_through[count]
     }
 
+    fn added_before(&self, offset: u32) -> u32 {
+        if self.aligns.is_empty() {
+            return 0;
+        }
+        let count = self.aligns.partition_point(|align| align.at < offset);
+        self.added_through[count]
+    }
+
     fn moved(&self, offset: u32) -> u32 {
         offset - self.removed_until(offset) + self.added_through(offset)
+    }
+
+    fn moved_end(&self, offset: u32) -> u32 {
+        offset - self.removed_until(offset) + self.added_before(offset)
     }
 
     fn put(&mut self, byte: u8) {
@@ -519,6 +533,7 @@ impl Encoder {
                     end: at + 4 + trailing,
                     label,
                     addend,
+                    inst_end: true,
                 });
             }
         }
@@ -1583,7 +1598,11 @@ impl Encoder {
         for index in 0..self.fixups.len() {
             let fixup = self.fixups[index];
             self.fixups[index].at = self.moved(fixup.at);
-            self.fixups[index].end = self.moved(fixup.end);
+            self.fixups[index].end = if fixup.inst_end {
+                self.moved_end(fixup.end)
+            } else {
+                self.moved(fixup.end)
+            };
         }
         for index in 0..self.labels.len() {
             let offset = self.labels[index];

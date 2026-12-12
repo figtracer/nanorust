@@ -3683,6 +3683,9 @@ impl Function<'_> {
             }
             InstData::Trap | InstData::Unreachable => e.put(Shape::Trap, 0, 0, [0; 4], 0, None),
             InstData::AtomicLoad { ty: Type::I128, addr, .. } => {
+                if self.features & nanorust_ir::features::CX16 == 0 && self.features & nanorust_ir::features::NO_CX16 != 0 {
+                    return unsupported("wide atomic without cx16");
+                }
                 e.put(Shape::WideAtomicLoad, 0, 0, [self.v(addr), 0, result, 0], 0, None);
             }
             InstData::AtomicLoad { ty, addr, .. } => {
@@ -3690,6 +3693,9 @@ impl Function<'_> {
                 e.put(Shape::Load, 1, w, [self.v(addr), 0, result, 0], 0, None);
             }
             InstData::AtomicStore { args, .. } if self.ty(args[0]) == Type::I128 => {
+                if self.features & nanorust_ir::features::CX16 == 0 && self.features & nanorust_ir::features::NO_CX16 != 0 {
+                    return unsupported("wide atomic without cx16");
+                }
                 e.put(Shape::WideAtomicStore, 0, 0, [self.v(args[1]), self.v(args[0]), 0, 0], 0, None);
             }
             InstData::AtomicStore { args, .. } => {
@@ -3699,6 +3705,9 @@ impl Function<'_> {
             InstData::AtomicRmw {
                 ty: Type::I128, op, args, ..
             } => {
+                if self.features & nanorust_ir::features::CX16 == 0 && self.features & nanorust_ir::features::NO_CX16 != 0 {
+                    return unsupported("wide atomic without cx16");
+                }
                 e.put(
                     Shape::WideAtomicRmw,
                     rmw_op_index(op),
@@ -3726,6 +3735,9 @@ impl Function<'_> {
                 }
             }
             InstData::AtomicCas { ty: Type::I128, args, .. } => {
+                if self.features & nanorust_ir::features::CX16 == 0 && self.features & nanorust_ir::features::NO_CX16 != 0 {
+                    return unsupported("wide atomic without cx16");
+                }
                 e.put(
                     Shape::WideAtomicCas,
                     0,
@@ -4718,7 +4730,7 @@ fn compile_into_emitter_debug(e: &mut Emitter, module: &Module, func: FuncId) ->
     e.pinned_params = [None; 2];
     e.pinned_params_mask = 0;
     let precomputed_bytes = (f.frame.bytes + 8 * outgoing_words as u64).div_ceil(16) * 16;
-    if precomputed_bytes > FRAME_BYTES_MAX {
+    if precomputed_bytes > FRAME_BYTES_MAX || u64::from(outgoing_align) > STACK_PROBE_PAGE_BYTES {
         e.slots = f.slots;
         e.stack_slots = f.frame.slots;
         return unsupported("frame too large");
@@ -4754,6 +4766,13 @@ fn compile_into_emitter_debug(e: &mut Emitter, module: &Module, func: FuncId) ->
             }
             Loc::Float(x) => e.put(Shape::FloatStore, x, 0, [0, 0, dst, 0], 0, None),
             Loc::Vector(x) => e.put(Shape::VecStore, x, 0, [0, 0, dst, 0], 0, None),
+            Loc::Stack(_) | Loc::StackPair(_) | Loc::StackVector(_) | Loc::ByVal { .. } => {}
+        }
+    }
+    for (param, loc) in params.iter().zip(&locs) {
+        let dst = f.slot(*param);
+        match *loc {
+            Loc::Int(_) | Loc::IntPair(_, _) | Loc::Float(_) | Loc::Vector(_) => {}
             Loc::Stack(k) => e.copy(incoming + 8 * k as i32, dst),
             Loc::StackPair(k) | Loc::StackVector(k) => e.copy128(incoming + 8 * k as i32, dst),
             Loc::ByVal { offset, .. } => {
@@ -6064,7 +6083,7 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
     e.pinned_params = [None; 2];
     e.pinned_params_mask = 0;
     let precomputed_bytes = (f.frame.bytes + 8 * outgoing_words as u64).div_ceil(16) * 16;
-    if precomputed_bytes > FRAME_BYTES_MAX {
+    if precomputed_bytes > FRAME_BYTES_MAX || u64::from(outgoing_align) > STACK_PROBE_PAGE_BYTES {
         e.slots = f.slots;
         e.stack_slots = f.frame.slots;
         return unsupported("frame too large");
@@ -6111,6 +6130,13 @@ fn compile_into_emitter(e: &mut Emitter, module: &Module, func: FuncId) -> Resul
             }
             Loc::Float(x) => e.put(Shape::FloatStore, x, 0, [0, 0, dst, 0], 0, None),
             Loc::Vector(x) => e.put(Shape::VecStore, x, 0, [0, 0, dst, 0], 0, None),
+            Loc::Stack(_) | Loc::StackPair(_) | Loc::StackVector(_) | Loc::ByVal { .. } => {}
+        }
+    }
+    for (param, loc) in params.iter().zip(&locs) {
+        let dst = f.slot(*param);
+        match *loc {
+            Loc::Int(_) | Loc::IntPair(_, _) | Loc::Float(_) | Loc::Vector(_) => {}
             Loc::Stack(k) => e.copy(incoming + 8 * k as i32, dst),
             Loc::StackPair(k) | Loc::StackVector(k) => {
                 e.copy128(incoming + 8 * k as i32, dst);

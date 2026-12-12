@@ -741,7 +741,7 @@ pub fn lower_intrinsic<'tcx>(
             None
         }
         other => {
-            if let Some(value) = float_intrinsic(fx, other, args)? {
+            if let Some(value) = float_intrinsic(fx, other, args, layout)? {
                 Some(value)
             } else {
                 let Some(def) = fx.mcx.intrinsic_def(instance.def_id()) else {
@@ -778,11 +778,53 @@ fn atomic_type<'tcx>(fx: &FunctionCx<'_, 'tcx>, layout: rustc_middle::ty::layout
     Ok(ty)
 }
 
-fn float_intrinsic<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, args: &[Spanned<Operand<'tcx>>]) -> R<Option<Value>> {
+fn float_intrinsic<'tcx>(
+    fx: &mut FunctionCx<'_, 'tcx>,
+    name: &str,
+    args: &[Spanned<Operand<'tcx>>],
+    layout: rustc_middle::ty::layout::TyAndLayout<'tcx>,
+) -> R<Option<Value>> {
     let (base, ty) = if let Some(base) = name.strip_suffix("f64") {
         (base, Type::F64)
     } else if let Some(base) = name.strip_suffix("f32") {
         (base, Type::F32)
+    } else if matches!(
+        name,
+        "sqrt"
+            | "floor"
+            | "ceil"
+            | "trunc"
+            | "round"
+            | "roundeven"
+            | "round_ties_even"
+            | "rint"
+            | "nearbyint"
+            | "fabs"
+            | "copysign"
+            | "minnum"
+            | "maxnum"
+            | "fma"
+            | "fmuladd"
+            | "sin"
+            | "cos"
+            | "tan"
+            | "exp"
+            | "exp2"
+            | "log"
+            | "log2"
+            | "log10"
+            | "pow"
+            | "powf"
+            | "powi"
+    ) {
+        let BackendRepr::Scalar(scalar) = layout.backend_repr else {
+            return Ok(None);
+        };
+        let ty = crate::module::scalar_type(fx.tcx, scalar)?;
+        if !matches!(ty, Type::F32 | Type::F64) {
+            return Ok(None);
+        }
+        (name, ty)
     } else {
         return Ok(None);
     };
@@ -791,7 +833,7 @@ fn float_intrinsic<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, args: &[Span
         "floor" => Some(UnaryOp::Floor),
         "ceil" => Some(UnaryOp::Ceil),
         "trunc" => Some(UnaryOp::Ftrunc),
-        "round_ties_even" | "rint" | "nearbyint" => Some(UnaryOp::Nearest),
+        "round_ties_even" | "roundeven" | "rint" | "nearbyint" => Some(UnaryOp::Nearest),
         "fabs" => Some(UnaryOp::Fabs),
         _ => None,
     };
@@ -835,7 +877,7 @@ fn float_intrinsic<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, args: &[Span
         "log2" => (if is_f32 { "log2f" } else { "log2" }, 1),
         "log10" => (if is_f32 { "log10f" } else { "log10" }, 1),
         "round" => (if is_f32 { "roundf" } else { "round" }, 1),
-        "pow" => (if is_f32 { "powf" } else { "pow" }, 2),
+        "pow" | "powf" => (if is_f32 { "powf" } else { "pow" }, 2),
         "fma" | "fmuladd" => (if is_f32 { "fmaf" } else { "fma" }, 3),
         "powi" => {
             let values = operands(fx, args)?;

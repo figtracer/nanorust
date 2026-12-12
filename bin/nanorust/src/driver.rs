@@ -1428,7 +1428,6 @@ pub fn cargo(args: &[String]) -> i32 {
     let allow_fast_shortcuts = parsed.toolchain_override.is_none()
         && parsed.cwd_override.is_none()
         && !workspace_wrapper_active
-        && selected_toolchain == chosen_toolchain()
         && matches!(parsed.subcommand.as_deref(), Some("build" | "b" | "test" | "t" | "run" | "r"));
 
     let subcommand_name = parsed.subcommand.clone().unwrap_or_default();
@@ -1460,7 +1459,7 @@ pub fn cargo(args: &[String]) -> i32 {
     }
 
     let journal = allow_fast_shortcuts
-        .then(|| crate::noop::plan(&parsed.cargo_args, llvm, no_store))
+        .then(|| crate::noop::plan_with_toolchain(&parsed.cargo_args, llvm, no_store, &selected_toolchain))
         .flatten();
     let mut stale_info: Option<crate::noop::StaleInfo> = None;
     let mut deferred_restore = false;

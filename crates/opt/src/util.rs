@@ -195,15 +195,6 @@ pub fn set_call(body: &mut Body, call: BlockCall, block: Block, args: &[Value]) 
     body.block_calls[call.index()] = nanorust_ir::BlockCallData { block, args: list };
 }
 
-pub fn remove_block(body: &mut Body, block: Block) {
-    let data = &mut body.blocks[block.index()];
-    for value in data.params.drain(..) {
-        body.values[value.index()].def = ValueDef::Unused;
-    }
-    data.insts.clear();
-    body.layout.retain(|candidate| *candidate != block);
-}
-
 pub fn remove_params(body: &mut Body, block: Block, keep: &[bool]) {
     let params = std::mem::take(&mut body.blocks[block.index()].params);
     assert!(params.len() == keep.len(), "one flag per parameter");
@@ -219,6 +210,7 @@ pub fn remove_params(body: &mut Body, block: Block, keep: &[bool]) {
     body.blocks[block.index()].params = kept;
 }
 
+#[derive(Clone, Copy)]
 pub struct Edge {
     pub from: Block,
     pub call: BlockCall,
@@ -228,7 +220,64 @@ pub struct Edge {
 
 pub struct Incoming {
     start: Vec<u32>,
+    fill: Vec<u32>,
     edges: Vec<Edge>,
+}
+
+impl Incoming {
+    pub fn new() -> Self {
+        Self {
+            start: Vec::new(),
+            fill: Vec::new(),
+            edges: Vec::new(),
+        }
+    }
+
+    pub fn rebuild(&mut self, body: &Body) {
+        let count = body.blocks.len();
+        self.start.clear();
+        self.start.resize(count + 1, 0);
+        for block in &body.layout {
+            let Some(term) = body.terminator(*block) else { continue };
+            crate::cfg::for_each_successor(body, term, |call| {
+                self.start[body.block_calls[call.index()].block.index() + 1] += 1;
+            });
+        }
+        for block in 0..count {
+            self.start[block + 1] += self.start[block];
+        }
+        self.fill.clear();
+        self.fill.extend_from_slice(&self.start);
+        self.edges.clear();
+        self.edges.resize(
+            self.start[count] as usize,
+            Edge {
+                from: Block(0),
+                call: BlockCall(0),
+                cleanup: false,
+                invoke: false,
+            },
+        );
+        for block in &body.layout {
+            let Some(term) = body.terminator(*block) else { continue };
+            let cleanup_call = match body.insts[term.index()] {
+                InstData::Invoke { cleanup, .. } => Some(cleanup),
+                _ => None,
+            };
+            let invoke = cleanup_call.is_some();
+            crate::cfg::for_each_successor(body, term, |call| {
+                let target = body.block_calls[call.index()].block.index();
+                let pos = self.fill[target] as usize;
+                self.edges[pos] = Edge {
+                    from: *block,
+                    call,
+                    cleanup: cleanup_call == Some(call),
+                    invoke,
+                };
+                self.fill[target] += 1;
+            });
+        }
+    }
 }
 
 impl std::ops::Index<usize> for Incoming {
@@ -239,76 +288,111 @@ impl std::ops::Index<usize> for Incoming {
     }
 }
 
-pub fn incoming_edges(body: &Body) -> Incoming {
-    let count = body.blocks.len();
-    let mut start = vec![0u32; count + 1];
-    for block in &body.layout {
-        let Some(term) = body.terminator(*block) else { continue };
-        crate::cfg::for_each_successor(body, term, |call| start[body.block_calls[call.index()].block.index() + 1] += 1);
+pub struct PooledIncoming {
+    incoming: Option<Incoming>,
+}
+
+impl std::ops::Deref for PooledIncoming {
+    type Target = Incoming;
+
+    fn deref(&self) -> &Incoming {
+        self.incoming.as_ref().expect("pooled incoming")
     }
-    for block in 0..count {
-        start[block + 1] += start[block];
+}
+
+impl std::ops::Index<usize> for PooledIncoming {
+    type Output = [Edge];
+
+    fn index(&self, block: usize) -> &[Edge] {
+        &self.incoming.as_ref().expect("pooled incoming")[block]
     }
-    let mut fill = start.clone();
-    let mut edges: Vec<Edge> = (0..start[count])
-        .map(|_| Edge {
-            from: Block(0),
-            call: BlockCall(0),
-            cleanup: false,
-            invoke: false,
-        })
-        .collect();
-    for block in &body.layout {
-        let Some(term) = body.terminator(*block) else { continue };
-        let cleanup_call = match body.insts[term.index()] {
-            InstData::Invoke { cleanup, .. } => Some(cleanup),
-            _ => None,
-        };
-        let invoke = cleanup_call.is_some();
-        crate::cfg::for_each_successor(body, term, |call| {
-            let target = body.block_calls[call.index()].block.index();
-            edges[fill[target] as usize] = Edge {
-                from: *block,
-                call,
-                cleanup: cleanup_call == Some(call),
-                invoke,
-            };
-            fill[target] += 1;
-        });
+}
+
+impl Drop for PooledIncoming {
+    fn drop(&mut self) {
+        if let Some(incoming) = self.incoming.take() {
+            INCOMING_POOL.with(|pool| {
+                let mut pool = pool.borrow_mut();
+                if pool.len() < 4 {
+                    pool.push(incoming);
+                }
+            });
+        }
     }
-    Incoming { start, edges }
+}
+
+struct UnreachScratch {
+    seen: Vec<u32>,
+    epoch: u32,
+    stack: Vec<Block>,
+}
+
+impl UnreachScratch {
+    const fn new() -> Self {
+        Self {
+            seen: Vec::new(),
+            epoch: 0,
+            stack: Vec::new(),
+        }
+    }
+}
+
+thread_local! {
+    static INCOMING_POOL: std::cell::RefCell<Vec<Incoming>> = const { std::cell::RefCell::new(Vec::new()) };
+    static UNREACH_SCRATCH: std::cell::RefCell<UnreachScratch> = const { std::cell::RefCell::new(UnreachScratch::new()) };
+}
+
+pub fn incoming_edges(body: &Body) -> PooledIncoming {
+    let mut incoming = INCOMING_POOL.with(|pool| pool.borrow_mut().pop()).unwrap_or_else(Incoming::new);
+    incoming.rebuild(body);
+    PooledIncoming { incoming: Some(incoming) }
 }
 
 pub fn remove_unreachable(body: &mut Body) -> bool {
-    let mut seen = vec![false; body.blocks.len()];
-    let mut stack = vec![body.entry()];
-    seen[body.entry().index()] = true;
-    while let Some(block) = stack.pop() {
-        crate::cfg::for_each_successor_block(body, block, |succ| {
-            if !seen[succ.index()] {
-                seen[succ.index()] = true;
-                stack.push(succ);
-            }
-        });
-    }
-    if body.layout.iter().all(|block| seen[block.index()]) {
+    if body.layout.len() <= 1 {
         return false;
     }
-    let layout = std::mem::take(&mut body.layout);
-    let mut kept = Vec::with_capacity(layout.len());
-    for block in layout {
-        if seen[block.index()] {
-            kept.push(block);
-            continue;
+    UNREACH_SCRATCH.with(|cell| {
+        let mut sc = cell.borrow_mut();
+        let n = body.blocks.len();
+        if sc.seen.len() < n {
+            sc.seen.resize(n, 0);
         }
-        let data = &mut body.blocks[block.index()];
-        for value in data.params.drain(..) {
-            body.values[value.index()].def = ValueDef::Unused;
+        sc.epoch = sc.epoch.wrapping_add(1);
+        if sc.epoch == 0 {
+            sc.seen.fill(0);
+            sc.epoch = 1;
         }
-        data.insts.clear();
-    }
-    body.layout = kept;
-    true
+        let epoch = sc.epoch;
+        sc.stack.clear();
+        let entry = body.entry();
+        sc.seen[entry.index()] = epoch;
+        sc.stack.push(entry);
+        while let Some(block) = sc.stack.pop() {
+            crate::cfg::for_each_successor_block(body, block, |succ| {
+                let idx = succ.index();
+                if sc.seen[idx] != epoch {
+                    sc.seen[idx] = epoch;
+                    sc.stack.push(succ);
+                }
+            });
+        }
+        if body.layout.iter().all(|block| sc.seen[block.index()] == epoch) {
+            return false;
+        }
+        for &block in &body.layout {
+            if sc.seen[block.index()] != epoch {
+                let data = &mut body.blocks[block.index()];
+                for value in data.params.drain(..) {
+                    body.values[value.index()].def = ValueDef::Unused;
+                }
+                data.insts.clear();
+            }
+        }
+        let seen = &sc.seen;
+        body.layout.retain(|block| seen[block.index()] == epoch);
+        true
+    })
 }
 
 pub fn placed_insts(body: &Body) -> usize {

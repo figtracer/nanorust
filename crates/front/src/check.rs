@@ -2672,6 +2672,12 @@ impl<'a> Cx<'a> {
                     && let Some(kind) = K::from_prim_name(prefix_text)
                 {
                     Tys::prim(kind)
+                } else if prefix.len() == 1
+                    && seg_generic_args(&self.src, prefix[0]).is_none()
+                    && let Some(sym) = self.world.syms.get(prefix_text)
+                    && let Some(index) = self.tycx.params.iter().position(|p| *p == sym)
+                {
+                    self.world.tys.intern(K::Param, index as u32, 0, &[])
                 } else {
                     return unsupported("unresolved path", path);
                 }
@@ -2734,6 +2740,50 @@ impl<'a> Cx<'a> {
             }
             if applicable.len() == 1 {
                 return Ok(ValueRes::Assoc(applicable[0].0, applicable[0].1, self_ty));
+            }
+        }
+        if self.world.tys.kind(self_ty) == K::Param {
+            let mut bound_matches: Vec<u32> = Vec::new();
+            let mut cursor = self.t.def;
+            while cursor != NONE {
+                let blist = self.world.bounds.get(&cursor).cloned().unwrap_or_default();
+                for (bty, btrait, _) in blist {
+                    if bty != self_ty {
+                        continue;
+                    }
+                    if let Some(m) = self.world.trait_method(btrait, name_text)
+                        && !bound_matches.contains(&m)
+                    {
+                        bound_matches.push(m);
+                    }
+                    let mut supers = Vec::new();
+                    let mut seen = Vec::new();
+                    let mut stack = vec![btrait];
+                    while let Some(cur_t) = stack.pop() {
+                        if seen.contains(&cur_t) {
+                            continue;
+                        }
+                        seen.push(cur_t);
+                        for (st, _) in self.world.supertraits(cur_t, &[]) {
+                            supers.push(st);
+                            stack.push(st);
+                        }
+                    }
+                    for st in supers {
+                        if let Some(m) = self.world.trait_method(st, name_text)
+                            && !bound_matches.contains(&m)
+                        {
+                            bound_matches.push(m);
+                        }
+                    }
+                }
+                if matches!(self.world.kind(cursor), DefKind::Mod | DefKind::Crate) {
+                    break;
+                }
+                cursor = self.world.def_parent[cursor as usize];
+            }
+            if bound_matches.len() == 1 {
+                return Ok(ValueRes::Assoc(bound_matches[0], Ty::NONE, self_ty));
             }
         }
         if let Some((def, impl_self)) = self.assoc_fn_candidates(self_ty, name)? {

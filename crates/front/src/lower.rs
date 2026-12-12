@@ -2914,6 +2914,8 @@ impl<'a> Lower<'a> {
                     DefKind::Const | DefKind::AssocConst => {
                         if let Some(val) = self.world.const_values.get(&def).cloned() {
                             self.const_val(&val, ty, expr)
+                        } else if let Some(val) = crate::collect::eval_ext_std_const(self.world, def) {
+                            self.const_val(&val, ty, expr)
                         } else if let Some((rec_id, mc_row)) = self.world.ext_const_mir(def) {
                             self.lower_ext_mir_const(rec_id, mc_row, ty, expr)
                         } else {
@@ -3177,9 +3179,13 @@ impl<'a> Lower<'a> {
                     }
                     let addr = self.place_addr(place, lhs_ty, children[0])?;
                     let lhs_ref = self.world.tys.reference(lhs_ty, true);
+                    let mut op_vals = vec![(V::Scalar(addr), lhs_ref), (rhs, rhs_ty)];
+                    if let Some(val) = self.try_lower_std_call(def, &op_vals, Tys::UNIT, expr)? {
+                        let _ = val;
+                        return Ok(V::Zst);
+                    }
                     let args = self.node_args(expr);
                     let abi = self.abi_for(def, args, expr)?;
-                    let mut op_vals = vec![(V::Scalar(addr), lhs_ref), (rhs, rhs_ty)];
                     if abi.args.len() == op_vals.len() + 1 {
                         let location = self.location(expr)?;
                         let location_ty = self.world.tys.ptr(Tys::UNIT, false);
@@ -5318,6 +5324,9 @@ impl<'a> Lower<'a> {
                 && values.len() == 2
                 && let Some(val) = self.try_inline_partial_ord(values[0], values[1], op.as_str(), expr)?
             {
+                return Ok(val);
+            }
+            if let Some(val) = self.try_lower_std_call(def, &values, ty, expr)? {
                 return Ok(val);
             }
             if op == "!=" && self.is_default_external_ne(def, args) {

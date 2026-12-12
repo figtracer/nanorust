@@ -1285,6 +1285,37 @@ fn apply_vec_loop(body: &mut Body, plan: &VecLoopPlan) {
     }
 }
 
+fn known_trip_count(body: &Body, iv_init: Value, limit: Value, iv_ty: Type, step: u128, is_ne: bool) -> Option<u128> {
+    if step == 0 {
+        return None;
+    }
+    if let (Some(init), Some(lim)) = (iconst_of(body, iv_init), iconst_of(body, limit)) {
+        let mask = iv_ty.mask();
+        let init_m = init & mask;
+        let lim_m = lim & mask;
+        if !is_ne && init_m >= lim_m {
+            return Some(0);
+        }
+        let diff = lim_m.wrapping_sub(init_m) & mask;
+        if is_ne && diff % step != 0 {
+            return None;
+        }
+        let trips = if diff == 0 { 0 } else { (diff - 1) / step + 1 };
+        return Some(trips);
+    }
+    let (r_init, o_init) = crate::alias::root_of(body, iv_init, 0);
+    let (r_lim, o_lim) = crate::alias::root_of(body, limit, 0);
+    if r_init == r_lim && o_lim >= o_init {
+        let diff = (o_lim - o_init) as u128;
+        if is_ne && diff % step != 0 {
+            return None;
+        }
+        let trips = if diff == 0 { 0 } else { (diff - 1) / step + 1 };
+        return Some(trips);
+    }
+    None
+}
+
 pub fn vectorize_loops(body: &mut Body) -> bool {
     use nanorust_ir::{BinaryOp, IntCC};
     if body.layout.len() < 2 || body.layout.len() > 256 {
@@ -1587,6 +1618,13 @@ pub fn vectorize_loops(body: &mut Body) -> bool {
         } else {
             continue;
         };
+        let iv_init = body.block_call_args(entry_call)[iv_index];
+        let lanes = u128::from(16 / elem_ty.bytes());
+        if let Some(trips) = known_trip_count(body, iv_init, limit, iv_ty, step, is_ne)
+            && trips < lanes * 2
+        {
+            continue;
+        }
         touched[header.index()] = true;
         plans.push(VecLoopPlan {
             header,

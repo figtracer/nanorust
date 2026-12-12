@@ -1,3 +1,4 @@
+// REQUIRES: darwin
 // RUN: env NANORUST_NO_FALLBACK=1 %rustc --target aarch64-apple-darwin --edition=2024 -C opt-level=0 %backend -o "%t.o0" "%s"
 // RUN: "%t.o0"
 // RUN: env NANORUST_NO_FALLBACK=1 %rustc --target aarch64-apple-darwin --edition=2024 -O %backend -o "%t.o2" "%s"

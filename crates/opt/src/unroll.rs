@@ -962,9 +962,34 @@ fn plan_loop(body: &Body, cfg: &Cfg, header: Block, latches: &[Block], blocks: V
     let Some(InstData::Icmp { cond: cc, args }) = def_data(body, cond) else {
         return None;
     };
-    let (tested, limit, cc) = match (iconst_of(body, args[0]), iconst_of(body, args[1])) {
+    let mut rel_limit_val: Option<Value> = None;
+    let (tested, mut limit, cc) = match (iconst_of(body, args[0]), iconst_of(body, args[1])) {
         (None, Some(limit)) => (args[0], limit, cc),
         (Some(limit), None) => (args[1], limit, crate::fold::swap_cond(cc)),
+        (None, None) if matches!(cc, IntCC::Eq | IntCC::Ne) => {
+            let is_iv_expr = |v: Value| {
+                let base = match body.values[v.index()].def {
+                    ValueDef::Param(..) => Some(v),
+                    _ => match def_data(body, v) {
+                        Some(InstData::Binary {
+                            op: BinaryOp::Iadd,
+                            args: [b, d],
+                        }) if iconst_of(body, d).is_some() => Some(b),
+                        _ => None,
+                    },
+                };
+                base.is_some_and(|b| matches!(body.values[b.index()].def, ValueDef::Param(owner, _) if owner == header))
+            };
+            if is_iv_expr(args[0]) && !is_iv_expr(args[1]) {
+                rel_limit_val = Some(args[1]);
+                (args[0], 0, cc)
+            } else if is_iv_expr(args[1]) && !is_iv_expr(args[0]) {
+                rel_limit_val = Some(args[0]);
+                (args[1], 0, crate::fold::swap_cond(cc))
+            } else {
+                return None;
+            }
+        }
         _ => return None,
     };
     let (iv, bias) = match body.values[tested.index()].def {
@@ -991,6 +1016,10 @@ fn plan_loop(body: &Body, cfg: &Cfg, header: Block, latches: &[Block], blocks: V
     let mut starts: Vec<Option<u128>> = Vec::new();
     let mut steps: Vec<Option<u128>> = Vec::new();
     let mut seen_edges = 0usize;
+    let rel_lim = rel_limit_val.map(|v| crate::alias::root_of(body, v, 0));
+    if let Some((_, o_lim)) = rel_lim {
+        limit = (o_lim as u64 as u128) & body.value_type(iv).mask();
+    }
     for &pred in &outside {
         let pred_term = body.terminator(pred)?;
         crate::cfg::for_each_successor(body, pred_term, |call| {
@@ -1000,7 +1029,16 @@ fn plan_loop(body: &Body, cfg: &Cfg, header: Block, latches: &[Block], blocks: V
             seen_edges += 1;
             let arg = body.block_call_args(call)[index as usize];
             entry_calls.push(call);
-            starts.push(iconst_of(body, arg));
+            if let Some((r_lim, _)) = rel_lim {
+                let (r_init, o_init) = crate::alias::root_of(body, arg, 0);
+                if r_init == r_lim {
+                    starts.push(Some((o_init as u64 as u128) & body.value_type(iv).mask()));
+                } else {
+                    starts.push(None);
+                }
+            } else {
+                starts.push(iconst_of(body, arg));
+            }
         });
     }
     for &pred in latches {

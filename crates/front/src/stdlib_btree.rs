@@ -58,6 +58,8 @@ pub(super) enum BTreeIterKind {
     ValuesMut,
     SetRef,
     MapInto,
+    IntoKeys,
+    IntoValues,
     SetInto,
 }
 
@@ -419,6 +421,8 @@ impl<'a> Lower<'a> {
             BTreeIterKind::Values => self.world.tys.reference(il.bt.v_ty, false),
             BTreeIterKind::ValuesMut => self.world.tys.reference(il.bt.v_ty, true),
             BTreeIterKind::MapInto => self.world.tys.tuple(&[il.bt.k_ty, il.bt.v_ty]),
+            BTreeIterKind::IntoKeys => il.bt.k_ty,
+            BTreeIterKind::IntoValues => il.bt.v_ty,
             BTreeIterKind::SetInto => il.bt.k_ty,
         }
     }
@@ -450,6 +454,18 @@ impl<'a> Lower<'a> {
                     return Ok(None);
                 };
                 (inner, off, BTreeIterKind::ValuesMut)
+            }
+            "alloc::collections::btree::map::IntoKeys" => {
+                let Some((off, inner)) = self.field_offset_by_name(ty, "inner")? else {
+                    return Ok(None);
+                };
+                (inner, off, BTreeIterKind::IntoKeys)
+            }
+            "alloc::collections::btree::map::IntoValues" => {
+                let Some((off, inner)) = self.field_offset_by_name(ty, "inner")? else {
+                    return Ok(None);
+                };
+                (inner, off, BTreeIterKind::IntoValues)
             }
             "alloc::collections::btree::set::Iter" => {
                 let Some((o1, keys_ty)) = self.field_offset_by_name(ty, "iter")? else {
@@ -2462,7 +2478,10 @@ impl<'a> Lower<'a> {
         let Some(&item_ty) = self.world.tys.args_of(ret_ty).first() else {
             return Ok(None);
         };
-        let is_dying = matches!(il.kind, BTreeIterKind::MapInto | BTreeIterKind::SetInto);
+        let is_dying = matches!(
+            il.kind,
+            BTreeIterKind::MapInto | BTreeIterKind::IntoKeys | BTreeIterKind::IntoValues | BTreeIterKind::SetInto
+        );
         let len = self.b.load(Type::I64, MemFlags::aligned(8), iter_ptr, il.length_off as i32);
         let zero64 = self.b.iconst(Type::I64, 0);
         let one64 = self.b.iconst(Type::I64, 1);
@@ -2580,6 +2599,20 @@ impl<'a> Lower<'a> {
                     self.store(Place::Mem(p1, None), vv, il.bt.v_ty)?;
                     self.canonical_owned(tup_slot, item_ty)?
                 }
+            }
+            BTreeIterKind::IntoKeys => {
+                let kv = self.read(Place::Mem(kp, None), il.bt.k_ty)?;
+                if self.needs_drop(il.bt.v_ty)? {
+                    self.drop_glue(vp, il.bt.v_ty, None)?;
+                }
+                kv
+            }
+            BTreeIterKind::IntoValues => {
+                let vv = self.read(Place::Mem(vp, None), il.bt.v_ty)?;
+                if self.needs_drop(il.bt.k_ty)? {
+                    self.drop_glue(kp, il.bt.k_ty, None)?;
+                }
+                vv
             }
             BTreeIterKind::SetInto => self.read(Place::Mem(kp, None), il.bt.k_ty)?,
         };
@@ -2891,7 +2924,10 @@ impl<'a> Lower<'a> {
         let zero64 = self.b.iconst(Type::I64, 0);
         let one64 = self.b.iconst(Type::I64, 1);
         let need_dk = self.needs_drop(il.bt.k_ty)?;
-        let need_dv = il.kind == BTreeIterKind::MapInto && self.needs_drop(il.bt.v_ty)?;
+        let need_dv = matches!(
+            il.kind,
+            BTreeIterKind::MapInto | BTreeIterKind::IntoKeys | BTreeIterKind::IntoValues
+        ) && self.needs_drop(il.bt.v_ty)?;
         let hdr = self.b.create_block();
         let body = self.b.create_block();
         let end_bb = self.b.create_block();
@@ -2936,7 +2972,10 @@ impl<'a> Lower<'a> {
             return self.emit_btree_clear(mp, &bt, state);
         }
         if let Some(il) = self.btree_iter_layout(ty)?
-            && matches!(il.kind, BTreeIterKind::MapInto | BTreeIterKind::SetInto)
+            && matches!(
+                il.kind,
+                BTreeIterKind::MapInto | BTreeIterKind::IntoKeys | BTreeIterKind::IntoValues | BTreeIterKind::SetInto
+            )
         {
             return self.emit_btree_into_iter_drop(addr, &il, state);
         }
@@ -3624,7 +3663,7 @@ impl<'a> Lower<'a> {
                     _ => {}
                 }
             }
-            if name == "into_iter" && values.len() == 1 {
+            if matches!(name.as_str(), "into_iter" | "into_values" | "into_keys") && values.len() == 1 {
                 if let Some(bt) = self.btree_map_layout(recv_ty)? {
                     let place = self.spill(values[0].0, recv_ty)?;
                     let map_ptr = self.place_addr(place, recv_ty, expr)?;
@@ -4022,6 +4061,58 @@ impl<'a> Lower<'a> {
                 }
                 "range" | "range_mut" if values.len() == 2 => {
                     return self.emit_btree_range_init(map_ptr, &bt, values[1].0, values[1].1, ret_ty, expr);
+                }
+                "get_key_value" if values.len() == 2 => {
+                    if self.world.tys.kind(ret_ty) != K::Adt || self.world.prelude_def("Option", true) != Some(self.world.tys.a(ret_ty)) {
+                        return Ok(None);
+                    }
+                    let opt_def = self.world.tys.a(ret_ty);
+                    let Some(some_v) = self.adt_variant_by_name(opt_def, "Some") else {
+                        return Ok(None);
+                    };
+                    let Some(none_v) = self.adt_variant_by_name(opt_def, "None") else {
+                        return Ok(None);
+                    };
+                    let tup_ty = self.world.tys.arg(ret_ty, 0);
+                    if self.world.tys.kind(tup_ty) != K::Tuple || self.world.tys.args_of(tup_ty).len() != 2 {
+                        return Ok(None);
+                    }
+                    let tup_lay = self.lay(tup_ty)?;
+                    let k_ref_ty = self.world.tys.arg(tup_ty, 0);
+                    let v_ref_ty = self.world.tys.arg(tup_ty, 1);
+                    let Some((found, leaf, idx, _)) = self.emit_btree_find(map_ptr, &bt, values[1].0, values[1].1, expr)? else {
+                        return Ok(None);
+                    };
+                    let dest = self.dest(ret_ty)?;
+                    let some_bb = self.b.create_block();
+                    let none_bb = self.b.create_block();
+                    let done_bb = self.b.create_block();
+                    self.b.brif(found, some_bb, &[], none_bb, &[]);
+                    self.b.switch_to_block(some_bb);
+                    let kp = self.btree_elem_ptr(leaf, bt.keys_off, bt.k_size, idx);
+                    let vp = self.btree_elem_ptr(leaf, bt.vals_off, bt.v_size, idx);
+                    let tslot = self.slot(tup_lay.size, tup_lay.align)?;
+                    let t0 = self.ptr_add(tslot, tup_lay.offsets[0]);
+                    self.store(Place::Mem(t0, None), V::Scalar(kp), k_ref_ty)?;
+                    let t1 = self.ptr_add(tslot, tup_lay.offsets[1]);
+                    self.store(Place::Mem(t1, None), V::Scalar(vp), v_ref_ty)?;
+                    let tup_v = self.read(Place::Mem(tslot, None), tup_ty)?;
+                    let sv = self.construct(ret_ty, some_v, &[tup_v])?;
+                    if let Some(d) = dest {
+                        self.store(d, sv, ret_ty)?;
+                    }
+                    self.b.jump(done_bb, &[]);
+                    self.b.switch_to_block(none_bb);
+                    let nv = self.construct(ret_ty, none_v, &[])?;
+                    if let Some(d) = dest {
+                        self.store(d, nv, ret_ty)?;
+                    }
+                    self.b.jump(done_bb, &[]);
+                    self.b.switch_to_block(done_bb);
+                    return match dest {
+                        Some(d) => self.read(d, ret_ty).map(Some),
+                        None => Ok(Some(V::Zst)),
+                    };
                 }
                 "first_key_value" | "last_key_value" if values.len() == 1 => {
                     if self.world.tys.kind(ret_ty) != K::Adt || self.world.prelude_def("Option", true) != Some(self.world.tys.a(ret_ty)) {

@@ -176,19 +176,28 @@ impl Lower<'_> {
                 self.s.recent_stores.clear();
                 self.lower_memset(args)
             }
-            InstData::AtomicLoad { ty: Type::I128, addr, .. } => self.atomic_load_wide(inst, addr),
+            InstData::AtomicLoad {
+                ty: Type::I128,
+                order,
+                addr,
+            } => self.atomic_load_wide(inst, order, addr),
             InstData::AtomicLoad { ty, addr, .. } => self.lower_load(inst, ty, 0, addr),
             InstData::AtomicStore { order, args } => {
                 self.s.recent_stores.clear();
                 self.lower_atomic_store(order, args)
             }
-            InstData::AtomicRmw { ty, op, args, .. } => {
+            InstData::AtomicRmw { ty, op, order, args } => {
                 self.s.recent_stores.clear();
-                self.lower_atomic_rmw(inst, ty, op, args)
+                self.lower_atomic_rmw(inst, ty, op, order, args)
             }
-            InstData::AtomicCas { ty, args, .. } => {
+            InstData::AtomicCas {
+                ty,
+                success,
+                failure,
+                args,
+            } => {
                 self.s.recent_stores.clear();
-                self.lower_atomic_cas(inst, ty, args)
+                self.lower_atomic_cas(inst, ty, success, failure, args)
             }
             InstData::Fence { order } => {
                 self.s.recent_stores.clear();
@@ -2775,7 +2784,7 @@ impl Lower<'_> {
     fn lower_atomic_store(&mut self, order: AtomicOrdering, args: [Value; 2]) -> Lowered<()> {
         let ty = self.value_type(args[0]);
         if ty == Type::I128 {
-            return self.atomic_store_wide(args);
+            return self.atomic_store_wide(order, args);
         }
         if order != AtomicOrdering::SeqCst {
             return self.lower_store(args[0], args[1], 0);
@@ -2792,9 +2801,9 @@ impl Lower<'_> {
         Ok(())
     }
 
-    fn lower_atomic_rmw(&mut self, inst: Inst, ty: Type, op: RmwOp, args: [Value; 2]) -> Lowered<()> {
+    fn lower_atomic_rmw(&mut self, inst: Inst, ty: Type, op: RmwOp, order: AtomicOrdering, args: [Value; 2]) -> Lowered<()> {
         if ty == Type::I128 {
-            return self.atomic_rmw_wide(inst, op, args);
+            return self.atomic_rmw_wide(inst, op, order, args);
         }
         let width = int_width(ty);
         let amode = self.amode(args[0], 0)?;
@@ -2923,9 +2932,16 @@ impl Lower<'_> {
         Ok(())
     }
 
-    fn lower_atomic_cas(&mut self, inst: Inst, ty: Type, args: [Value; 3]) -> Lowered<()> {
+    fn lower_atomic_cas(
+        &mut self,
+        inst: Inst,
+        ty: Type,
+        success: AtomicOrdering,
+        failure: AtomicOrdering,
+        args: [Value; 3],
+    ) -> Lowered<()> {
         if ty == Type::I128 {
-            return self.atomic_cas_wide(inst, args);
+            return self.atomic_cas_wide(inst, success, failure, args);
         }
         let width = int_width(ty);
         let expected = self.get_one(args[1])?;

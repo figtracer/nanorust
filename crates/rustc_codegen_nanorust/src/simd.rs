@@ -1710,6 +1710,229 @@ fn lower_llvm_intrinsic_values<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, 
             st(fx, out, 0, d);
             Ok(true)
         }
+        "llvm.x86.sse.min.ps"
+        | "llvm.x86.sse.max.ps"
+        | "llvm.x86.sse2.min.pd"
+        | "llvm.x86.sse2.max.pd"
+        | "llvm.x86.avx.min.ps.256"
+        | "llvm.x86.avx.max.ps.256"
+        | "llvm.x86.avx.min.pd.256"
+        | "llvm.x86.avx.max.pd.256" => {
+            let (ty, lane) = if name.contains(".ps") {
+                (Type::F32, 4u64)
+            } else {
+                (Type::F64, 8u64)
+            };
+            let cc = if name.contains(".min.") { FloatCC::Olt } else { FloatCC::Ogt };
+            let bytes = values[0].layout.size.bytes();
+            let a = vec_ptr(fx, values[0])?;
+            let b = vec_ptr(fx, values[1])?;
+            let (out, _) = dest.addr()?;
+            for index in 0..bytes / lane {
+                let x = ld(fx, a, ty, index * lane);
+                let y = ld(fx, b, ty, index * lane);
+                let pick = fx.b.fcmp(cc, x, y);
+                let r = fx.b.select(pick, x, y);
+                st(fx, out, index * lane, r);
+            }
+            Ok(true)
+        }
+        "llvm.x86.sse.min.ss" | "llvm.x86.sse.max.ss" | "llvm.x86.sse2.min.sd" | "llvm.x86.sse2.max.sd" => {
+            let (ty, lane) = if name.ends_with(".ss") {
+                (Type::F32, 4u64)
+            } else {
+                (Type::F64, 8u64)
+            };
+            let cc = if name.contains(".min.") { FloatCC::Olt } else { FloatCC::Ogt };
+            let bytes = values[0].layout.size.bytes();
+            let a = vec_ptr(fx, values[0])?;
+            let b = vec_ptr(fx, values[1])?;
+            let (out, _) = dest.addr()?;
+            let x0 = ld(fx, a, ty, 0);
+            let y0 = ld(fx, b, ty, 0);
+            let pick = fx.b.fcmp(cc, x0, y0);
+            let r0 = fx.b.select(pick, x0, y0);
+            st(fx, out, 0, r0);
+            for index in 1..bytes / lane {
+                let rest = ld(fx, a, ty, index * lane);
+                st(fx, out, index * lane, rest);
+            }
+            Ok(true)
+        }
+        "llvm.x86.sse.cmp.ss" | "llvm.x86.sse2.cmp.sd" => {
+            let (ty, int, lane) = if name.ends_with(".ss") {
+                (Type::F32, Type::I32, 4u64)
+            } else {
+                (Type::F64, Type::I64, 8u64)
+            };
+            let bytes = values[0].layout.size.bytes();
+            let a = vec_ptr(fx, values[0])?;
+            let b = vec_ptr(fx, values[1])?;
+            let predicate = values[2].load_scalar(fx)?;
+            let predicate = fx.convert_int(predicate, Type::I32, false)?;
+            let mask15 = imm(fx, Type::I32, 15);
+            let predicate = fx.b.binary(BinaryOp::Band, predicate, mask15);
+            let (out, _) = dest.addr()?;
+            let conditions = [
+                Some(FloatCC::Oeq),
+                Some(FloatCC::Olt),
+                Some(FloatCC::Ole),
+                Some(FloatCC::Uno),
+                Some(FloatCC::Une),
+                Some(FloatCC::Uge),
+                Some(FloatCC::Ugt),
+                Some(FloatCC::Ord),
+                Some(FloatCC::Ueq),
+                Some(FloatCC::Ugt),
+                Some(FloatCC::Uge),
+                None,
+                Some(FloatCC::One),
+                Some(FloatCC::Oge),
+                Some(FloatCC::Ogt),
+                None,
+            ];
+            let x0 = ld(fx, a, ty, 0);
+            let y0 = ld(fx, b, ty, 0);
+            let mut result = imm(fx, Type::I8, 0);
+            for (code, condition) in conditions.iter().enumerate() {
+                let flag = match condition {
+                    Some(cc) => fx.b.fcmp(*cc, x0, y0),
+                    None => imm(fx, Type::I8, if code == 15 { 1 } else { 0 }),
+                };
+                let code_value = imm(fx, Type::I32, code as u128);
+                let selected = fx.b.icmp(IntCC::Eq, predicate, code_value);
+                result = fx.b.select(selected, flag, result);
+            }
+            let wide = fx.convert_int(result, int, false)?;
+            let mask = fx.b.unary(UnaryOp::Ineg, wide);
+            st(fx, out, 0, mask);
+            for index in 1..bytes / lane {
+                let rest = ld(fx, a, int, index * lane);
+                st(fx, out, index * lane, rest);
+            }
+            Ok(true)
+        }
+        "llvm.x86.sse.comieq.ss"
+        | "llvm.x86.sse.comilt.ss"
+        | "llvm.x86.sse.comile.ss"
+        | "llvm.x86.sse.comigt.ss"
+        | "llvm.x86.sse.comige.ss"
+        | "llvm.x86.sse.comineq.ss"
+        | "llvm.x86.sse.ucomieq.ss"
+        | "llvm.x86.sse.ucomilt.ss"
+        | "llvm.x86.sse.ucomile.ss"
+        | "llvm.x86.sse.ucomigt.ss"
+        | "llvm.x86.sse.ucomige.ss"
+        | "llvm.x86.sse.ucomineq.ss"
+        | "llvm.x86.sse2.comieq.sd"
+        | "llvm.x86.sse2.comilt.sd"
+        | "llvm.x86.sse2.comile.sd"
+        | "llvm.x86.sse2.comigt.sd"
+        | "llvm.x86.sse2.comige.sd"
+        | "llvm.x86.sse2.comineq.sd"
+        | "llvm.x86.sse2.ucomieq.sd"
+        | "llvm.x86.sse2.ucomilt.sd"
+        | "llvm.x86.sse2.ucomile.sd"
+        | "llvm.x86.sse2.ucomigt.sd"
+        | "llvm.x86.sse2.ucomige.sd"
+        | "llvm.x86.sse2.ucomineq.sd" => {
+            let ty = if name.ends_with(".ss") { Type::F32 } else { Type::F64 };
+            let cc = if name.contains("neq.") {
+                FloatCC::Une
+            } else if name.contains("eq.") {
+                FloatCC::Oeq
+            } else if name.contains("lt.") {
+                FloatCC::Olt
+            } else if name.contains("le.") {
+                FloatCC::Ole
+            } else if name.contains("gt.") {
+                FloatCC::Ogt
+            } else {
+                FloatCC::Oge
+            };
+            let a = vec_ptr(fx, values[0])?;
+            let b = vec_ptr(fx, values[1])?;
+            let x0 = ld(fx, a, ty, 0);
+            let y0 = ld(fx, b, ty, 0);
+            let flag = fx.b.fcmp(cc, x0, y0);
+            let out = fx.convert_int(flag, Type::I32, false)?;
+            write_scalar(fx, dest, out)?;
+            Ok(true)
+        }
+        "llvm.x86.sse2.cvtsd2si"
+        | "llvm.x86.sse2.cvttsd2si"
+        | "llvm.x86.sse2.cvtsd2si64"
+        | "llvm.x86.sse2.cvttsd2si64"
+        | "llvm.x86.sse.cvtss2si"
+        | "llvm.x86.sse.cvttss2si"
+        | "llvm.x86.sse.cvtss2si64"
+        | "llvm.x86.sse.cvttss2si64" => {
+            let truncate = name.contains("cvtt");
+            let src_ty = if name.contains("ss2") { Type::F32 } else { Type::F64 };
+            let dst_ty = if name.ends_with("64") { Type::I64 } else { Type::I32 };
+            let a = vec_ptr(fx, values[0])?;
+            let x = ld(fx, a, src_ty, 0);
+            let x = if truncate { x } else { fx.b.unary(UnaryOp::Nearest, x) };
+            let wide = if src_ty == Type::F32 {
+                fx.b.cast(CastOp::Fpromote, Type::F64, x)
+            } else {
+                x
+            };
+            let (low_bits, high_bits, indef) = if dst_ty == Type::I64 {
+                (
+                    (-9223372036854775808.0f64).to_bits(),
+                    9223372036854775808.0f64.to_bits(),
+                    0x8000_0000_0000_0000u128,
+                )
+            } else {
+                ((-2147483648.0f64).to_bits(), 2147483648.0f64.to_bits(), 0x8000_0000u128)
+            };
+            let low = fx.b.fconst(Type::F64, low_bits);
+            let high = fx.b.fconst(Type::F64, high_bits);
+            let ge = fx.b.fcmp(FloatCC::Oge, wide, low);
+            let lt = fx.b.fcmp(FloatCC::Olt, wide, high);
+            let valid = fx.b.binary(BinaryOp::Band, ge, lt);
+            let converted = fx.b.cast(CastOp::FtoSSat, dst_ty, wide);
+            let indefinite = imm(fx, dst_ty, indef);
+            let out = fx.b.select(valid, converted, indefinite);
+            write_scalar(fx, dest, out)?;
+            Ok(true)
+        }
+        "llvm.x86.sse2.cvttpd2dq" | "llvm.x86.sse2.cvtpd2dq" => {
+            let truncate = name.contains("cvtt");
+            let a = vec_ptr(fx, values[0])?;
+            let (out, _) = dest.addr()?;
+            let low = fx.b.fconst(Type::F64, (-2147483648.0f64).to_bits());
+            let high = fx.b.fconst(Type::F64, 2147483648.0f64.to_bits());
+            let indefinite = imm(fx, Type::I32, 0x8000_0000);
+            for index in 0..2u64 {
+                let x = ld(fx, a, Type::F64, index * 8);
+                let x = if truncate { x } else { fx.b.unary(UnaryOp::Nearest, x) };
+                let ge = fx.b.fcmp(FloatCC::Oge, x, low);
+                let lt = fx.b.fcmp(FloatCC::Olt, x, high);
+                let valid = fx.b.binary(BinaryOp::Band, ge, lt);
+                let converted = fx.b.cast(CastOp::FtoSSat, Type::I32, x);
+                let value = fx.b.select(valid, converted, indefinite);
+                st(fx, out, index * 4, value);
+            }
+            let zero = imm(fx, Type::I32, 0);
+            st(fx, out, 8, zero);
+            st(fx, out, 12, zero);
+            Ok(true)
+        }
+        "llvm.x86.sse2.cvtsd2ss" => {
+            let a = vec_ptr(fx, values[0])?;
+            let b = vec_ptr(fx, values[1])?;
+            let (out, _) = dest.addr()?;
+            let y0 = ld(fx, b, Type::F64, 0);
+            let narrowed = fx.b.cast(CastOp::Fdemote, Type::F32, y0);
+            st(fx, out, 0, narrowed);
+            for index in 1..4u64 {
+                let rest = ld(fx, a, Type::F32, index * 4);
+                st(fx, out, index * 4, rest);
+            }
+            Ok(true)
+        }
         "llvm.x86.avx.cvtt.ps2dq.256" | "llvm.x86.sse2.cvttps2dq" | "llvm.x86.avx.cvt.ps2dq.256" | "llvm.x86.sse2.cvtps2dq" => {
             let truncate = name.contains("cvtt");
             let bytes = values[0].layout.size.bytes();
@@ -3938,6 +4161,34 @@ fn try_x86_v128<'tcx>(
             let mut out = [Value::new(0); 4];
             for c in 0..chunks {
                 out[c] = fx.b.vector(op, VLanes::I16x8, a[c], b[c]);
+            }
+            store_v128_chunks(fx, dest, chunks, &out)?;
+            Ok(true)
+        }
+        "llvm.x86.sse.min.ps"
+        | "llvm.x86.sse.max.ps"
+        | "llvm.x86.sse2.min.pd"
+        | "llvm.x86.sse2.max.pd"
+        | "llvm.x86.avx.min.ps.256"
+        | "llvm.x86.avx.max.ps.256"
+        | "llvm.x86.avx.min.pd.256"
+        | "llvm.x86.avx.max.pd.256" => {
+            let bytes = dest.layout.size.bytes();
+            if !matches!(bytes, 16 | 32)
+                || values.len() != 2
+                || values[0].layout.size.bytes() != bytes
+                || values[1].layout.size.bytes() != bytes
+            {
+                return Ok(false);
+            }
+            let lanes = if name.contains(".ps") { VLanes::F32x4 } else { VLanes::F64x2 };
+            let op = if name.contains(".min.") { VectorOp::FMin } else { VectorOp::FMax };
+            let chunks = (bytes / 16) as usize;
+            let a = load_v128_chunks(fx, values[0], chunks)?;
+            let b = load_v128_chunks(fx, values[1], chunks)?;
+            let mut out = [Value::new(0); 4];
+            for c in 0..chunks {
+                out[c] = fx.b.vector(op, lanes, a[c], b[c]);
             }
             store_v128_chunks(fx, dest, chunks, &out)?;
             Ok(true)

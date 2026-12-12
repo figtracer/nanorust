@@ -136,8 +136,6 @@ fn vector_fast<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, op: &str, shape: Shape, valu
         "smin" => VectorOp::MinS,
         "umax" => VectorOp::MaxU,
         "umin" => VectorOp::MinU,
-        "fmaxnm" => VectorOp::FMax,
-        "fminnm" => VectorOp::FMin,
         _ => return Ok(false),
     };
     if values.len() != 2 || !vector_op.legal(lanes) || !is_simd128(fx.tcx, dest.layout) {
@@ -155,14 +153,20 @@ fn vector_fast<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, op: &str, shape: Shape, valu
     Ok(true)
 }
 
+fn ieee_fminmax_nan_prop(fx: &mut FunctionCx<'_, '_>, is_max: bool, a: Value, b: Value) -> Value {
+    let base = fx.b.binary(if is_max { BinaryOp::Fmax } else { BinaryOp::Fmin }, a, b);
+    let uno = fx.b.fcmp(nanorust_ir::FloatCC::Uno, a, b);
+    let nan = fx.b.binary(BinaryOp::Fadd, a, b);
+    fx.b.select(uno, nan, base)
+}
+
 fn lane_float_binary(fx: &mut FunctionCx<'_, '_>, op: &str, _ty: Type, a: Value, b: Value) -> Option<Value> {
     Some(match op {
-        "fmaxnm" | "fmax" => fx.b.binary(BinaryOp::Fmax, a, b),
-        "fminnm" | "fmin" => fx.b.binary(BinaryOp::Fmin, a, b),
-        "fadd" => fx.b.binary(BinaryOp::Fadd, a, b),
-        "fmaxp" | "fmaxnmp" => fx.b.binary(BinaryOp::Fmax, a, b),
-        "fminp" | "fminnmp" => fx.b.binary(BinaryOp::Fmin, a, b),
-        "faddp" => fx.b.binary(BinaryOp::Fadd, a, b),
+        "fmaxnm" | "fmaxnmp" => fx.b.binary(BinaryOp::Fmax, a, b),
+        "fminnm" | "fminnmp" => fx.b.binary(BinaryOp::Fmin, a, b),
+        "fmax" | "fmaxp" => ieee_fminmax_nan_prop(fx, true, a, b),
+        "fmin" | "fminp" => ieee_fminmax_nan_prop(fx, false, a, b),
+        "fadd" | "faddp" => fx.b.binary(BinaryOp::Fadd, a, b),
         _ => return None,
     })
 }
@@ -1068,12 +1072,12 @@ pub fn lower_neon<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, values: &[CVa
             let mut acc = ld(fx, ptr, shape.ty, 0);
             for index in 1..shape.count {
                 let lane = ld(fx, ptr, shape.ty, index);
-                acc = if op == "faddv" {
-                    fx.b.binary(BinaryOp::Fadd, acc, lane)
-                } else if op.contains("max") {
-                    fx.b.binary(BinaryOp::Fmax, acc, lane)
-                } else {
-                    fx.b.binary(BinaryOp::Fmin, acc, lane)
+                acc = match op {
+                    "faddv" => fx.b.binary(BinaryOp::Fadd, acc, lane),
+                    "fmaxnmv" => fx.b.binary(BinaryOp::Fmax, acc, lane),
+                    "fminnmv" => fx.b.binary(BinaryOp::Fmin, acc, lane),
+                    "fmaxv" => ieee_fminmax_nan_prop(fx, true, acc, lane),
+                    _ => ieee_fminmax_nan_prop(fx, false, acc, lane),
                 };
             }
             crate::simd::write_scalar(fx, dest, acc)?;
@@ -1264,6 +1268,38 @@ pub fn lower_neon<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, values: &[CVa
             };
             if values.len() != 2 {
                 return Ok(false);
+            }
+            if shape.ty.is_float()
+                && shape.count * u64::from(shape.ty.bytes()) == 16
+                && values.iter().all(|v| is_simd128(fx.tcx, v.layout))
+                && is_simd128(fx.tcx, dest.layout)
+            {
+                let arm = match (op, shape.ty) {
+                    ("fmaxnm", Type::F32) => Some(ArmOp::Fmaxnm32),
+                    ("fmaxnm", Type::F64) => Some(ArmOp::Fmaxnm64),
+                    ("fminnm", Type::F32) => Some(ArmOp::Fminnm32),
+                    ("fminnm", Type::F64) => Some(ArmOp::Fminnm64),
+                    ("fmax", Type::F32) => Some(ArmOp::Fmax32),
+                    ("fmax", Type::F64) => Some(ArmOp::Fmax64),
+                    ("fmin", Type::F32) => Some(ArmOp::Fmin32),
+                    ("fmin", Type::F64) => Some(ArmOp::Fmin64),
+                    ("fmaxp", Type::F32) => Some(ArmOp::Fmaxp32),
+                    ("fmaxp", Type::F64) => Some(ArmOp::Fmaxp64),
+                    ("fminp", Type::F32) => Some(ArmOp::Fminp32),
+                    ("fminp", Type::F64) => Some(ArmOp::Fminp64),
+                    ("fmaxnmp", Type::F32) => Some(ArmOp::Fmaxnmp32),
+                    ("fmaxnmp", Type::F64) => Some(ArmOp::Fmaxnmp64),
+                    ("fminnmp", Type::F32) => Some(ArmOp::Fminnmp32),
+                    ("fminnmp", Type::F64) => Some(ArmOp::Fminnmp64),
+                    _ => None,
+                };
+                if let Some(arm) = arm {
+                    let a = crate::simd::v128(fx, values[0])?;
+                    let b = crate::simd::v128(fx, values[1])?;
+                    let r = fx.b.arm(arm, &[a, b]);
+                    dest.write_cvalue(fx, CValue::by_val(r, dest.layout))?;
+                    return Ok(true);
+                }
             }
             if vector_fast(fx, op, shape, values, dest)? {
                 return Ok(true);

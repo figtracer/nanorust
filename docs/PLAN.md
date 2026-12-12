@@ -273,10 +273,27 @@ Landed in Cycle 30:
    - Measured cold-front (`NANORUST_COLD_FRONT=1`): **`nanorust_jit`** (`bodies=494 lowered=372 mono=119`, `0` refused, `0` unresolved) and **`nanorust_link`** (`bodies=515 lowered=320 mono=506`, `0` refused, `0` unresolved) both compile 100% cleanly via cold-front (**18/20** workspace library crates), and **`nanorust_front`** dropped `302 -> 79` unresolved (`-73.8%`, `0` refused).
    - **Verification:** `200/200` UI tests pass, `9/9` `nanorust-jit verify` suites pass (`0` fallbacks), `168/168` `nanorust-sim` canaries caught (`0` survived), `0` failures across `seeds 0..8`.
 
-Active targets for Cycle 31:
-1. **Self-host `nanorust_front` (`79 -> 0` unresolved -> 19/20 cold-front) + external-rlib/proc-macro cold-front bridge** to unlock `10x-20x` cold build speedups on external workspace crates.
-2. **Whole-program escape + small-loop unroll tuning (`Pass::Escape` interprocedural/constructor-inline + `vecopt` min-trip-count guard for tiny 3-elem loops)** and full-corpus `nanorust-bench runtime` measurement targeting `<= 0.90x` LLVM `-O3` geomean.
-3. **Production remote CAS daemon (`nanorust store serve`) auth + untrusted-upload verification + continuous warmer & `nextest` multi-binary parallel linking (`< 500 ms` for 89 test binaries).**
+Landed in Cycle 31 (plus merged PRs `#46`, `#47`, `#51`, `#53`):
+1. **Optimizer soundness, `cfgopt` compile-speed overhaul, & small-loop tuning (`crates/opt/src/{alias.rs,cfg.rs,cfgopt.rs,cond.rs,dse.rs,inline.rs,lib.rs,licm.rs,unroll.rs,util.rs,vecopt.rs}`, `tests/ui/middle-end/{cond/header_join.nir,licm/deref-after-call.nir,licm/noalias-unwind.nir}`):**
+   - Rebased and landed all 3 PR `#50` soundness fixes (`#41` loop header-edge facts & unwinding calls in LICM/DSE; `#45` dominating-deref path barrier scan) preserving `Pass::Escape` and fresh-alloc `NoAlias`.
+   - Landed `#49` Part 2 (`cfgopt` compile-speed): cross-pass exact-verified `Cfg` cache, CSR `PooledFrontiers`, pooled `Incoming` & zero-alloc `remove_unreachable`, per-module memoized cold flags, pooled `CfgOptScratch`, and idempotent merge skipping — cutting `harnesslang` (58k LOC) single-threaded optimize time **`-29.8%` (`16.84 s -> 11.82 s`, `1.42x`)** and `hl` opt **`-33.7%` (`1.51x`)**.
+   - Fixed `vecopt` small-trip-count over-vectorization + pointer-IV constant-diff unrolling: `vec_cap_push_iter_sum` collapsed from `0x88` bytes (SIMD loop + epilogue) to **`7` bytes / `3` instructions** (`addq; leaq; retq`).
+2. **P0/P1 correctness & build-script perf sweep (`#40`, `#42`, `#49` Part 1, `#52`, `#54`, `#55`):**
+   - `#40`: `Mem::Label` RIP-relative `fixup.end` now uses `moved_end` (`align.at < offset`), excluding loop-header NOP padding at instruction end.
+   - `#42`: `nanorust-ld` excludes `.init` and `.fini` from 5-byte executable section padding.
+   - `#54`: `mirrors.forget(tmp)` between slot-to-slot scratch load/store in `x86_64/emit.rs` + O0 template tier homes all register parameters before stack `copy128` parameters.
+   - `#52`: AArch64 NEON `fminnm`/`fmaxnm`/`fmin`/`fmax`/`fminp`/`fmaxp`/`fminnmp`/`fmaxnmp` exact IEEE NaN & signed-zero semantics (+ IR binary varint high-bit fix).
+   - `#55`: unsuffixed generic float intrinsics (`sqrt`/`floor`/`ceil`/`trunc`/`round` -> `sqrtss`/`sqrtsd`), baseline SSE/SSE2 min/max/cmp/comi/ucomi/cvt intrinsics, `cx16` gating for x86_64 `i128` atomics, and probed stack realignment for `align > page`.
+   - `#49` Part 1: single cached generic POSIX build-script launcher in `NANORUST_HOME/launchers/<sha>` hard-linked per build directory with sidecar digest.
+3. **Cold-front real-codebase & self-hosting expansion (`crates/front/src/{check.rs,collect.rs,deps.rs,lower.rs,stdlib.rs,stdlib_btree.rs,stdlib_iter_fmt.rs,stdlib_sync_map.rs}`, `tests/ui/front/c31_cold_front_selfhost_and_real_stdlib.rs`):**
+   - `nanoevolve` lib: `refused 9 -> 0`, `unresolved_ext 112 -> 17` (**`-84.8%`**); `nanorust_front` lib: `refused 0`, `unresolved_ext 79 -> 6` (**`-92.4%`**, 6 items from self-hosting!); 58k-LOC `harnesslang` lib: `refused 3 -> 2`, `unresolved_ext 235 -> 164` (`-71`).
+   - Added full lowering for `Box<dyn Error + Send + Sync>` vtables & conversions, `std::process::Command`, `std::sync::mpsc`, `String + &str`, `std::fs`/`Path`/`OsString`, `BTreeMap::{get_key_value,into_keys,into_values}`, `HashSet::{clear,clone}`, `HashMap::drain`, `Option::zip`, `RSplit`, `CharIndices`, and trait-bounded `T::assoc_fn`.
+   - **Verification:** `223/223` Linux UI tests pass (`1` Darwin-only test properly gated via `REQUIRES: darwin`), `9/9` `nanorust-jit verify` suites pass (`0` fallbacks), `0` failures across `nanorust-sim --seeds 0..8`.
+
+Active targets for Cycle 32:
+1. **Cross the `10x` cold-build threshold on real codebases (`NANORUST_COLD_FRONT=1 NANORUST_NO_RUSTC=1`):** close the final **`6`** items in `nanorust_front` (**`19/20`** self-hosted), the final **`17`** items in `nanoevolve`, and the remaining `harnesslang` (58k LOC) items — targeting `< 0.25 s` cold debug on `nanoevolve` (`>10x` faster than LLVM `2.72 s`) and `< 1.5 s` on 58k-LOC `harnesslang` (`>10x` faster than LLVM `14.70 s`).
+2. **External-rlib & proc-macro cold-front bridge + production remote CAS daemon (`nanorust store serve`)** with OIDC/WIF auth, untrusted-upload re-verification, continuous warmer, and parallel multi-binary `nextest` linking (`< 500 ms` for 89 test binaries).
+3. **Whole-program escape + allocator elision** targeting `harnesslang` `hl sim` runtime well below `0.85x` LLVM `-O3`.
 
 ### Build Wall-Clock & Artifact Sizes (`0a18f7e`, `--runs 2`, `LLVM / nanorust`)
 

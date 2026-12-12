@@ -1451,6 +1451,52 @@ impl Lower<'_> {
                 self.umov(arr.elem, dst, reduced, 0);
                 return Ok(());
             }
+            ArmOp::Fmaxnm32
+            | ArmOp::Fmaxnm64
+            | ArmOp::Fminnm32
+            | ArmOp::Fminnm64
+            | ArmOp::Fmax32
+            | ArmOp::Fmax64
+            | ArmOp::Fmin32
+            | ArmOp::Fmin64
+            | ArmOp::Fmaxp32
+            | ArmOp::Fmaxp64
+            | ArmOp::Fminp32
+            | ArmOp::Fminp64
+            | ArmOp::Fmaxnmp32
+            | ArmOp::Fmaxnmp64
+            | ArmOp::Fminnmp32
+            | ArmOp::Fminnmp64 => {
+                let (neon_op, arr) = match op {
+                    ArmOp::Fmaxnm32 => (Op3::Fmaxnm, Arr::S4),
+                    ArmOp::Fmaxnm64 => (Op3::Fmaxnm, Arr::D2),
+                    ArmOp::Fminnm32 => (Op3::Fminnm, Arr::S4),
+                    ArmOp::Fminnm64 => (Op3::Fminnm, Arr::D2),
+                    ArmOp::Fmax32 => (Op3::Fmax, Arr::S4),
+                    ArmOp::Fmax64 => (Op3::Fmax, Arr::D2),
+                    ArmOp::Fmin32 => (Op3::Fmin, Arr::S4),
+                    ArmOp::Fmin64 => (Op3::Fmin, Arr::D2),
+                    ArmOp::Fmaxp32 => (Op3::Fmaxp, Arr::S4),
+                    ArmOp::Fmaxp64 => (Op3::Fmaxp, Arr::D2),
+                    ArmOp::Fminp32 => (Op3::Fminp, Arr::S4),
+                    ArmOp::Fminp64 => (Op3::Fminp, Arr::D2),
+                    ArmOp::Fmaxnmp32 => (Op3::Fmaxnmp, Arr::S4),
+                    ArmOp::Fmaxnmp64 => (Op3::Fmaxnmp, Arr::D2),
+                    ArmOp::Fminnmp32 => (Op3::Fminnmp, Arr::S4),
+                    _ => (Op3::Fminnmp, Arr::D2),
+                };
+                let second = self.get_one(args[1])?;
+                self.neon(
+                    Neon::Op3 {
+                        op: neon_op,
+                        arr,
+                        rd: v(0),
+                        rn: v(1),
+                        rm: v(2),
+                    },
+                    &[def(result), use_(first), use_(second)],
+                );
+            }
             ArmOp::Fmaxnmv32 | ArmOp::Fminnmv32 | ArmOp::Fmaxv32 | ArmOp::Fminv32 => {
                 let neon_op = match op {
                     ArmOp::Fmaxnmv32 => Op2::Fmaxnmv,

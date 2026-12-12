@@ -1894,7 +1894,11 @@ impl<'l, 'a> Image<'l, 'a> {
                 let align = icf.section_align(object, section, header.align);
                 cursor = align_up(cursor, align);
                 starts.push(cursor);
-                let step = if header.flags & elf::SHF_EXECINSTR != 0 && header.size > 0 && header.size < 5 {
+                let step = if header.flags & elf::SHF_EXECINSTR != 0
+                    && header.size > 0
+                    && header.size < 5
+                    && !matches!(out.name, b".init" | b".fini")
+                {
                     5
                 } else {
                     header.size

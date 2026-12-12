@@ -284,6 +284,10 @@ fn environment_digests() -> (Digest, Digest) {
 }
 
 pub fn plan(args: &[String], llvm: bool, no_store: bool) -> Option<Plan> {
+    plan_with_toolchain(args, llvm, no_store, &crate::driver::chosen_toolchain())
+}
+
+pub fn plan_with_toolchain(args: &[String], llvm: bool, no_store: bool, selected_toolchain: &str) -> Option<Plan> {
     if std::env::var("NANORUST_JOURNAL").is_ok_and(|value| value == "0") {
         return None;
     }
@@ -305,7 +309,7 @@ pub fn plan(args: &[String], llvm: bool, no_store: bool) -> Option<Plan> {
         hasher.field("arg", arg.as_bytes());
     }
     hasher.field("llvm", &[u8::from(llvm), u8::from(no_store)]);
-    let toolchain = crate::driver::chosen_toolchain();
+    let toolchain = selected_toolchain.to_string();
     hasher.field("toolchain", toolchain.as_bytes());
     let (environment, movable_environment) = environment_digests();
     hasher.field("environment", &environment.0);
@@ -946,17 +950,34 @@ fn intermediate_reads(path: &Path, package: &str, deps: &mut nanorust::depinfo::
         .and_then(|name| name.to_str())
         .ok_or("missing dep-info name")?
         .replace('-', "_");
+    let stem = name.strip_suffix(".d").unwrap_or(&name);
+    let bare = stem.strip_prefix("lib");
     let mut found = false;
     for entry in fs::read_dir(&build).map_err(|error| format!("{}: {error}", build.display()))? {
-        let candidate = entry.map_err(|error| error.to_string())?.path().join("out").join(&name);
-        let text = match fs::read_to_string(&candidate) {
-            Ok(text) => text,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(format!("{}: {error}", candidate.display())),
-        };
-        let parsed = nanorust::depinfo::parse(&text).map_err(|error| format!("{}: {error}", candidate.display()))?;
-        deps.env.extend(parsed.env);
-        found = true;
+        let entry = entry.map_err(|error| error.to_string())?;
+        let hash = entry.file_name();
+        let hash_str = hash.to_str();
+        let out_dir = entry.path().join("out");
+        let mut candidates = vec![out_dir.join(&name)];
+        if let Some(h) = hash_str {
+            candidates.push(out_dir.join(format!("{stem}-{h}.d")));
+        }
+        if let Some(b) = bare {
+            candidates.push(out_dir.join(format!("{b}.d")));
+            if let Some(h) = hash_str {
+                candidates.push(out_dir.join(format!("{b}-{h}.d")));
+            }
+        }
+        for candidate in candidates {
+            let text = match fs::read_to_string(&candidate) {
+                Ok(text) => text,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(format!("{}: {error}", candidate.display())),
+            };
+            let parsed = nanorust::depinfo::parse(&text).map_err(|error| format!("{}: {error}", candidate.display()))?;
+            deps.env.extend(parsed.env);
+            found = true;
+        }
     }
     if !found {
         return Err(format!("no rustc dep-info for {}", path.display()));
@@ -1018,13 +1039,17 @@ pub fn record(
     for (dep_info, (manifest, custom_build)) in &dep_infos {
         let text = fs::read_to_string(dep_info).map_err(|error| format!("{dep_info}: {error}"))?;
         let mut parsed = nanorust::depinfo::parse(&text).map_err(|error| format!("{dep_info}: {error}"))?;
-        if text.lines().nth(1).is_none() {
+        let dep_path = Path::new(dep_info);
+        let is_intermediate = dep_path
+            .parent()
+            .is_some_and(|parent| parent.ends_with("out") || parent.ends_with("deps"));
+        if !is_intermediate && text.lines().nth(1).is_none() {
             let (id, _) = units
                 .manifests
                 .iter()
                 .find(|(_, path)| *path == manifest)
                 .ok_or("missing package")?;
-            intermediate_reads(Path::new(dep_info), &crate::runfast::package_name(id, manifest), &mut parsed)?;
+            intermediate_reads(dep_path, &crate::runfast::package_name(id, manifest), &mut parsed)?;
         }
         for (name, _) in parsed.env {
             if volatile(&name) {

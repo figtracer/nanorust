@@ -18,6 +18,7 @@ use std::time::{Instant, SystemTime};
 
 pub const REAL_SUFFIX: &str = ".nanorust-real";
 pub const REAL_DIRECTORY: &str = ".nanorust-real";
+pub const DIGEST_SUFFIX: &str = ".nanorust-digest";
 pub const OUT_FILES_MAX: usize = 20000;
 pub const RECORD_THREADS_MAX: usize = 16;
 pub const DETACHED_SCRIPT_BYTES_MIN: u64 = 256 * 1024;
@@ -29,6 +30,31 @@ fn quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
 }
 
+fn ensure_generic_launcher(text: &str) -> std::io::Result<PathBuf> {
+    let sha = nanorust::sha256::digest(text.as_bytes()).hex();
+    let dir = crate::config::nanorust_home().join("launchers");
+    let path = dir.join(sha);
+    if path.is_file() {
+        return Ok(path);
+    }
+    fs::create_dir_all(&dir)?;
+    let tmp = dir.join(temporary_name("launcher"));
+    fs::write(&tmp, text)?;
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))?;
+    match fs::hard_link(&tmp, &path) {
+        Ok(()) => {
+            let _ = fs::remove_file(&tmp);
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let _ = fs::remove_file(&tmp);
+        }
+        Err(_) => {
+            fs::rename(&tmp, &path)?;
+        }
+    }
+    Ok(path)
+}
+
 pub fn install_launcher(script: &Path, program: &Digest) -> std::io::Result<()> {
     let exe = std::env::current_exe()?;
     let parent = script.parent().expect("build script has a directory");
@@ -37,17 +63,28 @@ pub fn install_launcher(script: &Path, program: &Digest) -> std::io::Result<()> 
     fs::create_dir_all(&hidden)?;
     let real = hidden.join(name);
     fs::rename(script, &real)?;
-    let (Some(exe), Some(real_text)) = (exe.to_str(), real.to_str()) else {
+    let Some(exe) = exe.to_str() else {
         return fs::rename(&real, script);
     };
     let text = format!(
-        "#!/bin/sh\n[ -x {exe} ] && exec {exe} __run-build-script {real} {program} \"$@\"\nexec {real} \"$@\"\n",
+        "#!/bin/sh\ncase \"$0\" in\n*\x2f*) dir=${{0%\x2f*}}; name=${{0##*\x2f}} ;;\n*) dir=.; name=$0 ;;\nesac\nreal=\"$dir/{REAL_DIRECTORY}/$name\"\ndigest=\"\"\n[ -r \"$0{DIGEST_SUFFIX}\" ] && IFS= read -r digest < \"$0{DIGEST_SUFFIX}\"\n[ -x {exe} ] && [ -n \"$digest\" ] && exec {exe} __run-build-script \"$real\" \"$digest\" \"$@\"\nexec \"$real\" \"$@\"\n",
         exe = quote(exe),
-        real = quote(real_text)
     );
+    let mut sidecar = script.as_os_str().to_os_string();
+    sidecar.push(DIGEST_SUFFIX);
+    let sidecar = PathBuf::from(sidecar);
+    let sidecar_tmp = parent.join(temporary_name("digest"));
+    fs::write(&sidecar_tmp, format!("{program}\n"))?;
+    fs::rename(&sidecar_tmp, &sidecar)?;
     let temporary = parent.join(temporary_name("launcher"));
-    fs::write(&temporary, text)?;
-    fs::set_permissions(&temporary, fs::Permissions::from_mode(0o755))?;
+    let linked = match ensure_generic_launcher(&text) {
+        Ok(generic) => fs::hard_link(&generic, &temporary).is_ok(),
+        Err(_) => false,
+    };
+    if !linked {
+        fs::write(&temporary, &text)?;
+        fs::set_permissions(&temporary, fs::Permissions::from_mode(0o755))?;
+    }
     fs::rename(&temporary, script)
 }
 

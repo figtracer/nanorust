@@ -420,6 +420,22 @@ named_enum!(ArmOp {
     Fminnmv32 = "fminnmv32",
     Fmaxv32 = "fmaxv32",
     Fminv32 = "fminv32",
+    Fmaxnm32 = "fmaxnm32",
+    Fmaxnm64 = "fmaxnm64",
+    Fminnm32 = "fminnm32",
+    Fminnm64 = "fminnm64",
+    Fmax32 = "fmax32",
+    Fmax64 = "fmax64",
+    Fmin32 = "fmin32",
+    Fmin64 = "fmin64",
+    Fmaxp32 = "fmaxp32",
+    Fmaxp64 = "fmaxp64",
+    Fminp32 = "fminp32",
+    Fminp64 = "fminp64",
+    Fmaxnmp32 = "fmaxnmp32",
+    Fmaxnmp64 = "fmaxnmp64",
+    Fminnmp32 = "fminnmp32",
+    Fminnmp64 = "fminnmp64",
 });
 
 impl ArmOp {
@@ -1017,25 +1033,76 @@ impl ArmOp {
                 for i in 1..4u32 {
                     let v = f32::from_bits(Lanes::F32x4.get(a, i) as u32);
                     acc = match self {
-                        ArmOp::Fmaxnmv32 => acc.max(v),
-                        ArmOp::Fminnmv32 => acc.min(v),
-                        ArmOp::Fmaxv32 => {
-                            if acc.is_nan() || v.is_nan() {
-                                f32::NAN
-                            } else {
-                                acc.max(v)
-                            }
-                        }
-                        _ => {
-                            if acc.is_nan() || v.is_nan() {
-                                f32::NAN
-                            } else {
-                                acc.min(v)
-                            }
-                        }
+                        ArmOp::Fmaxnmv32 => arm_fmaxnm_f32(acc, v),
+                        ArmOp::Fminnmv32 => arm_fminnm_f32(acc, v),
+                        ArmOp::Fmaxv32 => arm_fmax_f32(acc, v),
+                        _ => arm_fmin_f32(acc, v),
                     };
                 }
                 return u128::from(acc.to_bits());
+            }
+            ArmOp::Fmaxnm32 | ArmOp::Fminnm32 | ArmOp::Fmax32 | ArmOp::Fmin32 => {
+                let mut out = 0u128;
+                for i in 0..4u32 {
+                    let x = f32::from_bits(Lanes::F32x4.get(a, i) as u32);
+                    let y = f32::from_bits(Lanes::F32x4.get(b, i) as u32);
+                    let r = match self {
+                        ArmOp::Fmaxnm32 => arm_fmaxnm_f32(x, y),
+                        ArmOp::Fminnm32 => arm_fminnm_f32(x, y),
+                        ArmOp::Fmax32 => arm_fmax_f32(x, y),
+                        _ => arm_fmin_f32(x, y),
+                    };
+                    out = Lanes::F32x4.set(out, i, u128::from(r.to_bits()));
+                }
+                return out;
+            }
+            ArmOp::Fmaxnm64 | ArmOp::Fminnm64 | ArmOp::Fmax64 | ArmOp::Fmin64 => {
+                let mut out = 0u128;
+                for i in 0..2u32 {
+                    let x = f64::from_bits(Lanes::F64x2.get(a, i) as u64);
+                    let y = f64::from_bits(Lanes::F64x2.get(b, i) as u64);
+                    let r = match self {
+                        ArmOp::Fmaxnm64 => arm_fmaxnm_f64(x, y),
+                        ArmOp::Fminnm64 => arm_fminnm_f64(x, y),
+                        ArmOp::Fmax64 => arm_fmax_f64(x, y),
+                        _ => arm_fmin_f64(x, y),
+                    };
+                    out = Lanes::F64x2.set(out, i, u128::from(r.to_bits()));
+                }
+                return out;
+            }
+            ArmOp::Fmaxp32 | ArmOp::Fminp32 | ArmOp::Fmaxnmp32 | ArmOp::Fminnmp32 => {
+                let mut out = 0u128;
+                for i in 0..4u32 {
+                    let src = if i < 2 { a } else { b };
+                    let pair = (i % 2) * 2;
+                    let x = f32::from_bits(Lanes::F32x4.get(src, pair) as u32);
+                    let y = f32::from_bits(Lanes::F32x4.get(src, pair + 1) as u32);
+                    let r = match self {
+                        ArmOp::Fmaxnmp32 => arm_fmaxnm_f32(x, y),
+                        ArmOp::Fminnmp32 => arm_fminnm_f32(x, y),
+                        ArmOp::Fmaxp32 => arm_fmax_f32(x, y),
+                        _ => arm_fmin_f32(x, y),
+                    };
+                    out = Lanes::F32x4.set(out, i, u128::from(r.to_bits()));
+                }
+                return out;
+            }
+            ArmOp::Fmaxp64 | ArmOp::Fminp64 | ArmOp::Fmaxnmp64 | ArmOp::Fminnmp64 => {
+                let mut out = 0u128;
+                for i in 0..2u32 {
+                    let src = if i == 0 { a } else { b };
+                    let x = f64::from_bits(Lanes::F64x2.get(src, 0) as u64);
+                    let y = f64::from_bits(Lanes::F64x2.get(src, 1) as u64);
+                    let r = match self {
+                        ArmOp::Fmaxnmp64 => arm_fmaxnm_f64(x, y),
+                        ArmOp::Fminnmp64 => arm_fminnm_f64(x, y),
+                        ArmOp::Fmaxp64 => arm_fmax_f64(x, y),
+                        _ => arm_fmin_f64(x, y),
+                    };
+                    out = Lanes::F64x2.set(out, i, u128::from(r.to_bits()));
+                }
+                return out;
             }
             ArmOp::Aese => sub_bytes(shift_rows(a ^ b), false),
             ArmOp::Aesd => sub_bytes(inv_shift_rows(a ^ b), true),
@@ -1538,4 +1605,84 @@ pub fn shuffle(a: u128, b: u128, mask: &[u8; 16]) -> u128 {
         out = Lanes::I8x16.set(out, index as u32, Lanes::I8x16.get(source, u32::from(*select % 16)));
     }
     out
+}
+
+fn arm_fminnm_f32(a: f32, b: f32) -> f32 {
+    if a.is_nan() && b.is_nan() {
+        f32::NAN
+    } else if a.is_nan() {
+        b
+    } else if b.is_nan() {
+        a
+    } else if a == 0.0 && b == 0.0 {
+        if a.is_sign_negative() || b.is_sign_negative() { -0.0 } else { 0.0 }
+    } else if a < b {
+        a
+    } else {
+        b
+    }
+}
+
+fn arm_fmaxnm_f32(a: f32, b: f32) -> f32 {
+    if a.is_nan() && b.is_nan() {
+        f32::NAN
+    } else if a.is_nan() {
+        b
+    } else if b.is_nan() {
+        a
+    } else if a == 0.0 && b == 0.0 {
+        if a.is_sign_positive() || b.is_sign_positive() { 0.0 } else { -0.0 }
+    } else if a > b {
+        a
+    } else {
+        b
+    }
+}
+
+fn arm_fmin_f32(a: f32, b: f32) -> f32 {
+    if a.is_nan() || b.is_nan() { a + b } else { arm_fminnm_f32(a, b) }
+}
+
+fn arm_fmax_f32(a: f32, b: f32) -> f32 {
+    if a.is_nan() || b.is_nan() { a + b } else { arm_fmaxnm_f32(a, b) }
+}
+
+fn arm_fminnm_f64(a: f64, b: f64) -> f64 {
+    if a.is_nan() && b.is_nan() {
+        f64::NAN
+    } else if a.is_nan() {
+        b
+    } else if b.is_nan() {
+        a
+    } else if a == 0.0 && b == 0.0 {
+        if a.is_sign_negative() || b.is_sign_negative() { -0.0 } else { 0.0 }
+    } else if a < b {
+        a
+    } else {
+        b
+    }
+}
+
+fn arm_fmaxnm_f64(a: f64, b: f64) -> f64 {
+    if a.is_nan() && b.is_nan() {
+        f64::NAN
+    } else if a.is_nan() {
+        b
+    } else if b.is_nan() {
+        a
+    } else if a == 0.0 && b == 0.0 {
+        if a.is_sign_positive() || b.is_sign_positive() { 0.0 } else { -0.0 }
+    } else if a > b {
+        a
+    } else {
+        b
+    }
+}
+
+fn arm_fmin_f64(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() { a + b } else { arm_fminnm_f64(a, b) }
+}
+
+fn arm_fmax_f64(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() { a + b } else { arm_fmaxnm_f64(a, b) }
 }

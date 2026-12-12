@@ -1,5 +1,6 @@
-use crate::alias::{Loc, LoopMemoryBase, Memory, Root, escapes_with_owners_nc, root_of};
+use crate::alias::{Loc, LoopMemoryBase, Memory, Root, call_may_unwind, escapes_with_owners_nc, root_of};
 use crate::cfg::Cfg;
+use crate::cfgopt::{is_spec_barrier, paths_have_spec_barrier};
 use crate::util::{can_trap, iconst_of, incoming_edges, is_pure, remove_unreachable, set_call};
 use nanorust_ir::{Block, Body, DataInit, Inst, InstData, MemFlags, Module, Type, Value};
 use nanorust_sim_core::{Canary, armed};
@@ -370,7 +371,7 @@ pub fn run(module: &Module, body: &mut Body, noalias: &[Option<u32>]) -> bool {
 }
 
 pub fn run_with_readonly(module: &Module, body: &mut Body, noalias: &[Option<u32>], readonly: &[bool]) -> bool {
-    run_with_facts(module, body, noalias, readonly, &[])
+    run_with_facts(module, body, noalias, &[], readonly, &[])
 }
 
 fn is_rotatable_inst(data: &InstData) -> bool {
@@ -687,7 +688,14 @@ fn rotate_one_loop(body: &mut Body) -> bool {
     false
 }
 
-pub fn run_with_facts(module: &Module, body: &mut Body, noalias: &[Option<u32>], readonly: &[bool], nocapture: &[u64]) -> bool {
+pub fn run_with_facts(
+    module: &Module,
+    body: &mut Body,
+    noalias: &[Option<u32>],
+    nounwind: &[bool],
+    readonly: &[bool],
+    nocapture: &[u64],
+) -> bool {
     remove_unreachable(body);
     let mut changed = false;
     for _ in 0..8 {
@@ -698,7 +706,7 @@ pub fn run_with_facts(module: &Module, body: &mut Body, noalias: &[Option<u32>],
     }
     let max_rounds = if body.blocks.len() > 256 { 4 } else { ROUNDS_MAX };
     for _ in 0..max_rounds {
-        let (round, restart) = round(module, body, noalias, readonly, nocapture);
+        let (round, restart) = round(module, body, noalias, nounwind, readonly, nocapture);
         changed |= round;
         if !restart {
             break;
@@ -888,24 +896,18 @@ fn collect_dom_derefs(
         if parent == cur || in_loop[parent.index()] {
             break;
         }
-        let mut block_barrier = false;
+        if !saw_barrier {
+            let preds = cfg.preds(cur).iter().copied().filter(|b| cur != lp.header || !in_loop[b.index()]);
+            saw_barrier = paths_have_spec_barrier(body, cfg, parent, preds);
+        }
         for &inst in body.blocks[parent.index()].insts.iter().rev() {
             match body.insts[inst.index()] {
-                InstData::Call { .. }
-                | InstData::TailCall { .. }
-                | InstData::Invoke { .. }
-                | InstData::AtomicLoad { .. }
-                | InstData::AtomicStore { .. }
-                | InstData::AtomicRmw { .. }
-                | InstData::AtomicCas { .. }
-                | InstData::Fence { .. } => {
-                    block_barrier = true;
-                }
+                data if is_spec_barrier(data) => saw_barrier = true,
                 InstData::Load { ty, flags, offset, addr } if !flags.volatile => {
                     let (root, base) = root_of(body, addr, i64::from(offset));
                     let stable =
                         matches!(root, Root::Slot(_)) || matches!(root, Root::Value(v) if memory.noalias_param_bytes(v, noalias).is_some());
-                    if (!saw_barrier && !block_barrier) || stable {
+                    if !saw_barrier || stable {
                         derefs.push((
                             Loc {
                                 root,
@@ -920,7 +922,7 @@ fn collect_dom_derefs(
                     let (root, base) = root_of(body, args[1], i64::from(offset));
                     let stable =
                         matches!(root, Root::Slot(_)) || matches!(root, Root::Value(v) if memory.noalias_param_bytes(v, noalias).is_some());
-                    if (!saw_barrier && !block_barrier) || stable {
+                    if !saw_barrier || stable {
                         derefs.push((
                             Loc {
                                 root,
@@ -936,9 +938,6 @@ fn collect_dom_derefs(
             if derefs.len() >= 64 {
                 return;
             }
-        }
-        if block_barrier {
-            saw_barrier = true;
         }
         cur = parent;
     }
@@ -1118,7 +1117,14 @@ thread_local! {
     static LICM_SCRATCH: std::cell::RefCell<LicmScratch> = const { std::cell::RefCell::new(LicmScratch::new()) };
 }
 
-fn round(module: &Module, body: &mut Body, noalias: &[Option<u32>], readonly: &[bool], nocapture: &[u64]) -> (bool, bool) {
+fn round(
+    module: &Module,
+    body: &mut Body,
+    noalias: &[Option<u32>],
+    nounwind: &[bool],
+    readonly: &[bool],
+    nocapture: &[u64],
+) -> (bool, bool) {
     let cfg = crate::cfg::borrow_cfg(body);
     let loops = find_loops(body, &cfg);
     if loops.is_empty() {
@@ -1260,6 +1266,7 @@ fn round(module: &Module, body: &mut Body, noalias: &[Option<u32>], readonly: &[
                         Some(pre),
                         defined_in,
                         noalias,
+                        nounwind,
                         hoist.dom_nonnull,
                         hoist.dom_derefs,
                     ) || forward_loop_loads(
@@ -1291,6 +1298,7 @@ fn round(module: &Module, body: &mut Body, noalias: &[Option<u32>], readonly: &[
                         None,
                         defined_in,
                         noalias,
+                        nounwind,
                         hoist.dom_nonnull,
                         hoist.dom_derefs,
                     )
@@ -1385,12 +1393,14 @@ fn promote(
     pre: Option<Block>,
     defined_in: &[u32],
     noalias: &[Option<u32>],
+    nounwind: &[bool],
     dom_nonnull: &[bool],
     dom_derefs: &[(Loc, u32)],
 ) -> bool {
     let mut accesses: Vec<Access> = Vec::new();
     let mut memops: Vec<(Loc, Option<Loc>)> = Vec::new();
     let mut has_calls = false;
+    let mut may_unwind = false;
     for block in &lp.blocks {
         for inst in &body.blocks[block.index()].insts {
             let (addr, offset, ty, flags, store) = match body.insts[inst.index()] {
@@ -1404,8 +1414,9 @@ fn promote(
                     memops.push((mem_span(body, args[0], args[2]), None));
                     continue;
                 }
-                InstData::Call { .. } | InstData::TailCall { .. } => {
+                InstData::Call { callee, .. } | InstData::TailCall { callee, .. } => {
                     has_calls = true;
+                    may_unwind |= call_may_unwind(callee, nounwind);
                     continue;
                 }
                 InstData::Invoke { .. }
@@ -1463,6 +1474,9 @@ fn promote(
         if tested[cand_idx] || !invariant(candidate.addr) {
             continue;
         }
+        if has_calls && memory.call_observes(candidate.loc, may_unwind) {
+            continue;
+        }
         let same = |other: &Access| other.loc == candidate.loc && other.ty == candidate.ty;
         let mut group: Vec<Access> = Vec::new();
         let mut has_store = false;
@@ -1471,9 +1485,6 @@ fn promote(
             Root::Slot(slot) => {
                 let size = i64::from(body.slots[slot as usize].size);
                 if candidate.loc.offset < 0 || candidate.loc.offset + i64::from(candidate.ty.bytes()) > size {
-                    continue;
-                }
-                if has_calls && memory.escaped[slot as usize] {
                     continue;
                 }
                 if !memory.escaped[slot as usize] && candidate.loc.offset == 0 && size == i64::from(candidate.ty.bytes()) {
@@ -1500,9 +1511,6 @@ fn promote(
                 }
             }
             Root::Value(v) => {
-                if has_calls && memory.call_clobbers(candidate.loc) {
-                    continue;
-                }
                 for &i in &other_accesses {
                     let other = accesses[i];
                     if same(&other) {

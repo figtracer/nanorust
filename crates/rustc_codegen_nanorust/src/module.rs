@@ -543,6 +543,9 @@ impl<'tcx> CachePool<'tcx> {
         for feature in tcx.sess.internal_target_features.iter() {
             base_features |= feature_bit(feature.as_str());
         }
+        if base_features & nanorust_ir::features::CX16 == 0 {
+            base_features |= nanorust_ir::features::NO_CX16;
+        }
         let shared = SharedQueryCache {
             prim_layouts: build_prim_layouts(tcx),
             base_features,
@@ -745,6 +748,9 @@ impl<'tcx> ModuleCx<'tcx> {
                 let mut bits = 0u64;
                 for feature in tcx.sess.internal_target_features.iter() {
                     bits |= feature_bit(feature.as_str());
+                }
+                if bits & nanorust_ir::features::CX16 == 0 {
+                    bits |= nanorust_ir::features::NO_CX16;
                 }
                 bits
             }
@@ -2351,6 +2357,7 @@ pub fn feature_bit(name: &str) -> u64 {
         "aes" => AES,
         "pclmulqdq" => PCLMULQDQ,
         "fma" => FMA | AVX | SSE42 | SSE41 | SSSE3 | SSE3,
+        "cmpxchg16b" | "cx16" => CX16,
         "neon" => NEON,
         _ => 0,
     }

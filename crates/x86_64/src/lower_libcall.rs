@@ -1,9 +1,9 @@
 use crate::inst::{AluOp, BitCountOp, DoubleShiftOp, ShiftOp, SseOp, UnaryOp as XUnary};
 use crate::lower::{Lower, Lowered, caller_saved};
-use crate::minst::{CallTarget, LANDING_PAD_NONE, MInst, gpr_preg, gpr_reg, xmm_preg, xmm_reg};
+use crate::minst::{Amode, CallTarget, Extend, LANDING_PAD_NONE, MInst, gpr_preg, gpr_reg, xmm_preg, xmm_reg};
 use crate::regs::{Cond, Gpr, Precision, Width};
 use nanorust_codegen::{PRegSet, Reg, RegClass, VReg};
-use nanorust_ir::{BinaryOp, Inst, Type, UnaryOp, Value};
+use nanorust_ir::{AtomicOrdering, BinaryOp, Inst, Type, UnaryOp, Value};
 
 const INT_ARGS: [Gpr; 6] = [Gpr::Rdi, Gpr::Rsi, Gpr::Rdx, Gpr::Rcx, Gpr::R8, Gpr::R9];
 const INT_RETS: [Gpr; 2] = [Gpr::Rax, Gpr::Rdx];
@@ -295,7 +295,92 @@ impl Lower<'_> {
         });
     }
 
-    pub fn atomic_cas_wide(&mut self, inst: Inst, args: [Value; 3]) -> Lowered<()> {
+    fn atomic_order_code(order: AtomicOrdering) -> i64 {
+        match order {
+            AtomicOrdering::Relaxed => 0,
+            AtomicOrdering::Acquire => 2,
+            AtomicOrdering::Release => 3,
+            AtomicOrdering::AcqRel => 4,
+            AtomicOrdering::SeqCst => 5,
+            AtomicOrdering::Compiler => 0,
+        }
+    }
+
+    fn atomic_failure_order(order: AtomicOrdering) -> AtomicOrdering {
+        match order {
+            AtomicOrdering::Release => AtomicOrdering::Relaxed,
+            AtomicOrdering::AcqRel => AtomicOrdering::Acquire,
+            other => other,
+        }
+    }
+
+    fn atomic_cas_16_libcall(
+        &mut self,
+        addr: VReg,
+        expected: (VReg, VReg),
+        replacement: (VReg, VReg),
+        success: AtomicOrdering,
+        failure: AtomicOrdering,
+        old_out: (VReg, VReg),
+        ok_out: VReg,
+    ) {
+        let slot = self.temp_slot(16, 16);
+        self.push(MInst::Store {
+            width: Width::W64,
+            src: virt(expected.0),
+            dst: Amode::Slot { slot, offset: 0 },
+        });
+        self.push(MInst::Store {
+            width: Width::W64,
+            src: virt(expected.1),
+            dst: Amode::Slot { slot, offset: 8 },
+        });
+        let exp_ptr = self.int();
+        self.push(MInst::Lea {
+            dst: virt(exp_ptr),
+            src: Amode::Slot { slot, offset: 0 },
+        });
+        let s_ord = self.imm_reg(Self::atomic_order_code(success));
+        let f_ord = self.imm_reg(Self::atomic_order_code(Self::atomic_failure_order(failure)));
+        let raw = self.int();
+        self.call_extern(
+            "__atomic_compare_exchange_16",
+            &[addr, exp_ptr, replacement.0, replacement.1, s_ord, f_ord],
+            &[],
+            &[raw],
+            &[],
+        );
+        self.push(MInst::Load {
+            width: Width::W64,
+            extend: Extend::None,
+            dst: virt(old_out.0),
+            src: Amode::Slot { slot, offset: 0 },
+        });
+        self.push(MInst::Load {
+            width: Width::W64,
+            extend: Extend::None,
+            dst: virt(old_out.1),
+            src: Amode::Slot { slot, offset: 8 },
+        });
+        self.copy(RegClass::Int, ok_out, raw);
+        self.push(MInst::AluImm {
+            op: AluOp::And,
+            width: Width::W32,
+            dst: virt(ok_out),
+            imm: 1,
+        });
+    }
+
+    pub fn atomic_cas_wide(&mut self, inst: Inst, success: AtomicOrdering, failure: AtomicOrdering, args: [Value; 3]) -> Lowered<()> {
+        if self.features & nanorust_ir::features::CX16 == 0 && self.features & nanorust_ir::features::NO_CX16 != 0 {
+            let ptr = self.get_one(args[0])?;
+            let expected = self.get_two(args[1])?;
+            let replacement = self.get_two(args[2])?;
+            let old = self.result(inst, 0).two();
+            let flag = self.result(inst, 1).one();
+            self.atomic_cas_16_libcall(ptr, expected, replacement, success, failure, old, flag);
+            return Ok(());
+        }
         let (expected_lo, expected_hi) = self.get_two(args[1])?;
         let new = self.get_two(args[2])?;
         let amode = self.amode(args[0], 0)?;
@@ -311,7 +396,14 @@ impl Lower<'_> {
         Ok(())
     }
 
-    pub fn atomic_load_wide(&mut self, inst: Inst, addr: Value) -> Lowered<()> {
+    pub fn atomic_load_wide(&mut self, inst: Inst, order: AtomicOrdering, addr: Value) -> Lowered<()> {
+        if self.features & nanorust_ir::features::CX16 == 0 && self.features & nanorust_ir::features::NO_CX16 != 0 {
+            let ptr = self.get_one(addr)?;
+            let ord = self.imm_reg(Self::atomic_order_code(order));
+            let (lo, hi) = self.result(inst, 0).two();
+            self.call_extern("__atomic_load_16", &[ptr, ord], &[], &[lo, hi], &[]);
+            return Ok(());
+        }
         let amode = self.amode(addr, 0)?;
         let (lo, hi) = self.result(inst, 0).two();
         let (zero_lo, zero_hi) = (self.imm_reg(0), self.imm_reg(0));
@@ -348,7 +440,14 @@ impl Lower<'_> {
         self.begin(done, &[]);
     }
 
-    pub fn atomic_store_wide(&mut self, args: [Value; 2]) -> Lowered<()> {
+    pub fn atomic_store_wide(&mut self, order: AtomicOrdering, args: [Value; 2]) -> Lowered<()> {
+        if self.features & nanorust_ir::features::CX16 == 0 && self.features & nanorust_ir::features::NO_CX16 != 0 {
+            let value = self.get_two(args[0])?;
+            let ptr = self.get_one(args[1])?;
+            let ord = self.imm_reg(Self::atomic_order_code(order));
+            self.call_extern("__atomic_store_16", &[ptr, value.0, value.1, ord], &[], &[], &[]);
+            return Ok(());
+        }
         let value = self.get_two(args[0])?;
         let amode = self.amode(args[1], 0)?;
         let old = (self.int(), self.int());
@@ -356,8 +455,94 @@ impl Lower<'_> {
         Ok(())
     }
 
-    pub fn atomic_rmw_wide(&mut self, inst: Inst, op: nanorust_ir::RmwOp, args: [Value; 2]) -> Lowered<()> {
+    pub fn atomic_rmw_wide(&mut self, inst: Inst, op: nanorust_ir::RmwOp, order: AtomicOrdering, args: [Value; 2]) -> Lowered<()> {
         use nanorust_ir::RmwOp;
+        if self.features & nanorust_ir::features::CX16 == 0 && self.features & nanorust_ir::features::NO_CX16 != 0 {
+            let ptr = self.get_one(args[0])?;
+            let value = self.get_two(args[1])?;
+            let (dst_lo, dst_hi) = self.result(inst, 0).two();
+            let direct = match op {
+                RmwOp::Xchg => Some("__atomic_exchange_16"),
+                RmwOp::Add => Some("__atomic_fetch_add_16"),
+                RmwOp::Sub => Some("__atomic_fetch_sub_16"),
+                RmwOp::And => Some("__atomic_fetch_and_16"),
+                RmwOp::Nand => Some("__atomic_fetch_nand_16"),
+                RmwOp::Or => Some("__atomic_fetch_or_16"),
+                RmwOp::Xor => Some("__atomic_fetch_xor_16"),
+                _ => None,
+            };
+            if let Some(name) = direct {
+                let ord = self.imm_reg(Self::atomic_order_code(order));
+                self.call_extern(name, &[ptr, value.0, value.1, ord], &[], &[dst_lo, dst_hi], &[]);
+                return Ok(());
+            }
+            let load_ord = self.imm_reg(Self::atomic_order_code(AtomicOrdering::Relaxed));
+            let cur_lo = self.int();
+            let cur_hi = self.int();
+            self.call_extern("__atomic_load_16", &[ptr, load_ord], &[], &[cur_lo, cur_hi], &[]);
+            let head = self.new_block_id();
+            let done = self.new_block_id();
+            self.s.func.edge(head, &[]);
+            self.push(MInst::Jmp { target: head });
+            self.end();
+            self.begin(head, &[]);
+            let new_lo = self.int();
+            let new_hi = self.int();
+            self.copy(RegClass::Int, new_lo, cur_lo);
+            self.copy(RegClass::Int, new_hi, cur_hi);
+            let scratch = self.int();
+            self.copy(RegClass::Int, scratch, cur_hi);
+            self.push(MInst::Alu {
+                op: AluOp::Cmp,
+                width: Width::W64,
+                dst: virt(cur_lo),
+                src: virt(value.0),
+            });
+            self.push(MInst::Alu {
+                op: AluOp::Sbb,
+                width: Width::W64,
+                dst: virt(scratch),
+                src: virt(value.1),
+            });
+            let cond = match op {
+                RmwOp::Smax => Cond::L,
+                RmwOp::Smin => Cond::Ge,
+                RmwOp::Umax => Cond::B,
+                _ => Cond::Ae,
+            };
+            self.push(MInst::Cmov {
+                cond,
+                width: Width::W64,
+                dst: virt(new_lo),
+                src: virt(value.0),
+            });
+            self.push(MInst::Cmov {
+                cond,
+                width: Width::W64,
+                dst: virt(new_hi),
+                src: virt(value.1),
+            });
+            let ok = self.int();
+            self.atomic_cas_16_libcall(ptr, (cur_lo, cur_hi), (new_lo, new_hi), order, order, (cur_lo, cur_hi), ok);
+            self.push(MInst::AluImm {
+                op: AluOp::Cmp,
+                width: Width::W32,
+                dst: virt(ok),
+                imm: 0,
+            });
+            self.s.func.edge(head, &[]);
+            self.s.func.edge(done, &[]);
+            self.push(MInst::Jcc {
+                cond: Cond::E,
+                taken: head,
+                not_taken: done,
+            });
+            self.end();
+            self.begin(done, &[]);
+            self.copy(RegClass::Int, dst_lo, cur_lo);
+            self.copy(RegClass::Int, dst_hi, cur_hi);
+            return Ok(());
+        }
         let value = self.get_two(args[1])?;
         let amode = self.amode(args[0], 0)?;
         let old = (self.int(), self.int());

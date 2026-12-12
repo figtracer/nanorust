@@ -970,7 +970,7 @@ impl<'a> Reader<'a> {
         let Some(&b) = self.data.get(self.at) else {
             return self.fail("truncated");
         };
-        if (b as usize) < all.len() {
+        if b < 0x80 && (b as usize) < all.len() {
             self.at += 1;
             return Ok(all[b as usize]);
         }

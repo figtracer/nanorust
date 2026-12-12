@@ -786,6 +786,49 @@ impl World {
         res
     }
 
+    pub fn ext_def_by_path(&mut self, path: &str) -> Option<u32> {
+        if let Some(d) = self.path_def(path) {
+            return Some(d);
+        }
+        let segs: Vec<&str> = path.split("::").collect();
+        let last = *segs.last()?;
+        let crate_name = *segs.first()?;
+        let n_recs = self.ext.recs.len();
+        for rec_id in 0..n_recs {
+            let rec = self.ext.recs[rec_id];
+            if rec.krate() != crate_name {
+                continue;
+            }
+            let n_defs = rec.rows(S::DefHash);
+            for row in 0..n_defs {
+                let row = row as u32;
+                if rec.def_name(row) != last {
+                    continue;
+                }
+                let mut parts: Vec<&str> = Vec::new();
+                let mut cur = row;
+                let mut guard = 0usize;
+                while cur != NONE && guard < 32 {
+                    let nm = rec.def_name(cur);
+                    if !nm.is_empty() {
+                        parts.push(nm);
+                    }
+                    cur = rec.def_parent(cur);
+                    guard += 1;
+                }
+                parts.push(crate_name);
+                parts.reverse();
+                if parts.len() == segs.len() && parts.iter().zip(segs.iter()).all(|(a, b)| a == b) {
+                    if let Some(def) = self.def_for_rec_def(rec_id as u16, row) {
+                        self.ext.path_def_cache.insert(path.into(), Some(def));
+                        return Some(def);
+                    }
+                }
+            }
+        }
+        None
+    }
+
     pub fn prelude_def(&mut self, name: &str, types: bool) -> Option<u32> {
         let table = if types { PRELUDE_TYPES } else { PRELUDE_VALUES };
         let path = table.iter().find(|(short, _)| *short == name)?.1;

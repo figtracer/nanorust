@@ -3332,6 +3332,7 @@ fn emit_insts(
                         )
                     {
                         emitter.location_move_mirrored(edit.class, Location::Slot(from_slot), Location::Reg(tmp), mirrors);
+                        mirrors.forget(tmp);
                         emitter.location_move_mirrored(edit.class, Location::Reg(tmp), Location::Slot(to_slot), mirrors);
                         mirrors.forget(tmp);
                         mirrors.forget_slot(to_slot);
@@ -7523,18 +7524,81 @@ impl Emitter<'_> {
             self.sub_rsp_probed(self.frame.frame_bytes);
         }
         if self.frame.align_max > STACK_ALIGN_BYTES && !nanorust_sim_core::armed(nanorust_sim_core::Canary::X86FrameRealign) {
-            self.put(Inst::AluRI {
-                op: AluOp::And,
-                width: Width::W64,
-                dst: Gpr::Rsp,
-                imm: -(self.frame.align_max as i32),
-            });
-            if u64::from(self.frame.frame_bytes) + u64::from(self.frame.align_max) >= u64::from(STACK_PROBE_PAGE_BYTES) {
+            if self.frame.align_max > STACK_PROBE_PAGE_BYTES {
+                let target = if self.frame.preserve_none { Gpr::R10 } else { Gpr::R11 };
+                self.put(Inst::MovRR {
+                    width: Width::W64,
+                    dst: target,
+                    src: Gpr::Rsp,
+                });
+                self.put(Inst::AluRI {
+                    op: AluOp::And,
+                    width: Width::W64,
+                    dst: target,
+                    imm: -(self.frame.align_max as i32),
+                });
+                let loop_label = self.encoder.label();
+                let clamp_label = self.encoder.label();
+                let done_label = self.encoder.label();
+                self.put(Inst::AluRR {
+                    op: AluOp::Cmp,
+                    width: Width::W64,
+                    dst: Gpr::Rsp,
+                    src: target,
+                });
+                self.put(Inst::Jcc {
+                    cond: Cond::E,
+                    target: done_label,
+                });
+                self.encoder.bind(loop_label);
+                self.put(Inst::AluRI {
+                    op: AluOp::Sub,
+                    width: Width::W64,
+                    dst: Gpr::Rsp,
+                    imm: STACK_PROBE_PAGE_BYTES as i32,
+                });
+                self.put(Inst::AluRR {
+                    op: AluOp::Cmp,
+                    width: Width::W64,
+                    dst: Gpr::Rsp,
+                    src: target,
+                });
+                self.put(Inst::Jcc {
+                    cond: Cond::Be,
+                    target: clamp_label,
+                });
                 self.put(Inst::StoreI {
                     width: Width::W64,
                     dst: Mem::base(Gpr::Rsp, 0),
                     imm: 0,
                 });
+                self.put(Inst::Jmp { target: loop_label });
+                self.encoder.bind(clamp_label);
+                self.put(Inst::MovRR {
+                    width: Width::W64,
+                    dst: Gpr::Rsp,
+                    src: target,
+                });
+                self.put(Inst::StoreI {
+                    width: Width::W64,
+                    dst: Mem::base(Gpr::Rsp, 0),
+                    imm: 0,
+                });
+                self.encoder.bind(done_label);
+            } else {
+                self.put(Inst::AluRI {
+                    op: AluOp::And,
+                    width: Width::W64,
+                    dst: Gpr::Rsp,
+                    imm: -(self.frame.align_max as i32),
+                });
+                if u64::from(self.frame.frame_bytes) + u64::from(self.frame.align_max) >= u64::from(STACK_PROBE_PAGE_BYTES) {
+                    self.put(Inst::StoreI {
+                        width: Width::W64,
+                        dst: Mem::base(Gpr::Rsp, 0),
+                        imm: 0,
+                    });
+                }
             }
         }
     }

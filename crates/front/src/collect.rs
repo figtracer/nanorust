@@ -2625,6 +2625,28 @@ pub fn eval_const_with_self(
                 if matches!(last, "null" | "null_mut") {
                     return Some(ConstVal::Int(0));
                 }
+                if matches!(last, "size_of" | "align_of")
+                    && let Some(ga) = seg_generic_args(&src, *segs.last()?)
+                    && let Some(&targ) = src.children(ga).first()
+                {
+                    let tycx = TyCx {
+                        items,
+                        module,
+                        self_ty,
+                        params: Vec::new(),
+                        file,
+                        body_scope: &[],
+                    };
+                    if let Ok(ty) = tycx.lower_ty(world, targ)
+                        && ty != Tys::ERROR
+                        && !world.tys.has_param(ty)
+                        && let Ok(lid) = crate::layout::layout(world, ty)
+                    {
+                        let lay = &world.layouts[lid as usize];
+                        let v = if last == "size_of" { lay.size as u128 } else { lay.align as u128 };
+                        return Some(ConstVal::Int(v));
+                    }
+                }
                 if segs.len() >= 2 && last == "uninit" && seg_name(&src, segs[segs.len() - 2]) == "MaybeUninit" {
                     return Some(ConstVal::Uninit);
                 }
@@ -2790,6 +2812,9 @@ pub fn eval_const_with_self(
             let def = resolve_const_path_def(world, items, module, self_ty, &src, path, false)?;
             if let Some(val) = world.const_values.get(&def) {
                 return Some(val.clone());
+            }
+            if let Some(val) = eval_ext_std_const(world, def) {
+                return Some(val);
             }
             if matches!(world.kind(def), DefKind::Variant | DefKind::Struct)
                 && !world.def_ctor_fn[def as usize]
@@ -3908,4 +3933,49 @@ fn collect_bounds(world: &mut World, items: &Items, def: u32, file: u32) -> R<()
         world.proj_bounds.entry(def).or_default().extend(found_proj);
     }
     Ok(())
+}
+
+pub fn eval_ext_std_const(world: &World, def: u32) -> Option<ConstVal> {
+    let p = world.path(def);
+    match p.as_str() {
+        "core::f64::consts::PI" => Some(ConstVal::Float(std::f64::consts::PI.to_bits())),
+        "core::f64::consts::TAU" => Some(ConstVal::Float(std::f64::consts::TAU.to_bits())),
+        "core::f64::consts::FRAC_PI_2" => Some(ConstVal::Float(std::f64::consts::FRAC_PI_2.to_bits())),
+        "core::f64::consts::FRAC_PI_3" => Some(ConstVal::Float(std::f64::consts::FRAC_PI_3.to_bits())),
+        "core::f64::consts::FRAC_PI_4" => Some(ConstVal::Float(std::f64::consts::FRAC_PI_4.to_bits())),
+        "core::f64::consts::FRAC_PI_6" => Some(ConstVal::Float(std::f64::consts::FRAC_PI_6.to_bits())),
+        "core::f64::consts::FRAC_PI_8" => Some(ConstVal::Float(std::f64::consts::FRAC_PI_8.to_bits())),
+        "core::f64::consts::FRAC_1_PI" => Some(ConstVal::Float(std::f64::consts::FRAC_1_PI.to_bits())),
+        "core::f64::consts::FRAC_2_PI" => Some(ConstVal::Float(std::f64::consts::FRAC_2_PI.to_bits())),
+        "core::f64::consts::FRAC_2_SQRT_PI" => Some(ConstVal::Float(std::f64::consts::FRAC_2_SQRT_PI.to_bits())),
+        "core::f64::consts::SQRT_2" => Some(ConstVal::Float(std::f64::consts::SQRT_2.to_bits())),
+        "core::f64::consts::FRAC_1_SQRT_2" => Some(ConstVal::Float(std::f64::consts::FRAC_1_SQRT_2.to_bits())),
+        "core::f64::consts::E" => Some(ConstVal::Float(std::f64::consts::E.to_bits())),
+        "core::f64::consts::LOG2_E" => Some(ConstVal::Float(std::f64::consts::LOG2_E.to_bits())),
+        "core::f64::consts::LOG2_10" => Some(ConstVal::Float(std::f64::consts::LOG2_10.to_bits())),
+        "core::f64::consts::LOG10_E" => Some(ConstVal::Float(std::f64::consts::LOG10_E.to_bits())),
+        "core::f64::consts::LOG10_2" => Some(ConstVal::Float(std::f64::consts::LOG10_2.to_bits())),
+        "core::f64::consts::LN_2" => Some(ConstVal::Float(std::f64::consts::LN_2.to_bits())),
+        "core::f64::consts::LN_10" => Some(ConstVal::Float(std::f64::consts::LN_10.to_bits())),
+        "core::f32::consts::PI" => Some(ConstVal::Float((std::f32::consts::PI as f64).to_bits())),
+        "core::f32::consts::TAU" => Some(ConstVal::Float((std::f32::consts::TAU as f64).to_bits())),
+        "core::f32::consts::FRAC_PI_2" => Some(ConstVal::Float((std::f32::consts::FRAC_PI_2 as f64).to_bits())),
+        "core::f32::consts::FRAC_PI_3" => Some(ConstVal::Float((std::f32::consts::FRAC_PI_3 as f64).to_bits())),
+        "core::f32::consts::FRAC_PI_4" => Some(ConstVal::Float((std::f32::consts::FRAC_PI_4 as f64).to_bits())),
+        "core::f32::consts::FRAC_PI_6" => Some(ConstVal::Float((std::f32::consts::FRAC_PI_6 as f64).to_bits())),
+        "core::f32::consts::FRAC_PI_8" => Some(ConstVal::Float((std::f32::consts::FRAC_PI_8 as f64).to_bits())),
+        "core::f32::consts::FRAC_1_PI" => Some(ConstVal::Float((std::f32::consts::FRAC_1_PI as f64).to_bits())),
+        "core::f32::consts::FRAC_2_PI" => Some(ConstVal::Float((std::f32::consts::FRAC_2_PI as f64).to_bits())),
+        "core::f32::consts::FRAC_2_SQRT_PI" => Some(ConstVal::Float((std::f32::consts::FRAC_2_SQRT_PI as f64).to_bits())),
+        "core::f32::consts::SQRT_2" => Some(ConstVal::Float((std::f32::consts::SQRT_2 as f64).to_bits())),
+        "core::f32::consts::FRAC_1_SQRT_2" => Some(ConstVal::Float((std::f32::consts::FRAC_1_SQRT_2 as f64).to_bits())),
+        "core::f32::consts::E" => Some(ConstVal::Float((std::f32::consts::E as f64).to_bits())),
+        "core::f32::consts::LOG2_E" => Some(ConstVal::Float((std::f32::consts::LOG2_E as f64).to_bits())),
+        "core::f32::consts::LOG2_10" => Some(ConstVal::Float((std::f32::consts::LOG2_10 as f64).to_bits())),
+        "core::f32::consts::LOG10_E" => Some(ConstVal::Float((std::f32::consts::LOG10_E as f64).to_bits())),
+        "core::f32::consts::LOG10_2" => Some(ConstVal::Float((std::f32::consts::LOG10_2 as f64).to_bits())),
+        "core::f32::consts::LN_2" => Some(ConstVal::Float((std::f32::consts::LN_2 as f64).to_bits())),
+        "core::f32::consts::LN_10" => Some(ConstVal::Float((std::f32::consts::LN_10 as f64).to_bits())),
+        _ => None,
+    }
 }

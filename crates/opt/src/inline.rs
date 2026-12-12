@@ -1269,10 +1269,23 @@ pub fn run(module: &mut Module, early: EarlyMut<'_>) {
 }
 
 pub fn run_with_profile(module: &mut Module, profile: crate::OptProfile, early: EarlyMut<'_>) {
-    run_with_profile_and_facts(module, profile, &[], early);
+    run_with_profile_and_facts(module, profile, &[], &[], early);
 }
 
-pub(crate) fn run_with_profile_and_facts(module: &mut Module, profile: crate::OptProfile, ext_nounwind: &[bool], early: EarlyMut<'_>) {
+pub(crate) fn run_with_profile_and_facts(
+    module: &mut Module,
+    profile: crate::OptProfile,
+    ext_nounwind: &[bool],
+    cold_funcs: &[bool],
+    early: EarlyMut<'_>,
+) {
+    let owned_cold;
+    let cold_funcs = if cold_funcs.len() == module.funcs.len() {
+        cold_funcs
+    } else {
+        owned_cold = crate::cfgopt::compute_cold_funcs(module);
+        &owned_cold
+    };
     let graph = call_graph(module);
     let resume = resume_func(module);
     let nounwind = compute_nounwind_with_external(module, ext_nounwind);
@@ -1308,7 +1321,9 @@ pub(crate) fn run_with_profile_and_facts(module: &mut Module, profile: crate::Op
                 base: &base,
                 scc: &scc_snap,
             };
-            let (_, inlined_devirt) = inline_into(module, &graph, &wrapped, &scc_snap, func, &mut body, resume, &nounwind, profile);
+            let (_, inlined_devirt) = inline_into(
+                module, &graph, &wrapped, &scc_snap, func, &mut body, resume, &nounwind, cold_funcs, profile,
+            );
             let ind_before = indirect_calls(&body);
             early(module, func, &mut body, &nounwind);
             if inlined_devirt || (ind_before > 0 && indirect_calls(&body) < ind_before) {
@@ -1335,7 +1350,9 @@ pub(crate) fn run_with_profile_and_facts(module: &mut Module, profile: crate::Op
                 costs: &costs,
                 devirt: &devirt_flags,
             };
-            let (changed, _) = inline_into(module, &graph, &base, &empty_scc, func, &mut body, resume, &nounwind, profile);
+            let (changed, _) = inline_into(
+                module, &graph, &base, &empty_scc, func, &mut body, resume, &nounwind, cold_funcs, profile,
+            );
             if changed {
                 let ind_before = indirect_calls(&body);
                 early(module, func, &mut body, &nounwind);
@@ -1362,8 +1379,16 @@ pub(crate) fn run_parallel_with_profile_and_facts(
     threads: usize,
     profile: crate::OptProfile,
     ext_nounwind: &[bool],
+    cold_funcs: &[bool],
     early: EarlySync<'_>,
 ) {
+    let owned_cold;
+    let cold_funcs = if cold_funcs.len() == module.funcs.len() {
+        cold_funcs
+    } else {
+        owned_cold = crate::cfgopt::compute_cold_funcs(module);
+        &owned_cold
+    };
     use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
     assert!(threads >= 1);
     let graph = call_graph(module);
@@ -1481,7 +1506,9 @@ pub(crate) fn run_parallel_with_profile_and_facts(
                     let Some(body) = body else {
                         continue;
                     };
-                    let (_, inlined_devirt) = inline_into(shared, graph_ref, &wrapped, &scc_snap, *func, body, resume, &nounwind, profile);
+                    let (_, inlined_devirt) = inline_into(
+                        shared, graph_ref, &wrapped, &scc_snap, *func, body, resume, &nounwind, cold_funcs, profile,
+                    );
                     let ind_before = indirect_calls(body);
                     early(shared, *func, body, &nounwind);
                     if inlined_devirt || (ind_before > 0 && indirect_calls(body) < ind_before) {
@@ -1560,7 +1587,11 @@ pub(crate) fn run_parallel_with_profile_and_facts(
                 let Some(mut body) = shared.funcs[func.index()].body.clone() else {
                     continue;
                 };
-                if inline_into(shared, &graph, &source, &empty_scc, func, &mut body, resume, &nounwind, profile).0 {
+                if inline_into(
+                    shared, &graph, &source, &empty_scc, func, &mut body, resume, &nounwind, cold_funcs, profile,
+                )
+                .0
+                {
                     let ind_before = indirect_calls(&body);
                     early(shared, func, &mut body, &nounwind);
                     let more = ind_before > 0 && indirect_calls(&body) < ind_before;
@@ -1600,13 +1631,14 @@ fn inline_into(
     body: &mut Body,
     resume: Option<FuncId>,
     nounwind: &[bool],
+    cold_funcs: &[bool],
     profile: crate::OptProfile,
 ) -> (bool, bool) {
     simplify_invokes(body, resume, nounwind);
     if !has_direct_call(body) {
         return (false, false);
     }
-    crate::cfgopt::mark_cold(module, body);
+    crate::cfgopt::mark_cold_with_flags(module, body, cold_funcs);
     let mut did_inline = false;
     let mut inlined_devirt = false;
     let original = crate::util::placed_insts(body);
@@ -1685,6 +1717,7 @@ fn inline_into(
                 caller_cleanup_catch,
                 resume,
                 nounwind,
+                cold_funcs,
                 body.blocks[block.index()].cold,
                 block_loop_size,
                 size,
@@ -1838,6 +1871,7 @@ fn should_inline(
     caller_cleanup_catch: bool,
     resume: Option<FuncId>,
     nounwind: &[bool],
+    cold_funcs: &[bool],
     cold: bool,
     caller_loop_size: u32,
     caller_size: usize,
@@ -1872,7 +1906,10 @@ fn should_inline(
     }
     let total_insts = crate::util::placed_insts(callee_body);
     let callee_hot = hot_insts(callee_body);
-    if (callee_function.cold || crate::cfgopt::is_cold_symbol(&callee_function.name))
+    if cold_funcs
+        .get(callee.index())
+        .copied()
+        .unwrap_or_else(|| callee_function.cold || crate::cfgopt::is_cold_symbol(&callee_function.name))
         && callee_function.inline != nanorust_ir::InlineHint::Always
         && (total_insts > INLINE_COLD_INSTS_MAX || has_any_call(callee_body))
     {
