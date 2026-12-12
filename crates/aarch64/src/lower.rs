@@ -5,8 +5,8 @@ use crate::minst::{CallTarget, LANDING_PAD_NONE, MInst, Ops, def, float_preg, fl
 use crate::regs::{Fp, Reg as Hw, Size};
 use nanorust_codegen::{MachFunction, Operand, PRegSet, Reg, RegClass, VReg};
 use nanorust_ir::{
-    Block, Body, CallConv, Callee, DataId, FuncId, Inst as IrInst, InstData, Linkage, Module, ParamKind, Signature, SymbolRef, Type, Value,
-    ValueDef, Visibility,
+    BinaryOp, Block, Body, CallConv, Callee, CastOp, DataId, FuncId, Inst as IrInst, InstData, Linkage, Module, ParamKind, Signature,
+    SymbolRef, Type, Value, ValueDef, Visibility,
 };
 type SymbolIds = nanorust_ir::FastMap<RelocTarget, u32>;
 
@@ -17,6 +17,7 @@ pub const CALLER_SAVED_FLOATS: [u8; 24] = [
     0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
 ];
 pub const CALLEE_SAVED_FLOAT_LOW_HALVES: [u8; 8] = [8, 9, 10, 11, 12, 13, 14, 15];
+pub const KNOWN_ZEXT_DEPTH_MAX: u32 = 4;
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Unsupported {
@@ -2212,6 +2213,53 @@ impl<'a> Lower<'a> {
         }
     }
 
+    pub fn known_zext(&self, value: Value) -> bool {
+        self.known_zext_within(value, KNOWN_ZEXT_DEPTH_MAX, false)
+    }
+
+    pub fn known_zext_x(&self, value: Value) -> bool {
+        self.known_zext_within(value, KNOWN_ZEXT_DEPTH_MAX, true)
+    }
+
+    fn known_zext_within(&self, value: Value, depth: u32, wide: bool) -> bool {
+        let ty = self.value_type(value);
+        if !matches!(ty, Type::I8 | Type::I16) {
+            return false;
+        }
+        let value = self.resolve(value);
+        let ValueDef::Result(inst, index) = self.body.values[value.index()].def else {
+            return false;
+        };
+        match self.body.insts[inst.index()] {
+            InstData::Load { ty: loaded, .. } | InstData::AtomicLoad { ty: loaded, .. } => loaded == ty,
+            InstData::Icmp { .. } | InstData::Fcmp { .. } => ty == Type::I8,
+            InstData::Overflow { .. } => index == 1 && ty == Type::I8,
+            InstData::Cast { op: CastOp::Zext, arg, .. } => !wide || (depth > 0 && self.known_zext_within(arg, depth - 1, true)),
+            InstData::Iconst { imm, .. } => imm <= ty.mask() >> 1,
+            InstData::Select { args } => {
+                depth > 0 && self.known_zext_within(args[1], depth - 1, wide) && self.known_zext_within(args[2], depth - 1, wide)
+            }
+            InstData::Call { callee, .. } => {
+                !wide
+                    && self
+                        .callee_signature(callee)
+                        .returns
+                        .get(index as usize)
+                        .is_some_and(|ret| ret.kind == ParamKind::Zext && ret.ty == ty)
+            }
+            InstData::Binary {
+                op: BinaryOp::Band | BinaryOp::Bor | BinaryOp::Bxor,
+                args,
+            } => {
+                depth > 0
+                    && args
+                        .iter()
+                        .all(|&arg| self.const_of(arg).is_none() && self.known_zext_within(arg, depth - 1, wide))
+            }
+            _ => false,
+        }
+    }
+
     pub fn const_of(&self, value: Value) -> Option<u128> {
         match self.defining(value) {
             Some(InstData::Iconst { imm, .. }) => Some(*imm),
@@ -3145,7 +3193,7 @@ impl<'a> Lower<'a> {
             let kind = params[index].kind;
             match (*loc, vals) {
                 (ArgLoc::Int(number), Vals::One(reg)) => {
-                    let reg = self.extend_for_abi(kind, ty, reg);
+                    let reg = self.extend_for_abi(kind, ty, reg, *arg);
                     moves.push((int_reg(number), reg, RegClass::Int));
                     uses.insert(int_preg(number));
                 }
@@ -3175,7 +3223,11 @@ impl<'a> Lower<'a> {
                     uses.insert(float_preg(number));
                 }
                 (ArgLoc::Stack { offset }, Vals::One(reg)) => {
-                    let reg = if ty.is_float() { reg } else { self.extend_for_abi(kind, ty, reg) };
+                    let reg = if ty.is_float() {
+                        reg
+                    } else {
+                        self.extend_for_abi(kind, ty, reg, *arg)
+                    };
                     let anonymous = variadic.is_some_and(|fixed| index as u32 >= fixed);
                     let op = match (self.abi, ty) {
                         (_, Type::V128) => MemOp::StrQ,
@@ -3224,13 +3276,16 @@ impl<'a> Lower<'a> {
         Ok(uses)
     }
 
-    pub fn extend_for_abi(&mut self, kind: ParamKind, ty: Type, reg: VReg) -> VReg {
+    pub fn extend_for_abi(&mut self, kind: ParamKind, ty: Type, reg: VReg, value: Value) -> VReg {
         let signed = match kind {
             ParamKind::Sext => true,
             ParamKind::Zext => false,
             _ => return reg,
         };
         if !matches!(ty, Type::I8 | Type::I16) {
+            return reg;
+        }
+        if !signed && self.value_type(value) == ty && self.known_zext(value) {
             return reg;
         }
         self.extended(reg, ty, signed, Size::W)
@@ -3537,7 +3592,7 @@ impl<'a> Lower<'a> {
             let ty = self.sig.returns[index].ty;
             match (*loc, vals) {
                 (ArgLoc::Int(number), Vals::One(reg)) => {
-                    let reg = self.extend_for_abi(kind, ty, reg);
+                    let reg = self.extend_for_abi(kind, ty, reg, *arg);
                     moves.push((int_reg(number), reg, RegClass::Int));
                     uses.insert(int_preg(number));
                 }

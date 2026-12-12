@@ -552,7 +552,11 @@ impl Lower<'_> {
         };
         let signed = signed_cc(cond);
         let a = self.get_one(left)?;
-        let a = if narrow { self.extended(a, ty, signed, Size::W) } else { a };
+        let a = if narrow && (signed || !self.known_zext(left)) {
+            self.extended(a, ty, signed, Size::W)
+        } else {
+            a
+        };
         if let Some(imm) = self.const_of(right) {
             let value = if signed {
                 ty.sign_extend(imm) as i64 as u64
@@ -1297,7 +1301,7 @@ impl Lower<'_> {
                     }
                 }
                 let fused = self.deferred_condition(cond)?;
-                if fused.is_none() && matches!(ty, Type::I32 | Type::I64 | Type::Ptr) {
+                if fused.is_none() && (matches!(ty, Type::I32 | Type::I64 | Type::Ptr) || self.known_zext(cond)) {
                     let rt = self.get_one(cond)?;
                     let taken = self.block_target(then_dest, false)?;
                     let not_taken = self.block_target(else_dest, false)?;
@@ -3529,16 +3533,17 @@ impl Lower<'_> {
                 let src = self.get_one(arg)?;
                 let loaded_clean = !signed
                     && matches!(from, Type::I8 | Type::I16 | Type::I32)
-                    && match self.defining(arg) {
-                        Some(InstData::Load { ty, .. } | InstData::AtomicLoad { ty, .. }) => *ty == from,
-                        Some(InstData::Icmp { .. } | InstData::Fcmp { .. }) => from == Type::I8,
-                        Some(InstData::Cast {
-                            op: CastOp::Zext,
-                            to: prev_to,
-                            ..
-                        }) => *prev_to == from,
-                        _ => false,
-                    };
+                    && ((size_of(to) == Size::W && to != Type::I128 && self.known_zext(arg))
+                        || self.known_zext_x(arg)
+                        || match self.defining(arg) {
+                            Some(InstData::Load { ty, .. } | InstData::AtomicLoad { ty, .. }) => *ty == from,
+                            Some(InstData::Cast {
+                                op: CastOp::Zext,
+                                to: prev_to,
+                                ..
+                            }) => *prev_to == from,
+                            _ => false,
+                        });
                 let from = if loaded_clean { Type::I64 } else { from };
                 match self.result(inst, 0) {
                     Vals::One(dst) => self.extend_into(dst, src, from, signed, size_of(to)),
