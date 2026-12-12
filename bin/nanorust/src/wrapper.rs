@@ -18,7 +18,7 @@ use std::time::{Instant, SystemTime};
 pub const REMAPPED_WS: &str = "/nanorust/ws";
 pub const REMAPPED_TARGET: &str = "/nanorust/target";
 
-fn append_ws_remaps(extra: &mut Vec<String>, ws: Option<&str>, cwd: &str, target: Option<&str>) {
+fn append_ws_remaps(extra: &mut Vec<String>, ws: Option<&str>, cwd: &str, target: Option<&str>, nightly: bool) {
     let mut canonical_ws: Option<String> = None;
     if let Some(ws) = ws {
         extra.push(format!("--remap-path-prefix={ws}={REMAPPED_WS}"));
@@ -31,25 +31,27 @@ fn append_ws_remaps(extra: &mut Vec<String>, ws: Option<&str>, cwd: &str, target
                 canonical_ws = Some(plain);
             }
         }
-        let plain_cwd = nanorust::roots::plain(cwd);
-        if Path::new(ws) == Path::new(&plain_cwd) {
-            extra.push(format!("-Zremap-cwd-prefix={REMAPPED_WS}"));
-        } else if under(&plain_cwd, ws) {
-            let tail = plain_cwd[ws.len()..].trim_start_matches('/');
-            if tail.is_empty() {
+        if nightly {
+            let plain_cwd = nanorust::roots::plain(cwd);
+            if Path::new(ws) == Path::new(&plain_cwd) {
                 extra.push(format!("-Zremap-cwd-prefix={REMAPPED_WS}"));
-            } else {
-                extra.push(format!("-Zremap-cwd-prefix={REMAPPED_WS}/{tail}"));
-            }
-        } else if let Some(canon) = &canonical_ws {
-            if Path::new(canon) == Path::new(&plain_cwd) {
-                extra.push(format!("-Zremap-cwd-prefix={REMAPPED_WS}"));
-            } else if under(&plain_cwd, canon) {
-                let tail = plain_cwd[canon.len()..].trim_start_matches('/');
+            } else if under(&plain_cwd, ws) {
+                let tail = plain_cwd[ws.len()..].trim_start_matches('/');
                 if tail.is_empty() {
                     extra.push(format!("-Zremap-cwd-prefix={REMAPPED_WS}"));
                 } else {
                     extra.push(format!("-Zremap-cwd-prefix={REMAPPED_WS}/{tail}"));
+                }
+            } else if let Some(canon) = &canonical_ws {
+                if Path::new(canon) == Path::new(&plain_cwd) {
+                    extra.push(format!("-Zremap-cwd-prefix={REMAPPED_WS}"));
+                } else if under(&plain_cwd, canon) {
+                    let tail = plain_cwd[canon.len()..].trim_start_matches('/');
+                    if tail.is_empty() {
+                        extra.push(format!("-Zremap-cwd-prefix={REMAPPED_WS}"));
+                    } else {
+                        extra.push(format!("-Zremap-cwd-prefix={REMAPPED_WS}/{tail}"));
+                    }
                 }
             }
         }
@@ -271,15 +273,21 @@ fn frontend_flags(invocation: &Invocation) -> Vec<String> {
     if threads > 1 && !user_threads {
         flags.push(format!("-Zthreads={threads}"));
     }
+    flags.extend(linker_flags(invocation));
+    if let Ok(extra) = std::env::var("NANORUST_RUSTC_FLAGS") {
+        flags.extend(extra.split_whitespace().map(str::to_string));
+    }
+    flags
+}
+
+fn linker_flags(invocation: &Invocation) -> Vec<String> {
+    let mut flags = Vec::new();
     if mold_linker(invocation) {
         flags.push("-Clinker-features=-lld".to_string());
         flags.push("-Clink-arg=-fuse-ld=mold".to_string());
         if let Some(shim) = nanorust_linker_shim() {
             flags.push(format!("-Clink-arg=-B{}", shim.display()));
         }
-    }
-    if let Ok(extra) = std::env::var("NANORUST_RUSTC_FLAGS") {
-        flags.extend(extra.split_whitespace().map(str::to_string));
     }
     flags
 }
@@ -2407,10 +2415,12 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
     let clock = Instant::now();
     let started = SystemTime::now();
     let toolchain = toolchain::identify(&config.home, Path::new(rustc));
+    let nightly = toolchain.as_ref().is_ok_and(|tc| crate::config::is_nightly_rustc(&tc.version));
     let backend_matches = match (&config.backend_commit, &toolchain) {
-        (Some(commit), Ok(toolchain)) => crate::config::commit_of(&toolchain.version) == Some(commit.as_str()),
+        (Some(commit), Ok(toolchain)) => nightly && crate::config::commit_of(&toolchain.version) == Some(commit.as_str()),
         (Some(_), Err(_)) => false,
-        (None, _) => true,
+        (None, Ok(_)) => nightly,
+        (None, Err(_)) => true,
     };
     let user_backend = invocation.codegen_backend.is_some();
     let choice = if user_backend {
@@ -2431,6 +2441,10 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
     let pipelined = std::env::var("NANORUST_PIPELINE").map_or(true, |value| value != "0");
     let frontend = if choice == Choice::Nanorust {
         frontend_flags(&invocation)
+    } else if matches!(choice, Choice::Llvm(LlvmReason::Requested | LlvmReason::NoBackend))
+        && crate::config::env_flag("NANORUST_LLVM_LINKER")
+    {
+        linker_flags(&invocation)
     } else {
         Vec::new()
     };
@@ -2470,8 +2484,9 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
             prepared.roots.get(Root::Ws),
             &prepared.cwd,
             prepared.roots.get(Root::Target),
+            nightly,
         );
-        if !invocation.args.iter().any(|arg| arg.contains("binary-dep-depinfo")) {
+        if nightly && !invocation.args.iter().any(|arg| arg.contains("binary-dep-depinfo")) {
             extra.push("-Zbinary-dep-depinfo".to_string());
         }
         let records_requested = std::env::var("NANORUST_RECORDS").is_ok_and(|value| !value.is_empty() && value != "0");

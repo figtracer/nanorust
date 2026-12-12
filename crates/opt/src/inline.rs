@@ -353,8 +353,7 @@ pub fn resume_func(module: &Module) -> Option<FuncId> {
 }
 
 pub(crate) fn is_no_alloc_shim_symbol(name: &str) -> bool {
-    matches!(name, "__rust_no_alloc_shim_is_unstable_v2" | "___rust_no_alloc_shim_is_unstable_v2")
-        || (name.contains("7___rustc") && name.ends_with("35___rust_no_alloc_shim_is_unstable_v2"))
+    crate::alias::is_alloc_shim_marker(name)
 }
 
 fn is_trivial_resume(body: &Body, target: Block, resume: FuncId) -> bool {

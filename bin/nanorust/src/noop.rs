@@ -19,7 +19,7 @@ pub fn parallelism() -> usize {
     *PARALLELISM.get_or_init(|| std::thread::available_parallelism().map_or(1, |cores| cores.get()))
 }
 pub const WALK_FILES_MAX: usize = 50_000;
-pub const VOLATILE: [&str; 31] = [
+pub const VOLATILE: [&str; 38] = [
     "_",
     "OLDPWD",
     "PWD",
@@ -50,6 +50,13 @@ pub const VOLATILE: [&str; 31] = [
     "NANORUST_CACHED_VERSION",
     "NANORUST_CACHED_BACKEND_PATH",
     "NANORUST_CACHED_BACKEND_DIGEST",
+    "NANORUST_TELEMETRY_JSON",
+    "NANORUST_TELEMETRY",
+    "NANORUST_SHIM_ACTIVE",
+    "NANORUST_REAL_CARGO",
+    "NANORUST_RESPECT_FOREIGN_WRAPPER",
+    "NANORUST_ENV_PASSTHROUGH",
+    "NANORUST_LLVM_LINKER",
     "XDG_SESSION_ID",
 ];
 pub const PROJECT_FILES: [&str; 6] = [

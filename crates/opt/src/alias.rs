@@ -1,6 +1,6 @@
 use crate::cfg::Cfg;
 use crate::util::{def_data, iconst_of};
-use nanorust_ir::{BinaryOp, Block, Body, CastOp, InstData, Module, Type, Value};
+use nanorust_ir::{BinaryOp, Block, Body, Callee, CastOp, FuncId, InstData, Linkage, Module, Type, Value};
 use nanorust_sim_core::{Canary, armed};
 
 pub const ROOT_CHAIN_MAX: u32 = 16;
@@ -53,10 +53,112 @@ pub fn root_of(body: &Body, mut value: Value, mut offset: i64) -> (Root, i64) {
     (Root::Value(value), offset)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum AllocKind {
+    RustAlloc,
+    RustAllocZeroed,
+    Malloc,
+    Calloc,
+}
+
+pub(crate) fn is_alloc_shim_marker(name: &str) -> bool {
+    matches!(name, "__rust_no_alloc_shim_is_unstable_v2" | "___rust_no_alloc_shim_is_unstable_v2")
+        || name.ends_with("___rust_no_alloc_shim_is_unstable_v2")
+}
+
+fn is_rust_alloc_name(name: &str) -> bool {
+    matches!(name, "__rust_alloc" | "__rdl_alloc" | "___rust_alloc" | "___rdl_alloc")
+        || name.ends_with("___rust_alloc")
+        || name.ends_with("___rdl_alloc")
+}
+
+fn is_rust_alloc_zeroed_name(name: &str) -> bool {
+    matches!(
+        name,
+        "__rust_alloc_zeroed" | "__rdl_alloc_zeroed" | "___rust_alloc_zeroed" | "___rdl_alloc_zeroed"
+    ) || name.ends_with("___rust_alloc_zeroed")
+        || name.ends_with("___rdl_alloc_zeroed")
+}
+
+fn is_rust_dealloc_name(name: &str) -> bool {
+    matches!(name, "__rust_dealloc" | "__rdl_dealloc" | "___rust_dealloc" | "___rdl_dealloc")
+        || name.ends_with("___rust_dealloc")
+        || name.ends_with("___rdl_dealloc")
+}
+
+fn is_realloc_name(name: &str) -> bool {
+    matches!(
+        name,
+        "__rust_realloc" | "__rdl_realloc" | "___rust_realloc" | "___rdl_realloc" | "realloc"
+    ) || name.ends_with("___rust_realloc")
+        || name.ends_with("___rdl_realloc")
+}
+
+pub(crate) fn alloc_kind(module: &Module, func: FuncId) -> Option<AllocKind> {
+    let f = module.func(func);
+    if f.body.is_some() || f.linkage != Linkage::Import {
+        return None;
+    }
+    if f.sig.returns.len() != 1 || f.sig.returns[0].ty != Type::Ptr {
+        return None;
+    }
+    let name = f.name.as_str();
+    if f.sig.params.len() == 2 && f.sig.params[0].ty.is_int() && f.sig.params[1].ty.is_int() {
+        if is_rust_alloc_name(name) {
+            return Some(AllocKind::RustAlloc);
+        }
+        if is_rust_alloc_zeroed_name(name) {
+            return Some(AllocKind::RustAllocZeroed);
+        }
+        if name == "calloc" {
+            return Some(AllocKind::Calloc);
+        }
+    }
+    if f.sig.params.len() == 1 && f.sig.params[0].ty.is_int() && name == "malloc" {
+        return Some(AllocKind::Malloc);
+    }
+    None
+}
+
+pub(crate) fn is_rust_dealloc_func(module: &Module, func: FuncId) -> bool {
+    let f = module.func(func);
+    f.body.is_none()
+        && f.linkage == Linkage::Import
+        && f.sig.returns.is_empty()
+        && f.sig.params.len() == 3
+        && f.sig.params[0].ty == Type::Ptr
+        && is_rust_dealloc_name(&f.name)
+}
+
+pub(crate) fn is_c_free_func(module: &Module, func: FuncId) -> bool {
+    let f = module.func(func);
+    f.body.is_none()
+        && f.linkage == Linkage::Import
+        && f.sig.returns.is_empty()
+        && f.sig.params.len() == 1
+        && f.sig.params[0].ty == Type::Ptr
+        && f.name == "free"
+}
+
+pub(crate) fn is_dealloc_func(module: &Module, func: FuncId) -> bool {
+    is_rust_dealloc_func(module, func) || is_c_free_func(module, func)
+}
+
+pub(crate) fn is_realloc_func(module: &Module, func: FuncId) -> bool {
+    let f = module.func(func);
+    f.body.is_none() && f.linkage == Linkage::Import && is_realloc_name(&f.name)
+}
+
+pub(crate) fn is_safe_escape_nocapture_import(name: &str) -> bool {
+    is_nocapture_import(name) || name == "write"
+}
+
 pub struct Memory {
     pub escaped: Vec<bool>,
     pub slot_owner: Vec<u32>,
     pub owner: Vec<u32>,
+    alloc_owner: Vec<u32>,
+    alloc_escaped: Vec<bool>,
     entry_param: Vec<u32>,
     entry_noalias: Vec<bool>,
     data_entries: Vec<(u32, u32, bool)>,
@@ -96,6 +198,8 @@ fn resolve_body_datas(module: &Module, body: &Body, cfg: &Cfg) -> Vec<(u32, u32,
 
 pub(crate) struct LoopMemoryBase {
     slot_owner: Vec<u32>,
+    alloc_owner: Vec<u32>,
+    alloc_escaped: Vec<bool>,
     entry_param: Vec<u32>,
     entry_noalias: Vec<bool>,
     data_entries: Vec<(u32, u32, bool)>,
@@ -116,9 +220,11 @@ impl LoopMemoryBase {
         slot_owner: Vec<u32>,
         has_any_escape: bool,
     ) -> LoopMemoryBase {
+        let (alloc_owner, alloc_escaped) = alloc_owners(module, body, cfg);
+        let has_allocs = !alloc_owner.is_empty();
         let has_noalias = noalias.iter().any(|x| x.is_some());
-        let (entry_param, entry_noalias) = if has_noalias || has_any_escape {
-            entry_param_owners(body, cfg, noalias)
+        let (entry_param, entry_noalias) = if has_noalias || has_any_escape || has_allocs {
+            entry_param_owners(body, cfg, noalias, has_allocs)
         } else {
             (Vec::new(), Vec::new())
         };
@@ -135,6 +241,8 @@ impl LoopMemoryBase {
         };
         LoopMemoryBase {
             slot_owner,
+            alloc_owner,
+            alloc_escaped,
             entry_param,
             entry_noalias,
             data_entries,
@@ -195,6 +303,8 @@ impl LoopMemoryBase {
             escaped,
             slot_owner: self.slot_owner.clone(),
             owner,
+            alloc_owner: self.alloc_owner.clone(),
+            alloc_escaped: self.alloc_escaped.clone(),
             entry_param: self.entry_param.clone(),
             entry_noalias: self.entry_noalias.clone(),
             data_entries: self.data_entries.clone(),
@@ -205,10 +315,12 @@ impl LoopMemoryBase {
 impl Memory {
     pub fn new_nc(module: &Module, body: &Body, cfg: &Cfg, noalias: &[Option<u32>], nocapture: &[u64]) -> Memory {
         let (slot_owner, escaped) = escapes_with_owners_nc(body, cfg, nocapture, &mut |_, _| {}, &mut |_, _| {});
+        let (alloc_owner, alloc_escaped) = alloc_owners(module, body, cfg);
+        let has_allocs = !alloc_owner.is_empty();
         let has_noalias = noalias.iter().any(|x| x.is_some());
         let has_escaped = escaped.iter().any(|&e| e);
-        let (entry_param, entry_noalias) = if has_noalias || has_escaped {
-            entry_param_owners(body, cfg, noalias)
+        let (entry_param, entry_noalias) = if has_noalias || has_escaped || has_allocs {
+            entry_param_owners(body, cfg, noalias, has_allocs)
         } else {
             (Vec::new(), Vec::new())
         };
@@ -222,6 +334,8 @@ impl Memory {
             escaped,
             slot_owner,
             owner,
+            alloc_owner,
+            alloc_escaped,
             entry_param,
             entry_noalias,
             data_entries,
@@ -238,10 +352,12 @@ impl Memory {
         noalias: &[Option<u32>],
     ) -> Memory {
         let (slot_owner, _) = slot_owners(body, cfg);
+        let (alloc_owner, alloc_escaped) = alloc_owners(module, body, cfg);
+        let has_allocs = !alloc_owner.is_empty();
         let has_noalias = noalias.iter().any(|x| x.is_some());
         let has_escaped = escaped.iter().any(|&e| e);
-        let (entry_param, entry_noalias) = if has_noalias || has_escaped {
-            entry_param_owners(body, cfg, noalias)
+        let (entry_param, entry_noalias) = if has_noalias || has_escaped || has_allocs {
+            entry_param_owners(body, cfg, noalias, has_allocs)
         } else {
             (Vec::new(), Vec::new())
         };
@@ -255,6 +371,8 @@ impl Memory {
             escaped,
             slot_owner,
             owner,
+            alloc_owner,
+            alloc_escaped,
             entry_param,
             entry_noalias,
             data_entries,
@@ -320,6 +438,13 @@ impl Memory {
         }
     }
 
+    fn alloc_of(&self, loc: Loc) -> u32 {
+        match loc.root {
+            Root::Value(value) => self.alloc_owner.get(value.index()).copied().unwrap_or(NO_OWNER),
+            _ => NO_OWNER,
+        }
+    }
+
     pub fn may_alias(&self, a: Loc, b: Loc) -> bool {
         let (owner_a, owner_b) = (self.owner_of(a), self.owner_of(b));
         if owner_a != owner_b && (owner_a != NO_OWNER || owner_b != NO_OWNER) {
@@ -330,6 +455,25 @@ impl Memory {
             return false;
         }
         let (sa, sb) = (self.slot_of(a), self.slot_of(b));
+        let (aa, ab) = (self.alloc_of(a), self.alloc_of(b));
+        if aa != NO_OWNER || ab != NO_OWNER {
+            if aa != NO_OWNER && ab != NO_OWNER {
+                if aa != ab {
+                    return false;
+                }
+                if a.size == u32::MAX || b.size == u32::MAX {
+                    return true;
+                }
+                if a.root == b.root {
+                    return a.offset < b.offset.saturating_add(i64::from(b.size)) && b.offset < a.offset.saturating_add(i64::from(a.size));
+                }
+                return true;
+            }
+            if aa != NO_OWNER {
+                return !(sb != NO_OWNER || matches!(b.root, Root::Data(_)) || pb != NO_OWNER || !self.alloc_escaped[aa as usize]);
+            }
+            return !(sa != NO_OWNER || matches!(a.root, Root::Data(_)) || pa != NO_OWNER || !self.alloc_escaped[ab as usize]);
+        }
         if sa != NO_OWNER && sb != NO_OWNER {
             if sa != sb {
                 return false;
@@ -374,13 +518,24 @@ impl Memory {
         if slot != NO_OWNER {
             return self.escaped[slot as usize];
         }
+        let alloc = self.alloc_of(loc);
+        if alloc != NO_OWNER {
+            return self.alloc_escaped[alloc as usize];
+        }
         true
     }
 
     pub fn call_observes(&self, loc: Loc, may_unwind: bool) -> bool {
         if may_unwind {
             let slot = self.slot_of(loc);
-            return slot == NO_OWNER || self.escaped[slot as usize];
+            if slot != NO_OWNER {
+                return self.escaped[slot as usize];
+            }
+            let alloc = self.alloc_of(loc);
+            if alloc != NO_OWNER {
+                return self.alloc_escaped[alloc as usize];
+            }
+            return true;
         }
         self.call_clobbers(loc)
     }
@@ -535,7 +690,254 @@ fn slot_owners(body: &Body, cfg: &Cfg) -> (Vec<u32>, Vec<bool>) {
     (owner, escaped)
 }
 
-fn entry_param_owners(body: &Body, cfg: &Cfg, noalias: &[Option<u32>]) -> (Vec<u32>, Vec<bool>) {
+fn alloc_owners(module: &Module, body: &Body, cfg: &Cfg) -> (Vec<u32>, Vec<bool>) {
+    let mut alloc_count = 0u32;
+    let mut alloc_vals: Vec<(Value, u32)> = Vec::new();
+    for &block in &cfg.rpo {
+        for &inst in &body.blocks[block.index()].insts {
+            let callee = match body.insts[inst.index()] {
+                InstData::Call {
+                    callee: Callee::Direct(f), ..
+                }
+                | InstData::Invoke {
+                    callee: Callee::Direct(f), ..
+                } => f,
+                _ => continue,
+            };
+            if alloc_kind(module, callee).is_none() {
+                continue;
+            }
+            let results = body.inst_results(inst);
+            if results.len() == 1 && body.value_type(results[0]) == Type::Ptr {
+                alloc_vals.push((results[0], alloc_count));
+                alloc_count += 1;
+            }
+        }
+    }
+    if alloc_count == 0 {
+        return (Vec::new(), Vec::new());
+    }
+    let mut owner = init_owner_lattice(body, cfg);
+    for &(val, id) in &alloc_vals {
+        owner[val.index()] = id;
+    }
+    let mut escaped = vec![false; alloc_count as usize];
+    let mut converged = false;
+    for _ in 0..16 {
+        let mut need_rerun = false;
+        for &block in &cfg.rpo {
+            let block_ord = cfg.order[block.index()];
+            for &inst in &body.blocks[block.index()].insts {
+                let data = body.insts[inst.index()];
+                match data {
+                    InstData::Binary {
+                        op: BinaryOp::Iadd | BinaryOp::Isub,
+                        args,
+                    } => {
+                        let res = body.inst_results(inst)[0];
+                        if body.value_type(res) != Type::Ptr {
+                            continue;
+                        }
+                        let a = owner[args[0].index()];
+                        let b = owner[args[1].index()];
+                        let next = add_sub_owner(a, b, matches!(data, InstData::Binary { op: BinaryOp::Iadd, .. }));
+                        if next == MIXED {
+                            if a < NONE {
+                                escaped[a as usize] = true;
+                            }
+                            if b < NONE {
+                                escaped[b as usize] = true;
+                            }
+                        }
+                        owner[res.index()] = next;
+                    }
+                    InstData::Cast {
+                        op: CastOp::Bitcast,
+                        to: Type::Ptr,
+                        arg,
+                    } if body.value_type(arg) == Type::Ptr => {
+                        owner[body.inst_results(inst)[0].index()] = owner[arg.index()];
+                    }
+                    InstData::Select { args } => {
+                        let res = body.inst_results(inst)[0];
+                        if body.value_type(res) != Type::Ptr {
+                            continue;
+                        }
+                        let a = owner[args[1].index()];
+                        let b = owner[args[2].index()];
+                        let next = join_owner(a, b);
+                        if next == MIXED {
+                            if a < NONE {
+                                escaped[a as usize] = true;
+                            }
+                            if b < NONE {
+                                escaped[b as usize] = true;
+                            }
+                        }
+                        owner[res.index()] = next;
+                    }
+                    _ => {}
+                }
+                if data.is_terminator() {
+                    crate::cfg::for_each_successor(body, inst, |call| {
+                        let target = body.block_call(call).block;
+                        let params = &body.blocks[target.index()].params;
+                        if params.is_empty() {
+                            return;
+                        }
+                        let is_back = cfg.order[target.index()] <= block_ord;
+                        for (&arg, &param) in body.block_call_args(call).iter().zip(params) {
+                            if body.value_type(param) != Type::Ptr {
+                                continue;
+                            }
+                            let src = owner[arg.index()];
+                            let dst = owner[param.index()];
+                            let next = join_owner(dst, src);
+                            if next == MIXED {
+                                if src < NONE {
+                                    escaped[src as usize] = true;
+                                }
+                                if dst < NONE {
+                                    escaped[dst as usize] = true;
+                                }
+                            }
+                            if owner[param.index()] != next {
+                                owner[param.index()] = next;
+                                if is_back {
+                                    need_rerun = true;
+                                }
+                            }
+                        }
+                    });
+                }
+            }
+        }
+        if !need_rerun {
+            converged = true;
+            break;
+        }
+    }
+    if !converged {
+        escaped.fill(true);
+        owner.fill(NO_OWNER);
+        return (owner, escaped);
+    }
+    for entry in owner.iter_mut() {
+        if *entry >= NONE {
+            *entry = NO_OWNER;
+        }
+    }
+    for &block in &cfg.rpo {
+        for &inst in &body.blocks[block.index()].insts {
+            let data = body.insts[inst.index()];
+            match data {
+                InstData::Load { .. } | InstData::Icmp { .. } => {}
+                InstData::Binary {
+                    op: BinaryOp::Iadd | BinaryOp::Isub,
+                    args,
+                } => {
+                    let a = owner[args[0].index()];
+                    let b = owner[args[1].index()];
+                    if body.value_type(body.inst_results(inst)[0]) != Type::Ptr {
+                        if a != NO_OWNER {
+                            escaped[a as usize] = true;
+                        }
+                        if b != NO_OWNER {
+                            escaped[b as usize] = true;
+                        }
+                    } else if a != NO_OWNER && b != NO_OWNER {
+                        escaped[a as usize] = true;
+                        escaped[b as usize] = true;
+                    } else if matches!(data, InstData::Binary { op: BinaryOp::Isub, .. }) && b != NO_OWNER {
+                        escaped[b as usize] = true;
+                    }
+                }
+                InstData::Cast {
+                    op: CastOp::Bitcast,
+                    to: Type::Ptr,
+                    arg,
+                } if body.value_type(arg) == Type::Ptr => {}
+                InstData::Select { args } => {
+                    let c = owner[args[0].index()];
+                    if c != NO_OWNER {
+                        escaped[c as usize] = true;
+                    }
+                    let a = owner[args[1].index()];
+                    let b = owner[args[2].index()];
+                    if body.value_type(body.inst_results(inst)[0]) != Type::Ptr || a != b {
+                        if a != NO_OWNER {
+                            escaped[a as usize] = true;
+                        }
+                        if b != NO_OWNER {
+                            escaped[b as usize] = true;
+                        }
+                    }
+                }
+                InstData::Store { args, .. } => {
+                    let s = owner[args[0].index()];
+                    if s != NO_OWNER {
+                        escaped[s as usize] = true;
+                    }
+                }
+                InstData::Memcpy { args } | InstData::Memmove { args } => {
+                    let s = owner[args[2].index()];
+                    if s != NO_OWNER {
+                        escaped[s as usize] = true;
+                    }
+                }
+                InstData::Memset { args } => {
+                    for &v in &args[1..] {
+                        let s = owner[v.index()];
+                        if s != NO_OWNER {
+                            escaped[s as usize] = true;
+                        }
+                    }
+                }
+                InstData::Jump { .. } | InstData::Brif { .. } | InstData::Switch { .. } => {
+                    if let InstData::Switch { arg, .. } = data {
+                        let s = owner[arg.index()];
+                        if s != NO_OWNER {
+                            escaped[s as usize] = true;
+                        }
+                    }
+                    crate::cfg::for_each_successor(body, inst, |call| {
+                        let target = body.block_call(call).block;
+                        let params = &body.blocks[target.index()].params;
+                        for (&arg, &param) in body.block_call_args(call).iter().zip(params) {
+                            let s = owner[arg.index()];
+                            if s != NO_OWNER && owner[param.index()] != s {
+                                escaped[s as usize] = true;
+                            }
+                        }
+                    });
+                }
+                _ => {
+                    body.for_each_arg(inst, |value| {
+                        let s = owner[value.index()];
+                        if s != NO_OWNER {
+                            escaped[s as usize] = true;
+                        }
+                    });
+                    if data.is_terminator() {
+                        crate::cfg::for_each_successor(body, inst, |call| {
+                            let target = body.block_call(call).block;
+                            let params = &body.blocks[target.index()].params;
+                            for (&arg, &param) in body.block_call_args(call).iter().zip(params) {
+                                let s = owner[arg.index()];
+                                if s != NO_OWNER && owner[param.index()] != s {
+                                    escaped[s as usize] = true;
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+        }
+    }
+    (owner, escaped)
+}
+
+fn entry_param_owners(body: &Body, cfg: &Cfg, noalias: &[Option<u32>], has_allocs: bool) -> (Vec<u32>, Vec<bool>) {
     let entry = body.entry();
     let params = &body.blocks[entry.index()].params;
     let mut entry_noalias = vec![false; params.len()];
@@ -550,7 +952,7 @@ fn entry_param_owners(body: &Body, cfg: &Cfg, noalias: &[Option<u32>]) -> (Vec<u
             }
         }
     }
-    if !has_ptr || (!has_any && body.slots.is_empty()) {
+    if !has_ptr || (!has_any && body.slots.is_empty() && !has_allocs) {
         return (Vec::new(), entry_noalias);
     }
     let mut entry_param = init_owner_lattice(body, cfg);
@@ -1274,7 +1676,7 @@ fn noalias_owners_precomputed(body: &Body, cfg: &Cfg, noalias: &[Option<u32>], n
 }
 
 pub fn is_readonly_import(name: &str) -> bool {
-    if crate::inline::is_no_alloc_shim_symbol(name) {
+    if is_alloc_shim_marker(name) {
         return true;
     }
     matches!(

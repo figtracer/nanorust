@@ -5,6 +5,7 @@ mod compact;
 mod cond;
 mod dce;
 mod dse;
+mod escape;
 mod fill;
 mod fold;
 mod gvn;
@@ -100,6 +101,7 @@ pub enum Pass {
     Unroll,
     Thread,
     Fill,
+    Escape,
     Compact,
 }
 
@@ -116,6 +118,7 @@ impl Pass {
         Pass::Unroll,
         Pass::Thread,
         Pass::Fill,
+        Pass::Escape,
         Pass::Compact,
     ];
 
@@ -132,6 +135,7 @@ impl Pass {
             Pass::Unroll => "unroll",
             Pass::Thread => "thread",
             Pass::Fill => "fill",
+            Pass::Escape => "escape",
             Pass::Compact => "compact",
         }
     }
@@ -190,6 +194,7 @@ pub fn run_function_pass(module: &Module, body: &mut Body, pass: Pass, noalias: 
         Pass::Unroll => unroll::run(body),
         Pass::Thread => cfgopt::thread_pass(body),
         Pass::Fill => fill::run(body),
+        Pass::Escape => escape::run(module, body, &[]),
         Pass::Compact => compact::run(body),
         Pass::Inline => false,
     }
@@ -201,12 +206,22 @@ pub fn run_pass(module: &mut Module, pass: Pass) {
         inline::run(module, &mut |_, _, _, _| {});
         return;
     }
+    let nocapture = if pass == Pass::Escape {
+        alias::compute_nocapture(module)
+    } else {
+        Vec::new()
+    };
     for index in 0..module.funcs.len() {
         let Some(mut body) = module.funcs[index].body.take() else {
             continue;
         };
         let noalias = noalias_params(module, FuncId::new(index));
-        run_function_pass(module, &mut body, pass, &noalias);
+        if pass == Pass::Escape {
+            body.resolve_aliases();
+            escape::run(module, &mut body, &nocapture);
+        } else {
+            run_function_pass(module, &mut body, pass, &noalias);
+        }
         module.funcs[index].body = Some(body);
     }
 }
@@ -289,6 +304,7 @@ fn step_facts(
     let changed = match pass {
         Pass::Gvn => gvn::run_with_facts(module, body, noalias, readonly, nocapture),
         Pass::Licm => licm::run_with_facts(module, body, noalias, readonly, nocapture),
+        Pass::Escape => escape::run(module, body, nocapture),
         _ => run_function_pass(module, body, pass, noalias),
     };
     observer.after(pass, changed);
@@ -381,6 +397,50 @@ fn early(
             cfgopt::run_for_size(module, body, noalias);
         } else {
             step(module, body, Pass::Cfg, observer, noalias);
+        }
+    }
+    if branchy(body) && escape::has_alloc_call(module, body) && (!module.func(func).cold || body.blocks.len() <= 64) {
+        for _ in 0..8 {
+            if !step_facts(module, body, Pass::Gvn, observer, noalias, readonly, nocapture) {
+                break;
+            }
+            step(module, body, Pass::Fold, observer, noalias);
+            if !branchy(body) {
+                break;
+            }
+            let cfg_changed = if profile.is_size() {
+                cfgopt::run_for_size(module, body, noalias)
+            } else {
+                step(module, body, Pass::Cfg, observer, noalias)
+            };
+            if !cfg_changed {
+                break;
+            }
+            dirty = true;
+        }
+    }
+    if step_facts(module, body, Pass::Escape, observer, noalias, readonly, nocapture) {
+        dirty = true;
+        if branchy(body) {
+            if profile.is_size() {
+                cfgopt::run_for_size(module, body, noalias);
+            } else {
+                step(module, body, Pass::Cfg, observer, noalias);
+            }
+        }
+        step(module, body, Pass::Sroa, observer, noalias);
+        step(module, body, Pass::Fold, observer, noalias);
+        if step_facts(module, body, Pass::Gvn, observer, noalias, readonly, nocapture) {
+            step(module, body, Pass::Fold, observer, noalias);
+        }
+        dse::run_with_nocapture(module, body, noalias, nounwind, nocapture);
+        step(module, body, Pass::Dce, observer, noalias);
+        if branchy(body) {
+            if profile.is_size() {
+                cfgopt::run_for_size(module, body, noalias);
+            } else {
+                step(module, body, Pass::Cfg, observer, noalias);
+            }
         }
     }
     if branchy(body) && cfgopt::sink_to_cold(body) {
@@ -485,6 +545,11 @@ fn late(
     let size_opt = profile.is_size();
     if !branchy(body) {
         let mut single_changed = sroa::forward_slot_copies(module, body, noalias, nocapture);
+        if step_facts(module, body, Pass::Escape, observer, noalias, readonly, nocapture) {
+            single_changed = true;
+            step_ro(module, body, Pass::Sroa, observer, noalias, readonly);
+            step_ro(module, body, Pass::Fold, observer, noalias, readonly);
+        }
         if !body.slots.is_empty() && step_facts(module, body, Pass::Gvn, observer, noalias, readonly, nocapture) {
             step_ro(module, body, Pass::Fold, observer, noalias, readonly);
             single_changed = true;
@@ -572,6 +637,52 @@ fn late(
                 step_ro(module, body, Pass::Cfg, observer, noalias, readonly);
             }
             step_ro(module, body, Pass::Dce, observer, noalias, readonly);
+            cyc = has_cycle(body);
+        }
+        if branchy(body) && escape::has_alloc_call(module, body) && (!is_cold || body.blocks.len() <= 64) {
+            for _ in 0..8 {
+                if !step_facts(module, body, Pass::Gvn, observer, noalias, readonly, nocapture) {
+                    break;
+                }
+                step_ro(module, body, Pass::Fold, observer, noalias, readonly);
+                if !branchy(body) {
+                    break;
+                }
+                let cfg_changed = if size_opt {
+                    cfgopt::run_for_size(module, body, noalias)
+                } else {
+                    step_ro(module, body, Pass::Cfg, observer, noalias, readonly)
+                };
+                if !cfg_changed {
+                    break;
+                }
+                changed = true;
+            }
+            cyc = has_cycle(body);
+        }
+        if step_facts(module, body, Pass::Escape, observer, noalias, readonly, nocapture) {
+            changed = true;
+            if branchy(body) {
+                if size_opt {
+                    cfgopt::run_for_size(module, body, noalias);
+                } else {
+                    step_ro(module, body, Pass::Cfg, observer, noalias, readonly);
+                }
+            }
+            step_ro(module, body, Pass::Sroa, observer, noalias, readonly);
+            step_ro(module, body, Pass::Fold, observer, noalias, readonly);
+            if step_facts(module, body, Pass::Gvn, observer, noalias, readonly, nocapture) {
+                step_ro(module, body, Pass::Fold, observer, noalias, readonly);
+            }
+            dse::run_with_nocapture(module, body, noalias, nounwind, nocapture);
+            step_ro(module, body, Pass::Dce, observer, noalias, readonly);
+            if branchy(body) {
+                if size_opt {
+                    cfgopt::run_for_size(module, body, noalias);
+                } else {
+                    step_ro(module, body, Pass::Cfg, observer, noalias, readonly);
+                }
+            }
             cyc = has_cycle(body);
         }
         if cyc {
@@ -708,6 +819,29 @@ fn late(
             dse::run_with_nocapture(module, body, noalias, nounwind, nocapture);
             step_ro(module, body, Pass::Dce, observer, noalias, readonly);
             step_ro(module, body, Pass::Cfg, observer, noalias, readonly);
+        }
+        if step_facts(module, body, Pass::Escape, observer, noalias, readonly, nocapture) {
+            if branchy(body) {
+                if size_opt {
+                    cfgopt::run_for_size(module, body, noalias);
+                } else {
+                    step_ro(module, body, Pass::Cfg, observer, noalias, readonly);
+                }
+            }
+            step_ro(module, body, Pass::Sroa, observer, noalias, readonly);
+            step_ro(module, body, Pass::Fold, observer, noalias, readonly);
+            if step_facts(module, body, Pass::Gvn, observer, noalias, readonly, nocapture) {
+                step_ro(module, body, Pass::Fold, observer, noalias, readonly);
+            }
+            dse::run_with_nocapture(module, body, noalias, nounwind, nocapture);
+            step_ro(module, body, Pass::Dce, observer, noalias, readonly);
+            if branchy(body) {
+                if size_opt {
+                    cfgopt::run_for_size(module, body, noalias);
+                } else {
+                    step_ro(module, body, Pass::Cfg, observer, noalias, readonly);
+                }
+            }
         }
         if branchy(body) {
             cfgopt::mark_cold(module, body);

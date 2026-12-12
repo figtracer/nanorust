@@ -1715,6 +1715,10 @@ impl<'a> Lower<'a> {
     fn new_local_place(&mut self, local: u32, ty: Ty) -> R<Place> {
         let lay = self.lay(ty)?;
         if lay.size == 0 {
+            if self.needs_drop(ty)? {
+                let addr = self.slot(lay.size.max(1), lay.align.max(1))?;
+                return Ok(Place::Mem(addr, None));
+            }
             return Ok(Place::Zst);
         }
         if let Repr::Scalar(scalar) = lay.repr
@@ -2587,6 +2591,9 @@ impl<'a> Lower<'a> {
                     return Ok(inlined);
                 }
                 if !mutable && let Some(inlined) = self.try_lower_btree_index(place, base_ty, index, index_ty, output, expr)? {
+                    return Ok(inlined);
+                }
+                if !mutable && let Some(inlined) = self.try_lower_hashmap_index(place, base_ty, index, index_ty, output, expr)? {
                     return Ok(inlined);
                 }
                 let addr = self.place_addr(place, base_ty, expr)?;
@@ -6922,6 +6929,15 @@ impl<'a> Lower<'a> {
                         continue;
                     }
                 }
+                if self.world.path(*method_def) == "core::any::Any::type_id" {
+                    let tid_fn = self.ensure_any_type_id_fn(concrete_ty);
+                    relocs.push(Reloc {
+                        offset: ((3 + slot) * 8) as u32,
+                        target: SymbolRef::Func(tid_fn),
+                        addend: 0,
+                    });
+                    continue;
+                }
                 let args_tuple = self.world.tys.tuple(&margs);
                 let abi = self.abi_for(*method_def, args_tuple, node)?;
                 relocs.push(Reloc {
@@ -7212,16 +7228,30 @@ impl<'a> Lower<'a> {
                 }
             }
             if values.len() == 2
-                && self.world.syms.str(self.world.def_name[def as usize]) == "with"
+                && matches!(self.world.syms.str(self.world.def_name[def as usize]), "with" | "try_with")
                 && self.world.tys.kind(recv_ty).is_ref()
             {
                 let inner = self.world.tys.inner(recv_ty);
                 if self.world.tys.kind(inner) == K::Adt && self.world.path_def("std::thread::LocalKey") == Some(self.world.tys.a(inner)) {
+                    let is_try = self.world.syms.str(self.world.def_name[def as usize]) == "try_with";
                     let lk_ptr = self.scalar(values[0].0, recv_ty)?;
                     let val_ptr = self.b.load(Type::Ptr, MemFlags::aligned(8), lk_ptr, 0);
                     let elem_ty = self.world.tys.arg(inner, 0);
                     let ref_ty = self.world.tys.reference(elem_ty, false);
-                    return self.call_callable_val(values[1].0, values[1].1, &[(V::Scalar(val_ptr), ref_ty)], ty, expr);
+                    if !is_try {
+                        return self.call_callable_val(values[1].0, values[1].1, &[(V::Scalar(val_ptr), ref_ty)], ty, expr);
+                    }
+                    if self.world.tys.kind(ty) == K::Adt
+                        && self.world.prelude_def("Result", true) == Some(self.world.tys.a(ty))
+                        && let Some(ok_v) = self.adt_variant_by_name(self.world.tys.a(ty), "Ok")
+                    {
+                        let ok_ty = self.world.tys.arg(ty, 0);
+                        let res = self.call_callable_val(values[1].0, values[1].1, &[(V::Scalar(val_ptr), ref_ty)], ok_ty, expr)?;
+                        if self.dead() {
+                            return Ok(V::Zst);
+                        }
+                        return self.construct(ty, ok_v, &[res]);
+                    }
                 }
             }
         }
@@ -9600,7 +9630,9 @@ impl<'a> Lower<'a> {
                 .map(|&(d, _)| d)
                 .ok_or(Error::Unsupported("Vec::push", expr))?;
             let push_args = self.world.tys.tuple(&vec_args);
-            let vec_val = if !is_set && let Some(inlined) = self.try_vec_or_string_ctor(new_def, &[], col_vec_ty, expr)? {
+            let vec_val = if let Some(inlined) = self.try_vec_or_string_ctor(new_def, &[], col_vec_ty, expr)? {
+                inlined
+            } else if let Some(inlined) = self.try_lower_std_call(new_def, &[], col_vec_ty, expr)? {
                 inlined
             } else {
                 let new_args = if is_set {
@@ -9677,16 +9709,19 @@ impl<'a> Lower<'a> {
                 .map(|&(d, _)| d)
                 .ok_or(Error::Unsupported("Map/Set::insert", expr))?;
             let mtup = self.world.tys.tuple(&margs);
-            let new_abi = self.abi_for(new_def, mtup, expr)?;
-            let ins_abi = self.abi_for(ins_def, mtup, expr)?;
-            let mval = self.call_args(&new_abi, &[], ret_ty)?;
+            let mval = if let Some(inlined) = self.try_lower_std_call(new_def, &[], ret_ty, expr)? {
+                inlined
+            } else {
+                let new_abi = self.abi_for(new_def, mtup, expr)?;
+                self.call_args(&new_abi, &[], ret_ty)?
+            };
             let mplace = self.spill(mval, ret_ty)?;
             let maddr = self.place_addr(mplace, ret_ty, expr)?;
             let mref = self.world.tys.reference(ret_ty, true);
             let ext_sig = self.world.ext_def_ty(ins_def);
             let ins_sig = self.world.subst_ty(ext_sig, &margs);
             let ins_ret = *self.world.tys.args_of(ins_sig).last().expect("ret");
-            Some((mplace, maddr, mref, ins_abi, ins_ret))
+            Some((mplace, maddr, mref, ins_def, mtup, ins_ret))
         } else {
             None
         };
@@ -10225,7 +10260,7 @@ impl<'a> Lower<'a> {
                     }
                 }
                 43 => {
-                    let (_, maddr, mref, ins_abi, ins_ret) = map_state.as_ref().unwrap();
+                    let (_, maddr, mref, ins_def, mtup, ins_ret) = *map_state.as_ref().unwrap();
                     let kty = self.world.tys.arg(ret_ty, 0);
                     let vty = self.world.tys.arg(ret_ty, 1);
                     let pp = self.spill(cur_val, cur_ty)?;
@@ -10233,20 +10268,30 @@ impl<'a> Lower<'a> {
                     let vp = self.project_field(pp, cur_ty, NONE, 1, expr)?;
                     let kv = self.read(kp, kty)?;
                     let vv = self.read(vp, vty)?;
-                    let old = self.call_args(ins_abi, &[(V::Scalar(*maddr), *mref), (kv, kty), (vv, vty)], *ins_ret)?;
-                    if !self.dead() && self.needs_drop(*ins_ret)? {
-                        let op = self.spill(old, *ins_ret)?;
-                        let oa = self.place_addr(op, *ins_ret, expr)?;
+                    let call_vals = [(V::Scalar(maddr), mref), (kv, kty), (vv, vty)];
+                    let old = if let Some(v) = self.try_lower_std_method(ins_def, &call_vals, ins_ret, expr)? {
+                        v
+                    } else {
+                        let ins_abi = self.abi_for(ins_def, mtup, expr)?;
+                        self.call_args(&ins_abi, &call_vals, ins_ret)?
+                    };
+                    if !self.dead() && self.needs_drop(ins_ret)? {
+                        let op = self.spill(old, ins_ret)?;
+                        let oa = self.place_addr(op, ins_ret, expr)?;
                         let pad = self.cleanup_pad()?;
-                        self.drop_glue(oa, *ins_ret, pad)?;
+                        self.drop_glue(oa, ins_ret, pad)?;
                     }
                     if !self.dead() {
                         self.b.jump(header, &[]);
                     }
                 }
                 62 => {
-                    let (_, maddr, mref, ins_abi, ins_ret) = map_state.as_ref().unwrap();
-                    let _ = self.call_args(ins_abi, &[(V::Scalar(*maddr), *mref), (cur_val, cur_ty)], *ins_ret)?;
+                    let (_, maddr, mref, ins_def, mtup, ins_ret) = *map_state.as_ref().unwrap();
+                    let call_vals = [(V::Scalar(maddr), mref), (cur_val, cur_ty)];
+                    if self.try_lower_std_method(ins_def, &call_vals, ins_ret, expr)?.is_none() {
+                        let ins_abi = self.abi_for(ins_def, mtup, expr)?;
+                        let _ = self.call_args(&ins_abi, &call_vals, ins_ret)?;
+                    }
                     if !self.dead() {
                         self.b.jump(header, &[]);
                     }
@@ -10810,6 +10855,8 @@ impl<'a> Lower<'a> {
                     let err_val = self.read(err_place, op_err)?;
                     let converted = if op_err == ret_err {
                         err_val
+                    } else if let Some(v) = self.try_lower_conversion(err_val, op_err, ret_err, expr)? {
+                        v
                     } else if let Some(from_trait) = self.world.prelude_def("From", true)
                         && let Some(from_fn) = self.world.trait_method(from_trait, "from")
                     {

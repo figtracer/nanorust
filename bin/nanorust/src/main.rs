@@ -32,7 +32,8 @@ const USAGE: &str = "usage: nanorust <command> [args]
       --no-rustc         panic loudly if any crate cannot compile without rustc
       --trace-rustc      print one line for every crate that still required rustc
       --jit              with test, run cached test objects through sibling nanorust-jit
-  setup [--source DIR]   build the backend and install it into ~/.nanorust
+  setup [--source DIR] [--shim [DIR]] [--shim-only [DIR]]
+                         build the backend and install it into ~/.nanorust (and optional PATH shims)
   doctor                 check the toolchain, backend and store
   verify [--timeout S] [--bisect] test|run [args...]
                          build and run with LLVM and with nanorust, compare results;
@@ -76,6 +77,13 @@ environment:
   NANORUST_NO_RUSTC=1    panic loudly whenever a crate cannot compile without rustc
   NANORUST_TRACE_RUSTC=1 print one line for every crate that still required rustc
   NANORUST_TEST_JIT=1    run tests through sibling nanorust-jit without cargo or linker
+  NANORUST_TELEMETRY_JSON
+                         append one JSON summary line per driver invocation to this file
+  NANORUST_TELEMETRY=1   print one compact telemetry line per driver invocation to stderr
+  NANORUST_RESPECT_FOREIGN_WRAPPER=1
+                         pass through to cargo when another RUSTC_WRAPPER is already set
+  NANORUST_ENV_PASSTHROUGH
+                         comma-separated extra env var names preserved by cargo-nanorust
   NANORUST_DEBUG=1       print one line per crate";
 
 fn main() {
@@ -150,6 +158,21 @@ fn run(args: &[String]) -> i32 {
         return 1;
     }
     match args.first().map(String::as_str) {
+        Some("__run-build-script") if args.len() >= 3 => return buildscript::run(&args[1], &args[2], &args[3..]),
+        Some("__push") => return mirror::run_push(&args[1..]),
+        Some("__node-serve") => return daemon::run_daemon(&args[1..]),
+        Some("__native-cc") => return native::run_cc(&args[1..]),
+        Some("__native-ar") => return native::run_ar(&args[1..]),
+        Some("__record-script") if args.len() >= 3 => return buildscript::run_deferred(&args[1], &args[2], &args[3..]),
+        Some("__incremental-snapshot") => return incremental::run_snapshot(&args[1..]),
+        Some("__record") => return wrapper::run_record(&args[1..]),
+        _ => {}
+    }
+    let shim_active = std::env::var("NANORUST_SHIM_ACTIVE").is_ok_and(|value| value == "1") || invoked == "cargo";
+    if shim_active {
+        return driver::cargo(args);
+    }
+    match args.first().map(String::as_str) {
         None | Some("-h" | "--help" | "help") => {
             println!("{USAGE}");
             if args.is_empty() { 2 } else { 0 }
@@ -158,14 +181,6 @@ fn run(args: &[String]) -> i32 {
             println!("nanorust {}", env!("CARGO_PKG_VERSION"));
             0
         }
-        Some("__run-build-script") if args.len() >= 3 => buildscript::run(&args[1], &args[2], &args[3..]),
-        Some("__push") => mirror::run_push(&args[1..]),
-        Some("__node-serve") => daemon::run_daemon(&args[1..]),
-        Some("__native-cc") => native::run_cc(&args[1..]),
-        Some("__native-ar") => native::run_ar(&args[1..]),
-        Some("__record-script") if args.len() >= 3 => buildscript::run_deferred(&args[1], &args[2], &args[3..]),
-        Some("__incremental-snapshot") => incremental::run_snapshot(&args[1..]),
-        Some("__record") => wrapper::run_record(&args[1..]),
         Some("setup") => setup::run(&args[1..]),
         Some("doctor") => doctor::run(&args[1..]),
         Some("store") => storecmd::run(&args[1..]),

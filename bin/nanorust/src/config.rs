@@ -58,6 +58,13 @@ pub fn commit_of(version: &str) -> Option<&str> {
     version.lines().find_map(|line| line.strip_prefix("commit-hash: ")).map(str::trim)
 }
 
+pub fn is_nightly_rustc(version: &str) -> bool {
+    version.lines().any(|line| {
+        line.strip_prefix("release: ")
+            .is_some_and(|release| release.contains("-nightly") || release.contains("-dev"))
+    })
+}
+
 pub fn installed_toolchain(home: &Path) -> String {
     let pointer = home.join("backend").join("current");
     std::fs::read_to_string(pointer)
