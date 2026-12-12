@@ -3571,11 +3571,13 @@ impl Lower<'_> {
                         || self.known_zext_x(arg)
                         || match self.defining(arg) {
                             Some(InstData::Load { ty, .. } | InstData::AtomicLoad { ty, .. }) => *ty == from,
+                            // A zext whose source was only known clean in W was lowered as a plain copy,
+                            // so its upper 32 bits are whatever the source register held.
                             Some(InstData::Cast {
                                 op: CastOp::Zext,
                                 to: prev_to,
-                                ..
-                            }) => *prev_to == from,
+                                arg: inner,
+                            }) => *prev_to == from && (!self.known_zext(*inner) || self.known_zext_x(*inner)),
                             _ => false,
                         });
                 let from = if loaded_clean { Type::I64 } else { from };
