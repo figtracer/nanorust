@@ -2,10 +2,12 @@ use crate::abi::Abi;
 use crate::emit::{EMIT_SCRATCH, Emitted, Frame, WIDE_SCRATCH, emit_function};
 use crate::encode::Encoder;
 use crate::inst::{Inst, LogicImmOp, LogicOp, MovOp};
-use crate::lower::{Lower, Lowered, LoweredFunction, RelocTarget, Scratch, unsupported};
+use crate::lower::{CALLEE_SAVED_FLOAT_LOW_HALVES, Lower, Lowered, LoweredFunction, RelocTarget, Scratch, unsupported};
 use crate::minst::{CallTarget, LANDING_PAD_NONE, MInst, PAIR_LOOP_WRITTEN, float_preg, int_preg, pack_reg, unpack_reg};
 use crate::neon::Neon;
-use nanorust_codegen::{Allocation, Allocator, LocalAllocator, MachFunction, MachInst, MachineEnv, Operand, OperandKind, Reg, VReg};
+use nanorust_codegen::{
+    Allocation, Allocator, LocalAllocator, Location, MachFunction, MachInst, MachineEnv, Operand, OperandKind, PRegSet, Reg, VReg,
+};
 use nanorust_ir::{FuncId, Module};
 use nanorust_object::RelocKind;
 use nanorust_object::unwind::{Action, CallSite, Cfi};
@@ -160,7 +162,7 @@ impl Compiler {
             self.allocation.spill_slots,
             lowered.outgoing_bytes,
             lowered.outgoing_align,
-            self.allocation.used,
+            frame_used(&lowered.scratch.func, &self.allocation, lowered.vector),
             lowered.has_calls,
             false,
             lowered.vector,
@@ -179,7 +181,7 @@ impl Compiler {
                 self.allocation.spill_slots,
                 lowered.outgoing_bytes,
                 lowered.outgoing_align,
-                self.allocation.used,
+                frame_used(&lowered.scratch.func, &self.allocation, lowered.vector),
                 lowered.has_calls,
                 true,
                 lowered.vector,
@@ -253,6 +255,36 @@ impl Compiler {
             },
         })
     }
+}
+
+fn frame_used(func: &MachFunction<MInst>, allocation: &Allocation, vector: bool) -> PRegSet {
+    let used = allocation.used;
+    if !vector {
+        return used;
+    }
+    if func.insts.iter().any(|inst| inst.clobbers().contains(int_preg(19))) {
+        return used;
+    }
+    let mut written = PRegSet::EMPTY;
+    for &preg in &allocation.operand_pregs {
+        written.insert(preg);
+    }
+    for edit in &allocation.edits {
+        if let Location::Reg(preg) = edit.from {
+            written.insert(preg);
+        }
+        if let Location::Reg(preg) = edit.to {
+            written.insert(preg);
+        }
+    }
+    let mut saved = used;
+    for number in CALLEE_SAVED_FLOAT_LOW_HALVES {
+        let preg = float_preg(number);
+        if !written.contains(preg) {
+            saved.0 &= !(1u64 << preg.index());
+        }
+    }
+    saved
 }
 
 pub fn compile_function(module: &Module, func: FuncId, abi: Abi) -> Lowered<CompiledCode> {
