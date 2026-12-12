@@ -1822,6 +1822,11 @@ pub fn prelower_units(tcx: TyCtxt<'_>) {
     with_active_pool(tcx, |existing| {
         let local = existing.is_none().then(|| CachePool::new(tcx));
         let pool = existing.or(local.as_ref()).expect("pool");
+        // Fill the pool's mono_info OnceLock here, before the parallel map. Filling it inside
+        // par_map blocks the other pool threads in the OnceLock while they hold jobserver
+        // thread tokens, and the filling thread's queries can then wait forever for a token.
+        let target = crate::target_of(&tcx.sess.target.llvm_target).expect("target checked in init");
+        let _ = pool.mono_info(tcx, target, opt_level_of(tcx));
         let lowered: Vec<(String, rustc_data_structures::sync::IntoDynSyncSend<LoweredUnit>)> =
             rustc_data_structures::sync::par_map(pending, |name| {
                 (
