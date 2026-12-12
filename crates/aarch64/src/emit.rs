@@ -2428,6 +2428,15 @@ impl Emitter<'_> {
         self.emit_inst(inst, pregs, labels, &[], &[], next_block)
     }
 
+    fn rotates_loop_exit(&self, taken: u32, not_taken: u32, labels: &[Label], bare_ret: &[bool], next_block: Option<u32>) -> bool {
+        next_block != Some(taken)
+            && next_block != Some(not_taken)
+            && !is_bare_ret(taken, bare_ret)
+            && !is_bare_ret(not_taken, bare_ret)
+            && self.encoder.is_bound(labels[not_taken as usize])
+            && !self.encoder.is_bound(labels[taken as usize])
+    }
+
     fn emit_inst(
         &mut self,
         inst: &MInst,
@@ -2608,6 +2617,16 @@ impl Emitter<'_> {
                         labels[not_taken as usize],
                     );
                 }
+                if self.rotates_loop_exit(taken, not_taken, labels, bare_ret, next_block) {
+                    self.encoder.emit_to_label(
+                        &Inst::BCond {
+                            cond: cond.invert(),
+                            offset: 0,
+                        },
+                        labels[not_taken as usize],
+                    )?;
+                    return self.encoder.emit_to_label(&Inst::B { offset: 0 }, labels[taken as usize]);
+                }
                 self.encoder
                     .emit_to_label(&Inst::BCond { cond, offset: 0 }, labels[taken as usize])?;
                 if next_block != Some(not_taken) {
@@ -2647,6 +2666,18 @@ impl Emitter<'_> {
                         },
                         labels[not_taken as usize],
                     );
+                }
+                if self.rotates_loop_exit(taken, not_taken, labels, bare_ret, next_block) {
+                    self.encoder.emit_to_label(
+                        &Inst::Cbz {
+                            nonzero: !nonzero,
+                            size,
+                            rt,
+                            offset: 0,
+                        },
+                        labels[not_taken as usize],
+                    )?;
+                    return self.encoder.emit_to_label(&Inst::B { offset: 0 }, labels[taken as usize]);
                 }
                 self.encoder.emit_to_label(
                     &Inst::Cbz {
@@ -2694,6 +2725,18 @@ impl Emitter<'_> {
                         },
                         labels[not_taken as usize],
                     );
+                }
+                if self.rotates_loop_exit(taken, not_taken, labels, bare_ret, next_block) {
+                    self.encoder.emit_to_label(
+                        &Inst::Tbz {
+                            nonzero: !nonzero,
+                            rt,
+                            bit,
+                            offset: 0,
+                        },
+                        labels[not_taken as usize],
+                    )?;
+                    return self.encoder.emit_to_label(&Inst::B { offset: 0 }, labels[taken as usize]);
                 }
                 self.encoder.emit_to_label(
                     &Inst::Tbz {
