@@ -107,7 +107,7 @@ pub fn run(args: &[String]) -> i32 {
         Some("warm") => warm(&store, &args[1..]),
         _ => {
             eprintln!(
-                "usage: nanorust store stats | gc [--max-size SIZE] | verify [--repair] | serve [--listen ADDR] [--read-only] [--max-size SIZE] [--upstream URL[,URL...]] [--token TOK] [--write-token TOK] [--write-tokens-file PATH] [--read-token TOK] [--read-tokens-file PATH] [--quarantine-dir DIR] | push | warm [--push] [--release] [--all-targets] [--locked] [--json] [--manifest-path PATH]..."
+                "usage: nanorust store stats | gc [--max-size SIZE] | verify [--repair] | serve [--listen ADDR] [--read-only] [--max-size SIZE] [--workers N] [--upstream URL[,URL...]] [--s3-endpoint URL] [--s3-bucket BUCKET] [--s3-region REGION] [--token TOK] [--write-token TOK] [--write-tokens-file PATH] [--read-token TOK] [--read-tokens-file PATH] [--quarantine-dir DIR] | push | warm [--push] [--release] [--all-targets] [--locked] [--json] [--manifest-path PATH]..."
             );
             2
         }

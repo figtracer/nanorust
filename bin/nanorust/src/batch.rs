@@ -133,21 +133,40 @@ fn put_count(out: &mut Vec<u8>, magic: &[u8; 4], count: usize) {
     out.extend_from_slice(&u32::try_from(count).expect("count fits u32").to_le_bytes());
 }
 
+pub fn encode_wants_into(objects: &[Object], out: &mut Vec<u8>) {
+    out.clear();
+    let needed = FRAME_HEAD_BYTES as usize + objects.len() * OBJECT_HEAD_BYTES_MAX as usize;
+    if out.capacity() < needed {
+        out.reserve(needed - out.capacity());
+    }
+    put_count(out, WANTS_MAGIC, objects.len());
+    for object in objects {
+        put_object(out, object);
+    }
+}
+
 pub fn encode_wants(objects: &[Object]) -> Vec<u8> {
     let mut out = Vec::with_capacity(FRAME_HEAD_BYTES as usize + objects.len() * OBJECT_HEAD_BYTES_MAX as usize);
-    put_count(&mut out, WANTS_MAGIC, objects.len());
-    for object in objects {
-        put_object(&mut out, object);
-    }
+    encode_wants_into(objects, &mut out);
     out
 }
 
-pub fn encode_records(records: &[Record]) -> Vec<u8> {
-    let mut out = Vec::new();
-    put_count(&mut out, RECORDS_MAGIC, records.len());
+pub fn encode_records_into(records: &[Record], out: &mut Vec<u8>) {
+    out.clear();
     let mut payload = 0u64;
+    let mut estimated = FRAME_HEAD_BYTES as usize;
     for record in records {
-        put_object(&mut out, &record.object);
+        estimated += RECORD_HEAD_BYTES_MAX as usize;
+        if let Status::Present(bytes) = &record.status {
+            estimated += bytes.len();
+        }
+    }
+    if out.capacity() < estimated {
+        out.reserve(estimated - out.capacity());
+    }
+    put_count(out, RECORDS_MAGIC, records.len());
+    for record in records {
+        put_object(out, &record.object);
         out.push(status_tag(&record.status));
         if let Status::Present(bytes) = &record.status {
             let length = bytes.len() as u64;
@@ -161,6 +180,11 @@ pub fn encode_records(records: &[Record]) -> Vec<u8> {
         }
     }
     assert!(payload <= BATCH_BYTES_MAX, "a batch carries at most {BATCH_BYTES_MAX} bytes");
+}
+
+pub fn encode_records(records: &[Record]) -> Vec<u8> {
+    let mut out = Vec::new();
+    encode_records_into(records, &mut out);
     out
 }
 

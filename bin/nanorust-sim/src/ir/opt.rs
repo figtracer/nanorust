@@ -1,7 +1,7 @@
 use super::check::{Call, calls_for, interpret};
 use super::generate::generate;
 use crate::{Stats, Violation};
-use nanorust_ir::{Block, InstData, Module, Type, Value, parse_module, print_module, verify_module};
+use nanorust_ir::{Block, InstData, Module, Type, Value, encode_module, parse_module, print_module, verify_module};
 use nanorust_opt::Pass;
 use nanorust_sim_core::{Canary, Check};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -101,7 +101,8 @@ fn compare(
     Ok(())
 }
 
-pub const PARALLEL_THREADS: usize = 3;
+pub const PARALLEL_THREADS: usize = 4;
+pub const LPT_FUNCTIONS_COUNT: usize = 8;
 
 pub fn check(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
     let generated = generate(seed);
@@ -154,6 +155,7 @@ pub fn check(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
     check_copy_fact_call_arg(seed, stats)?;
     check_loop_unroll_vector_thread(seed, stats)?;
     check_idiom_opts(seed, stats)?;
+    check_lpt_parallel_determinism(seed, module, stats)?;
     stats.ir_modules += 1;
     stats.ir_calls += expected.len() as u64;
     Ok(())
@@ -621,5 +623,124 @@ block8(v28: i64):
         ));
     }
     stats.ir_calls += expected.len() as u64;
+    Ok(())
+}
+
+fn lpt_parallel_module(seed: u64) -> Module {
+    let mut text = String::new();
+    for idx in 0..LPT_FUNCTIONS_COUNT {
+        let k = ((seed.wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add(idx as u64 * 131)) & 0x7fff) as i64 + 5;
+        let rounds = (idx + 1) * 3;
+        let _ = std::fmt::Write::write_fmt(
+            &mut text,
+            format_args!(
+                r#"func f{idx} "lpt_fn_{idx}" export default c (i64, i64) -> (i64) {{
+block0(v0: i64, v1: i64):
+    v2 = iconst.i64 {k}
+    v3 = iconst.i64 0
+    v4 = iconst.i64 {rounds}
+    jump block1(v3, v0, v1, v2)
+block1(v5: i64, v6: i64, v7: i64, v8: i64):
+    v9 = icmp slt v5, v4
+    brif v9, block2, block3
+block2:
+    v10 = iadd.i64 v6, v7
+    v11 = bxor.i64 v10, v8
+    v12 = imul.i64 v11, v2
+    v13 = iadd.i64 v12, v5
+    v14 = iconst.i64 1
+    v15 = iadd.i64 v5, v14
+    jump block1(v15, v7, v13, v11)
+block3:
+    v16 = iadd.i64 v6, v7
+    v17 = bxor.i64 v16, v8
+    return v17
+}}
+"#
+            ),
+        );
+    }
+    let module = parse_module(&text).expect("valid LPT parallel stress module");
+    verify_module(&module).expect("LPT parallel stress module verifies");
+    module
+}
+
+fn plant_opt_parallel_order_drift(module: &mut Module) {
+    if module.funcs.len() >= 2 {
+        module.funcs.swap(0, 1);
+    }
+}
+
+fn verify_lpt_module_pair(seed: u64, label: &str, module: &Module, require_object: bool) -> Result<(), Violation> {
+    let mut opt1 = module.clone();
+    nanorust_opt::optimize_threads(&mut opt1, 1);
+    let mut opt4 = module.clone();
+    nanorust_opt::optimize_threads(&mut opt4, PARALLEL_THREADS);
+    if nanorust_sim_core::armed(Canary::OptParallelOrderDrift) {
+        plant_opt_parallel_order_drift(&mut opt4);
+    }
+    let ir1 = encode_module(&opt1);
+    let ir4 = encode_module(&opt4);
+    if opt1 != opt4 || ir1 != ir4 {
+        return Err(violation(
+            "OptParallelOrderDrift",
+            seed,
+            format!(
+                "{label}: 1-thread IR ({}B) != {PARALLEL_THREADS}-thread IR ({}B)",
+                ir1.len(),
+                ir4.len()
+            ),
+            &opt4,
+        ));
+    }
+    let empty = std::collections::BTreeMap::new();
+    let o1 = nanorust_backend::compile_module_threads(
+        &opt1,
+        nanorust_backend::Target::X86_64Linux,
+        nanorust_backend::OptLevel::Speed,
+        &empty,
+        1,
+    );
+    let o4 = nanorust_backend::compile_module_threads(
+        &opt4,
+        nanorust_backend::Target::X86_64Linux,
+        nanorust_backend::OptLevel::Speed,
+        &empty,
+        PARALLEL_THREADS,
+    );
+    match (o1, o4) {
+        (Ok(b1), Ok(b4)) => {
+            if b1 != b4 {
+                return Err(violation(
+                    "OptParallelObjectDrift",
+                    seed,
+                    format!(
+                        "{label}: 1-thread obj ({}B) != {PARALLEL_THREADS}-thread obj ({}B)",
+                        b1.len(),
+                        b4.len()
+                    ),
+                    &opt4,
+                ));
+            }
+        }
+        (Err(nanorust_backend::BackendError::Unsupported { .. }), Err(nanorust_backend::BackendError::Unsupported { .. }))
+            if !require_object => {}
+        (r1, r4) => {
+            return Err(violation(
+                "OptParallelCodegenError",
+                seed,
+                format!("{label}: 1-thread={:?} {PARALLEL_THREADS}-thread={:?}", r1.err(), r4.err()),
+                &opt4,
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn check_lpt_parallel_determinism(seed: u64, module: &Module, stats: &mut Stats) -> Result<(), Violation> {
+    verify_lpt_module_pair(seed, "generated", module, false)?;
+    let stress = lpt_parallel_module(seed);
+    verify_lpt_module_pair(seed, "lpt-stress", &stress, true)?;
+    stats.ir_modules += 1;
     Ok(())
 }

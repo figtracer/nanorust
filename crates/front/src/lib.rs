@@ -47,3 +47,4 @@ pub fn type_error<T>(what: impl Into<String>, node: u32) -> R<T> {
     Err(Error::Type(what.into(), node))
 }
 pub mod patch;
+pub mod pool;

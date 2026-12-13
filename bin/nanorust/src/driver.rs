@@ -1133,7 +1133,7 @@ fn prepare_cargo_command(
     }
     let tc_result = crate::toolchain::identify(&config.home, &rustc).ok();
     let mut effective_llvm = llvm || config.mode == nanorust::policy::Mode::Llvm;
-    let mut why_here: Option<&'static str> = if effective_llvm {
+    let why_here: Option<&'static str> = if effective_llvm {
         Some("llvm_flag")
     } else if config.backend.as_ref().is_none_or(|path| !path.is_file()) {
         effective_llvm = true;
@@ -1144,9 +1144,6 @@ fn prepare_cargo_command(
     } else {
         None
     };
-    if !effective_llvm && config.backend.is_none() {
-        why_here = Some("no_backend");
-    }
     let llvm_linker = why_here == Some("toolchain_abi");
     let ir_libraries = ir_wanted
         && !effective_llvm
@@ -1316,9 +1313,6 @@ fn prepare_cargo_command(
                 .env("NANORUST_CACHED_LINKER_KEY", "cc")
                 .env("NANORUST_CACHED_LINKER_ID", linker_id);
         }
-    }
-    if config.backend.is_none() && !effective_llvm && config.debug {
-        eprintln!("nanorust: debug: no backend installed, every crate builds with LLVM (run 'nanorust setup')");
     }
     set_pdeathsig(&mut command);
     Ok(Prepared {
@@ -1598,10 +1592,6 @@ pub fn cargo(args: &[String]) -> i32 {
     let why_here = prepared.why_here;
     let mode_label = if effective_llvm { "llvm_cas" } else { "nanorust" };
 
-    if std::env::var_os("CARGO_TARGET_DIR").is_none() && std::env::var("NANORUST_CONCURRENT_FALLBACK").is_ok_and(|v| v == "1") {
-        let pid_target = format!("target-{}", std::process::id());
-        prepared.command.env("CARGO_TARGET_DIR", &pid_target);
-    }
     note_backend_change(&Config::from_env(), effective_llvm);
     let started_nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

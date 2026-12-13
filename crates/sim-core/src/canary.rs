@@ -180,6 +180,11 @@ pub enum Canary {
     NodeIgnoresStamp,
     NodeNoFallback,
     NodeExitDropsForwards,
+    CasManifestOrderWrong,
+    CasByteAccountingDrift,
+    CasEvictsPinnedEntry,
+    FrontParallelOrderDrift,
+    OptParallelOrderDrift,
 }
 
 impl Check {
@@ -386,6 +391,11 @@ impl Canary {
         Canary::NodeIgnoresStamp,
         Canary::NodeNoFallback,
         Canary::NodeExitDropsForwards,
+        Canary::CasManifestOrderWrong,
+        Canary::CasByteAccountingDrift,
+        Canary::CasEvictsPinnedEntry,
+        Canary::FrontParallelOrderDrift,
+        Canary::OptParallelOrderDrift,
     ];
 
     pub fn name(self) -> &'static str {
@@ -549,6 +559,11 @@ impl Canary {
             Canary::NodeIgnoresStamp => "node-ignores-stamp",
             Canary::NodeNoFallback => "node-no-fallback",
             Canary::NodeExitDropsForwards => "node-exit-drops-forwards",
+            Canary::CasManifestOrderWrong => "cas-manifest-order-wrong",
+            Canary::CasByteAccountingDrift => "cas-byte-accounting-drift",
+            Canary::CasEvictsPinnedEntry => "cas-evicts-pinned-entry",
+            Canary::FrontParallelOrderDrift => "front-parallel-order-drift",
+            Canary::OptParallelOrderDrift => "opt-parallel-order-drift",
         }
     }
 
@@ -588,7 +603,7 @@ impl Canary {
             | Canary::ExportStaleRecord
             | Canary::ExportRecordNotRestored
             | Canary::ExportStaleShard => Check::Export,
-            Canary::FrontOverflowUnchecked | Canary::FrontDropIgnoresMoves => Check::Front,
+            Canary::FrontOverflowUnchecked | Canary::FrontDropIgnoresMoves | Canary::FrontParallelOrderDrift => Check::Front,
             Canary::SimReducerKeepsEverything => Check::Reducer,
             Canary::OptMagicDivide | Canary::OptFoldCompareWrap => Check::Smt,
             Canary::OptFold
@@ -608,7 +623,8 @@ impl Canary {
             | Canary::OptFill
             | Canary::OptSroaAliasBounds
             | Canary::OptCopyFactCallArg
-            | Canary::OptLoopUnrollVectorThread => Check::Opt,
+            | Canary::OptLoopUnrollVectorThread
+            | Canary::OptParallelOrderDrift => Check::Opt,
             Canary::StoreKeyIgnoresInput
             | Canary::RootPrefixOfLongerDir
             | Canary::ManifestDropsEnv
@@ -704,9 +720,13 @@ impl Canary {
             | Canary::MeetReleasesBeforeUpload
             | Canary::MeetWaitsUnbounded
             | Canary::MeetSerializesMisses => Check::StoreKeys,
-            Canary::RelocateAcceptsTokenText | Canary::RootsHeldSkipsHome | Canary::ScriptTreeLosesSlash | Canary::ScriptRootsDropHome => {
-                Check::StoreKeys
-            }
+            Canary::RelocateAcceptsTokenText
+            | Canary::RootsHeldSkipsHome
+            | Canary::ScriptTreeLosesSlash
+            | Canary::ScriptRootsDropHome
+            | Canary::CasManifestOrderWrong
+            | Canary::CasByteAccountingDrift
+            | Canary::CasEvictsPinnedEntry => Check::StoreKeys,
         }
     }
 

@@ -10,7 +10,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
-pub const MAGIC: &str = "NRU1";
 const BIN_MAGIC: &[u8; 8] = b"NRU2\0\0\0\0";
 const IDX_MAGIC: &[u8; 8] = b"NRI1\0\0\0\0";
 pub const DROPPED: [&str; 13] = [
@@ -120,35 +119,9 @@ fn parse_unit(text: &str) -> Option<Unit> {
     })
 }
 
-fn render_unit(unit: &Unit) -> String {
-    let field = UNIT_FIELD.to_string();
-    let env: Vec<String> = unit.env.iter().map(|(name, value)| format!("{name}={value}")).collect();
-    let uplifts: Vec<String> = unit.uplifts.iter().flat_map(|(from, to)| [from.clone(), to.clone()]).collect();
-    [
-        unit.cwd.clone(),
-        unit.argv.join(&field),
-        env.join(&field),
-        unit.outputs.join(&field),
-        uplifts.join(&field),
-    ]
-    .join(&UNIT_RECORD.to_string())
-}
-
 pub struct Units {
     pub driver_env: Vec<(String, String)>,
     pub units: Vec<Unit>,
-}
-
-#[allow(dead_code)]
-pub fn encode(units: &Units) -> String {
-    let field = UNIT_FIELD.to_string();
-    let env: Vec<String> = units.driver_env.iter().map(|(name, value)| format!("{name}={value}")).collect();
-    let mut out = format!("{MAGIC}\n{}\n", env.join(&field));
-    for unit in &units.units {
-        out.push_str(&render_unit(unit));
-        out.push('\n');
-    }
-    out
 }
 
 fn put_u32(out: &mut Vec<u8>, value: u32) {
@@ -296,21 +269,7 @@ pub fn decode_bytes(bytes: &[u8]) -> Option<Units> {
         }
         return Some(Units { driver_env, units });
     }
-    let text = std::str::from_utf8(bytes).ok()?;
-    decode(text)
-}
-
-pub fn decode(text: &str) -> Option<Units> {
-    let mut lines = text.split('\n');
-    if lines.next()? != MAGIC {
-        return None;
-    }
-    let driver_env = pairs_str(lines.next()?);
-    let units = lines
-        .filter(|line| !line.is_empty())
-        .map(parse_unit)
-        .collect::<Option<Vec<Unit>>>()?;
-    Some(Units { driver_env, units })
+    None
 }
 
 pub fn write_index(units_file: &Path, units: &Units) {

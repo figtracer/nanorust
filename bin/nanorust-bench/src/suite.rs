@@ -441,10 +441,8 @@ pub fn run_runtime(options: &Options, repos: &[Repo]) -> Fallible<()> {
                     profile,
                     spec: spec_label.clone(),
                     llvm_us: None,
-                    forge_us: None,
                     nanorust_us: None,
                     llvm_hash: None,
-                    forge_hash: None,
                     nanorust_hash: None,
                 };
                 for &compiler in &ordered_compilers {
@@ -526,10 +524,6 @@ pub fn run_runtime(options: &Options, repos: &[Repo]) -> Fallible<()> {
                         Compiler::Llvm => {
                             row.llvm_us = Some(med_us);
                             row.llvm_hash = Some(hash);
-                        }
-                        Compiler::Forge => {
-                            row.forge_us = Some(med_us);
-                            row.forge_hash = Some(hash);
                         }
                         Compiler::Nanorust | Compiler::ColdFront => {
                             row.nanorust_us = Some(med_us);

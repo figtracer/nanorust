@@ -462,17 +462,26 @@ fn apply_rewrites(bytes: &[u8], rewrites: &[(&str, &str)]) -> Vec<u8> {
     current
 }
 
-#[allow(clippy::too_many_arguments)]
+struct StreamOpts<'a> {
+    rewrites: &'a [(&'a str, &'a str)],
+    skip: &'a std::collections::BTreeSet<Vec<u8>>,
+    limit: Option<std::time::Duration>,
+    hold_errors: bool,
+}
+
 fn run_streaming_with(
     rustc: &str,
     args: &[String],
     extra: &[String],
     env: &[(&str, String)],
-    rewrites: &[(&str, &str)],
-    skip: &std::collections::BTreeSet<Vec<u8>>,
-    limit: Option<std::time::Duration>,
-    hold_errors: bool,
+    opts: &StreamOpts<'_>,
 ) -> std::io::Result<Streamed> {
+    let StreamOpts {
+        rewrites,
+        skip,
+        limit,
+        hold_errors,
+    } = *opts;
     let mut command = rustc_command(rustc);
     command
         .args(args)
@@ -681,7 +690,19 @@ fn run_streaming(
 ) -> std::io::Result<(i32, Vec<u8>, Vec<u8>)> {
     wait_native(args);
     let rewrites: Vec<(&str, &str)> = rewrite.into_iter().collect();
-    let streamed = run_streaming_with(rustc, args, extra, env, &rewrites, &std::collections::BTreeSet::new(), None, false)?;
+    let empty_skip = std::collections::BTreeSet::new();
+    let streamed = run_streaming_with(
+        rustc,
+        args,
+        extra,
+        env,
+        &StreamOpts {
+            rewrites: &rewrites,
+            skip: &empty_skip,
+            limit: None,
+            hold_errors: false,
+        },
+    )?;
     Ok((streamed.code, streamed.stdout, streamed.stderr))
 }
 
@@ -910,21 +931,30 @@ fn commit_staged_outputs(
     Ok(rmeta_changed)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn compile_pipelined(
-    rustc: &str,
-    args: &[String],
-    llvm_args: &[String],
-    extra: &[String],
-    env: &[(&str, String)],
-    rewrite: Option<(&str, &str)>,
-    backend: &str,
-    invocation: &Invocation,
-    cwd: &str,
-    retry: bool,
+struct CompileSpec<'a> {
+    rustc: &'a str,
+    args: &'a [String],
+    llvm_args: &'a [String],
+    extra: &'a [String],
+    env: &'a [(&'a str, String)],
+    rewrite: Option<(&'a str, &'a str)>,
+    invocation: &'a Invocation,
+    cwd: &'a str,
     no_rustc: bool,
-    on_fallback: &dyn Fn(&str),
-) -> Compiled {
+}
+
+fn compile_pipelined(spec: &CompileSpec<'_>, backend: &str, retry: bool, on_fallback: &dyn Fn(&str)) -> Compiled {
+    let CompileSpec {
+        rustc,
+        args,
+        llvm_args,
+        extra,
+        env,
+        rewrite,
+        invocation,
+        cwd,
+        no_rustc,
+    } = *spec;
     let crate_name = invocation.crate_name.as_str();
     let mut with_backend = extra.to_vec();
     with_backend.push(format!("-Zcodegen-backend={backend}"));
@@ -935,10 +965,12 @@ fn compile_pipelined(
         args,
         &with_backend,
         env,
-        &attempt_rewrites,
-        &empty,
-        Some(attempt_limit()),
-        true,
+        &StreamOpts {
+            rewrites: &attempt_rewrites,
+            skip: &empty,
+            limit: Some(attempt_limit()),
+            hold_errors: true,
+        },
     ) {
         Ok(attempt) => attempt,
         Err(error) => {
@@ -1017,7 +1049,18 @@ fn compile_pipelined(
                 fallback: Some(reason),
             };
         }
-        return match run_streaming_with(rustc, llvm_args, extra, env, &attempt_rewrites, &shown, None, false) {
+        return match run_streaming_with(
+            rustc,
+            llvm_args,
+            extra,
+            env,
+            &StreamOpts {
+                rewrites: &attempt_rewrites,
+                skip: &shown,
+                limit: None,
+                hold_errors: false,
+            },
+        ) {
             Ok(rerun) => Compiled {
                 code: rerun.code,
                 stdout: rerun.stdout,
@@ -1123,7 +1166,18 @@ fn compile_pipelined(
             };
         }
     }
-    match run_streaming_with(rustc, args, &with_backend, &fallback_env, &attempt_rewrites, &shown, None, false) {
+    match run_streaming_with(
+        rustc,
+        args,
+        &with_backend,
+        &fallback_env,
+        &StreamOpts {
+            rewrites: &attempt_rewrites,
+            skip: &shown,
+            limit: None,
+            hold_errors: false,
+        },
+    ) {
         Ok(rerun) => Compiled {
             code: rerun.code,
             stdout: rerun.stdout,
@@ -1151,23 +1205,25 @@ fn emit(stdout: &[u8], stderr: &[u8]) {
     let _ = std::io::stderr().flush();
 }
 
-#[allow(clippy::too_many_arguments)]
 fn compile(
-    rustc: &str,
-    args: &[String],
-    llvm_args: &[String],
-    extra: &[String],
-    env: &[(&str, String)],
-    rewrite: Option<(&str, &str)>,
+    spec: &CompileSpec<'_>,
     choice: &Choice,
     backend: Option<&str>,
-    invocation: &Invocation,
-    cwd: &str,
     remembered: Option<&str>,
     pipelined: bool,
-    no_rustc: bool,
     on_fallback: &dyn Fn(&str),
 ) -> Compiled {
+    let CompileSpec {
+        rustc,
+        args,
+        llvm_args,
+        extra,
+        env,
+        rewrite,
+        invocation,
+        cwd: _,
+        no_rustc,
+    } = *spec;
     let crate_name = invocation.crate_name.as_str();
     if *choice == Choice::Nanorust
         && let Some(reason) = remembered
@@ -1208,17 +1264,9 @@ fn compile(
     }
     if *choice == Choice::Nanorust && pipelined {
         return compile_pipelined(
-            rustc,
-            args,
-            llvm_args,
-            extra,
-            env,
-            rewrite,
+            spec,
             backend.expect("nanorust choice has a backend"),
-            invocation,
-            cwd,
             args != llvm_args,
-            no_rustc,
             on_fallback,
         );
     }
@@ -2687,37 +2735,6 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
             let edit = previous_table
                 .as_ref()
                 .and_then(|previous| crate::neutral::classify(previous, &prepared.syntax));
-            if std::env::var("NANORUST_FASTPATH_DRY_RUN").is_ok_and(|value| value == "1")
-                && crate::fastpath::enabled()
-                && let (Some(crate::neutral::EditClass::Functions(_)), Some(previous), Some(incremental), Some(target)) =
-                    (&edit, &previous_table, &invocation.incremental, prepared.roots.get(Root::Target))
-                && let Some(session) =
-                    crate::fastpath::latest_session(Path::new(&absolute(&prepared.cwd, incremental)), &invocation.crate_name)
-            {
-                let changed = crate::neutral::changed_functions(previous, &prepared.syntax);
-                let root_file = absolute(&prepared.cwd, &invocation.source);
-                let overflow = invocation
-                    .args
-                    .iter()
-                    .any(|arg| arg == "overflow-checks=on" || arg == "debug-assertions=on" || arg.ends_with("overflow-checks=on"));
-                match crate::fastpath::dry_run(&session, &crate::fastpath::export_directory(target), &root_file, &changed, overflow) {
-                    Ok(run) => {
-                        eprintln!(
-                            "nanorust: fastpath dry run: {}: {} bodies ours, {} refused; {} of {} changed functions refused; {} ms",
-                            invocation.crate_name,
-                            run.accepted,
-                            run.refused,
-                            run.changed_refused.len(),
-                            run.changed,
-                            run.millis
-                        );
-                        for line in run.changed_refused.iter().take(crate::fastpath::REASONS_SHOWN_MAX) {
-                            eprintln!("nanorust: fastpath refused {line}");
-                        }
-                    }
-                    Err(error) => eprintln!("nanorust: fastpath dry run: {}: {error}", invocation.crate_name),
-                }
-            }
             let edit_detail = edit.as_ref().map(|class| format!(" edit={}", class.name())).unwrap_or_default() + &flight_detail;
             let lineage = crate::incremental::begin(
                 store,
@@ -2826,19 +2843,21 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
             }
             let rewrite = ws_alias.as_ref().map(|(ws, alias)| (alias.as_str(), ws.as_str()));
             let compiled = compile(
-                rustc,
-                args,
-                &llvm_args,
-                &compile_extra,
-                &extra_env,
-                rewrite,
+                &CompileSpec {
+                    rustc,
+                    args,
+                    llvm_args: &llvm_args,
+                    extra: &compile_extra,
+                    env: &extra_env,
+                    rewrite,
+                    invocation: &invocation,
+                    cwd: &prepared.cwd,
+                    no_rustc: config.no_rustc,
+                },
                 &choice,
                 backend_argument.as_deref(),
-                &invocation,
-                &prepared.cwd,
                 remembered.as_deref(),
                 pipelined,
-                config.no_rustc,
                 &remember_reason,
             );
             if compiled.code == 0
@@ -2957,19 +2976,21 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
                 extra_env.push((crate::fnstore::ENV_IDENTITIES, "0".to_string()));
             }
             let compiled = compile(
-                rustc,
-                args,
-                &llvm_args,
-                &extra,
-                &extra_env,
-                None,
+                &CompileSpec {
+                    rustc,
+                    args,
+                    llvm_args: &llvm_args,
+                    extra: &extra,
+                    env: &extra_env,
+                    rewrite: None,
+                    invocation: &invocation,
+                    cwd: cold_cwd,
+                    no_rustc: config.no_rustc,
+                },
                 &choice,
                 backend_argument.as_deref(),
-                &invocation,
-                cold_cwd,
                 remembered.as_deref(),
                 pipelined,
-                config.no_rustc,
                 &remember_reason,
             );
             remember(&compiled);

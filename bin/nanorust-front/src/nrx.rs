@@ -20,18 +20,160 @@ pub fn emit_nrx_into(crate_name: &str, built: &mut ColdProgram, out: &mut Vec<u8
     let stable_crate_id = fnv1a_64(crate_name.as_bytes());
     let local_krate_str = b.str(crate_name);
 
-    for (def, slot) in def_map.iter_mut().enumerate() {
+    let emitted_symbols_pre: FastSet<&str> = built
+        .module
+        .funcs
+        .iter()
+        .filter(|f| f.body.is_some() && f.linkage == Linkage::Export)
+        .map(|f| f.name.as_str())
+        .collect();
+    let mut export_layout_tys: Vec<Ty> = Vec::new();
+    let mut seen_layout_tys: FastSet<Ty> = FastSet::default();
+    let mut push_lay_ty = |w: &World, ty: Ty| {
+        if !ty.is_none() && !w.tys.has_param(ty) && !w.tys.has_infer(ty) && seen_layout_tys.insert(ty) {
+            export_layout_tys.push(ty);
+        }
+    };
+    for def in 0..total_defs {
         let def_u32 = def as u32;
-        if let Some(&(rec_id, rec_def)) = world.ext.def_src.get(&def_u32) {
-            let rec = world.ext.recs[rec_id as usize];
-            let hash = rec.def_hash(rec_def);
-            let mut path = String::new();
-            rec.def_path(rec_def, &mut path);
-            let name = rec.def_name(rec_def);
-            let kind = schema::DefKind::from_u8(rec.def_kind(rec_def)).unwrap_or(schema::DefKind::Mod);
-            let krate = rec.str(rec.u32(S::DefKrate, rec_def as usize));
-            let flags = rec.def_flags(rec_def) | schema::DEF_FOREIGN;
-            *slot = b.def(hash, &path, name, kind, krate, flags);
+        if world.ext.def_src.contains_key(&def_u32) {
+            continue;
+        }
+        if matches!(world.kind(def_u32), DefKind::Struct | DefKind::Enum | DefKind::Union) && world.def_params[def] == 0 {
+            let adt_ty = world.tys.adt(def_u32, &[]);
+            push_lay_ty(world, adt_ty);
+        }
+        let dty = world.def_ty[def];
+        if !dty.is_none() && !matches!(world.kind(def_u32), DefKind::Fn | DefKind::AssocFn) {
+            push_lay_ty(world, dty);
+        }
+        for field in &world.def_fields[def] {
+            push_lay_ty(world, field.ty);
+        }
+        if matches!(world.kind(def_u32), DefKind::Fn | DefKind::AssocFn) && world.def_params[def] == 0 && !dty.is_none() {
+            let symbol = if world.name(def_u32) == "main" && world.def_parent[def] == 0 {
+                "main".to_string()
+            } else {
+                cold_fn_symbol(crate_name, world, def_u32, &[])
+            };
+            if emitted_symbols_pre.contains(symbol.as_str()) {
+                let parts: Vec<Ty> = world.tys.args_of(dty).to_vec();
+                for pty in parts {
+                    push_lay_ty(world, pty);
+                }
+            }
+        }
+    }
+    let mut impl_defs_pre: Vec<u32> = world.impl_self.keys().copied().collect();
+    impl_defs_pre.sort_unstable();
+    for idef in &impl_defs_pre {
+        if (*idef as usize) < total_defs && !world.ext.def_src.contains_key(idef) {
+            push_lay_ty(world, world.impl_self[idef]);
+        }
+    }
+
+    let mut foreign_needed: FastSet<u32> = FastSet::default();
+    let mut seen_walk_tys: FastSet<Ty> = FastSet::default();
+    fn collect_foreign_in_ty(world: &World, ty: Ty, total_defs: usize, seen_tys: &mut FastSet<Ty>, out: &mut FastSet<u32>) {
+        if ty.is_none() || !seen_tys.insert(ty) {
+            return;
+        }
+        match world.tys.kind(ty) {
+            K::Ref | K::RefMut | K::Ptr | K::PtrMut | K::Array | K::Slice => {
+                collect_foreign_in_ty(world, world.tys.inner(ty), total_defs, seen_tys, out);
+            }
+            K::ArrayConst => {
+                collect_foreign_in_ty(world, world.tys.inner(ty), total_defs, seen_tys, out);
+                collect_foreign_in_ty(world, Ty(world.tys.b(ty)), total_defs, seen_tys, out);
+            }
+            K::Adt | K::Alias | K::FnDef | K::Foreign => {
+                let d = world.tys.a(ty);
+                if (d as usize) < total_defs && world.ext.def_src.contains_key(&d) {
+                    out.insert(d);
+                }
+            }
+            K::Dyn => {
+                let dyn_id = world.tys.a(ty) as usize;
+                if let Some(preds) = world.ext.dyn_preds.get(dyn_id) {
+                    for (_, _, pargs, pty) in preds {
+                        for &a in pargs {
+                            collect_foreign_in_ty(world, a, total_defs, seen_tys, out);
+                        }
+                        if let Some(t) = pty {
+                            collect_foreign_in_ty(world, *t, total_defs, seen_tys, out);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        let args: Vec<Ty> = world.tys.args_of(ty).to_vec();
+        for a in args {
+            collect_foreign_in_ty(world, a, total_defs, seen_tys, out);
+        }
+    }
+    for def in 0..total_defs {
+        let def_u32 = def as u32;
+        if world.ext.def_src.contains_key(&def_u32) {
+            continue;
+        }
+        collect_foreign_in_ty(world, world.def_ty[def], total_defs, &mut seen_walk_tys, &mut foreign_needed);
+        for field in &world.def_fields[def] {
+            if field.def != NONE && (field.def as usize) < total_defs && world.ext.def_src.contains_key(&field.def) {
+                foreign_needed.insert(field.def);
+            }
+            collect_foreign_in_ty(world, field.ty, total_defs, &mut seen_walk_tys, &mut foreign_needed);
+        }
+        let parent = world.def_parent[def];
+        if parent != NONE && (parent as usize) < total_defs && world.ext.def_src.contains_key(&parent) {
+            foreign_needed.insert(parent);
+        }
+    }
+    for idef in &impl_defs_pre {
+        if (*idef as usize) < total_defs && !world.ext.def_src.contains_key(idef) {
+            collect_foreign_in_ty(world, world.impl_self[idef], total_defs, &mut seen_walk_tys, &mut foreign_needed);
+            if let Some((tdef, targs)) = world.impl_trait.get(idef) {
+                if (*tdef as usize) < total_defs && world.ext.def_src.contains_key(tdef) {
+                    foreign_needed.insert(*tdef);
+                }
+                for &ta in targs {
+                    collect_foreign_in_ty(world, ta, total_defs, &mut seen_walk_tys, &mut foreign_needed);
+                }
+            }
+        }
+    }
+    for (&(mod_def, _), &target_def) in &world.types_ns {
+        if (mod_def as usize) < total_defs
+            && (target_def as usize) < total_defs
+            && !world.ext.def_src.contains_key(&mod_def)
+            && world.ext.def_src.contains_key(&target_def)
+        {
+            foreign_needed.insert(target_def);
+        }
+    }
+    for (&(mod_def, _), &target_def) in &world.values_ns {
+        if (mod_def as usize) < total_defs
+            && (target_def as usize) < total_defs
+            && !world.ext.def_src.contains_key(&mod_def)
+            && world.ext.def_src.contains_key(&target_def)
+        {
+            foreign_needed.insert(target_def);
+        }
+    }
+    for &ty in &export_layout_tys {
+        collect_foreign_in_ty(world, ty, total_defs, &mut seen_walk_tys, &mut foreign_needed);
+    }
+    let mut parent_stack: Vec<u32> = foreign_needed.iter().copied().collect();
+    while let Some(d) = parent_stack.pop() {
+        let p = world.def_parent[d as usize];
+        if p != NONE && (p as usize) < total_defs && world.ext.def_src.contains_key(&p) && foreign_needed.insert(p) {
+            parent_stack.push(p);
+        }
+    }
+
+    for (def, slot) in def_map.iter_mut().enumerate().take(total_defs) {
+        let def_u32 = def as u32;
+        if world.ext.def_src.contains_key(&def_u32) {
             continue;
         }
         let kind = map_def_kind(world.kind(def_u32));
@@ -39,6 +181,27 @@ pub fn emit_nrx_into(crate_name: &str, built: &mut ColdProgram, out: &mut Vec<u8
         let name = world.name(def_u32);
         let hash = stable_def_hash(stable_crate_id, &path, kind as u8, def_u32);
         *slot = b.def_with_krate(hash, &path, name, kind, local_krate_str, schema::DEF_PUBLIC);
+    }
+    let mut foreign_sorted: Vec<(u128, String, u32)> = foreign_needed
+        .into_iter()
+        .filter_map(|def_u32| {
+            let &(rec_id, rec_def) = world.ext.def_src.get(&def_u32)?;
+            let rec = world.ext.recs[rec_id as usize];
+            let hash = rec.def_hash(rec_def);
+            let mut path = String::new();
+            rec.def_path(rec_def, &mut path);
+            Some((hash, path, def_u32))
+        })
+        .collect();
+    foreign_sorted.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    for (hash, path, def_u32) in foreign_sorted {
+        let &(rec_id, rec_def) = world.ext.def_src.get(&def_u32).expect("foreign src");
+        let rec = world.ext.recs[rec_id as usize];
+        let name = rec.def_name(rec_def);
+        let kind = schema::DefKind::from_u8(rec.def_kind(rec_def)).unwrap_or(schema::DefKind::Mod);
+        let krate = rec.str(rec.u32(S::DefKrate, rec_def as usize));
+        let flags = rec.def_flags(rec_def) | schema::DEF_FOREIGN;
+        def_map[def_u32 as usize] = b.def(hash, &path, name, kind, krate, flags);
     }
 
     for def in 0..total_defs {
@@ -307,14 +470,11 @@ pub fn emit_nrx_into(crate_name: &str, built: &mut ColdProgram, out: &mut Vec<u8
     }
 
     let mut layout_memo: FastMap<u32, u32> = FastMap::default();
-    let num_tys = world.layout_of.len();
-    for ty_idx in 0..num_tys {
-        let lid = world.layout_of[ty_idx];
-        if lid == NONE || (lid as usize) >= world.layouts.len() {
+    for ty in export_layout_tys {
+        let Ok(lid) = nanorust_front::layout::layout(world, ty) else {
             continue;
-        }
-        let ty = Ty(ty_idx as u32);
-        if world.tys.has_param(ty) || world.tys.has_infer(ty) {
+        };
+        if lid == NONE || (lid as usize) >= world.layouts.len() {
             continue;
         }
         let ety = export_ty(world, &mut b, &def_map, erased_region, ty, &mut ty_memo);

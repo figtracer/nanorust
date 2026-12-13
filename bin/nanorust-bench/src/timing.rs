@@ -186,14 +186,11 @@ fn paths(work: &Path, repo: &Repo, config: &Config, job_tag: Option<u64>) -> Pat
     }
 }
 
-fn reset(tools: &compiler::Tools, config: &Config, paths: &Paths) -> Fallible<()> {
+fn reset(paths: &Paths) -> Fallible<()> {
     checkout::remove(&paths.target)?;
     checkout::remove(&paths.worktree_target)?;
     checkout::remove(&paths.store)?;
     checkout::remove(&paths.cache)?;
-    if config.compiler == Compiler::Forge {
-        checkout::remove(&tools.forge_home.join("native-cache"))?;
-    }
     Ok(())
 }
 
@@ -290,7 +287,7 @@ fn sequence(
     let options = spec.options;
     let tools = spec.tools;
     let paths = paths(&options.work, repo, config, spec.job_tag);
-    reset(tools, config, &paths)?;
+    reset(&paths)?;
     let logs = match spec.job_tag {
         Some(jobs) => options.work.join("logs").join(&repo.name).join(format!("j{jobs}")),
         None => options.work.join("logs").join(&repo.name),
@@ -392,7 +389,7 @@ fn sequence(
         }
         results.entry(key(Scenario::Cold)).or_default().cold_failures += 1;
     }
-    reset(tools, config, &paths)
+    reset(&paths)
 }
 
 pub fn run_scale(options: &Options, repos: &[Repo]) -> Fallible<()> {

@@ -758,30 +758,20 @@ pub fn cmd_compile_workspace(args: &[String]) -> ExitCode {
     let shared_deps = load_cold_deps(&dep_paths, "");
     let targets = discover_crates(&roots, fixed_edition);
     let count = targets.len();
-    let workers = jobs.min(count.max(1));
+    let workers = nanorust_front::pool::workers_for_cap(count, nanorust_front::pool::MIN_ITEMS_PER_WORKER_GRAPH, jobs);
     let next = std::sync::atomic::AtomicUsize::new(0);
     let mut outcomes: Vec<Option<CrateOutcome>> = (0..count).map(|_| None).collect();
-    let partials: Vec<Vec<(usize, CrateOutcome)>> = std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(workers);
-        for _ in 0..workers {
-            let targets_ref = &targets;
-            let deps_ref = &shared_deps;
-            let emit_ref = emit_dir.as_deref();
-            let next_ref = &next;
-            handles.push(scope.spawn(move || {
-                let mut local = Vec::new();
-                loop {
-                    let idx = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if idx >= count {
-                        break;
-                    }
-                    let outcome = compile_one_crate(&targets_ref[idx], deps_ref, emit_ref, emit_obj, emit_rlib, emit_nrx, strict);
-                    local.push((idx, outcome));
-                }
-                local
-            }));
+    let mut partials: Vec<Vec<(usize, CrateOutcome)>> = (0..workers).map(|_| Vec::new()).collect();
+    nanorust_front::pool::run_workers_mut(&mut partials, |_, local| {
+        let emit_ref = emit_dir.as_deref();
+        loop {
+            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if idx >= count {
+                break;
+            }
+            let outcome = compile_one_crate(&targets[idx], &shared_deps, emit_ref, emit_obj, emit_rlib, emit_nrx, strict);
+            local.push((idx, outcome));
         }
-        handles.into_iter().map(|h| h.join().expect("compile worker")).collect()
     });
     for batch in partials {
         for (idx, outcome) in batch {

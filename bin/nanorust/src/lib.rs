@@ -1,4 +1,5 @@
 pub mod batch;
+pub mod cas_core;
 pub mod compare;
 pub mod depinfo;
 pub mod derive;

@@ -4,8 +4,7 @@ use nanorust::batch::{self, Record, Route, Status};
 use nanorust::key;
 use nanorust::meet::{self, Answer, Ask, Finish, Meet, Seen, Step, Verb};
 use nanorust::remote::{self, Object};
-use nanorust::sha256::Digest;
-use nanorust::sha256::Sha256;
+use nanorust::sha256::{Digest, Sha256};
 use nanorust::{shard, tier};
 use std::collections::BTreeSet;
 use std::fs;
@@ -20,7 +19,6 @@ pub const ENV_REMOTE_LEASE: &str = "NANORUST_REMOTE_LEASE";
 pub struct Shard {
     pub url: String,
     pub remote: Remote,
-    batch: AtomicBool,
     meet: AtomicBool,
 }
 
@@ -109,7 +107,6 @@ impl Mirror {
                 Ok(Shard {
                     url: url.clone(),
                     remote: Remote::parse(url, token.clone())?,
-                    batch: AtomicBool::new(true),
                     meet: AtomicBool::new(true),
                 })
             })
@@ -122,7 +119,6 @@ impl Mirror {
             shards: vec![Shard {
                 url: url.clone(),
                 remote,
-                batch: AtomicBool::new(true),
                 meet: AtomicBool::new(true),
             }],
             urls: vec![url],
@@ -160,19 +156,12 @@ impl Mirror {
         })
     }
 
-    fn batch_call(&self, shard: &Shard, route: Route, key: &Digest, body: &[u8]) -> Result<Option<Vec<u8>>, String> {
-        if !shard.batch.load(Ordering::Relaxed) {
-            return Ok(None);
-        }
+    fn batch_call(&self, shard: &Shard, route: Route, key: &Digest, body: &[u8]) -> Result<Vec<u8>, String> {
         let path = batch::route_path(route, key);
         let method = if route == Route::Lookup { "GET" } else { "POST" };
         let response = self.call(shard, method, &path, body)?;
         match response.status {
-            200 | 201 => Ok(Some(response.body)),
-            404 => {
-                shard.batch.store(false, Ordering::Relaxed);
-                Ok(None)
-            }
+            200 | 201 => Ok(response.body),
             status => Err(format!(
                 "remote answered {status} for {path}: {}",
                 String::from_utf8_lossy(&response.body).trim()
@@ -229,9 +218,7 @@ impl Mirror {
 
     pub fn pull_manifests(&self, store: &Store, pre_key: &Digest) -> Result<usize, String> {
         let shard = self.shard(pre_key);
-        let Some(body) = self.batch_call(shard, Route::Lookup, pre_key, &[])? else {
-            return self.pull_manifests_one_by_one(shard, store, pre_key);
-        };
+        let body = self.batch_call(shard, Route::Lookup, pre_key, &[])?;
         let records = batch::decode_records(&body).map_err(|error| format!("remote sent a bad lookup: {error}"))?;
         let mut manifests: BTreeSet<Digest> = BTreeSet::new();
         for record in &records {
@@ -268,22 +255,6 @@ impl Mirror {
             .count())
     }
 
-    fn pull_manifests_one_by_one(&self, shard: &Shard, store: &Store, pre_key: &Digest) -> Result<usize, String> {
-        let Some(list) = self.get(shard, &Object::Manifests(*pre_key))? else {
-            return Ok(0);
-        };
-        let mut pulled = 0usize;
-        for manifest in remote::parse_list(&String::from_utf8_lossy(&list)) {
-            if !self.fetch_into(shard, store, &Object::Manifest(*pre_key, manifest))? {
-                continue;
-            }
-            if self.fetch_into(shard, store, &Object::Action(key::action_key(pre_key, &manifest)))? {
-                pulled += 1;
-            }
-        }
-        Ok(pulled)
-    }
-
     pub fn fetch_objects(&self, store: &Store, family: &Digest, objects: &[Object]) -> Result<(), String> {
         let shard = self.shard(family);
         let mut queue: Vec<Object> = objects
@@ -294,12 +265,7 @@ impl Mirror {
         while !queue.is_empty() {
             let take = queue.len().min(batch::BATCH_RECORDS_MAX);
             let chunk: Vec<Object> = queue.drain(..take).collect();
-            let Some(body) = self.batch_call(shard, Route::Fetch, family, &batch::encode_wants(&chunk))? else {
-                for object in chunk.iter().chain(queue.iter()) {
-                    self.fetch_into(shard, store, object)?;
-                }
-                return Ok(());
-            };
+            let body = self.batch_call(shard, Route::Fetch, family, &batch::encode_wants(&chunk))?;
             let records = batch::decode_records(&body).map_err(|error| format!("remote sent a bad batch: {error}"))?;
             if !batch::answers(&chunk, &records) {
                 return Err("remote answered a batch with other objects".to_string());
@@ -355,24 +321,17 @@ impl Mirror {
         }
     }
 
-    fn present(&self, shard: &Shard, object: &Object) -> bool {
-        self.call(shard, "HEAD", &remote::path_of(object), &[])
-            .is_ok_and(|response| response.status == 200)
-    }
-
-    fn lacking(&self, shard: &Shard, family: &Digest, objects: &[Object]) -> Result<Option<BTreeSet<Object>>, String> {
+    fn lacking(&self, shard: &Shard, family: &Digest, objects: &[Object]) -> Result<BTreeSet<Object>, String> {
         let mut out = BTreeSet::new();
         for chunk in objects.chunks(batch::BATCH_RECORDS_MAX) {
-            let Some(body) = self.batch_call(shard, Route::Missing, family, &batch::encode_wants(chunk))? else {
-                return Ok(None);
-            };
+            let body = self.batch_call(shard, Route::Missing, family, &batch::encode_wants(chunk))?;
             let missing = batch::decode_wants(&body).map_err(|error| format!("remote sent a bad batch: {error}"))?;
             if missing.iter().any(|object| !chunk.contains(object)) {
                 return Err("remote lacks objects it was not asked about".to_string());
             }
             out.extend(missing);
         }
-        Ok(Some(out))
+        Ok(out)
     }
 
     fn send_frame(&self, shard: &Shard, family: &Digest, frame: &mut Vec<Record>) -> Result<(), String> {
@@ -380,17 +339,8 @@ impl Mirror {
             return Ok(());
         }
         let records = std::mem::take(frame);
-        match self.batch_call(shard, Route::Upload, family, &batch::encode_records(&records))? {
-            Some(_) => Ok(()),
-            None => {
-                for record in &records {
-                    if let Status::Present(bytes) = &record.status {
-                        self.put_file(shard, &record.object, bytes)?;
-                    }
-                }
-                Ok(())
-            }
-        }
+        let _ = self.batch_call(shard, Route::Upload, family, &batch::encode_records(&records))?;
+        Ok(())
     }
 
     fn upload(&self, shard: &Shard, store: &Store, family: &Digest, objects: &[Object]) -> Result<usize, String> {
@@ -399,7 +349,7 @@ impl Mirror {
         for object in objects {
             let bytes = fs::read(object_path(store, object)).map_err(|error| format!("{object:?}: {error}"))?;
             let length = bytes.len() as u64;
-            if length > batch::BATCH_INLINE_BYTES_MAX || !shard.batch.load(Ordering::Relaxed) {
+            if length > batch::BATCH_INLINE_BYTES_MAX {
                 self.send_frame(shard, family, &mut frame)?;
                 frame_bytes = 0;
                 self.put_file(shard, object, &bytes)?;
@@ -421,26 +371,12 @@ impl Mirror {
 
     pub fn push_objects(&self, store: &Store, family: &Digest, objects: &[Object], gate: Option<&Object>) -> Result<usize, String> {
         let shard = self.shard(family);
-        if let Some(lacking) = self.lacking(shard, family, objects)? {
-            if gate.is_some_and(|gate| !lacking.contains(gate)) {
-                return Ok(0);
-            }
-            let send: Vec<Object> = objects.iter().filter(|object| lacking.contains(object)).cloned().collect();
-            return self.upload(shard, store, family, &send);
-        }
-        if gate.is_some_and(|gate| self.present(shard, gate)) {
+        let lacking = self.lacking(shard, family, objects)?;
+        if gate.is_some_and(|gate| !lacking.contains(gate)) {
             return Ok(0);
         }
-        let mut sent = 0usize;
-        for object in objects {
-            if matches!(object, Object::Blob(_)) && self.present(shard, object) {
-                continue;
-            }
-            let bytes = fs::read(object_path(store, object)).map_err(|error| format!("{object:?}: {error}"))?;
-            self.put_file(shard, object, &bytes)?;
-            sent += 1;
-        }
-        Ok(sent)
+        let send: Vec<Object> = objects.iter().filter(|object| lacking.contains(object)).cloned().collect();
+        self.upload(shard, store, family, &send)
     }
 
     pub fn pull_incremental(&self, store: &Store, lineage: &Digest) -> Result<bool, String> {

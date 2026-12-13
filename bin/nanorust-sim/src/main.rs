@@ -1,3 +1,4 @@
+mod cas_sim;
 mod corpus_mode;
 mod export;
 mod flightsim;
@@ -263,7 +264,6 @@ struct Options {
     reduce: bool,
     reduce_budget: usize,
     rustc: Option<PathBuf>,
-    forge: Option<PathBuf>,
     backend: Option<PathBuf>,
     llvm_mc: Option<PathBuf>,
     bitwuzla: Option<PathBuf>,
@@ -275,8 +275,6 @@ struct Options {
     repos: Vec<String>,
     nanorust: PathBuf,
     scoreboard: Option<PathBuf>,
-    no_forge: bool,
-    forge_strict: bool,
     crates_optimize: Option<bool>,
     passthrough: Vec<String>,
 }
@@ -316,7 +314,6 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
         reduce: true,
         reduce_budget: REDUCE_TESTS_DEFAULT,
         rustc: None,
-        forge: None,
         backend: None,
         llvm_mc: None,
         bitwuzla: None,
@@ -328,8 +325,6 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
         repos: Vec::new(),
         nanorust: PathBuf::from("target/release/nanorust"),
         scoreboard: None,
-        no_forge: false,
-        forge_strict: false,
         crates_optimize: None,
         passthrough: Vec::new(),
     };
@@ -384,7 +379,6 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
             "--emit" => options.emit = Some(PathBuf::from(&value)),
             "--reduce-budget" => options.reduce_budget = usize::try_from(parse_number(&value)?).map_err(|_| "budget too large")?,
             "--rustc" => options.rustc = Some(PathBuf::from(&value)),
-            "--forge" => options.forge = Some(PathBuf::from(&value)),
             "--backend" => options.backend = Some(PathBuf::from(&value)),
             "--llvm-mc" => options.llvm_mc = Some(PathBuf::from(&value)),
             "--bitwuzla" => options.bitwuzla = Some(PathBuf::from(&value)),
@@ -418,8 +412,6 @@ fn parse(arguments: &[String]) -> Result<Options, String> {
                     }
                     "--keep" => options.keep = true,
                     "--no-reduce" => options.reduce = false,
-                    "--no-forge" => options.no_forge = true,
-                    "--forge-strict" => options.forge_strict = true,
                     other => return Err(format!("unknown argument {other}")),
                 }
             }
@@ -461,10 +453,7 @@ fn driver_path(configured: &Path) -> PathBuf {
 }
 
 fn settings(options: &Options) -> Result<programs::Settings, String> {
-    let mut toolchain = toolchain::Toolchain::discover(options.rustc.clone(), options.forge.clone(), options.backend.clone())?;
-    if options.no_forge {
-        toolchain.forge = None;
-    }
+    let toolchain = toolchain::Toolchain::discover(options.rustc.clone(), options.backend.clone())?;
     let tools = machine::Tools::discover(options.llvm_mc.clone(), options.bitwuzla.clone(), &toolchain.rustc);
     Ok(programs::Settings {
         tools,
@@ -473,7 +462,6 @@ fn settings(options: &Options) -> Result<programs::Settings, String> {
         keep: options.keep,
         reduce: options.reduce,
         reduce_budget: options.reduce_budget,
-        forge_strict: options.forge_strict,
         crates_optimize: options.crates_optimize,
         driver: driver_path(&options.nanorust),
     })
@@ -505,6 +493,7 @@ fn run_seed(seed: u64, options: &Options, settings: &programs::Settings) -> Resu
                 journalsim::check(seed, &mut stats)?;
                 relocsim::check(seed, &mut stats)?;
                 nodesim::check(seed, &mut stats)?;
+                cas_sim::check(seed, &mut stats)?;
             }
             Check::Opt => ir::opt::check(seed, &mut stats)?,
             Check::Incremental => incr::check(seed, settings, &mut stats)?,
@@ -835,16 +824,7 @@ fn run_canaries(options: &Options) -> ExitCode {
                     };
                     let mut command = Command::new(&executable);
                     command
-                        .args([
-                            "--canary",
-                            name,
-                            "--check",
-                            check.name(),
-                            "--no-reduce",
-                            "--no-forge",
-                            "--jobs",
-                            "1",
-                        ])
+                        .args(["--canary", name, "--check", check.name(), "--no-reduce", "--jobs", "1"])
                         .args(["--seeds", &format!("0..{seeds}")]);
                     if let Some(rustc) = &options.rustc {
                         command.arg("--rustc").arg(rustc);
@@ -915,7 +895,7 @@ fn main() -> ExitCode {
         Err(error) => {
             eprintln!("nanorust-sim: {error}");
             eprintln!(
-                "usage: nanorust-sim [--seed N | --seeds A..B] [--check rust,reducer,ir,opt,native,encodings,objects,keys,syntax,smt] [--jobs N] [--canary NAME | --canaries] [--emit DIR] [--keep] [--no-reduce] [--reduce-budget N] [--rustc PATH] [--forge PATH | --no-forge] [--forge-strict] [--backend PATH] [--llvm-mc PATH] [--bitwuzla PATH] [--nir FILE] [--corpus bench/corpus.txt [--corpus-root DIR] [--repos a,b] [--nanorust PATH]] [--scoreboard FILE]"
+                "usage: nanorust-sim [--seed N | --seeds A..B] [--check rust,reducer,ir,opt,native,encodings,objects,keys,syntax,smt] [--jobs N] [--canary NAME | --canaries] [--emit DIR] [--keep] [--no-reduce] [--reduce-budget N] [--rustc PATH] [--backend PATH] [--llvm-mc PATH] [--bitwuzla PATH] [--nir FILE] [--corpus bench/corpus.txt [--corpus-root DIR] [--repos a,b] [--nanorust PATH]] [--scoreboard FILE]"
             );
             return ExitCode::FAILURE;
         }

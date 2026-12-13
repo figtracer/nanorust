@@ -48,7 +48,7 @@ impl Syms {
     }
 
     pub fn str(&self, sym: u32) -> &str {
-        &self.text[sym as usize]
+        self.text.get(sym as usize).map(Box::as_ref).unwrap_or("")
     }
 }
 
@@ -484,6 +484,10 @@ impl World {
     }
 
     pub fn extract_delta(&self, base_tys: u32, base_defs: u32, base_dyns: u32) -> WorkerWorldDelta {
+        self.extract_delta_with_syms(base_tys, base_defs, base_dyns, self.syms.text.len() as u32)
+    }
+
+    pub fn extract_delta_with_syms(&self, base_tys: u32, base_defs: u32, base_dyns: u32, base_syms: u32) -> WorkerWorldDelta {
         let bt = base_tys as usize;
         let base_args = self.tys.args_start[bt] as usize;
         let kind = self.tys.kind[bt..].to_vec();
@@ -504,10 +508,13 @@ impl World {
         let bd = base_dyns as usize;
         let dyn_hashes = self.ext.dyn_hashes[bd..].to_vec();
         let dyn_preds = self.ext.dyn_preds[bd..].to_vec();
+        let bs = (base_syms as usize).min(self.syms.text.len());
+        let new_syms = self.syms.text[bs..].to_vec();
         WorkerWorldDelta {
             base_tys,
             base_defs,
             base_dyns,
+            base_syms,
             kind,
             a,
             b,
@@ -516,7 +523,18 @@ impl World {
             new_def_hashes,
             dyn_hashes,
             dyn_preds,
+            new_syms,
         }
+    }
+
+    pub fn translate_sym_from_delta(&mut self, delta: &WorkerWorldDelta, sym: u32) -> u32 {
+        if sym >= delta.base_syms {
+            let rel = (sym - delta.base_syms) as usize;
+            if let Some(text) = delta.new_syms.get(rel) {
+                return self.syms.intern(text);
+            }
+        }
+        sym
     }
 
     pub fn translate_def_from_delta(&mut self, delta: &WorkerWorldDelta, def: u32) -> u32 {
@@ -615,6 +633,7 @@ pub struct WorkerWorldDelta {
     pub base_tys: u32,
     pub base_defs: u32,
     pub base_dyns: u32,
+    pub base_syms: u32,
     pub kind: Vec<K>,
     pub a: Vec<u32>,
     pub b: Vec<u32>,
@@ -623,6 +642,7 @@ pub struct WorkerWorldDelta {
     pub new_def_hashes: FastMap<u32, u128>,
     pub dyn_hashes: Vec<u128>,
     pub dyn_preds: Vec<Vec<crate::deps::DynPred>>,
+    pub new_syms: Vec<Box<str>>,
 }
 
 pub type ImplsBySelfIndex = (std::sync::Arc<[(u16, u32)]>, std::sync::Arc<FastMap<u128, (u32, u32)>>);
@@ -631,6 +651,7 @@ pub struct WorldSnapshot {
     pub base_tys: u32,
     pub base_defs: u32,
     pub base_dyns: u32,
+    pub base_syms: u32,
     tys: Tys,
     syms: Syms,
     def_kind: Vec<DefKind>,
@@ -720,6 +741,7 @@ impl WorldSnapshot {
             base_tys: world.tys.len() as u32,
             base_defs: world.def_kind.len() as u32,
             base_dyns: world.ext.dyn_hashes.len() as u32,
+            base_syms: world.syms.text.len() as u32,
             tys: world.tys.clone(),
             syms: world.syms.clone(),
             def_kind: world.def_kind.clone(),

@@ -3395,6 +3395,30 @@ impl<'a> Lower<'a> {
             self.b.store(MemFlags::aligned(8), zero64, vbase, len_off as i32);
             return self.canonical_owned(slot, ret_ty).map(Some);
         }
+        if name == "from_vec"
+            && values.len() == 1
+            && self.world.tys.kind(ret_ty) == K::Adt
+            && self.world.path(self.world.tys.a(ret_ty)) == "std::ffi::os_str::OsString"
+            && let Some((in1_off, buf_ty)) = self.field_offset_by_name(ret_ty, "inner")?
+            && let Some((in2_off, vec_ty)) = self.field_offset_by_name(buf_ty, "inner")?
+            && let Some((dst_ptr_off, dst_cap_off, dst_len_off, dst_elem)) = self.vec_field_offsets(vec_ty)?
+            && dst_elem == Tys::U8
+            && let Some((src_ptr_off, src_cap_off, src_len_off, src_elem)) = self.vec_field_offsets(values[0].1)?
+            && src_elem == Tys::U8
+        {
+            let src_p = self.spill(values[0].0, values[0].1)?;
+            let src_addr = self.place_addr(src_p, values[0].1, expr)?;
+            let ptr = self.b.load(Type::Ptr, MemFlags::aligned(8), src_addr, src_ptr_off as i32);
+            let cap = self.b.load(Type::I64, MemFlags::aligned(8), src_addr, src_cap_off as i32);
+            let len = self.b.load(Type::I64, MemFlags::aligned(8), src_addr, src_len_off as i32);
+            let lay = self.lay(ret_ty)?;
+            let slot = self.slot(lay.size.max(1), lay.align.max(1))?;
+            let vbase = self.ptr_add(slot, in1_off + in2_off);
+            self.b.store(MemFlags::aligned(8), ptr, vbase, dst_ptr_off as i32);
+            self.b.store(MemFlags::aligned(8), cap, vbase, dst_cap_off as i32);
+            self.b.store(MemFlags::aligned(8), len, vbase, dst_len_off as i32);
+            return self.canonical_owned(slot, ret_ty).map(Some);
+        }
         if name == "new"
             && values.len() == 1
             && self.world.tys.kind(ret_ty) == K::Adt
@@ -10662,7 +10686,7 @@ impl<'a> Lower<'a> {
             return Ok(Some(res));
         }
         if matches!(ipath.as_str(), "std::ffi::os_str::OsStr" | "std::path::Path") && values.len() == 1 {
-            if matches!(name, "as_encoded_bytes" | "as_os_str") && self.world.tys.kind(ret_ty).is_ref() {
+            if matches!(name, "as_encoded_bytes" | "as_os_str" | "as_bytes") && self.world.tys.kind(ret_ty).is_ref() {
                 let (p, l) = self.pair(values[0].0, recv_ty)?;
                 return Ok(Some(V::Pair(p, l)));
             }

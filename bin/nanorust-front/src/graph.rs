@@ -219,40 +219,36 @@ pub fn run_compile_graph(args: &[String]) -> ExitCode {
         let next = AtomicUsize::new(0);
         let abort = AtomicBool::new(false);
         let slots: Vec<Mutex<Option<NodeOutcome>>> = (0..level.len()).map(|_| Mutex::new(None)).collect();
-        let worker_count = jobs.min(level.len()).max(1);
+        let worker_count = nanorust_front::pool::workers_for_cap(level.len(), nanorust_front::pool::MIN_ITEMS_PER_WORKER_GRAPH, jobs);
         let emitted_ref = &emitted_nrx;
         let base_ref = &base_deps;
         let trans_ref = &transitive_deps;
         let nodes_ref = &graph.nodes;
         let emit_dir_ref = emit_dir.as_deref();
 
-        std::thread::scope(|scope| {
-            for _ in 0..worker_count {
-                scope.spawn(|| {
-                    loop {
-                        if strict && abort.load(Ordering::Acquire) {
-                            break;
-                        }
-                        let slot = next.fetch_add(1, Ordering::Relaxed);
-                        if slot >= level.len() {
-                            break;
-                        }
-                        let node_id = level[slot];
-                        let node = &nodes_ref[node_id];
-                        let outcome = compile_graph_node(
-                            node,
-                            nodes_ref,
-                            &trans_ref[node_id],
-                            base_ref,
-                            emitted_ref,
-                            emit_dir_ref,
-                            emit_obj,
-                            strict,
-                            &abort,
-                        );
-                        *slots[slot].lock().expect("slot lock") = Some(outcome);
-                    }
-                });
+        nanorust_front::pool::run_workers(worker_count, |_, _| {
+            loop {
+                if strict && abort.load(Ordering::Acquire) {
+                    break;
+                }
+                let slot = next.fetch_add(1, Ordering::Relaxed);
+                if slot >= level.len() {
+                    break;
+                }
+                let node_id = level[slot];
+                let node = &nodes_ref[node_id];
+                let outcome = compile_graph_node(
+                    node,
+                    nodes_ref,
+                    &trans_ref[node_id],
+                    base_ref,
+                    emitted_ref,
+                    emit_dir_ref,
+                    emit_obj,
+                    strict,
+                    &abort,
+                );
+                *slots[slot].lock().expect("slot lock") = Some(outcome);
             }
         });
 

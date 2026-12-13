@@ -468,14 +468,29 @@ fn path_of(bytes: &[u8]) -> &Path {
 }
 
 #[cfg(target_os = "linux")]
-#[allow(clippy::too_many_arguments)]
+struct CachedStatScratch {
+    cbuf: Vec<u8>,
+    dir_raw: Vec<u8>,
+    dir_spans: Vec<(usize, usize)>,
+}
+
+#[cfg(target_os = "linux")]
+impl CachedStatScratch {
+    fn new() -> Self {
+        Self {
+            cbuf: Vec::with_capacity(128),
+            dir_raw: Vec::new(),
+            dir_spans: Vec::new(),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn check_entry_stamp_cached(
     raw: &[u8],
     ws_prefix: &[u8],
     cache: &mut crate::store::ParentFdCache<'_>,
-    cbuf: &mut Vec<u8>,
-    dir_raw: &mut Vec<u8>,
-    dir_spans: &mut Vec<(usize, usize)>,
+    scratch: &mut CachedStatScratch,
     recorded: Stamp,
     ignore_times: bool,
 ) -> (Stamp, bool) {
@@ -486,7 +501,7 @@ fn check_entry_stamp_cached(
     } else {
         return check_entry_stamp(path_of(raw), recorded, ignore_times);
     };
-    match cache.stat(rel, cbuf) {
+    match cache.stat(rel, &mut scratch.cbuf) {
         Some(st) if st.is_dir() => {
             if !ignore_times
                 && recorded != Stamp::ABSENT
@@ -498,7 +513,7 @@ fn check_entry_stamp_cached(
                 return (recorded, true);
             }
             let dir_rel = if rel == b"." { b"" as &[u8] } else { rel };
-            let Some(digest) = cache.listing_sha256(dir_rel, cbuf, dir_raw, dir_spans) else {
+            let Some(digest) = cache.listing_sha256(dir_rel, &mut scratch.cbuf, &mut scratch.dir_raw, &mut scratch.dir_spans) else {
                 return check_entry_stamp(path_of(raw), recorded, ignore_times);
             };
             let current = Stamp {
@@ -541,9 +556,7 @@ fn stamp_cached(
     raw: &[u8],
     ws_prefix: &[u8],
     cache: &mut crate::store::ParentFdCache<'_>,
-    cbuf: &mut Vec<u8>,
-    dir_raw: &mut Vec<u8>,
-    dir_spans: &mut Vec<(usize, usize)>,
+    scratch: &mut CachedStatScratch,
 ) -> (Stamp, bool) {
     let rel = if raw.len() > ws_prefix.len() && raw.starts_with(ws_prefix) && raw[ws_prefix.len()] == b'/' {
         &raw[ws_prefix.len() + 1..]
@@ -554,10 +567,10 @@ fn stamp_cached(
         let is_dir = p.is_dir();
         return (stamp(p), is_dir);
     };
-    match cache.stat(rel, cbuf) {
+    match cache.stat(rel, &mut scratch.cbuf) {
         Some(st) if st.is_dir() => {
             let dir_rel = if rel == b"." { b"" as &[u8] } else { rel };
-            if let Some(digest) = cache.listing_sha256(dir_rel, cbuf, dir_raw, dir_spans) {
+            if let Some(digest) = cache.listing_sha256(dir_rel, &mut scratch.cbuf, &mut scratch.dir_raw, &mut scratch.dir_spans) {
                 return (
                     Stamp {
                         size: u64::from_le_bytes(digest.0[..8].try_into().expect("8 bytes")),
@@ -616,11 +629,7 @@ pub fn fresh_with_hint(plan: &Plan) -> Result<String, StaleInfo> {
     let stale_rs: Vec<(usize, Stamp)> = if threads == 1 {
         let mut local_rs: Vec<(usize, Stamp)> = Vec::new();
         #[cfg(target_os = "linux")]
-        let mut cbuf: Vec<u8> = Vec::with_capacity(128);
-        #[cfg(target_os = "linux")]
-        let mut dir_raw: Vec<u8> = Vec::new();
-        #[cfg(target_os = "linux")]
-        let mut dir_spans: Vec<(usize, usize)> = Vec::new();
+        let mut scratch = CachedStatScratch::new();
         #[cfg(target_os = "linux")]
         let mut cache = ws_fd.as_ref().map(crate::store::ParentFdCache::new);
         for index in 0..count {
@@ -628,16 +637,7 @@ pub fn fresh_with_hint(plan: &Plan) -> Result<String, StaleInfo> {
             let recorded = view.stamp(index);
             #[cfg(target_os = "linux")]
             let (current, unchanged) = if let Some(ref mut c) = cache {
-                check_entry_stamp_cached(
-                    raw,
-                    &ws_prefix_bytes,
-                    c,
-                    &mut cbuf,
-                    &mut dir_raw,
-                    &mut dir_spans,
-                    recorded,
-                    ignore_times,
-                )
+                check_entry_stamp_cached(raw, &ws_prefix_bytes, c, &mut scratch, recorded, ignore_times)
             } else {
                 check_entry_stamp(path_of(raw), recorded, ignore_times)
             };
@@ -673,11 +673,7 @@ pub fn fresh_with_hint(plan: &Plan) -> Result<String, StaleInfo> {
                 let (ws_prefix_ref, ws_fd_ref) = (&ws_prefix_bytes, ws_fd.as_ref());
                 scope.spawn(move || {
                     #[cfg(target_os = "linux")]
-                    let mut cbuf: Vec<u8> = Vec::with_capacity(128);
-                    #[cfg(target_os = "linux")]
-                    let mut dir_raw: Vec<u8> = Vec::new();
-                    #[cfg(target_os = "linux")]
-                    let mut dir_spans: Vec<(usize, usize)> = Vec::new();
+                    let mut scratch = CachedStatScratch::new();
                     #[cfg(target_os = "linux")]
                     let mut cache = ws_fd_ref.map(crate::store::ParentFdCache::new);
                     for index in part * chunk..((part + 1) * chunk).min(count) {
@@ -688,16 +684,7 @@ pub fn fresh_with_hint(plan: &Plan) -> Result<String, StaleInfo> {
                         let recorded = view.stamp(index);
                         #[cfg(target_os = "linux")]
                         let (current, unchanged) = if let Some(ref mut c) = cache {
-                            check_entry_stamp_cached(
-                                raw,
-                                ws_prefix_ref,
-                                c,
-                                &mut cbuf,
-                                &mut dir_raw,
-                                &mut dir_spans,
-                                recorded,
-                                ignore_times,
-                            )
+                            check_entry_stamp_cached(raw, ws_prefix_ref, c, &mut scratch, recorded, ignore_times)
                         } else {
                             check_entry_stamp(path_of(raw), recorded, ignore_times)
                         };
@@ -1175,17 +1162,13 @@ pub fn record(
     let aborted = std::sync::atomic::AtomicBool::new(false);
     if rec_threads == 1 {
         #[cfg(target_os = "linux")]
-        let mut cbuf: Vec<u8> = Vec::with_capacity(128);
-        #[cfg(target_os = "linux")]
-        let mut dir_raw: Vec<u8> = Vec::new();
-        #[cfg(target_os = "linux")]
-        let mut dir_spans: Vec<(usize, usize)> = Vec::new();
+        let mut scratch = CachedStatScratch::new();
         #[cfg(target_os = "linux")]
         let mut cache = rec_ws_fd.as_ref().map(crate::store::ParentFdCache::new);
         for (idx, path) in path_vec.iter().enumerate() {
             #[cfg(target_os = "linux")]
             let (mut s, is_dir) = if let Some(ref mut c) = cache {
-                stamp_cached(path.as_bytes(), &rec_ws_prefix, c, &mut cbuf, &mut dir_raw, &mut dir_spans)
+                stamp_cached(path.as_bytes(), &rec_ws_prefix, c, &mut scratch)
             } else {
                 let p = Path::new(path);
                 (stamp(p), p.is_dir())
@@ -1220,11 +1203,7 @@ pub fn record(
                 let (ws_prefix_ref, ws_fd_ref) = (&rec_ws_prefix, rec_ws_fd.as_ref());
                 scope.spawn(move || {
                     #[cfg(target_os = "linux")]
-                    let mut cbuf: Vec<u8> = Vec::with_capacity(128);
-                    #[cfg(target_os = "linux")]
-                    let mut dir_raw: Vec<u8> = Vec::new();
-                    #[cfg(target_os = "linux")]
-                    let mut dir_spans: Vec<(usize, usize)> = Vec::new();
+                    let mut scratch = CachedStatScratch::new();
                     #[cfg(target_os = "linux")]
                     let mut cache = ws_fd_ref.map(crate::store::ParentFdCache::new);
                     for (local_i, path) in path_vec[start..end].iter().enumerate() {
@@ -1233,7 +1212,7 @@ pub fn record(
                         }
                         #[cfg(target_os = "linux")]
                         let (mut s, is_dir) = if let Some(ref mut c) = cache {
-                            stamp_cached(path.as_bytes(), ws_prefix_ref, c, &mut cbuf, &mut dir_raw, &mut dir_spans)
+                            stamp_cached(path.as_bytes(), ws_prefix_ref, c, &mut scratch)
                         } else {
                             let p = Path::new(path);
                             (stamp(p), p.is_dir())

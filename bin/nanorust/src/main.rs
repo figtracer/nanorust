@@ -118,12 +118,6 @@ fn main() {
 }
 
 fn run(args: &[String]) -> i32 {
-    let invoked_as_rustdoc = std::env::args_os()
-        .next()
-        .is_some_and(|argv0| std::path::Path::new(&argv0).file_name().is_some_and(|name| name == "rustdoc"));
-    if invoked_as_rustdoc && let Ok(rustdoc) = std::env::var("NANORUST_RUSTDOC") {
-        return wrapper::run_rustdoc(&rustdoc, args);
-    }
     let invoked = std::env::args_os()
         .next()
         .and_then(|argv0| {
@@ -132,6 +126,11 @@ fn run(args: &[String]) -> i32 {
                 .map(|name| name.to_string_lossy().into_owned())
         })
         .unwrap_or_default();
+    if invoked == "rustdoc"
+        && let Ok(rustdoc) = std::env::var("NANORUST_RUSTDOC")
+    {
+        return wrapper::run_rustdoc(&rustdoc, args);
+    }
     if invoked == "nanorust-cc" || invoked == "nanorust-c++" {
         return native::cc(&invoked, args);
     }

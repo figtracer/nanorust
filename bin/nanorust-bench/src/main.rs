@@ -24,8 +24,8 @@ pub const CENSUS_DIR_ENV: &str = "NANORUST_BENCH_CENSUS_DIR";
 
 const USAGE: &str = "usage: nanorust-bench backend --ir DIR[,DIR] [--opt none|speed] [--target x86_64,aarch64] [--rounds 3]
        nanorust-bench [build|test|census|runtime] [--corpus bench/corpus.txt] [--corpus-root DIR] [--work DIR] [--repos a,b]
-  [--compilers llvm,forge,nanorust,cold-front] [--profiles debug,release] [--scenarios cold,noop,edit,comment,worktree] [--release-scenarios cold] [--cold-front] [--runs 3]
-  [--toolchain nightly-2026-11-13] [--forge PATH] [--forge-home DIR] [--nanorust PATH] [--nanorust-backend PATH] [--timeout-seconds 3600] [--jobs N] [--scale-jobs 4,16,48,96] [--env NAME=VALUE]... [--markdown]";
+  [--compilers llvm,nanorust,cold-front] [--profiles debug,release] [--scenarios cold,noop,edit,comment,worktree] [--release-scenarios cold] [--cold-front] [--runs 3]
+  [--toolchain nightly-2026-11-13] [--nanorust PATH] [--nanorust-backend PATH] [--timeout-seconds 3600] [--jobs N] [--scale-jobs 4,16,48,96] [--env NAME=VALUE]... [--markdown]";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -66,7 +66,7 @@ fn parse(args: &[String]) -> Fallible<Options> {
     let mut corpus_root = None;
     let mut work = std::env::temp_dir().join("nanorust-bench");
     let mut repos = Vec::new();
-    let mut compilers = vec![Compiler::Llvm, Compiler::Forge, Compiler::Nanorust];
+    let mut compilers = vec![Compiler::Llvm, Compiler::Nanorust];
     let mut compilers_explicit = false;
     let mut profiles = vec![Profile::Debug, Profile::Release];
     let mut profiles_explicit = false;
@@ -84,8 +84,6 @@ fn parse(args: &[String]) -> Fallible<Options> {
     let mut timeout_seconds = TIMEOUT_SECONDS_DEFAULT;
     let mut markdown = false;
     let mut toolchain = TOOLCHAIN_DEFAULT.to_string();
-    let mut forge = None;
-    let mut forge_home = None;
     let mut nanorust = None;
     let mut jobs = None;
     let mut scale_jobs: Vec<u64> = Vec::new();
@@ -125,8 +123,6 @@ fn parse(args: &[String]) -> Fallible<Options> {
             "--runs" => runs = number(&value()?)?,
             "--timeout-seconds" => timeout_seconds = number(&value()?)?,
             "--toolchain" => toolchain = value()?,
-            "--forge" => forge = Some(PathBuf::from(value()?)),
-            "--forge-home" => forge_home = Some(PathBuf::from(value()?)),
             "--nanorust" => nanorust = Some(PathBuf::from(value()?)),
             "--nanorust-backend" => nanorust_backend = Some(PathBuf::from(value()?)),
             "--jobs" => jobs = Some(number(&value()?)?),
@@ -195,7 +191,7 @@ fn parse(args: &[String]) -> Fallible<Options> {
     release_scenarios.sort();
     release_scenarios.dedup();
     let work = std::path::absolute(&work).map_err(|error| format!("work dir {}: {error}", work.display()))?;
-    let mut tools = Tools::discover(toolchain, forge, forge_home, nanorust, jobs, env, nanorust_backend)?;
+    let mut tools = Tools::discover(toolchain, nanorust, jobs, env, nanorust_backend)?;
     if compilers.contains(&Compiler::Nanorust) || compilers.contains(&Compiler::ColdFront) {
         tools.check_nanorust_backend();
     }

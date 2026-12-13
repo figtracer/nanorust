@@ -176,12 +176,11 @@ pub fn scenarios(results: &BTreeMap<Key, Cell>, bounds: &BTreeMap<(String, Profi
     if markdown {
         println!();
         if !has_cold_front {
-            println!("| repo | scenario | llvm | forge | nanorust | bound | nanorust / bound | llvm / nanorust | 10x |");
-            println!("|---|---|---:|---:|---:|---:|---:|---:|---|");
+            println!("| repo | scenario | llvm | nanorust | bound | nanorust / bound | llvm / nanorust | 10x |");
+            println!("|---|---|---:|---:|---:|---:|---:|---|");
             for (repo, profile, scenario) in &rows {
                 let bound = bounds[&(repo.clone(), *profile)].scenario_us(*scenario);
                 let llvm = wall(repo, *profile, *scenario, Compiler::Llvm);
-                let forge = wall(repo, *profile, *scenario, Compiler::Forge);
                 let nanorust = wall(repo, *profile, *scenario, Compiler::Nanorust);
                 let over = nanorust.map(|value| ratio(value, bound.max(1))).unwrap_or_else(|| "-".to_string());
                 let speedup = match (llvm, nanorust) {
@@ -194,11 +193,10 @@ pub fn scenarios(results: &BTreeMap<Key, Cell>, bounds: &BTreeMap<(String, Profi
                     _ => "-",
                 };
                 println!(
-                    "| {repo} | {} {} | {} | {} | {} | {} | {over} | {speedup} | {met} |",
+                    "| {repo} | {} {} | {} | {} | {} | {over} | {speedup} | {met} |",
                     scenario.name(),
                     profile.name(),
                     shown(llvm, ran(repo, *profile, *scenario, Compiler::Llvm)),
-                    shown(forge, ran(repo, *profile, *scenario, Compiler::Forge)),
                     shown(nanorust, ran(repo, *profile, *scenario, Compiler::Nanorust)),
                     seconds(bound)
                 );
@@ -233,13 +231,12 @@ pub fn scenarios(results: &BTreeMap<Key, Cell>, bounds: &BTreeMap<(String, Profi
             }
         } else {
             println!(
-                "| repo | scenario | llvm | forge | nanorust | cold-front | bound | nanorust / bound | llvm / nanorust | llvm / cold-front | 10x |"
+                "| repo | scenario | llvm | nanorust | cold-front | bound | nanorust / bound | llvm / nanorust | llvm / cold-front | 10x |"
             );
-            println!("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|");
+            println!("|---|---|---:|---:|---:|---:|---:|---:|---:|---|");
             for (repo, profile, scenario) in &rows {
                 let bound = bounds[&(repo.clone(), *profile)].scenario_us(*scenario);
                 let llvm = wall(repo, *profile, *scenario, Compiler::Llvm);
-                let forge = wall(repo, *profile, *scenario, Compiler::Forge);
                 let nanorust = wall(repo, *profile, *scenario, Compiler::Nanorust);
                 let cold_front = wall(repo, *profile, *scenario, Compiler::ColdFront);
                 let over = nanorust.map(|value| ratio(value, bound.max(1))).unwrap_or_else(|| "-".to_string());
@@ -263,11 +260,10 @@ pub fn scenarios(results: &BTreeMap<Key, Cell>, bounds: &BTreeMap<(String, Profi
                     _ => "-",
                 };
                 println!(
-                    "| {repo} | {} {} | {} | {} | {} | {} | {} | {over} | {nr_speedup} | {cf_speedup} | {met} |",
+                    "| {repo} | {} {} | {} | {} | {} | {} | {over} | {nr_speedup} | {cf_speedup} | {met} |",
                     scenario.name(),
                     profile.name(),
                     shown(llvm, ran(repo, *profile, *scenario, Compiler::Llvm)),
-                    shown(forge, ran(repo, *profile, *scenario, Compiler::Forge)),
                     shown(nanorust, ran(repo, *profile, *scenario, Compiler::Nanorust)),
                     shown(cold_front, ran(repo, *profile, *scenario, Compiler::ColdFront)),
                     seconds(bound)
@@ -430,10 +426,8 @@ pub struct RuntimeRow {
     pub profile: Profile,
     pub spec: String,
     pub llvm_us: Option<u128>,
-    pub forge_us: Option<u128>,
     pub nanorust_us: Option<u128>,
     pub llvm_hash: Option<u64>,
-    pub forge_hash: Option<u64>,
     pub nanorust_hash: Option<u64>,
 }
 
@@ -556,11 +550,11 @@ pub fn runtime_markdown(rows: &[RuntimeRow]) -> String {
     let mut out = String::new();
     let multi_profile = rows.iter().map(|row| row.profile).collect::<std::collections::BTreeSet<_>>().len() > 1;
     if multi_profile {
-        out.push_str("| repo | profile | spec | llvm_ms | forge_ms | nanorust_ms | nanorust / llvm | <=1.10x | hash_match |\n");
-        out.push_str("| --- | --- | --- | ---: | ---: | ---: | ---: | --- | --- |\n");
+        out.push_str("| repo | profile | spec | llvm_ms | nanorust_ms | nanorust / llvm | <=1.10x | hash_match |\n");
+        out.push_str("| --- | --- | --- | ---: | ---: | ---: | --- | --- |\n");
     } else {
-        out.push_str("| repo | spec | llvm_ms | forge_ms | nanorust_ms | nanorust / llvm | <=1.10x | hash_match |\n");
-        out.push_str("| --- | --- | ---: | ---: | ---: | ---: | --- | --- |\n");
+        out.push_str("| repo | spec | llvm_ms | nanorust_ms | nanorust / llvm | <=1.10x | hash_match |\n");
+        out.push_str("| --- | --- | ---: | ---: | ---: | --- | --- |\n");
     }
     for row in rows {
         let ratio = match (row.nanorust_us, row.llvm_us) {
@@ -577,40 +571,23 @@ pub fn runtime_markdown(rows: &[RuntimeRow]) -> String {
             }
             _ => "-",
         };
-        let hash_match = match (row.llvm_hash, row.nanorust_hash, row.forge_hash) {
-            (Some(lv), Some(nr), Some(fg)) => {
-                if nr == lv && fg == lv {
-                    "yes"
-                } else if nr == lv {
-                    "nr=yes,forge=NO"
-                } else {
-                    "NO"
-                }
-            }
-            (Some(lv), Some(nr), None) => {
+        let hash_match = match (row.llvm_hash, row.nanorust_hash) {
+            (Some(lv), Some(nr)) => {
                 if nr == lv {
                     "yes"
                 } else {
                     "NO"
                 }
             }
-            (Some(lv), None, Some(fg)) => {
-                if fg == lv {
-                    "forge=yes"
-                } else {
-                    "forge=NO"
-                }
-            }
             _ => "-",
         };
         if multi_profile {
             out.push_str(&format!(
-                "| {} | {} | `{}` | {} | {} | {} | {} | {} | {} |\n",
+                "| {} | {} | `{}` | {} | {} | {} | {} | {} |\n",
                 row.repo,
                 row.profile.name(),
                 row.spec,
                 runtime_ms(row.llvm_us),
-                runtime_ms(row.forge_us),
                 runtime_ms(row.nanorust_us),
                 ratio,
                 target,
@@ -618,11 +595,10 @@ pub fn runtime_markdown(rows: &[RuntimeRow]) -> String {
             ));
         } else {
             out.push_str(&format!(
-                "| {} | `{}` | {} | {} | {} | {} | {} | {} |\n",
+                "| {} | `{}` | {} | {} | {} | {} | {} |\n",
                 row.repo,
                 row.spec,
                 runtime_ms(row.llvm_us),
-                runtime_ms(row.forge_us),
                 runtime_ms(row.nanorust_us),
                 ratio,
                 target,

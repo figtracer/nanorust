@@ -29,12 +29,7 @@ pub fn parse_paths_parallel(
     if paths.is_empty() {
         return out;
     }
-    let max_workers = crate::program::max_threads();
-    let workers = if paths.len() < 4 || max_workers < 2 {
-        1
-    } else {
-        max_workers.min(paths.len())
-    };
+    let workers = crate::pool::workers_for(paths.len(), crate::pool::MIN_ITEMS_PER_WORKER_PARSE);
     if workers <= 1 {
         for path in paths {
             if let Ok(source) = std::fs::read_to_string(path) {
@@ -53,35 +48,21 @@ pub fn parse_paths_parallel(
         .collect();
     order.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let order_ref = &order;
-    let next_ref = &next;
     let mut slots: Vec<Option<SourceFile>> = (0..paths.len()).map(|_| None).collect();
-    let mut batches: Vec<Vec<(usize, SourceFile)>> = Vec::with_capacity(workers);
-    std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(workers);
-        for _ in 0..workers {
-            handles.push(scope.spawn(move || {
-                let mut local = Vec::new();
-                loop {
-                    let pos = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if pos >= order_ref.len() {
-                        break;
-                    }
-                    let idx = order_ref[pos].0;
-                    let path = &paths[idx];
-                    if let Ok(source) = std::fs::read_to_string(path) {
-                        let path_str = path.to_string_lossy().into_owned();
-                        if let Ok(sf) = crate::program::parse_edition(&path_str, source, edition) {
-                            local.push((idx, sf));
-                        }
-                    }
+    let mut batches: Vec<Vec<(usize, SourceFile)>> = (0..workers).map(|_| Vec::new()).collect();
+    crate::pool::run_workers_mut(&mut batches, |_, local| {
+        loop {
+            let pos = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if pos >= order.len() {
+                break;
+            }
+            let idx = order[pos].0;
+            let path = &paths[idx];
+            if let Ok(source) = std::fs::read_to_string(path) {
+                let path_str = path.to_string_lossy().into_owned();
+                if let Ok(sf) = crate::program::parse_edition(&path_str, source, edition) {
+                    local.push((idx, sf));
                 }
-                local
-            }));
-        }
-        for h in handles {
-            if let Ok(batch) = h.join() {
-                batches.push(batch);
             }
         }
     });

@@ -1,10 +1,12 @@
+use nanorust::remote::Object;
+use nanorust::sha256::{BLOCK_BYTES, Digest, Sha256, digest};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const HEADER_BYTES_MAX: usize = 16 * 1024;
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -13,6 +15,8 @@ pub const REUSE_IDLE_MAX: Duration = Duration::from_secs(4);
 pub const RESPONSE_BYTES_MAX: u64 = 1 << 31;
 pub const UNIX_PREFIX: &str = "unix:";
 pub const UNIX_PATH_BYTES_MAX: usize = 104;
+pub const S3_IDLE_CONNECTIONS_MAX: usize = 64;
+pub const S3_LIST_PAGES_MAX: usize = 64;
 
 pub enum Stream {
     Tcp(TcpStream),
@@ -250,25 +254,7 @@ impl Remote {
         stream.write_all(head.as_bytes())?;
         stream.write_all(body)?;
         stream.flush()?;
-        let head = read_head(reader, true)?;
-        let mut body = Vec::new();
-        let mut keep = !head.close;
-        if method != "HEAD" {
-            match head.length {
-                Some(length) => {
-                    if length > RESPONSE_BYTES_MAX {
-                        return Err(invalid("length"));
-                    }
-                    body.resize(usize::try_from(length).map_err(|_| invalid("length"))?, 0);
-                    reader.read_exact(&mut body)?;
-                }
-                None => {
-                    reader.by_ref().take(RESPONSE_BYTES_MAX).read_to_end(&mut body)?;
-                    keep = false;
-                }
-            }
-        }
-        Ok((Response { status: head.status, body }, keep))
+        read_response(reader, method)
     }
 }
 
@@ -276,12 +262,12 @@ fn invalid(what: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, format!("bad HTTP {what}"))
 }
 
-fn read_line(reader: &mut impl BufRead, total: &mut usize) -> io::Result<String> {
-    let mut line = Vec::new();
+fn read_line_into(reader: &mut impl BufRead, total: &mut usize, line: &mut Vec<u8>) -> io::Result<()> {
+    line.clear();
     reader
         .by_ref()
         .take((HEADER_BYTES_MAX - *total) as u64 + 1)
-        .read_until(b'\n', &mut line)?;
+        .read_until(b'\n', line)?;
     *total += line.len();
     if line.is_empty() {
         return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "connection closed"));
@@ -289,14 +275,22 @@ fn read_line(reader: &mut impl BufRead, total: &mut usize) -> io::Result<String>
     if *total > HEADER_BYTES_MAX || !line.ends_with(b"\n") {
         return Err(invalid("header"));
     }
-    String::from_utf8(line)
-        .map(|text| text.trim_end().to_string())
-        .map_err(|_| invalid("header"))
+    while matches!(line.last(), Some(b'\r' | b'\n')) {
+        line.pop();
+    }
+    Ok(())
+}
+
+fn read_line(reader: &mut impl BufRead, total: &mut usize) -> io::Result<String> {
+    let mut line = Vec::new();
+    read_line_into(reader, total, &mut line)?;
+    String::from_utf8(line).map_err(|_| invalid("header"))
 }
 
 struct Head {
     status: u16,
     length: Option<u64>,
+    chunked: bool,
     close: bool,
 }
 
@@ -313,6 +307,7 @@ fn read_head(reader: &mut impl BufRead, response: bool) -> io::Result<Head> {
         0
     };
     let mut length = None;
+    let mut chunked = false;
     let mut close = false;
     loop {
         let line = read_line(reader, &mut total)?;
@@ -322,58 +317,200 @@ fn read_head(reader: &mut impl BufRead, response: bool) -> io::Result<Head> {
         if let Some((name, value)) = line.split_once(':') {
             if name.eq_ignore_ascii_case("content-length") {
                 length = Some(value.trim().parse::<u64>().map_err(|_| invalid("length"))?);
+            } else if name.eq_ignore_ascii_case("transfer-encoding") {
+                chunked = value.to_ascii_lowercase().contains("chunked");
             } else if name.eq_ignore_ascii_case("connection") {
                 close = value.trim().eq_ignore_ascii_case("close");
             }
         }
     }
-    Ok(Head { status, length, close })
+    Ok(Head {
+        status,
+        length,
+        chunked,
+        close,
+    })
 }
 
-pub struct Request {
+fn read_chunked_body(reader: &mut impl BufRead, out: &mut Vec<u8>) -> io::Result<()> {
+    let mut total_bytes = 0u64;
+    let mut scratch = Vec::new();
+    loop {
+        let mut line_total = 0usize;
+        read_line_into(reader, &mut line_total, &mut scratch)?;
+        let line = std::str::from_utf8(&scratch).map_err(|_| invalid("chunk size"))?;
+        let size_hex = line.split(';').next().unwrap_or("").trim();
+        let chunk_len = u64::from_str_radix(size_hex, 16).map_err(|_| invalid("chunk size"))?;
+        if chunk_len == 0 {
+            loop {
+                let mut trailer_total = 0usize;
+                read_line_into(reader, &mut trailer_total, &mut scratch)?;
+                if scratch.is_empty() {
+                    break;
+                }
+            }
+            return Ok(());
+        }
+        total_bytes = total_bytes.saturating_add(chunk_len);
+        if total_bytes > RESPONSE_BYTES_MAX {
+            return Err(invalid("chunk length"));
+        }
+        let len = usize::try_from(chunk_len).map_err(|_| invalid("chunk length"))?;
+        let start = out.len();
+        out.resize(start + len, 0);
+        reader.read_exact(&mut out[start..start + len])?;
+        let mut crlf = [0u8; 2];
+        reader.read_exact(&mut crlf)?;
+        if crlf != *b"\r\n" {
+            return Err(invalid("chunk trailer"));
+        }
+    }
+}
+
+fn read_response(reader: &mut impl BufRead, method: &str) -> io::Result<(Response, bool)> {
+    let head = read_head(reader, true)?;
+    let mut body = Vec::new();
+    let mut keep = !head.close;
+    if method != "HEAD" && head.status != 204 && head.status != 304 {
+        if head.chunked {
+            read_chunked_body(reader, &mut body)?;
+        } else {
+            match head.length {
+                Some(length) => {
+                    if length > RESPONSE_BYTES_MAX {
+                        return Err(invalid("length"));
+                    }
+                    body.resize(usize::try_from(length).map_err(|_| invalid("length"))?, 0);
+                    reader.read_exact(&mut body)?;
+                }
+                None => {
+                    reader.by_ref().take(RESPONSE_BYTES_MAX).read_to_end(&mut body)?;
+                    keep = false;
+                }
+            }
+        }
+    }
+    Ok((Response { status: head.status, body }, keep))
+}
+
+pub struct RequestBuffers {
     pub method: String,
     pub path: String,
     pub token: Option<String>,
     pub close: bool,
     pub body: Vec<u8>,
+    pub line_scratch: Vec<u8>,
 }
 
-pub fn read_request(reader: &mut impl BufRead, body_max: u64) -> io::Result<Request> {
+impl RequestBuffers {
+    pub fn with_capacity(body_bytes: usize) -> Self {
+        RequestBuffers {
+            method: String::with_capacity(8),
+            path: String::with_capacity(256),
+            token: None,
+            close: false,
+            body: Vec::with_capacity(body_bytes),
+            line_scratch: Vec::with_capacity(512),
+        }
+    }
+
+    pub fn trim_to(&mut self, retain_bytes_max: usize) {
+        self.body.clear();
+        if self.body.capacity() > retain_bytes_max {
+            self.body.shrink_to(retain_bytes_max);
+        }
+        self.line_scratch.clear();
+        if self.line_scratch.capacity() > HEADER_BYTES_MAX {
+            self.line_scratch.shrink_to(HEADER_BYTES_MAX);
+        }
+    }
+}
+
+pub fn read_request_into(reader: &mut impl BufRead, body_max: u64, req: &mut RequestBuffers) -> io::Result<()> {
+    req.method.clear();
+    req.path.clear();
+    req.token = None;
+    req.body.clear();
     let mut total = 0usize;
-    let first = read_line(reader, &mut total)?;
-    let mut parts = first.split(' ');
-    let (Some(method), Some(path), version) = (parts.next(), parts.next(), parts.next()) else {
-        return Err(invalid("request line"));
-    };
+    read_line_into(reader, &mut total, &mut req.line_scratch)?;
+    {
+        let first = std::str::from_utf8(&req.line_scratch).map_err(|_| invalid("request line"))?;
+        let mut parts = first.split(' ');
+        let (Some(method), Some(path), version) = (parts.next(), parts.next(), parts.next()) else {
+            return Err(invalid("request line"));
+        };
+        req.method.push_str(method);
+        req.path.push_str(path);
+        req.close = version != Some("HTTP/1.1");
+    }
     let mut length = 0u64;
-    let mut token = None;
-    let mut close = version != Some("HTTP/1.1");
     loop {
-        let line = read_line(reader, &mut total)?;
-        if line.is_empty() {
+        read_line_into(reader, &mut total, &mut req.line_scratch)?;
+        if req.line_scratch.is_empty() {
             break;
         }
+        let line = std::str::from_utf8(&req.line_scratch).map_err(|_| invalid("header"))?;
         let Some((name, value)) = line.split_once(':') else { continue };
         if name.eq_ignore_ascii_case("content-length") {
             length = value.trim().parse::<u64>().map_err(|_| invalid("length"))?;
         } else if name.eq_ignore_ascii_case("authorization") {
-            token = value.trim().strip_prefix("Bearer ").map(str::to_string);
+            req.token = value.trim().strip_prefix("Bearer ").map(str::to_string);
         } else if name.eq_ignore_ascii_case("connection") {
-            close = value.trim().eq_ignore_ascii_case("close");
+            req.close = value.trim().eq_ignore_ascii_case("close");
         }
     }
     if length > body_max {
         return Err(invalid("body length"));
     }
-    let mut body = vec![0u8; usize::try_from(length).map_err(|_| invalid("length"))?];
-    reader.read_exact(&mut body)?;
-    Ok(Request {
-        method: method.to_string(),
-        path: path.to_string(),
-        token,
-        close,
-        body,
-    })
+    let len = usize::try_from(length).map_err(|_| invalid("length"))?;
+    req.body.resize(len, 0);
+    if len > 0 {
+        reader.read_exact(&mut req.body)?;
+    }
+    Ok(())
+}
+
+fn status_reason(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        201 => "Created",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        409 => "Conflict",
+        410 => "Gone",
+        503 => "Service Unavailable",
+        _ => "Error",
+    }
+}
+
+pub fn respond_into(
+    stream: &mut impl Write,
+    head_buf: &mut Vec<u8>,
+    status: u16,
+    content_type: Option<&str>,
+    body: &[u8],
+    keep: bool,
+) -> io::Result<()> {
+    head_buf.clear();
+    let reason = status_reason(status);
+    let _ = write!(
+        head_buf,
+        "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: {}\r\n",
+        body.len(),
+        if keep { "keep-alive" } else { "close" }
+    );
+    if let Some(content_type) = content_type {
+        let _ = write!(head_buf, "Content-Type: {content_type}\r\n");
+    }
+    head_buf.extend_from_slice(b"\r\n");
+    stream.write_all(head_buf)?;
+    if !body.is_empty() {
+        stream.write_all(body)?;
+    }
+    stream.flush()
 }
 
 pub fn respond(stream: &mut impl Write, status: u16, body: &[u8], keep: bool) -> io::Result<()> {
@@ -387,34 +524,411 @@ pub fn respond_with_content_type(
     body: &[u8],
     keep: bool,
 ) -> io::Result<()> {
-    let reason = match status {
-        200 => "OK",
-        201 => "Created",
-        400 => "Bad Request",
-        401 => "Unauthorized",
-        403 => "Forbidden",
-        404 => "Not Found",
-        405 => "Method Not Allowed",
-        503 => "Service Unavailable",
-        _ => "Error",
-    };
-    let mut head = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: {}\r\n",
-        body.len(),
-        if keep { "keep-alive" } else { "close" }
-    );
-    if let Some(content_type) = content_type {
-        head.push_str(&format!("Content-Type: {content_type}\r\n"));
-    }
-    head.push_str("\r\n");
-    stream.write_all(head.as_bytes())?;
-    stream.write_all(body)?;
-    stream.flush()
+    let mut head_buf = Vec::with_capacity(256);
+    respond_into(stream, &mut head_buf, status, content_type, body, keep)
 }
 
 pub fn bind(address: &str) -> io::Result<Listener> {
     match address.strip_prefix(UNIX_PREFIX) {
         Some(path) => UnixListener::bind(path).map(Listener::Unix),
         None => TcpListener::bind(address).map(Listener::Tcp),
+    }
+}
+
+pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    let mut key_block = [0u8; BLOCK_BYTES];
+    if key.len() > BLOCK_BYTES {
+        let hashed = digest(key);
+        key_block[..32].copy_from_slice(&hashed.0);
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; BLOCK_BYTES];
+    let mut opad = [0x5cu8; BLOCK_BYTES];
+    for index in 0..BLOCK_BYTES {
+        ipad[index] ^= key_block[index];
+        opad[index] ^= key_block[index];
+    }
+    let mut inner = Sha256::new();
+    inner.update(&ipad);
+    inner.update(data);
+    let inner_digest = inner.finish();
+    let mut outer = Sha256::new();
+    outer.update(&opad);
+    outer.update(&inner_digest.0);
+    outer.finish().0
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(DIGITS[usize::from(byte >> 4)] as char);
+        out.push(DIGITS[usize::from(byte & 0x0f)] as char);
+    }
+    out
+}
+
+fn uri_encode(input: &str, encode_slash: bool) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        let unreserved = byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') || (!encode_slash && byte == b'/');
+        if unreserved {
+            out.push(byte as char);
+        } else {
+            out.push('%');
+            out.push(HEX[usize::from(byte >> 4)] as char);
+            out.push(HEX[usize::from(byte & 0x0f)] as char);
+        }
+    }
+    out
+}
+
+pub fn format_sigv4_timestamps(unix_secs: u64) -> (String, String) {
+    let days = (unix_secs / 86_400) as i64;
+    let rem = unix_secs % 86_400;
+    let hour = rem / 3600;
+    let minute = (rem % 3600) / 60;
+    let second = rem % 60;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { y + 1 } else { y };
+    let date_stamp = format!("{year:04}{month:02}{day:02}");
+    let amz_date = format!("{date_stamp}T{hour:02}{minute:02}{second:02}Z");
+    (amz_date, date_stamp)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn sigv4_authorization(
+    method: &str,
+    canonical_uri: &str,
+    canonical_query: &str,
+    host_header: &str,
+    payload_hex: &str,
+    amz_date: &str,
+    date_stamp: &str,
+    region: &str,
+    access_key: &str,
+    secret_key: &str,
+) -> String {
+    let canonical_headers = format!("host:{host_header}\nx-amz-content-sha256:{payload_hex}\nx-amz-date:{amz_date}\n");
+    let signed_headers = "host;x-amz-content-sha256;x-amz-date";
+    let canonical_request = format!("{method}\n{canonical_uri}\n{canonical_query}\n{canonical_headers}\n{signed_headers}\n{payload_hex}");
+    let canonical_hash = digest(canonical_request.as_bytes()).hex();
+    let credential_scope = format!("{date_stamp}/{region}/s3/aws4_request");
+    let string_to_sign = format!("AWS4-HMAC-SHA256\n{amz_date}\n{credential_scope}\n{canonical_hash}");
+    let mut secret_prefixed = Vec::with_capacity(4 + secret_key.len());
+    secret_prefixed.extend_from_slice(b"AWS4");
+    secret_prefixed.extend_from_slice(secret_key.as_bytes());
+    let k_date = hmac_sha256(&secret_prefixed, date_stamp.as_bytes());
+    let k_region = hmac_sha256(&k_date, region.as_bytes());
+    let k_service = hmac_sha256(&k_region, b"s3");
+    let k_signing = hmac_sha256(&k_service, b"aws4_request");
+    let signature = hex_lower(&hmac_sha256(&k_signing, string_to_sign.as_bytes()));
+    format!("AWS4-HMAC-SHA256 Credential={access_key}/{credential_scope}, SignedHeaders={signed_headers}, Signature={signature}")
+}
+
+#[derive(Clone, Debug)]
+pub struct S3Config {
+    pub endpoint: String,
+    pub bucket: String,
+    pub region: String,
+    pub access_key: Option<String>,
+    pub secret_key: Option<String>,
+}
+
+pub struct S3Client {
+    host: String,
+    port: u16,
+    host_header: String,
+    base_path: String,
+    bucket: String,
+    region: String,
+    access_key: Option<String>,
+    secret_key: Option<String>,
+    pool: Mutex<Vec<Connection>>,
+    pub requests: AtomicU64,
+    pub connects: AtomicU64,
+}
+
+pub fn s3_object_key(object: &Object) -> String {
+    match object {
+        Object::Blob(digest) => {
+            let hex = digest.hex();
+            format!("blobs/{}/{hex}", &hex[..2])
+        }
+        Object::Action(key) => {
+            let hex = key.hex();
+            format!("actions/{}/{hex}", &hex[..2])
+        }
+        Object::Manifest(pre_key, manifest) => {
+            let pk = pre_key.hex();
+            format!("manifests/{}/{pk}/{}", &pk[..2], manifest.hex())
+        }
+        Object::Manifests(pre_key) => s3_manifest_prefix(pre_key),
+        Object::Incremental(lineage) => {
+            let hex = lineage.hex();
+            format!("incremental/{}/{hex}", &hex[..2])
+        }
+    }
+}
+
+pub fn s3_manifest_prefix(pre_key: &Digest) -> String {
+    let pk = pre_key.hex();
+    format!("manifests/{}/{pk}/", &pk[..2])
+}
+
+impl S3Client {
+    pub fn new(config: S3Config) -> Result<S3Client, String> {
+        if config.bucket.is_empty() || config.bucket.contains('/') {
+            return Err(format!("invalid S3 bucket {:?}", config.bucket));
+        }
+        let rest = config
+            .endpoint
+            .strip_prefix("http://")
+            .ok_or_else(|| format!("{}: only http:// S3 endpoints are supported", config.endpoint))?;
+        let (authority, path_part) = match rest.split_once('/') {
+            Some((authority, path)) => (authority, path.trim_matches('/')),
+            None => (rest, ""),
+        };
+        let (host, port) = match authority.rsplit_once(':') {
+            Some((host, port)) => (host, port.parse::<u16>().map_err(|_| format!("{}: bad port", config.endpoint))?),
+            None => (authority, 80),
+        };
+        if host.is_empty() {
+            return Err(format!("{}: no host", config.endpoint));
+        }
+        let host_header = if port == 80 { host.to_string() } else { format!("{host}:{port}") };
+        let base_path = if path_part.is_empty() {
+            String::new()
+        } else {
+            format!("/{path_part}")
+        };
+        let region = if config.region.is_empty() {
+            "us-east-1".to_string()
+        } else {
+            config.region
+        };
+        Ok(S3Client {
+            host: host.to_string(),
+            port,
+            host_header,
+            base_path,
+            bucket: config.bucket,
+            region,
+            access_key: config.access_key.filter(|value| !value.is_empty()),
+            secret_key: config.secret_key.filter(|value| !value.is_empty()),
+            pool: Mutex::new(Vec::new()),
+            requests: AtomicU64::new(0),
+            connects: AtomicU64::new(0),
+        })
+    }
+
+    pub fn display_target(&self) -> String {
+        format!("http://{}{}/{}", self.host_header, self.base_path, self.bucket)
+    }
+
+    fn connect(&self) -> io::Result<Stream> {
+        let mut last = io::Error::new(io::ErrorKind::NotFound, "no address");
+        for address in (self.host.as_str(), self.port).to_socket_addrs()? {
+            match TcpStream::connect_timeout(&address, CONNECT_TIMEOUT) {
+                Ok(stream) => {
+                    let stream = Stream::Tcp(stream);
+                    stream.set_timeouts(IO_TIMEOUT, IO_TIMEOUT)?;
+                    self.connects.fetch_add(1, Ordering::Relaxed);
+                    return Ok(stream);
+                }
+                Err(error) => last = error,
+            }
+        }
+        Err(last)
+    }
+
+    fn take_pooled(&self) -> Option<BufReader<Stream>> {
+        let mut pool = self.pool.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        while let Some(conn) = pool.pop() {
+            if conn.idle_since.elapsed() < REUSE_IDLE_MAX {
+                return Some(conn.reader);
+            }
+        }
+        None
+    }
+
+    fn put_pooled(&self, reader: BufReader<Stream>) {
+        let mut pool = self.pool.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if pool.len() < S3_IDLE_CONNECTIONS_MAX {
+            pool.push(Connection {
+                reader,
+                idle_since: Instant::now(),
+            });
+        }
+    }
+
+    fn exchange(
+        &self,
+        reader: &mut BufReader<Stream>,
+        method: &str,
+        canonical_uri: &str,
+        canonical_query: &str,
+        body: &[u8],
+    ) -> io::Result<(Response, bool)> {
+        let unix_secs = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_secs());
+        let (amz_date, date_stamp) = format_sigv4_timestamps(unix_secs);
+        let payload_hex = digest(body).hex();
+        let target = if canonical_query.is_empty() {
+            canonical_uri.to_string()
+        } else {
+            format!("{canonical_uri}?{canonical_query}")
+        };
+        let mut head = format!(
+            "{method} {target} HTTP/1.1\r\nHost: {}\r\nContent-Length: {}\r\nx-amz-content-sha256: {payload_hex}\r\nx-amz-date: {amz_date}\r\n",
+            self.host_header,
+            body.len()
+        );
+        if let (Some(access_key), Some(secret_key)) = (&self.access_key, &self.secret_key) {
+            let auth = sigv4_authorization(
+                method,
+                canonical_uri,
+                canonical_query,
+                &self.host_header,
+                &payload_hex,
+                &amz_date,
+                &date_stamp,
+                &self.region,
+                access_key,
+                secret_key,
+            );
+            head.push_str(&format!("Authorization: {auth}\r\n"));
+        }
+        head.push_str("\r\n");
+        let stream = reader.get_mut();
+        stream.write_all(head.as_bytes())?;
+        if !body.is_empty() {
+            stream.write_all(body)?;
+        }
+        stream.flush()?;
+        read_response(reader, method)
+    }
+
+    fn request(&self, method: &str, canonical_uri: &str, canonical_query: &str, body: &[u8]) -> Result<Response, String> {
+        self.requests.fetch_add(1, Ordering::Relaxed);
+        if let Some(mut reader) = self.take_pooled()
+            && let Ok((response, keep)) = self.exchange(&mut reader, method, canonical_uri, canonical_query, body)
+        {
+            if keep {
+                self.put_pooled(reader);
+            }
+            return Ok(response);
+        }
+        let stream = self.connect().map_err(|error| format!("s3 connect: {error}"))?;
+        let mut reader = BufReader::new(stream);
+        let (response, keep) = self
+            .exchange(&mut reader, method, canonical_uri, canonical_query, body)
+            .map_err(|error| format!("s3 {method} {canonical_uri}: {error}"))?;
+        if keep {
+            self.put_pooled(reader);
+        }
+        Ok(response)
+    }
+
+    fn object_uri(&self, key: &str) -> String {
+        let encoded_bucket = uri_encode(&self.bucket, true);
+        let encoded_key = uri_encode(key.trim_start_matches('/'), false);
+        format!("{}/{encoded_bucket}/{encoded_key}", self.base_path)
+    }
+
+    fn bucket_uri(&self) -> String {
+        let encoded_bucket = uri_encode(&self.bucket, true);
+        format!("{}/{encoded_bucket}", self.base_path)
+    }
+
+    pub fn get_object(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
+        let response = self.request("GET", &self.object_uri(key), "", &[])?;
+        match response.status {
+            200 => Ok(Some(response.body)),
+            404 => Ok(None),
+            status => Err(format!("s3 GET {key} returned {status}")),
+        }
+    }
+
+    pub fn put_object(&self, key: &str, bytes: &[u8]) -> Result<(), String> {
+        let response = self.request("PUT", &self.object_uri(key), "", bytes)?;
+        match response.status {
+            200 | 201 | 204 => Ok(()),
+            status => Err(format!("s3 PUT {key} returned {status}")),
+        }
+    }
+
+    pub fn head_object(&self, key: &str) -> Result<bool, String> {
+        let response = self.request("HEAD", &self.object_uri(key), "", &[])?;
+        match response.status {
+            200 => Ok(true),
+            404 => Ok(false),
+            status => Err(format!("s3 HEAD {key} returned {status}")),
+        }
+    }
+
+    pub fn list_prefix(&self, prefix: &str) -> Result<Vec<String>, String> {
+        let mut keys = Vec::new();
+        let mut continuation: Option<String> = None;
+        for _ in 0..S3_LIST_PAGES_MAX {
+            let query = match &continuation {
+                Some(token) => format!(
+                    "continuation-token={}&list-type=2&prefix={}",
+                    uri_encode(token, true),
+                    uri_encode(prefix, true)
+                ),
+                None => format!("list-type=2&prefix={}", uri_encode(prefix, true)),
+            };
+            let response = self.request("GET", &self.bucket_uri(), &query, &[])?;
+            match response.status {
+                200 => {}
+                404 => return Ok(keys),
+                status => return Err(format!("s3 LIST {prefix} returned {status}")),
+            }
+            let xml = String::from_utf8_lossy(&response.body);
+            extract_xml_tags(&xml, "Key", &mut keys);
+            let mut next_tokens = Vec::new();
+            extract_xml_tags(&xml, "NextContinuationToken", &mut next_tokens);
+            let mut truncated = Vec::new();
+            extract_xml_tags(&xml, "IsTruncated", &mut truncated);
+            let is_truncated = truncated.first().is_some_and(|value| value == "true");
+            if is_truncated && let Some(next) = next_tokens.into_iter().next() {
+                continuation = Some(next);
+            } else {
+                break;
+            }
+        }
+        keys.sort();
+        keys.dedup();
+        Ok(keys)
+    }
+}
+
+fn xml_unescape(text: &str) -> String {
+    text.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+}
+
+fn extract_xml_tags(xml: &str, tag: &str, out: &mut Vec<String>) {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let mut rest = xml;
+    while let Some(start) = rest.find(&open) {
+        let after_open = &rest[start + open.len()..];
+        let Some(end) = after_open.find(&close) else { break };
+        out.push(xml_unescape(&after_open[..end]));
+        rest = &after_open[end + close.len()..];
     }
 }

@@ -1037,66 +1037,50 @@ fn cmd_compile_crate(args: &[String]) -> ExitCode {
                 }
             }
         } else {
+            let pool_workers =
+                nanorust_front::pool::workers_for_cap(ws_flat.len(), nanorust_front::pool::MIN_ITEMS_PER_WORKER_PARSE, workers);
             let mut order: Vec<(usize, usize)> = ws_flat.iter().enumerate().map(|(i, (_, _, _, t))| (i, t.len())).collect();
             order.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
             let next = std::sync::atomic::AtomicUsize::new(0);
-            let order_ref = &order;
-            let next_ref = &next;
-            let flat_ref = &ws_flat;
             type WsSlot = (usize, bool, std::path::PathBuf, SourceFile);
             type WsBatchItem = (usize, usize, bool, std::path::PathBuf, SourceFile);
             let mut slots: Vec<Option<WsSlot>> = (0..ws_flat.len()).map(|_| None).collect();
-            let mut results: Vec<Vec<WsBatchItem>> = Vec::with_capacity(workers);
-            std::thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(workers);
-                for _ in 0..workers {
-                    let cfg_ref = &cfg;
-                    let env_ref = &env_vars;
-                    let libs_ref = &dep_libs;
-                    handles.push(scope.spawn(move || {
-                        let mut out = Vec::new();
-                        let mod_read = |p: &str| std::fs::read(p).ok();
-                        let mod_env = MacroEnv {
-                            env: Some(env_ref),
-                            read_file: Some(&mod_read),
-                        };
-                        loop {
-                            let pos = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            if pos >= order_ref.len() {
-                                break;
-                            }
-                            let slot_idx = order_ref[pos].0;
-                            let (idx, is_root, p, text) = &flat_ref[slot_idx];
-                            let path_str = p.to_string_lossy().into_owned();
-                            let dl = (!libs_ref[*idx].is_empty()).then_some(libs_ref[*idx]);
-                            let sf = if dl.is_none()
-                                && !text.contains("include!")
-                                && !text.contains("macro_rules!")
-                                && !text.contains("thread_local!")
-                                && let Ok(mut parsed) = parse_file(&path_str, text.clone())
-                            {
-                                if text.contains("derive")
-                                    && let Some(derived) = nanorust_front::derive::synthesize(&parsed.source, &parsed.file)
-                                {
-                                    let mut reparsed = File::default();
-                                    if reparsed.parse(&derived, edition).is_none() {
-                                        parsed.source = derived;
-                                        parsed.file = reparsed;
-                                    }
-                                }
-                                parsed
-                            } else {
-                                expand_file_with_library(&path_str, text, edition, true, Some(cfg_ref), &mod_env, dl)
-                            };
-                            out.push((slot_idx, *idx, *is_root, p.clone(), sf));
-                        }
-                        out
-                    }));
-                }
-                for h in handles {
-                    if let Ok(batch) = h.join() {
-                        results.push(batch);
+            let mut results: Vec<Vec<WsBatchItem>> = (0..pool_workers).map(|_| Vec::new()).collect();
+            nanorust_front::pool::run_workers_mut(&mut results, |_, out| {
+                let mod_read = |p: &str| std::fs::read(p).ok();
+                let mod_env = MacroEnv {
+                    env: Some(&env_vars),
+                    read_file: Some(&mod_read),
+                };
+                loop {
+                    let pos = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if pos >= order.len() {
+                        break;
                     }
+                    let slot_idx = order[pos].0;
+                    let (idx, is_root, p, text) = &ws_flat[slot_idx];
+                    let path_str = p.to_string_lossy().into_owned();
+                    let dl = (!dep_libs[*idx].is_empty()).then_some(dep_libs[*idx]);
+                    let sf = if dl.is_none()
+                        && !text.contains("include!")
+                        && !text.contains("macro_rules!")
+                        && !text.contains("thread_local!")
+                        && let Ok(mut parsed) = parse_file(&path_str, text.clone())
+                    {
+                        if text.contains("derive")
+                            && let Some(derived) = nanorust_front::derive::synthesize(&parsed.source, &parsed.file)
+                        {
+                            let mut reparsed = File::default();
+                            if reparsed.parse(&derived, edition).is_none() {
+                                parsed.source = derived;
+                                parsed.file = reparsed;
+                            }
+                        }
+                        parsed
+                    } else {
+                        expand_file_with_library(&path_str, text, edition, true, Some(&cfg), &mod_env, dl)
+                    };
+                    out.push((slot_idx, *idx, *is_root, p.clone(), sf));
                 }
             });
             for batch in results {
@@ -1140,44 +1124,29 @@ fn cmd_compile_crate(args: &[String]) -> ExitCode {
                 preloaded.insert(p, sf);
             }
         } else {
+            let pool_workers =
+                nanorust_front::pool::workers_for_cap(raw_sources.len(), nanorust_front::pool::MIN_ITEMS_PER_WORKER_PARSE, workers);
             let mut order: Vec<(usize, usize)> = raw_sources.iter().enumerate().map(|(i, (_, t))| (i, t.len())).collect();
             order.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
             let next = std::sync::atomic::AtomicUsize::new(0);
-            let order_ref = &order;
-            let next_ref = &next;
-            let raw_ref = &raw_sources;
             let mut slots: Vec<Option<(std::path::PathBuf, SourceFile)>> = (0..raw_sources.len()).map(|_| None).collect();
-            let mut results: Vec<Vec<(usize, std::path::PathBuf, SourceFile)>> = Vec::with_capacity(workers);
-            std::thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(workers);
-                for _ in 0..workers {
-                    let cfg_ref = &cfg;
-                    let env_ref = &env_vars;
-                    handles.push(scope.spawn(move || {
-                        let mut out = Vec::new();
-                        let mod_read = |p: &str| std::fs::read(p).ok();
-                        let mod_env = MacroEnv {
-                            env: Some(env_ref),
-                            read_file: Some(&mod_read),
-                        };
-                        loop {
-                            let pos = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            if pos >= order_ref.len() {
-                                break;
-                            }
-                            let slot_idx = order_ref[pos].0;
-                            let (p, text) = &raw_ref[slot_idx];
-                            let path_str = p.to_string_lossy().into_owned();
-                            let sf = expand_file_with_library(&path_str, text, edition, true, Some(cfg_ref), &mod_env, lib_ref);
-                            out.push((slot_idx, p.clone(), sf));
-                        }
-                        out
-                    }));
-                }
-                for h in handles {
-                    if let Ok(batch) = h.join() {
-                        results.push(batch);
+            let mut results: Vec<Vec<(usize, std::path::PathBuf, SourceFile)>> = (0..pool_workers).map(|_| Vec::new()).collect();
+            nanorust_front::pool::run_workers_mut(&mut results, |_, out| {
+                let mod_read = |p: &str| std::fs::read(p).ok();
+                let mod_env = MacroEnv {
+                    env: Some(&env_vars),
+                    read_file: Some(&mod_read),
+                };
+                loop {
+                    let pos = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if pos >= order.len() {
+                        break;
                     }
+                    let slot_idx = order[pos].0;
+                    let (p, text) = &raw_sources[slot_idx];
+                    let path_str = p.to_string_lossy().into_owned();
+                    let sf = expand_file_with_library(&path_str, text, edition, true, Some(&cfg), &mod_env, lib_ref);
+                    out.push((slot_idx, p.clone(), sf));
                 }
             });
             for batch in results {
