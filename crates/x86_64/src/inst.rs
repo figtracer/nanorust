@@ -123,6 +123,23 @@ pub const BIT_COUNT_OPS: [BitCountOp; 5] = [
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum VexFmaKind {
+    Fmadd213,
+    Fmsub213,
+    Fnmadd213,
+    Fnmsub213,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub enum VexVarShiftOp {
+    SllD,
+    SrlD,
+    SraD,
+    SllQ,
+    SrlQ,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum DoubleShiftOp {
     Shld,
     Shrd,
@@ -554,12 +571,31 @@ pub enum Inst {
         dst: Xmm,
         src: Xmm,
     },
-    VexVarShiftD {
-        arithmetic: bool,
+    VexVarShift {
+        op: VexVarShiftOp,
+        wide: bool,
         dst: Xmm,
         src: Xmm,
         count: Xmm,
     },
+    VexFma {
+        kind: VexFmaKind,
+        wide: bool,
+        precision: Precision,
+        scalar: bool,
+        dst: Xmm,
+        src1: Xmm,
+        src2: Xmm,
+    },
+    VexLoadYmm {
+        dst: Xmm,
+        src: Mem,
+    },
+    VexStoreYmm {
+        dst: Mem,
+        src: Xmm,
+    },
+    Vzeroupper,
     SseRM {
         op: SseOp,
         precision: Precision,

@@ -365,15 +365,62 @@ fn fmt_sse(inst: &Inst, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             let prefix = if truncate { "cvtt" } else { "cvt" };
             write!(f, "{prefix}{}2dq {dst}, {src}", packed_suffix(precision))
         }
-        Inst::VexVarShiftD {
-            arithmetic,
-            dst,
-            src,
-            count,
-        } => {
-            let name = if arithmetic { "vpsravd" } else { "vpsrlvd" };
-            write!(f, "{name} {dst}, {src}, {count}")
+        Inst::VexVarShift { op, wide, dst, src, count } => {
+            let name = match op {
+                crate::inst::VexVarShiftOp::SllD => "vpsllvd",
+                crate::inst::VexVarShiftOp::SrlD => "vpsrlvd",
+                crate::inst::VexVarShiftOp::SraD => "vpsravd",
+                crate::inst::VexVarShiftOp::SllQ => "vpsllvq",
+                crate::inst::VexVarShiftOp::SrlQ => "vpsrlvq",
+            };
+            if wide {
+                write!(f, "{name} ymm{}, ymm{}, ymm{}", dst.number(), src.number(), count.number())
+            } else {
+                write!(f, "{name} {dst}, {src}, {count}")
+            }
         }
+        Inst::VexFma {
+            kind,
+            wide,
+            precision,
+            scalar,
+            dst,
+            src1,
+            src2,
+        } => {
+            let base = match kind {
+                crate::inst::VexFmaKind::Fmadd213 => "vfmadd213",
+                crate::inst::VexFmaKind::Fmsub213 => "vfmsub213",
+                crate::inst::VexFmaKind::Fnmadd213 => "vfnmadd213",
+                crate::inst::VexFmaKind::Fnmsub213 => "vfnmsub213",
+            };
+            let suffix = match (scalar, precision) {
+                (true, Precision::F32) => "ss",
+                (true, Precision::F64) => "sd",
+                (false, Precision::F32) => "ps",
+                (false, Precision::F64) => "pd",
+            };
+            if wide && !scalar {
+                write!(f, "{base}{suffix} ymm{}, ymm{}, ymm{}", dst.number(), src1.number(), src2.number())
+            } else {
+                write!(f, "{base}{suffix} {dst}, {src1}, {src2}")
+            }
+        }
+        Inst::VexLoadYmm { dst, src } => {
+            let m = MemText {
+                mem: &src,
+                size: Some("ymmword ptr"),
+            };
+            write!(f, "vmovups ymm{}, {m}", dst.number())
+        }
+        Inst::VexStoreYmm { dst, src } => {
+            let m = MemText {
+                mem: &dst,
+                size: Some("ymmword ptr"),
+            };
+            write!(f, "vmovups {m}, ymm{}", src.number())
+        }
+        Inst::Vzeroupper => write!(f, "vzeroupper"),
         Inst::SseRM { op, precision, dst, src } => write!(f, "{} {dst}, {}", sse_name(op, precision), mem(&src, precision.width())),
         Inst::MovapsRR { dst, src } => write!(f, "movaps {dst}, {src}"),
         Inst::LoadScalar { precision, dst, src } => write!(f, "mov{} {dst}, {}", scalar_suffix(precision), mem(&src, precision.width())),

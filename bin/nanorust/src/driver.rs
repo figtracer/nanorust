@@ -245,11 +245,38 @@ pub fn parse_cargo_invocation(args: &[String]) -> ParsedCargoInvocation {
     }
 }
 
+fn flag_takes_value(arg: &str) -> bool {
+    matches!(
+        arg,
+        "-C" | "--config"
+            | "-Z"
+            | "--color"
+            | "--manifest-path"
+            | "--target"
+            | "--target-dir"
+            | "-p"
+            | "--package"
+            | "--profile"
+            | "-E"
+            | "--filter-expr"
+            | "--shard"
+            | "--build-jobs"
+            | "-j"
+            | "--jobs"
+    )
+}
+
 fn split_driver_flags(args: &[String]) -> (Vec<String>, DriverFlags) {
     let mut probe_args = Vec::with_capacity(args.len());
     let mut flags = DriverFlags::default();
     let mut passthrough = false;
+    let mut skip_value = false;
     for arg in args {
+        if skip_value {
+            skip_value = false;
+            probe_args.push(arg.clone());
+            continue;
+        }
         if !passthrough && is_nanorust_driver_flag(arg) {
             match arg.as_str() {
                 "--llvm" => flags.llvm = true,
@@ -266,6 +293,8 @@ fn split_driver_flags(args: &[String]) -> (Vec<String>, DriverFlags) {
         } else {
             if arg == "--" {
                 passthrough = true;
+            } else if !passthrough && flag_takes_value(arg) {
+                skip_value = true;
             }
             probe_args.push(arg.clone());
         }
@@ -902,6 +931,7 @@ fn host_crates(config: &Config, cargo: &Path, rustc: &Path, toolchain: &str, man
         .args(
             cargo_args
                 .iter()
+                .take_while(|arg| arg.as_str() != "--")
                 .filter(|arg| matches!(arg.as_str(), "--locked" | "--offline" | "--frozen")),
         )
         .env("RUSTUP_TOOLCHAIN", toolchain)
@@ -1242,6 +1272,8 @@ fn prepare_cargo_command(
     }
     if llvm_linker {
         command.env("NANORUST_LLVM_LINKER", "1");
+    } else if !effective_llvm {
+        crate::wrapper::ensure_linker_shim();
     }
     if llvm_crates.is_some() {
         command.env("NANORUST_LLVM_CRATES", config.llvm_crates.join(","));

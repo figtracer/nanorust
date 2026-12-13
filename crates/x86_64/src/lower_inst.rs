@@ -1460,13 +1460,129 @@ impl Lower<'_> {
         dst
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn emit_vex_fma_fused(
+        &mut self,
+        base_kind: crate::inst::VexFmaKind,
+        precision: Precision,
+        scalar: bool,
+        dst: VReg,
+        a_val: Value,
+        b_val: Value,
+        c_val: Value,
+    ) -> Lowered<()> {
+        let unwrap_fneg = |v: Value| -> Option<Value> {
+            match self.defining(v) {
+                Some(InstData::Unary {
+                    op: nanorust_ir::UnaryOp::Fneg,
+                    arg,
+                }) if scalar => Some(*arg),
+                _ => None,
+            }
+        };
+        let mut a = a_val;
+        let mut b = b_val;
+        let mut c = c_val;
+        let mut neg_prod = matches!(base_kind, crate::inst::VexFmaKind::Fnmadd213 | crate::inst::VexFmaKind::Fnmsub213);
+        let mut neg_c = matches!(base_kind, crate::inst::VexFmaKind::Fmsub213 | crate::inst::VexFmaKind::Fnmsub213);
+        if let Some(a0) = unwrap_fneg(a) {
+            a = a0;
+            neg_prod = !neg_prod;
+        } else if let Some(b0) = unwrap_fneg(b) {
+            b = b0;
+            neg_prod = !neg_prod;
+        }
+        if let Some(c0) = unwrap_fneg(c) {
+            c = c0;
+            neg_c = !neg_c;
+        }
+        let kind = match (neg_prod, neg_c) {
+            (false, false) => crate::inst::VexFmaKind::Fmadd213,
+            (false, true) => crate::inst::VexFmaKind::Fmsub213,
+            (true, false) => crate::inst::VexFmaKind::Fnmadd213,
+            (true, true) => crate::inst::VexFmaKind::Fnmsub213,
+        };
+        let a_reg = self.get_one(a)?;
+        let b_reg = self.get_one(b)?;
+        let c_reg = self.get_one(c)?;
+        self.copy(RegClass::Float, dst, a_reg);
+        self.push(MInst::VexFma {
+            kind,
+            precision,
+            scalar,
+            dst: virt(dst),
+            src1: virt(b_reg),
+            src2: virt(c_reg),
+        });
+        Ok(())
+    }
+
     fn try_lower_x86_intrinsic(&mut self, inst: Inst, callee: nanorust_ir::Callee, args: &[Value]) -> Lowered<bool> {
         let nanorust_ir::Callee::Direct(func) = callee else {
             return Ok(false);
         };
-        let Some(rest) = self.module.func(func).name.strip_prefix("__nanorust_x86_") else {
+        let f = self.module.func(func);
+        if self.features & nanorust_ir::features::FMA != 0
+            && f.body.is_none()
+            && args.len() == 3
+            && matches!(f.name.as_str(), "fma" | "fmaf")
+        {
+            let precision = if f.name == "fma" { Precision::F64 } else { Precision::F32 };
+            let dst = self.result(inst, 0).one();
+            self.emit_vex_fma_fused(crate::inst::VexFmaKind::Fmadd213, precision, true, dst, args[0], args[1], args[2])?;
+            return Ok(true);
+        }
+        let Some(rest) = f.name.strip_prefix("__nanorust_x86_") else {
             return Ok(false);
         };
+        match rest {
+            "vfmadd213pd_256" | "vfmadd213ps_256" | "vfmsub213pd_256" | "vfmsub213ps_256" | "vfnmadd213pd_256" | "vfnmadd213ps_256"
+            | "vfnmsub213pd_256" | "vfnmsub213ps_256" => {
+                let kind = if rest.starts_with("vfmadd") {
+                    crate::inst::VexFmaKind::Fmadd213
+                } else if rest.starts_with("vfmsub") {
+                    crate::inst::VexFmaKind::Fmsub213
+                } else if rest.starts_with("vfnmadd") {
+                    crate::inst::VexFmaKind::Fnmadd213
+                } else {
+                    crate::inst::VexFmaKind::Fnmsub213
+                };
+                let precision = if rest.contains("pd") { Precision::F64 } else { Precision::F32 };
+                let dst_ptr = self.get_one(args[0])?;
+                let a_ptr = self.get_one(args[1])?;
+                let b_ptr = self.get_one(args[2])?;
+                let c_ptr = self.get_one(args[3])?;
+                self.push(MInst::Vex256FmaMem {
+                    kind,
+                    precision,
+                    dst_ptr: virt(dst_ptr),
+                    a_ptr: virt(a_ptr),
+                    b_ptr: virt(b_ptr),
+                    c_ptr: virt(c_ptr),
+                });
+                return Ok(true);
+            }
+            "vpsllvd_256" | "vpsrlvd_256" | "vpsravd_256" | "vpsllvq_256" | "vpsrlvq_256" => {
+                let op = match rest {
+                    "vpsllvd_256" => crate::inst::VexVarShiftOp::SllD,
+                    "vpsrlvd_256" => crate::inst::VexVarShiftOp::SrlD,
+                    "vpsravd_256" => crate::inst::VexVarShiftOp::SraD,
+                    "vpsllvq_256" => crate::inst::VexVarShiftOp::SllQ,
+                    _ => crate::inst::VexVarShiftOp::SrlQ,
+                };
+                let dst_ptr = self.get_one(args[0])?;
+                let a_ptr = self.get_one(args[1])?;
+                let b_ptr = self.get_one(args[2])?;
+                self.push(MInst::Vex256VarShiftMem {
+                    op,
+                    dst_ptr: virt(dst_ptr),
+                    a_ptr: virt(a_ptr),
+                    b_ptr: virt(b_ptr),
+                });
+                return Ok(true);
+            }
+            _ => {}
+        }
         let dst = self.result(inst, 0).one();
         match rest {
             "cvtsd2si" => {
@@ -1561,15 +1677,43 @@ impl Lower<'_> {
                 });
                 return Ok(true);
             }
-            "vpsrlvd" | "vpsravd" => {
+            "vpsllvd" | "vpsrlvd" | "vpsravd" | "vpsllvq" | "vpsrlvq" => {
+                let op = match rest {
+                    "vpsllvd" => crate::inst::VexVarShiftOp::SllD,
+                    "vpsrlvd" => crate::inst::VexVarShiftOp::SrlD,
+                    "vpsravd" => crate::inst::VexVarShiftOp::SraD,
+                    "vpsllvq" => crate::inst::VexVarShiftOp::SllQ,
+                    _ => crate::inst::VexVarShiftOp::SrlQ,
+                };
                 let a = self.get_one(args[0])?;
                 let b = self.get_one(args[1])?;
-                self.push(MInst::VexVarShiftD {
-                    arithmetic: rest == "vpsravd",
+                self.push(MInst::VexVarShift {
+                    op,
                     dst: virt(dst),
                     src: virt(a),
                     count: virt(b),
                 });
+                return Ok(true);
+            }
+            "vfmadd213pd" | "vfmadd213ps" | "vfmadd213sd" | "vfmadd213ss" | "vfmsub213pd" | "vfmsub213ps" | "vfmsub213sd"
+            | "vfmsub213ss" | "vfnmadd213pd" | "vfnmadd213ps" | "vfnmadd213sd" | "vfnmadd213ss" | "vfnmsub213pd" | "vfnmsub213ps"
+            | "vfnmsub213sd" | "vfnmsub213ss" => {
+                let kind = if rest.starts_with("vfmadd") {
+                    crate::inst::VexFmaKind::Fmadd213
+                } else if rest.starts_with("vfmsub") {
+                    crate::inst::VexFmaKind::Fmsub213
+                } else if rest.starts_with("vfnmadd") {
+                    crate::inst::VexFmaKind::Fnmadd213
+                } else {
+                    crate::inst::VexFmaKind::Fnmsub213
+                };
+                let precision = if rest.ends_with("pd") || rest.ends_with("sd") {
+                    Precision::F64
+                } else {
+                    Precision::F32
+                };
+                let scalar = rest.ends_with("sd") || rest.ends_with("ss");
+                self.emit_vex_fma_fused(kind, precision, scalar, dst, args[0], args[1], args[2])?;
                 return Ok(true);
             }
             _ => {}

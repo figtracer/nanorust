@@ -46,8 +46,8 @@ pub fn remote_url(home: &std::path::Path) -> Option<String> {
 
 pub fn from_env(home: &std::path::Path) -> Option<Mirror> {
     let url = remote_url(home)?;
-    let token = std::env::var("NANORUST_REMOTE_TOKEN").ok().filter(|token| !token.is_empty());
-    if let Some(node) = crate::daemon::client(&url, token.as_deref()) {
+    let token = crate::config::TokenSource::from_env();
+    if let Some(node) = crate::daemon::client(&url, token.as_ref()) {
         return Some(node);
     }
     direct(&url, token, home)
@@ -55,11 +55,11 @@ pub fn from_env(home: &std::path::Path) -> Option<Mirror> {
 
 pub fn direct_from_env(home: &std::path::Path) -> Option<Mirror> {
     let url = remote_url(home)?;
-    let token = std::env::var("NANORUST_REMOTE_TOKEN").ok().filter(|token| !token.is_empty());
+    let token = crate::config::TokenSource::from_env();
     direct(&url, token, home)
 }
 
-fn direct(url: &str, token: Option<String>, home: &std::path::Path) -> Option<Mirror> {
+fn direct(url: &str, token: Option<crate::config::TokenSource>, home: &std::path::Path) -> Option<Mirror> {
     let mirror = match Mirror::new(url, token, Some(home.join("remote-down"))) {
         Ok(mirror) => mirror,
         Err(error) => {
@@ -95,7 +95,7 @@ pub fn store_object(store: &Store, object: &Object, bytes: &[u8]) -> Result<bool
 }
 
 impl Mirror {
-    pub fn new(list: &str, token: Option<String>, down_marker: Option<PathBuf>) -> Result<Mirror, String> {
+    pub fn new(list: &str, token: Option<crate::config::TokenSource>, down_marker: Option<PathBuf>) -> Result<Mirror, String> {
         let urls = shard::parse_list(list);
         if urls.is_empty() {
             return Err(format!("{list}: no server"));
@@ -545,7 +545,7 @@ impl Renewal {
 
 struct RemoteLease {
     url: String,
-    token: Option<String>,
+    token: Option<crate::config::TokenSource>,
     pre_key: Digest,
     key: Digest,
     holder: u128,
@@ -582,14 +582,14 @@ fn holder_id() -> u128 {
     u128::from_le_bytes(bytes).max(1)
 }
 
-fn send(url: &str, token: Option<String>, pre_key: &Digest, key: &Digest, ask: &Ask) -> Option<Answer> {
+fn send(url: &str, token: Option<crate::config::TokenSource>, pre_key: &Digest, key: &Digest, ask: &Ask) -> Option<Answer> {
     let remote = Remote::parse(url, token).ok()?;
     let response = remote.request("POST", &meet::path(pre_key, key), ask.encode().as_bytes()).ok()?;
     Answer::decode(response.status, &response.body)
 }
 
 impl RemoteLease {
-    fn start(url: String, token: Option<String>, pre_key: Digest, key: Digest, holder: u128) -> RemoteLease {
+    fn start(url: String, token: Option<crate::config::TokenSource>, pre_key: Digest, key: Digest, holder: u128) -> RemoteLease {
         let renewal = Arc::new(Renewal {
             stopped: Mutex::new(false),
             wake: Condvar::new(),
@@ -692,7 +692,7 @@ pub fn inherit_lease() -> Option<Scope> {
         .filter(|holder| *holder != 0)?;
     let config = crate::config::Config::from_env();
     let url = remote_url(&config.home)?;
-    let token = std::env::var("NANORUST_REMOTE_TOKEN").ok().filter(|token| !token.is_empty());
+    let token = crate::config::TokenSource::from_env();
     let urls = shard::parse_list(&url);
     let owner = urls.get(shard::owner(&pre_key, &urls))?.clone();
     Some(install(RemoteLease::start(owner, token, pre_key, key, holder)))
@@ -717,9 +717,9 @@ pub fn remote_flight<T>(mirror: &Mirror, pre_key: &Digest, key: &Digest, fresh: 
         _ => Seen::Unavailable,
     };
     let shard = mirror.shard(pre_key);
-    let lease = || RemoteLease::start(shard.url.clone(), shard.remote.token.clone(), *pre_key, *key, holder);
+    let lease = || RemoteLease::start(shard.url.clone(), shard.remote.token_source(), *pre_key, *key, holder);
     let release = || {
-        let _ = send(&shard.url, shard.remote.token.clone(), pre_key, key, &ask(Verb::Release, holder));
+        let _ = send(&shard.url, shard.remote.token_source(), pre_key, key, &ask(Verb::Release, holder));
     };
     let mut seen = Seen::Start;
     let mut found = None;

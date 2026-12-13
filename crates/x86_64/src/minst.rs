@@ -1,5 +1,6 @@
 use crate::inst::{
     AluOp, BitCountOp, BitImmOp, DoubleShiftOp, FloatPredicate, Label, LogicOp, Scale, ShiftOp, SseOp, Symbol, SymbolAccess, UnaryOp,
+    VexFmaKind, VexVarShiftOp,
 };
 use crate::regs::{Cond, Gpr, Precision, Width};
 use nanorust_codegen::{MachInst, Operand, OperandKind, PReg, PRegSet, Reg, RegClass};
@@ -457,11 +458,33 @@ pub enum MInst {
         dst: Reg,
         src: Reg,
     },
-    VexVarShiftD {
-        arithmetic: bool,
+    VexVarShift {
+        op: VexVarShiftOp,
         dst: Reg,
         src: Reg,
         count: Reg,
+    },
+    VexFma {
+        kind: VexFmaKind,
+        precision: Precision,
+        scalar: bool,
+        dst: Reg,
+        src1: Reg,
+        src2: Reg,
+    },
+    Vex256FmaMem {
+        kind: VexFmaKind,
+        precision: Precision,
+        dst_ptr: Reg,
+        a_ptr: Reg,
+        b_ptr: Reg,
+        c_ptr: Reg,
+    },
+    Vex256VarShiftMem {
+        op: VexVarShiftOp,
+        dst_ptr: Reg,
+        a_ptr: Reg,
+        b_ptr: Reg,
     },
     Logic {
         op: LogicOp,
@@ -681,10 +704,32 @@ impl MInst {
                 f(dst, Mod);
                 f(src, Use);
             }
-            MInst::VexVarShiftD { dst, src, count, .. } => {
+            MInst::VexVarShift { dst, src, count, .. } => {
                 f(src, Use);
                 f(count, Use);
                 f(dst, Def);
+            }
+            MInst::VexFma { dst, src1, src2, .. } => {
+                f(dst, Mod);
+                f(src1, Use);
+                f(src2, Use);
+            }
+            MInst::Vex256FmaMem {
+                dst_ptr,
+                a_ptr,
+                b_ptr,
+                c_ptr,
+                ..
+            } => {
+                f(dst_ptr, Use);
+                f(a_ptr, Use);
+                f(b_ptr, Use);
+                f(c_ptr, Use);
+            }
+            MInst::Vex256VarShiftMem { dst_ptr, a_ptr, b_ptr, .. } => {
+                f(dst_ptr, Use);
+                f(a_ptr, Use);
+                f(b_ptr, Use);
             }
             MInst::Imul { dst, src, .. }
             | MInst::Cmov { dst, src, .. }
@@ -832,7 +877,8 @@ impl MInst {
             | MInst::FloatRound { .. }
             | MInst::RoundScalarVec { .. }
             | MInst::RoundPacked { .. }
-            | MInst::VexVarShiftD { .. }
+            | MInst::VexVarShift { .. }
+            | MInst::VexFma { .. }
             | MInst::Sse { .. }
             | MInst::Logic { .. }
             | MInst::CmpScalar { .. }
@@ -1238,10 +1284,32 @@ impl MachInst for MInst {
                 operands.push(Operand::mod_of(gpr_reg(Gpr::Rsi)));
                 operands.push(Operand::mod_of(gpr_reg(Gpr::Rcx)));
             }
-            MInst::VexVarShiftD { dst, src, count, .. } => {
+            MInst::VexVarShift { dst, src, count, .. } => {
                 operands.push(Operand::use_of(src));
                 operands.push(Operand::use_of(count));
                 operands.push(Operand::def_of(dst));
+            }
+            MInst::VexFma { dst, src1, src2, .. } => {
+                operands.push(Operand::mod_of(dst));
+                operands.push(Operand::use_of(src1));
+                operands.push(Operand::use_of(src2));
+            }
+            MInst::Vex256FmaMem {
+                dst_ptr,
+                a_ptr,
+                b_ptr,
+                c_ptr,
+                ..
+            } => {
+                operands.push(Operand::use_of(dst_ptr));
+                operands.push(Operand::use_of(a_ptr));
+                operands.push(Operand::use_of(b_ptr));
+                operands.push(Operand::use_of(c_ptr));
+            }
+            MInst::Vex256VarShiftMem { dst_ptr, a_ptr, b_ptr, .. } => {
+                operands.push(Operand::use_of(dst_ptr));
+                operands.push(Operand::use_of(a_ptr));
+                operands.push(Operand::use_of(b_ptr));
             }
             MInst::RepStosb => {
                 operands.push(Operand::mod_of(gpr_reg(Gpr::Rdi)));
@@ -1254,6 +1322,19 @@ impl MachInst for MInst {
     fn clobbers(&self) -> PRegSet {
         match self {
             MInst::Call { clobbers, .. } | MInst::TlsGetAddr { clobbers, .. } => *clobbers,
+            MInst::Vex256FmaMem { .. } => {
+                let mut set = PRegSet::EMPTY;
+                set.insert(xmm_preg(0));
+                set.insert(xmm_preg(1));
+                set.insert(xmm_preg(2));
+                set
+            }
+            MInst::Vex256VarShiftMem { .. } => {
+                let mut set = PRegSet::EMPTY;
+                set.insert(xmm_preg(0));
+                set.insert(xmm_preg(1));
+                set
+            }
             _ => PRegSet::EMPTY,
         }
     }

@@ -5860,12 +5860,16 @@ impl<'a> Lower<'a> {
                 if let Some(val) = self.try_vec_or_string_ctor(def, &values, ty, expr)? {
                     return Ok(val);
                 }
-                if values.len() == 1
-                    && self.is_clone_trait_method(def)
-                    && (self.is_bitwise_copy(ty) || matches!(self.world.tys.kind(ty), K::Tuple | K::Array))
-                {
+                if values.len() == 1 && self.is_clone_trait_method(def) && self.world.tys.kind(values[0].1).is_ref() {
                     let ptr = self.scalar(values[0].0, values[0].1)?;
-                    return self.lower_clone_value(ptr, ty, def, expr);
+                    if self.is_bitwise_copy(ty) || matches!(self.world.tys.kind(ty), K::Tuple | K::Array) {
+                        return self.lower_clone_value(ptr, ty, def, expr);
+                    }
+                    if self.world.tys.inner(values[0].1) == ty
+                        && let Some(val) = self.try_lower_clone_std(ptr, ty, def, expr)?
+                    {
+                        return Ok(val);
+                    }
                 }
                 if values.is_empty() && self.is_default_trait_method(def) && self.world.tys.kind(ty) == K::Array {
                     return self.lower_default_value(ty, def, expr);
@@ -6115,6 +6119,7 @@ impl<'a> Lower<'a> {
                     }
                     2 => {
                         let abi = if let Some(inner) = self.world.ext_def_by_path("alloc::fmt::format::format_inner")
+                            && self.world.ext_mono(inner, Tys::UNIT).is_some()
                             && let Ok(abi) = self.abi_for(inner, Tys::UNIT, expr)
                         {
                             abi
@@ -7296,12 +7301,16 @@ impl<'a> Lower<'a> {
         if let Some(val) = self.try_lower_std_method(def, &values, ty, expr)? {
             return Ok(val);
         }
-        if values.len() == 1
-            && self.is_clone_trait_method(def)
-            && (self.is_bitwise_copy(ty) || matches!(self.world.tys.kind(ty), K::Tuple | K::Array))
-        {
+        if values.len() == 1 && self.is_clone_trait_method(def) && self.world.tys.kind(values[0].1).is_ref() {
             let ptr = self.scalar(values[0].0, values[0].1)?;
-            return self.lower_clone_value(ptr, ty, def, expr);
+            if self.is_bitwise_copy(ty) || matches!(self.world.tys.kind(ty), K::Tuple | K::Array) {
+                return self.lower_clone_value(ptr, ty, def, expr);
+            }
+            if self.world.tys.inner(values[0].1) == ty
+                && let Some(val) = self.try_lower_clone_std(ptr, ty, def, expr)?
+            {
+                return Ok(val);
+            }
         }
         let abi = self.abi_for(def, args, expr)?;
         if abi.args.len() == values.len() + 1 {
@@ -10089,14 +10098,8 @@ impl<'a> Lower<'a> {
                 }
                 IterStage::Cloned(inner_ty, clone_fn) => {
                     let t = self.sub(*inner_ty);
-                    if self.is_bitwise_copy(t) || self.world.tys.kind(t) == K::Tuple {
-                        let ptr = self.scalar(cur_val, cur_ty)?;
-                        cur_val = self.lower_clone_value(ptr, t, *clone_fn, expr)?;
-                    } else {
-                        let clone_args = self.world.tys.tuple(&[t]);
-                        let clone_abi = self.abi_for(*clone_fn, clone_args, expr)?;
-                        cur_val = self.call_args(&clone_abi, &[(cur_val, cur_ty)], t)?;
-                    }
+                    let ptr = self.scalar(cur_val, cur_ty)?;
+                    cur_val = self.lower_clone_value(ptr, t, *clone_fn, expr)?;
                     cur_ty = t;
                 }
             }
@@ -11426,12 +11429,39 @@ impl<'a> Lower<'a> {
         if self.world.tys.kind(cur) != K::Adt {
             return Ok(None);
         }
-        let adt = self.world.tys.a(cur);
-        if self.world.prelude_def("String", true) == Some(adt) {
+        for _ in 0..6 {
+            if self.world.tys.kind(cur) != K::Adt {
+                return Ok(None);
+            }
+            let adt = self.world.tys.a(cur);
+            if self.world.prelude_def("Vec", true) == Some(adt) {
+                break;
+            }
+            let apath = self.world.path(adt);
+            let fname = if self.world.prelude_def("String", true) == Some(adt) {
+                "vec"
+            } else if matches!(
+                apath.as_str(),
+                "std::path::PathBuf"
+                    | "std::ffi::os_str::OsString"
+                    | "std::sys::os_str::bytes::Buf"
+                    | "std::sys::os_str::wtf8::Buf"
+                    | "std::sys_common::wtf8::Wtf8Buf"
+            ) {
+                "inner"
+            } else if apath == "alloc::wtf8::Wtf8Buf" {
+                "bytes"
+            } else {
+                break;
+            };
             self.world.load_adt(adt);
             let (lay, ftys) = self.field_layout(cur, NONE)?;
             let fields = self.world.def_fields[adt as usize].clone();
-            let Some(idx) = fields.iter().position(|f| self.world.syms.str(f.name) == "vec") else {
+            let idx = if let Some(i) = fields.iter().position(|f| self.world.syms.str(f.name) == fname) {
+                i
+            } else if ftys.len() == 1 {
+                0
+            } else {
                 return Ok(None);
             };
             base += lay.offsets[idx];

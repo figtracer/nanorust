@@ -4,7 +4,9 @@ use nanorust_export::Record;
 use nanorust_export::schema::{self, TAG_CONST, TAG_REGION, TAG_TY, untag};
 use nanorust_export::section::S;
 use nanorust_ir::{FastMap, FastSet};
+use std::collections::BTreeSet;
 use std::rc::Rc;
+use std::sync::Arc;
 
 pub type DynPred = (u8, u128, Vec<Ty>, Option<Ty>);
 type TraitCandKey = (u128, u32, Option<u128>, bool);
@@ -55,8 +57,8 @@ pub struct Ext {
     cache_recs_len: usize,
     cache_local_impls: usize,
     impls_by_self_built: bool,
-    impls_by_self_pool: Rc<[(u16, u32)]>,
-    impls_by_self_ranges: FastMap<u128, (u32, u32)>,
+    pub(crate) impls_by_self_pool: Arc<[(u16, u32)]>,
+    pub(crate) impls_by_self_ranges: Arc<FastMap<u128, (u32, u32)>>,
     trait_item_cache: FastMap<(u32, u32), Option<(u32, bool)>>,
     trait_cand_cache: FastMap<TraitCandKey, Rc<[TraitCandidate]>>,
     ext_methods_cache: FastMap<(u128, u32, bool), Rc<[ExtMethodEntry]>>,
@@ -76,10 +78,10 @@ pub struct Ext {
     pub(crate) marker_hashes_len: usize,
     pub(crate) layout_miss: FastSet<Ty>,
     pub(crate) mono_miss: FastSet<(u32, Ty)>,
-    mono_index_recs_len: usize,
-    mono_by_def_sorted: Vec<(u64, u16, u32)>,
-    layout_index_recs_len: usize,
-    pub(crate) layout_by_key_sorted: Vec<(u64, u16, u32)>,
+    pub(crate) mono_index_recs_len: usize,
+    pub(crate) mono_by_def_sorted: Arc<[(u64, u16, u32)]>,
+    pub(crate) layout_index_recs_len: usize,
+    pub(crate) layout_by_key_sorted: Arc<[(u64, u16, u32)]>,
     pub(crate) scope_trait_methods: FastMap<u32, ScopeTraitMethods>,
     pub(crate) trait_self_methods: FastMap<u32, Rc<[(u32, u32)]>>,
     pub(crate) local_trait_methods_built: bool,
@@ -439,8 +441,8 @@ impl World {
         if self.ext.cache_recs_len != recs_len {
             self.ext.cache_recs_len = recs_len;
             self.ext.impls_by_self_built = false;
-            self.ext.impls_by_self_pool = Rc::from([]);
-            self.ext.impls_by_self_ranges.clear();
+            self.ext.impls_by_self_pool = Arc::from([]);
+            self.ext.impls_by_self_ranges = Arc::new(FastMap::default());
             self.ext.trait_item_cache.clear();
             self.ext.trait_cand_cache.clear();
             self.ext.ext_methods_cache.clear();
@@ -513,6 +515,10 @@ impl World {
     }
 
     pub(crate) fn install_layout_index(&mut self, sorted: Vec<(u64, u16, u32)>, len: usize) {
+        self.install_layout_index_arc(Arc::from(sorted), len);
+    }
+
+    pub(crate) fn install_layout_index_arc(&mut self, sorted: Arc<[(u64, u16, u32)]>, len: usize) {
         self.ext.layout_miss.clear();
         self.ext.layout_by_key_sorted = sorted;
         self.ext.layout_index_recs_len = len;
@@ -604,12 +610,28 @@ impl World {
         })
     }
 
+    fn is_sysroot_krate(k: &str) -> bool {
+        matches!(k, "core" | "alloc" | "std" | "proc_macro" | "test")
+    }
+
+    fn mono_symbol_allowed(sym: &str, rec_krate: &str, loaded_crates: &BTreeSet<&str>, has_local: bool) -> bool {
+        let Some(inst) = crate::patch::v0_instantiating_crate(sym) else {
+            return true;
+        };
+        if !has_local && Self::is_sysroot_krate(rec_krate) && !Self::is_sysroot_krate(inst) {
+            return false;
+        }
+        Self::is_sysroot_krate(inst) || loaded_crates.contains(inst)
+    }
+
     pub(crate) fn build_mono_index_data(
         recs: &[Record<'static>],
         mono_recs: &[u16],
         local: Option<u16>,
         local_shards: &FastSet<u16>,
     ) -> Vec<(u64, u16, u32)> {
+        let has_local = local.is_some();
+        let loaded_crates: BTreeSet<&str> = recs.iter().map(|r| r.krate()).collect();
         let mut order: Vec<u16> = mono_recs.to_vec();
         order.sort_by_key(|rec_id| Some(*rec_id) != local && !local_shards.contains(rec_id));
         let mut total = 0usize;
@@ -619,11 +641,16 @@ impl World {
         let mut sorted = Vec::with_capacity(total);
         for &rec_id in &order {
             let rec = recs[rec_id as usize];
+            let rec_krate = rec.krate();
             let n = rec.rows(S::MonoDef);
             for row in 0..n {
                 let kind = rec.u8(S::MonoKind, row);
                 let drop_glue = kind == schema::MONO_SHIM && rec.u8(S::MonoShim, row) == 11;
                 if kind != schema::MONO_ITEM && !drop_glue {
+                    continue;
+                }
+                let sym = rec.str(rec.u32(S::MonoSymbol, row));
+                if !Self::mono_symbol_allowed(sym, rec_krate, &loaded_crates, has_local) {
                     continue;
                 }
                 let def_row = rec.u32(S::MonoDef, row);
@@ -643,6 +670,10 @@ impl World {
     }
 
     pub(crate) fn install_mono_index(&mut self, sorted: Vec<(u64, u16, u32)>, len: usize) {
+        self.install_mono_index_arc(Arc::from(sorted), len);
+    }
+
+    pub(crate) fn install_mono_index_arc(&mut self, sorted: Arc<[(u64, u16, u32)]>, len: usize) {
         self.ext.mono_miss.clear();
         self.ext.mono_by_def_sorted = sorted;
         self.ext.mono_index_recs_len = len;
@@ -707,9 +738,9 @@ impl World {
         (pool, ranges)
     }
 
-    pub(crate) fn install_impls_by_self_index(&mut self, pool: Vec<(u16, u32)>, ranges: FastMap<u128, (u32, u32)>) {
+    pub(crate) fn install_impls_by_self_index_arc(&mut self, pool: Arc<[(u16, u32)]>, ranges: Arc<FastMap<u128, (u32, u32)>>) {
         self.sync_ext_caches();
-        self.ext.impls_by_self_pool = Rc::from(pool);
+        self.ext.impls_by_self_pool = pool;
         self.ext.impls_by_self_ranges = ranges;
         self.ext.impls_by_self_built = true;
     }
@@ -720,17 +751,17 @@ impl World {
             return;
         }
         let (pool, ranges) = Self::build_impls_by_self_data(&self.ext.recs);
-        self.ext.impls_by_self_pool = Rc::from(pool);
-        self.ext.impls_by_self_ranges = ranges;
+        self.ext.impls_by_self_pool = Arc::from(pool);
+        self.ext.impls_by_self_ranges = Arc::new(ranges);
         self.ext.impls_by_self_built = true;
     }
 
-    pub fn trait_impl_rows_by_self_slice(&mut self, simple: u128) -> (Rc<[(u16, u32)]>, usize, usize) {
+    pub fn trait_impl_rows_by_self_slice(&mut self, simple: u128) -> (Arc<[(u16, u32)]>, usize, usize) {
         self.ensure_impls_by_self_index();
         if let Some(&(start, end)) = self.ext.impls_by_self_ranges.get(&simple) {
-            (Rc::clone(&self.ext.impls_by_self_pool), start as usize, end as usize)
+            (Arc::clone(&self.ext.impls_by_self_pool), start as usize, end as usize)
         } else {
-            (Rc::from([]), 0, 0)
+            (Arc::from([]), 0, 0)
         }
     }
 
@@ -809,11 +840,15 @@ impl World {
                 let mut cur = row;
                 let mut guard = 0usize;
                 while cur != NONE && guard < 32 {
-                    let nm = rec.def_name(cur);
-                    if !nm.is_empty() {
-                        parts.push(nm);
+                    let parent = rec.def_parent(cur);
+                    if parent == NONE {
+                        break;
                     }
-                    cur = rec.def_parent(cur);
+                    let seg = rec.def_segment(cur);
+                    if !seg.is_empty() {
+                        parts.push(seg);
+                    }
+                    cur = parent;
                     guard += 1;
                 }
                 parts.push(crate_name);
@@ -3012,10 +3047,13 @@ impl World {
             }
         });
         let local = self.ext.local_rec;
+        let has_local = local.is_some();
+        let loaded_crates: BTreeSet<&str> = self.ext.recs.iter().map(|r| r.krate()).collect();
         let mut order: Vec<u16> = self.ext.mono_recs[start..end].to_vec();
         order.sort_by_key(|rec_id| Some(*rec_id) != local && !self.ext.local_shards.contains(rec_id));
         for rec_id in order {
             let rec = self.ext.recs[rec_id as usize];
+            let rec_krate = rec.krate();
             let Some(local_def) = rec.find_def(hash) else {
                 continue;
             };
@@ -3034,6 +3072,10 @@ impl World {
                 let kind = rec.u8(S::MonoKind, row);
                 let drop_glue = kind == schema::MONO_SHIM && rec.u8(S::MonoShim, row) == 11;
                 if kind != schema::MONO_ITEM && !drop_glue {
+                    continue;
+                }
+                let sym = rec.str(rec.u32(S::MonoSymbol, row));
+                if !Self::mono_symbol_allowed(sym, rec_krate, &loaded_crates, has_local) {
                     continue;
                 }
                 let list_id = rec.u32(S::MonoList, row);
@@ -3109,6 +3151,8 @@ impl World {
             }
         }
         let local = self.ext.local_rec;
+        let has_local = local.is_some();
+        let loaded_crates: BTreeSet<&str> = self.ext.recs.iter().map(|r| r.krate()).collect();
         let shards = &self.ext.local_shards;
         rows.sort_by_key(|(rec_id, _)| Some(*rec_id) != local && !shards.contains(rec_id));
         let mut pairs: Vec<(Ty, (u16, u32))> = Vec::new();
@@ -3117,6 +3161,10 @@ impl World {
             let kind = rec.u8(S::MonoKind, row as usize);
             let drop_glue = kind == schema::MONO_SHIM && rec.u8(S::MonoShim, row as usize) == 11;
             if kind != schema::MONO_ITEM && !drop_glue {
+                continue;
+            }
+            let sym = rec.str(rec.u32(S::MonoSymbol, row as usize));
+            if !Self::mono_symbol_allowed(sym, rec.krate(), &loaded_crates, has_local) {
                 continue;
             }
             let Some(list) = self.rec_args(rec_id, rec.u32(S::MonoList, row as usize)) else {

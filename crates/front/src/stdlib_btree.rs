@@ -405,6 +405,77 @@ impl<'a> Lower<'a> {
         }))
     }
 
+    pub(super) fn btree_occupied_entry_layout(&mut self, ty: Ty) -> R<Option<(BTreeLayout, u64, u64)>> {
+        if self.world.tys.kind(ty) != K::Adt {
+            return Ok(None);
+        }
+        let def = self.world.tys.a(ty);
+        if self.world.path(def) != "alloc::collections::btree::map::entry::OccupiedEntry" {
+            return Ok(None);
+        }
+        self.world.load_adt(def);
+        let Some((oh_rel, oh_ty)) = self.field_offset_by_name(ty, "handle")? else {
+            return Ok(None);
+        };
+        let Some((_, dormant_ty)) = self.field_offset_by_name(ty, "dormant_map")? else {
+            return Ok(None);
+        };
+        let Some(map_ty) = self
+            .world
+            .tys
+            .args_of(dormant_ty)
+            .iter()
+            .copied()
+            .find(|&a| self.world.tys.kind(a) != K::Region)
+        else {
+            return Ok(None);
+        };
+        let Some(bt) = self.btree_map_layout(map_ty)? else {
+            return Ok(None);
+        };
+        let Some((on_rel, on_ty)) = self.field_offset_by_name(oh_ty, "node")? else {
+            return Ok(None);
+        };
+        let Some((oi_rel, _)) = self.field_offset_by_name(oh_ty, "idx")? else {
+            return Ok(None);
+        };
+        let Some((on_ptr_rel, _)) = self.field_offset_by_name(on_ty, "node")? else {
+            return Ok(None);
+        };
+        Ok(Some((bt, oh_rel + on_rel + on_ptr_rel, oh_rel + oi_rel)))
+    }
+
+    pub(super) fn btree_vacant_entry_layout(&mut self, ty: Ty) -> R<Option<(BTreeLayout, u64, u64)>> {
+        if self.world.tys.kind(ty) != K::Adt {
+            return Ok(None);
+        }
+        let def = self.world.tys.a(ty);
+        if self.world.path(def) != "alloc::collections::btree::map::entry::VacantEntry" {
+            return Ok(None);
+        }
+        self.world.load_adt(def);
+        let Some((vac_key_off, _)) = self.field_offset_by_name(ty, "key")? else {
+            return Ok(None);
+        };
+        let Some((vac_map_off, dormant_ty)) = self.field_offset_by_name(ty, "dormant_map")? else {
+            return Ok(None);
+        };
+        let Some(map_ty) = self
+            .world
+            .tys
+            .args_of(dormant_ty)
+            .iter()
+            .copied()
+            .find(|&a| self.world.tys.kind(a) != K::Region)
+        else {
+            return Ok(None);
+        };
+        let Some(bt) = self.btree_map_layout(map_ty)? else {
+            return Ok(None);
+        };
+        Ok(Some((bt, vac_key_off, vac_map_off)))
+    }
+
     pub(super) fn btree_iter_item_ty(&mut self, il: &BTreeIterLayout) -> Ty {
         match il.kind {
             BTreeIterKind::MapRef => {
@@ -3549,6 +3620,42 @@ impl<'a> Lower<'a> {
         let name = self.world.name(def).to_string();
         let recv_ty = values[0].1;
         if !self.world.tys.kind(recv_ty).is_ref() {
+            if let Some((bt, occ_node_off, occ_idx_off)) = self.btree_occupied_entry_layout(recv_ty)?
+                && name == "into_mut"
+                && values.len() == 1
+                && self.world.tys.kind(ret_ty) == K::RefMut
+                && self.world.tys.inner(ret_ty) == bt.v_ty
+            {
+                let op = self.spill(values[0].0, recv_ty)?;
+                let oaddr = self.place_addr(op, recv_ty, expr)?;
+                let onode = self.b.load(Type::Ptr, MemFlags::aligned(8), oaddr, occ_node_off as i32);
+                let oidx = self.b.load(Type::I64, MemFlags::aligned(8), oaddr, occ_idx_off as i32);
+                let ovp = self.btree_elem_ptr(onode, bt.vals_off, bt.v_size, oidx);
+                return Ok(Some(V::Scalar(ovp)));
+            }
+            if let Some((bt, vac_key_off, vac_map_off)) = self.btree_vacant_entry_layout(recv_ty)? {
+                if name == "insert"
+                    && values.len() == 2
+                    && self.world.tys.kind(ret_ty) == K::RefMut
+                    && self.world.tys.inner(ret_ty) == bt.v_ty
+                {
+                    let vp = self.spill(values[0].0, recv_ty)?;
+                    let vaddr = self.place_addr(vp, recv_ty, expr)?;
+                    let kaddr = self.ptr_add(vaddr, vac_key_off);
+                    let kv = self.read(Place::Mem(kaddr, None), bt.k_ty)?;
+                    let mp = self.b.load(Type::Ptr, MemFlags::aligned(8), vaddr, vac_map_off as i32);
+                    let Some(ins_vp) = self.emit_btree_insert_val_ptr(mp, &bt, kv, values[1].0, expr)? else {
+                        return Ok(None);
+                    };
+                    return Ok(Some(V::Scalar(ins_vp)));
+                }
+                if name == "into_key" && values.len() == 1 && ret_ty == bt.k_ty {
+                    let vp = self.spill(values[0].0, recv_ty)?;
+                    let vaddr = self.place_addr(vp, recv_ty, expr)?;
+                    let kaddr = self.ptr_add(vaddr, vac_key_off);
+                    return self.read(Place::Mem(kaddr, None), bt.k_ty).map(Some);
+                }
+            }
             if let Some(el) = self.btree_entry_layout(recv_ty)? {
                 let bt = &el.bt;
                 let entry_place = self.spill(values[0].0, recv_ty)?;
@@ -3751,6 +3858,35 @@ impl<'a> Lower<'a> {
             return Ok(None);
         }
         let inner_ty = self.world.tys.inner(recv_ty);
+
+        if let Some((bt, occ_node_off, occ_idx_off)) = self.btree_occupied_entry_layout(inner_ty)? {
+            let oaddr = self.scalar(values[0].0, recv_ty)?;
+            if values.len() == 1
+                && matches!(name.as_str(), "get" | "get_mut")
+                && self.world.tys.kind(ret_ty).is_ref()
+                && self.world.tys.inner(ret_ty) == bt.v_ty
+            {
+                let onode = self.b.load(Type::Ptr, MemFlags::aligned(8), oaddr, occ_node_off as i32);
+                let oidx = self.b.load(Type::I64, MemFlags::aligned(8), oaddr, occ_idx_off as i32);
+                let ovp = self.btree_elem_ptr(onode, bt.vals_off, bt.v_size, oidx);
+                return Ok(Some(V::Scalar(ovp)));
+            }
+            if values.len() == 1 && name == "key" && self.world.tys.kind(ret_ty).is_ref() && self.world.tys.inner(ret_ty) == bt.k_ty {
+                let onode = self.b.load(Type::Ptr, MemFlags::aligned(8), oaddr, occ_node_off as i32);
+                let oidx = self.b.load(Type::I64, MemFlags::aligned(8), oaddr, occ_idx_off as i32);
+                let okp = self.btree_elem_ptr(onode, bt.keys_off, bt.k_size, oidx);
+                return Ok(Some(V::Scalar(okp)));
+            }
+        }
+        if let Some((bt, vac_key_off, _)) = self.btree_vacant_entry_layout(inner_ty)?
+            && values.len() == 1
+            && name == "key"
+            && self.world.tys.kind(ret_ty).is_ref()
+            && self.world.tys.inner(ret_ty) == bt.k_ty
+        {
+            let vaddr = self.scalar(values[0].0, recv_ty)?;
+            return Ok(Some(V::Scalar(self.ptr_add(vaddr, vac_key_off))));
+        }
 
         if let Some(rl) = self.btree_range_layout(inner_ty)? {
             let range_ptr = self.scalar(values[0].0, recv_ty)?;

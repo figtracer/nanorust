@@ -3,6 +3,9 @@ use crate::sha256::{Digest, digest};
 
 pub const OBJECT_BYTES_MAX: u64 = 1 << 31;
 pub const PREFIX: &str = "/v1/";
+pub const HEALTHZ_PATH: &str = "/healthz";
+pub const ENV_TOKEN: &str = "NANORUST_REMOTE_TOKEN";
+pub const ENV_TOKEN_FILE: &str = "NANORUST_REMOTE_TOKEN_FILE";
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Object {
@@ -95,4 +98,41 @@ pub fn parse_list(text: &str) -> Vec<Digest> {
     out.sort();
     out.dedup();
     out
+}
+
+pub fn parse_token(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+pub fn parse_token_list(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(str::to_string)
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+pub fn parse_token_csv(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = text
+        .split(',')
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .map(str::to_string)
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+pub fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    let mut diff = left.len() ^ right.len();
+    for (&a, &b) in left.iter().zip(right.iter()) {
+        diff |= usize::from(a ^ b);
+    }
+    diff == 0
 }

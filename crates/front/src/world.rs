@@ -521,7 +521,27 @@ impl World {
         }
     }
 
+    pub fn translate_def_from_delta(&mut self, delta: &WorkerWorldDelta, def: u32) -> u32 {
+        if def >= delta.base_defs
+            && let Some(&hash) = delta.new_def_hashes.get(&def)
+        {
+            self.def_for_hash(hash).unwrap_or(def)
+        } else {
+            def
+        }
+    }
+
     pub fn translate_ty_from_delta(&mut self, delta: &WorkerWorldDelta, ty: Ty, memo: &mut FastMap<Ty, Ty>) -> Ty {
+        self.translate_ty_from_delta_with_closures(delta, None, ty, memo)
+    }
+
+    pub fn translate_ty_from_delta_with_closures(
+        &mut self,
+        delta: &WorkerWorldDelta,
+        closures: Option<(u32, &[u32])>,
+        ty: Ty,
+        memo: &mut FastMap<Ty, Ty>,
+    ) -> Ty {
         if ty.is_none() || ty.0 < delta.base_tys {
             return ty;
         }
@@ -534,19 +554,18 @@ impl World {
         let raw_b = delta.b[rel];
         let new_a = match kind {
             K::Ref | K::RefMut | K::Ptr | K::PtrMut | K::Array | K::Slice | K::ArrayConst => {
-                self.translate_ty_from_delta(delta, Ty(raw_a), memo).0
+                self.translate_ty_from_delta_with_closures(delta, closures, Ty(raw_a), memo).0
             }
-            K::Adt | K::Alias | K::FnDef | K::Foreign => {
-                if raw_a >= delta.base_defs {
-                    if let Some(&hash) = delta.new_def_hashes.get(&raw_a) {
-                        self.def_for_hash(hash).unwrap_or(raw_a)
-                    } else {
-                        raw_a
-                    }
+            K::Closure => {
+                if let Some((base_c, cmap)) = closures
+                    && raw_a >= base_c
+                {
+                    cmap[(raw_a - base_c) as usize]
                 } else {
                     raw_a
                 }
             }
+            K::Adt | K::Alias | K::FnDef | K::Foreign => self.translate_def_from_delta(delta, raw_a),
             K::Dyn => {
                 if raw_a >= delta.base_dyns {
                     let drel = (raw_a - delta.base_dyns) as usize;
@@ -557,8 +576,11 @@ impl World {
                         let preds: Vec<crate::deps::DynPred> = delta.dyn_preds[drel]
                             .iter()
                             .map(|(pk, th, pargs, pty)| {
-                                let mpargs = pargs.iter().map(|&t| self.translate_ty_from_delta(delta, t, memo)).collect();
-                                let mpty = pty.map(|t| self.translate_ty_from_delta(delta, t, memo));
+                                let mpargs = pargs
+                                    .iter()
+                                    .map(|&t| self.translate_ty_from_delta_with_closures(delta, closures, t, memo))
+                                    .collect();
+                                let mpty = pty.map(|t| self.translate_ty_from_delta_with_closures(delta, closures, t, memo));
                                 (*pk, *th, mpargs, mpty)
                             })
                             .collect();
@@ -575,7 +597,7 @@ impl World {
             _ => raw_a,
         };
         let new_b = if kind == K::ArrayConst {
-            self.translate_ty_from_delta(delta, Ty(raw_b), memo).0
+            self.translate_ty_from_delta_with_closures(delta, closures, Ty(raw_b), memo).0
         } else {
             raw_b
         };
@@ -583,7 +605,7 @@ impl World {
         let s1 = delta.args_start[rel + 1] as usize;
         let mut new_args = Vec::with_capacity(s1 - s0);
         for &arg in &delta.args[s0..s1] {
-            new_args.push(self.translate_ty_from_delta(delta, arg, memo));
+            new_args.push(self.translate_ty_from_delta_with_closures(delta, closures, arg, memo));
         }
         let interned = self.tys.intern(kind, new_a, new_b, &new_args);
         memo.insert(ty, interned);
@@ -605,18 +627,13 @@ pub struct WorkerWorldDelta {
     pub dyn_preds: Vec<Vec<crate::deps::DynPred>>,
 }
 
-pub type ImplsBySelfIndex = (Vec<(u16, u32)>, FastMap<u128, (u32, u32)>);
+pub type ImplsBySelfIndex = (std::sync::Arc<[(u16, u32)]>, std::sync::Arc<FastMap<u128, (u32, u32)>>);
 
 pub struct WorldSnapshot {
     pub base_tys: u32,
     pub base_defs: u32,
     pub base_dyns: u32,
-    tys_kind: Vec<K>,
-    tys_a: Vec<u32>,
-    tys_b: Vec<u32>,
-    tys_args_start: Vec<u32>,
-    tys_args: Vec<Ty>,
-    tys_opaque_defs: FastSet<u32>,
+    tys: Tys,
     syms: Syms,
     def_kind: Vec<DefKind>,
     def_name: Vec<u32>,
@@ -689,6 +706,10 @@ pub struct WorldSnapshot {
     ext_upstream_shard_dirs: Vec<std::path::PathBuf>,
     ext_upstream_next_dir: usize,
     ext_implemented_cache: FastMap<(u32, Ty), bool>,
+    ext_mono_index_recs_len: usize,
+    ext_mono_by_def_sorted: std::sync::Arc<[(u64, u16, u32)]>,
+    ext_layout_index_recs_len: usize,
+    ext_layout_by_key_sorted: std::sync::Arc<[(u64, u16, u32)]>,
 }
 
 impl WorldSnapshot {
@@ -697,12 +718,7 @@ impl WorldSnapshot {
             base_tys: world.tys.len() as u32,
             base_defs: world.def_kind.len() as u32,
             base_dyns: world.ext.dyn_hashes.len() as u32,
-            tys_kind: world.tys.kind.clone(),
-            tys_a: world.tys.a.clone(),
-            tys_b: world.tys.b.clone(),
-            tys_args_start: world.tys.args_start.clone(),
-            tys_args: world.tys.args.clone(),
-            tys_opaque_defs: world.tys.opaque_defs.clone(),
+            tys: world.tys.clone(),
             syms: world.syms.clone(),
             def_kind: world.def_kind.clone(),
             def_name: world.def_name.clone(),
@@ -775,21 +791,16 @@ impl WorldSnapshot {
             ext_upstream_shard_dirs: world.ext.upstream_shard_dirs.clone(),
             ext_upstream_next_dir: world.ext.upstream_next_dir,
             ext_implemented_cache: world.ext.implemented_cache.clone(),
+            ext_mono_index_recs_len: world.ext.mono_index_recs_len,
+            ext_mono_by_def_sorted: std::sync::Arc::clone(&world.ext.mono_by_def_sorted),
+            ext_layout_index_recs_len: world.ext.layout_index_recs_len,
+            ext_layout_by_key_sorted: std::sync::Arc::clone(&world.ext.layout_by_key_sorted),
         }
     }
 
     pub fn materialize(&self) -> World {
-        let mut tys = Tys::default();
-        tys.opaque_defs = self.tys_opaque_defs.clone();
-        let start = Tys::REGION.0 as usize + 1;
-        for idx in start..self.tys_kind.len() {
-            let s0 = self.tys_args_start[idx] as usize;
-            let s1 = self.tys_args_start[idx + 1] as usize;
-            let interned = tys.intern(self.tys_kind[idx], self.tys_a[idx], self.tys_b[idx], &self.tys_args[s0..s1]);
-            debug_assert_eq!(interned.0 as usize, idx);
-        }
         let mut world = World {
-            tys,
+            tys: self.tys.clone(),
             syms: self.syms.clone(),
             def_kind: self.def_kind.clone(),
             def_name: self.def_name.clone(),
@@ -846,7 +857,7 @@ impl WorldSnapshot {
             let _ = world.load_records(self.dep_records.clone(), None);
         }
         if let Some((ref pool, ref ranges)) = self.impls_index {
-            world.install_impls_by_self_index(pool.clone(), ranges.clone());
+            world.install_impls_by_self_index_arc(std::sync::Arc::clone(pool), std::sync::Arc::clone(ranges));
         }
         world.ext.def_of_hash = self.ext_def_of_hash.clone();
         world.ext.def_src = self.ext_def_src.clone();
@@ -868,6 +879,15 @@ impl WorldSnapshot {
         world.ext.upstream_shard_dirs = self.ext_upstream_shard_dirs.clone();
         world.ext.upstream_next_dir = self.ext_upstream_next_dir;
         world.ext.implemented_cache = self.ext_implemented_cache.clone();
+        if self.ext_mono_index_recs_len > 0 {
+            world.install_mono_index_arc(std::sync::Arc::clone(&self.ext_mono_by_def_sorted), self.ext_mono_index_recs_len);
+        }
+        if self.ext_layout_index_recs_len > 0 {
+            world.install_layout_index_arc(
+                std::sync::Arc::clone(&self.ext_layout_by_key_sorted),
+                self.ext_layout_index_recs_len,
+            );
+        }
         world
     }
 }

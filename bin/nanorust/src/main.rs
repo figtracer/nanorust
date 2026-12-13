@@ -44,9 +44,13 @@ const USAGE: &str = "usage: nanorust <command> [args]
   store verify [--repair]
                          rehash every blob and check every record
   store serve [--listen ADDR] [--read-only] [--max-size SIZE] [--upstream URL[,URL...]]
+              [--token TOK] [--write-token TOK] [--write-tokens-file PATH]
+              [--read-token TOK] [--read-tokens-file PATH] [--quarantine-dir DIR]
                          serve this store over HTTP to other machines' NANORUST_REMOTE;
                          with --upstream, also fill misses from (and forward uploads to) those servers
   store push             upload the local store's entries the NANORUST_REMOTE server lacks
+  store warm [--push] [--release] [--all-targets] [--locked] [--json] [--manifest-path PATH]...
+                         build manifest(s) into the local store and optionally push entries to NANORUST_REMOTE
 environment:
   NANORUST_HOME          state directory (default ~/.nanorust)
   NANORUST_STORE         store directory (default $NANORUST_HOME/store)
@@ -55,6 +59,8 @@ environment:
   NANORUST_REMOTE        http://host:port of a 'nanorust store serve' (a comma list shards the cache): read on a local miss,
                          written after each compile (NANORUST_REMOTE_PUSH=0 to only read)
   NANORUST_REMOTE_TOKEN  bearer token the server requires, when it was started with one
+  NANORUST_REMOTE_TOKEN_FILE
+                         file containing a rotating bearer token (used when NANORUST_REMOTE_TOKEN is unset)
   NANORUST_NODE_TIER=0   reach NANORUST_REMOTE directly instead of through the per-node cache daemon
   NANORUST_NODE_DIR      per-node daemon directory (default ~/.nanorust/node), shared by every NANORUST_HOME
   NANORUST_NODE_IDLE_SECONDS

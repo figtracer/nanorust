@@ -159,6 +159,7 @@ const FLAG_OPAQUE: u8 = 8;
 const FLAG_ERROR: u8 = 16;
 const FLAG_DYN: u8 = 32;
 
+#[derive(Clone)]
 pub struct Tys {
     pub kind: Vec<K>,
     pub a: Vec<u32>,

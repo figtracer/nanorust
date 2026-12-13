@@ -79,6 +79,13 @@ impl Listener {
             Listener::Unix(listener) => listener.accept().map(|(stream, _)| Stream::Unix(stream)),
         }
     }
+
+    pub fn display_addr(&self, fallback: &str) -> String {
+        match self {
+            Listener::Tcp(listener) => listener.local_addr().map_or_else(|_| fallback.to_string(), |addr| addr.to_string()),
+            Listener::Unix(_) => fallback.to_string(),
+        }
+    }
 }
 
 pub struct Response {
@@ -96,13 +103,15 @@ pub struct Remote {
     pub port: u16,
     pub socket: Option<PathBuf>,
     pub token: Option<String>,
+    token_source: Option<crate::config::TokenSource>,
     connection: Mutex<Option<Connection>>,
     pub requests: AtomicU64,
     pub connects: AtomicU64,
 }
 
 impl Remote {
-    pub fn parse(url: &str, token: Option<String>) -> Result<Remote, String> {
+    pub fn parse(url: &str, token_source: Option<crate::config::TokenSource>) -> Result<Remote, String> {
+        let token = token_source.as_ref().and_then(crate::config::TokenSource::current);
         if let Some(path) = url.strip_prefix(UNIX_PREFIX) {
             if !path.starts_with('/') || path.len() > UNIX_PATH_BYTES_MAX {
                 return Err(format!(
@@ -114,6 +123,7 @@ impl Remote {
                 port: 0,
                 socket: Some(PathBuf::from(path)),
                 token,
+                token_source,
                 connection: Mutex::new(None),
                 requests: AtomicU64::new(0),
                 connects: AtomicU64::new(0),
@@ -138,10 +148,24 @@ impl Remote {
             port,
             socket: None,
             token,
+            token_source,
             connection: Mutex::new(None),
             requests: AtomicU64::new(0),
             connects: AtomicU64::new(0),
         })
+    }
+
+    pub fn token_source(&self) -> Option<crate::config::TokenSource> {
+        self.token_source
+            .clone()
+            .or_else(|| self.token.clone().map(crate::config::TokenSource::Static))
+    }
+
+    fn bearer_token(&self) -> Option<String> {
+        match &self.token_source {
+            Some(source) => source.current(),
+            None => self.token.clone(),
+        }
     }
 
     fn connect(&self) -> io::Result<Stream> {
@@ -218,7 +242,7 @@ impl Remote {
             self.port,
             body.len()
         );
-        if let Some(token) = &self.token {
+        if let Some(token) = self.bearer_token() {
             head.push_str(&format!("Authorization: Bearer {token}\r\n"));
         }
         head.push_str("\r\n");
@@ -353,6 +377,16 @@ pub fn read_request(reader: &mut impl BufRead, body_max: u64) -> io::Result<Requ
 }
 
 pub fn respond(stream: &mut impl Write, status: u16, body: &[u8], keep: bool) -> io::Result<()> {
+    respond_with_content_type(stream, status, None, body, keep)
+}
+
+pub fn respond_with_content_type(
+    stream: &mut impl Write,
+    status: u16,
+    content_type: Option<&str>,
+    body: &[u8],
+    keep: bool,
+) -> io::Result<()> {
     let reason = match status {
         200 => "OK",
         201 => "Created",
@@ -364,11 +398,15 @@ pub fn respond(stream: &mut impl Write, status: u16, body: &[u8], keep: bool) ->
         503 => "Service Unavailable",
         _ => "Error",
     };
-    let head = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: {}\r\n\r\n",
+    let mut head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: {}\r\n",
         body.len(),
         if keep { "keep-alive" } else { "close" }
     );
+    if let Some(content_type) = content_type {
+        head.push_str(&format!("Content-Type: {content_type}\r\n"));
+    }
+    head.push_str("\r\n");
     stream.write_all(head.as_bytes())?;
     stream.write_all(body)?;
     stream.flush()

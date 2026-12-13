@@ -388,6 +388,10 @@ fn build_crate_with_deps_impl(
     };
     let recs_snap = world.ext.recs.clone();
     let has_ext = !recs_snap.is_empty();
+    let mono_recs_snap = world.ext.mono_recs.clone();
+    let layout_recs_snap = world.ext.layout_recs.clone();
+    let local_rec_snap = world.ext.local_rec;
+    let local_shards_snap = world.ext.local_shards.clone();
     let mut local_bodies_end = 0usize;
     let mut local_defs_end = 0u32;
     let mut checked_map: Vec<Option<Typeck>> = Vec::new();
@@ -404,6 +408,17 @@ fn build_crate_with_deps_impl(
         let h_impls = has_ext.then(|| {
             let recs_ref = &recs_snap;
             scope.spawn(move || World::build_impls_by_self_data(recs_ref))
+        });
+        let h_mono = (!mono_recs_snap.is_empty()).then(|| {
+            let recs_ref = &recs_snap;
+            let mr_ref = &mono_recs_snap;
+            let ls_ref = &local_shards_snap;
+            scope.spawn(move || World::build_mono_index_data(recs_ref, mr_ref, local_rec_snap, ls_ref))
+        });
+        let h_layout = (!layout_recs_snap.is_empty()).then(|| {
+            let recs_ref = &recs_snap;
+            let lr_ref = &layout_recs_snap;
+            scope.spawn(move || World::build_layout_index_data(recs_ref, lr_ref))
         });
         let root_node = root.file.ast.root();
         items.push_file(root, String::new());
@@ -446,8 +461,20 @@ fn build_crate_with_deps_impl(
         if let Some(h) = h_impls
             && let Ok((pool, ranges)) = h.join()
         {
-            impls_index = Some((pool.clone(), ranges.clone()));
-            world.install_impls_by_self_index(pool, ranges);
+            let pool_arc: std::sync::Arc<[(u16, u32)]> = std::sync::Arc::from(pool);
+            let ranges_arc = std::sync::Arc::new(ranges);
+            impls_index = Some((std::sync::Arc::clone(&pool_arc), std::sync::Arc::clone(&ranges_arc)));
+            world.install_impls_by_self_index_arc(pool_arc, ranges_arc);
+        }
+        if let Some(h) = h_mono
+            && let Ok(sorted) = h.join()
+        {
+            world.install_mono_index_arc(std::sync::Arc::from(sorted), mono_recs_snap.len());
+        }
+        if let Some(h) = h_layout
+            && let Ok(sorted) = h.join()
+        {
+            world.install_layout_index_arc(std::sync::Arc::from(sorted), layout_recs_snap.len());
         }
         let t2 = std::time::Instant::now();
         if let Err(e) = lower_signatures(&mut world, &mut items) {

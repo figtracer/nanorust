@@ -206,10 +206,10 @@ pub fn run_pass(module: &mut Module, pass: Pass) {
         inline::run(module, &mut |_, _, _, _| {});
         return;
     }
-    let nocapture = if pass == Pass::Escape {
-        alias::compute_nocapture(module)
+    let escape_nc = if pass == Pass::Escape {
+        escape::compute_escape_nocapture(module, &[])
     } else {
-        Vec::new()
+        escape::EscapeNocapture::default()
     };
     for index in 0..module.funcs.len() {
         let Some(mut body) = module.funcs[index].body.take() else {
@@ -218,7 +218,7 @@ pub fn run_pass(module: &mut Module, pass: Pass) {
         let noalias = noalias_params(module, FuncId::new(index));
         if pass == Pass::Escape {
             body.resolve_aliases();
-            escape::run(module, &mut body, &nocapture);
+            escape::run_with_facts(module, &mut body, &escape_nc);
         } else {
             run_function_pass(module, &mut body, pass, &noalias);
         }
@@ -312,6 +312,16 @@ fn step_facts(
     changed
 }
 
+fn step_escape(module: &Module, body: &mut Body, observer: &mut dyn Observer, escape_nc: &escape::EscapeNocapture) -> bool {
+    if !gate_allows(Pass::Escape) {
+        return false;
+    }
+    observer.before(Pass::Escape);
+    let changed = escape::run_with_facts(module, body, escape_nc);
+    observer.after(Pass::Escape, changed);
+    changed
+}
+
 fn step_ro(module: &Module, body: &mut Body, pass: Pass, observer: &mut dyn Observer, noalias: &[Option<u32>], readonly: &[bool]) -> bool {
     step_facts(module, body, pass, observer, noalias, &[], readonly, &[])
 }
@@ -335,6 +345,7 @@ fn early(
     nounwind: &[bool],
     readonly: &[bool],
     nocapture: &[u64],
+    escape_nc: &escape::EscapeNocapture,
     cold_funcs: &[bool],
     profile: OptProfile,
 ) {
@@ -421,7 +432,7 @@ fn early(
             dirty = true;
         }
     }
-    if step_facts(module, body, Pass::Escape, observer, noalias, nounwind, readonly, nocapture) {
+    if step_escape(module, body, observer, escape_nc) {
         dirty = true;
         if branchy(body) {
             if profile.is_size() {
@@ -539,6 +550,7 @@ fn late(
     nounwind: &[bool],
     readonly: &[bool],
     nocapture: &[u64],
+    escape_nc: &escape::EscapeNocapture,
     cold_funcs: &[bool],
     profile: OptProfile,
 ) {
@@ -548,7 +560,7 @@ fn late(
     let size_opt = profile.is_size();
     if !branchy(body) {
         let mut single_changed = sroa::forward_slot_copies(module, body, noalias, nocapture);
-        if step_facts(module, body, Pass::Escape, observer, noalias, nounwind, readonly, nocapture) {
+        if step_escape(module, body, observer, escape_nc) {
             single_changed = true;
             step_ro(module, body, Pass::Sroa, observer, noalias, readonly);
             step_ro(module, body, Pass::Fold, observer, noalias, readonly);
@@ -602,7 +614,7 @@ fn late(
                         break;
                     }
                     early(
-                        module, func, body, observer, noalias, resume, nounwind, readonly, nocapture, cold_funcs, profile,
+                        module, func, body, observer, noalias, resume, nounwind, readonly, nocapture, escape_nc, cold_funcs, profile,
                     );
                     step_ro(module, body, Pass::Cond, observer, noalias, readonly);
                     changed = true;
@@ -663,7 +675,7 @@ fn late(
             }
             cyc = has_cycle(body);
         }
-        if step_facts(module, body, Pass::Escape, observer, noalias, nounwind, readonly, nocapture) {
+        if step_escape(module, body, observer, escape_nc) {
             changed = true;
             if branchy(body) {
                 if size_opt {
@@ -715,7 +727,7 @@ fn late(
                         break;
                     }
                     early(
-                        module, func, body, observer, noalias, resume, nounwind, readonly, nocapture, cold_funcs, profile,
+                        module, func, body, observer, noalias, resume, nounwind, readonly, nocapture, escape_nc, cold_funcs, profile,
                     );
                     step_ro(module, body, Pass::Cond, observer, noalias, readonly);
                     loop_xformed = true;
@@ -746,7 +758,7 @@ fn late(
                 }
                 if !loop_xformed && step_ro(module, body, Pass::Unroll, observer, noalias, readonly) {
                     early(
-                        module, func, body, observer, noalias, resume, nounwind, readonly, nocapture, cold_funcs, profile,
+                        module, func, body, observer, noalias, resume, nounwind, readonly, nocapture, escape_nc, cold_funcs, profile,
                     );
                     step_ro(module, body, Pass::Cond, observer, noalias, readonly);
                     changed = true;
@@ -811,14 +823,14 @@ fn late(
         }
         if !is_cold && !size_opt && has_cycle(body) && unroll::run_fixed(body) {
             early(
-                module, func, body, observer, noalias, resume, nounwind, readonly, nocapture, cold_funcs, profile,
+                module, func, body, observer, noalias, resume, nounwind, readonly, nocapture, escape_nc, cold_funcs, profile,
             );
             step_ro(module, body, Pass::Cond, observer, noalias, readonly);
             dse::run_with_nocapture(module, body, noalias, nounwind, nocapture);
             step_ro(module, body, Pass::Dce, observer, noalias, readonly);
             step_ro(module, body, Pass::Cfg, observer, noalias, readonly);
         }
-        if step_facts(module, body, Pass::Escape, observer, noalias, nounwind, readonly, nocapture) {
+        if step_escape(module, body, observer, escape_nc) {
             if branchy(body) {
                 if size_opt {
                     cfgopt::run_for_size(module, body, noalias);
@@ -931,6 +943,8 @@ pub fn optimize_threads_marked_with_profile_and_facts(
     let ext_nocapture: &[u64] = &facts.nocapture;
     let cold_funcs = cfgopt::compute_cold_funcs(module);
     let cold_ref: &[bool] = &cold_funcs;
+    let early_escape_nc = escape::compute_escape_nocapture(module, ext_nocapture);
+    let early_escape_ref: &escape::EscapeNocapture = &early_escape_nc;
     inline::run_parallel_with_profile_and_facts(
         module,
         threads,
@@ -950,6 +964,7 @@ pub fn optimize_threads_marked_with_profile_and_facts(
                 nounwind,
                 ext_readonly,
                 ext_nocapture,
+                early_escape_ref,
                 cold_ref,
                 profile,
             );
@@ -959,12 +974,14 @@ pub fn optimize_threads_marked_with_profile_and_facts(
     inline::strip_noop_calls(module);
     let (_, late_nounwind) = inline::lower_nounwind_invokes_keep(module, &facts.nounwind);
     inline::strip_dead_locals(module);
-    let (late_readonly, late_nocapture) = std::thread::scope(|scope| {
+    let (late_readonly, late_nocapture, late_escape_nc) = std::thread::scope(|scope| {
         let shared: &Module = module;
         let nc_handle = scope.spawn(|| alias::compute_nocapture_with_external(shared, ext_nocapture));
+        let esc_handle = scope.spawn(|| escape::compute_escape_nocapture(shared, ext_nocapture));
         let ro = alias::compute_readonly_with_external(shared, ext_readonly);
         let nc = nc_handle.join().expect("nocapture thread");
-        (ro, nc)
+        let esc = esc_handle.join().expect("escape nocapture thread");
+        (ro, nc, esc)
     });
     after_inline();
     let mut work: Vec<(u32, u32)> = Vec::new();
@@ -986,6 +1003,7 @@ pub fn optimize_threads_marked_with_profile_and_facts(
         let nounwind_ref: &[bool] = &late_nounwind;
         let readonly_ref: &[bool] = &late_readonly;
         let nocapture_ref: &[u64] = &late_nocapture;
+        let escape_nc_ref: &escape::EscapeNocapture = &late_escape_nc;
         let work_slice: &[(u32, u32)] = &work;
         let heavy_end = work_slice.partition_point(|&(_, w)| w >= 64);
         let next_heavy = std::sync::atomic::AtomicUsize::new(0);
@@ -1015,6 +1033,7 @@ pub fn optimize_threads_marked_with_profile_and_facts(
                             nounwind_ref,
                             readonly_ref,
                             nocapture_ref,
+                            escape_nc_ref,
                             cold_ref,
                             profile,
                         );
@@ -1041,6 +1060,7 @@ pub fn optimize_threads_marked_with_profile_and_facts(
                                 nounwind_ref,
                                 readonly_ref,
                                 nocapture_ref,
+                                escape_nc_ref,
                                 cold_ref,
                                 profile,
                             );
@@ -1081,6 +1101,7 @@ pub fn optimize_observed_with_profile_and_facts(
     let ext_readonly: &[bool] = &facts.readonly;
     let ext_nocapture: &[u64] = &facts.nocapture;
     let cold_funcs = cfgopt::compute_cold_funcs(module);
+    let early_escape_nc = escape::compute_escape_nocapture(module, ext_nocapture);
     inline::run_with_profile_and_facts(
         module,
         profile,
@@ -1099,6 +1120,7 @@ pub fn optimize_observed_with_profile_and_facts(
                 nounwind,
                 ext_readonly,
                 ext_nocapture,
+                &early_escape_nc,
                 &cold_funcs,
                 profile,
             );
@@ -1110,6 +1132,7 @@ pub fn optimize_observed_with_profile_and_facts(
     inline::strip_dead_locals(module);
     let late_readonly = alias::compute_readonly_with_external(module, ext_readonly);
     let late_nocapture = alias::compute_nocapture_with_external(module, ext_nocapture);
+    let late_escape_nc = escape::compute_escape_nocapture(module, ext_nocapture);
     for index in 0..module.funcs.len() {
         let Some(mut body) = module.funcs[index].body.take() else {
             continue;
@@ -1126,6 +1149,7 @@ pub fn optimize_observed_with_profile_and_facts(
             &late_nounwind,
             &late_readonly,
             &late_nocapture,
+            &late_escape_nc,
             &cold_funcs,
             profile,
         );

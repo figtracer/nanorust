@@ -1119,6 +1119,23 @@ impl Lower<'_> {
         let values = self.body.list(args);
         let dst = self.result(inst, 0).one();
         if matches!(op, X86Op::Fmadd64 | X86Op::Fmadd32) {
+            if self.has(nanorust_ir::features::FMA) {
+                let precision = if op == X86Op::Fmadd64 {
+                    crate::regs::Precision::F64
+                } else {
+                    crate::regs::Precision::F32
+                };
+                self.emit_vex_fma_fused(
+                    crate::inst::VexFmaKind::Fmadd213,
+                    precision,
+                    true,
+                    dst,
+                    values[0],
+                    values[1],
+                    values[2],
+                )?;
+                return Ok(());
+            }
             let a = self.get_one(values[0])?;
             let b = self.get_one(values[1])?;
             let c = self.get_one(values[2])?;

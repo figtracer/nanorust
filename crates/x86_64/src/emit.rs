@@ -824,7 +824,8 @@ impl Mirrors {
             | MInst::RoundScalarVec { dst: Reg::Physical(d), .. }
             | MInst::RoundPacked { dst: Reg::Physical(d), .. }
             | MInst::CvtPackedFloatToInt { dst: Reg::Physical(d), .. }
-            | MInst::VexVarShiftD { dst: Reg::Physical(d), .. }
+            | MInst::VexVarShift { dst: Reg::Physical(d), .. }
+            | MInst::VexFma { dst: Reg::Physical(d), .. }
             | MInst::MovToXmm { dst: Reg::Physical(d), .. }
             | MInst::Sse { dst: Reg::Physical(d), .. }
             | MInst::SseMem { dst: Reg::Physical(d), .. }
@@ -7138,7 +7139,11 @@ fn inst_preserves_flags(inst: &Inst) -> bool {
             | Inst::RoundPacked { .. }
             | Inst::CvtFloatToIntRound { .. }
             | Inst::CvtPackedFloatToInt { .. }
-            | Inst::VexVarShiftD { .. }
+            | Inst::VexVarShift { .. }
+            | Inst::VexFma { .. }
+            | Inst::VexLoadYmm { .. }
+            | Inst::VexStoreYmm { .. }
+            | Inst::Vzeroupper
             | Inst::Load { .. }
             | Inst::Store { .. }
             | Inst::StoreI { .. }
@@ -8837,17 +8842,86 @@ impl Emitter<'_> {
                 dst: xmm(dst),
                 src: xmm(src),
             }),
-            MInst::VexVarShiftD {
-                arithmetic,
-                dst,
-                src,
-                count,
-            } => self.put(Inst::VexVarShiftD {
-                arithmetic,
+            MInst::VexVarShift { op, dst, src, count } => self.put(Inst::VexVarShift {
+                op,
+                wide: false,
                 dst: xmm(dst),
                 src: xmm(src),
                 count: xmm(count),
             }),
+            MInst::VexFma {
+                kind,
+                precision,
+                scalar,
+                dst,
+                src1,
+                src2,
+            } => self.put(Inst::VexFma {
+                kind,
+                wide: false,
+                precision,
+                scalar,
+                dst: xmm(dst),
+                src1: xmm(src1),
+                src2: xmm(src2),
+            }),
+            MInst::Vex256FmaMem {
+                kind,
+                precision,
+                dst_ptr,
+                a_ptr,
+                b_ptr,
+                c_ptr,
+            } => {
+                self.put(Inst::VexLoadYmm {
+                    dst: Xmm::new(0),
+                    src: Mem::base(gpr(a_ptr), 0),
+                });
+                self.put(Inst::VexLoadYmm {
+                    dst: Xmm::new(1),
+                    src: Mem::base(gpr(b_ptr), 0),
+                });
+                self.put(Inst::VexLoadYmm {
+                    dst: Xmm::new(2),
+                    src: Mem::base(gpr(c_ptr), 0),
+                });
+                self.put(Inst::VexFma {
+                    kind,
+                    wide: true,
+                    precision,
+                    scalar: false,
+                    dst: Xmm::new(0),
+                    src1: Xmm::new(1),
+                    src2: Xmm::new(2),
+                });
+                self.put(Inst::VexStoreYmm {
+                    dst: Mem::base(gpr(dst_ptr), 0),
+                    src: Xmm::new(0),
+                });
+                self.put(Inst::Vzeroupper);
+            }
+            MInst::Vex256VarShiftMem { op, dst_ptr, a_ptr, b_ptr } => {
+                self.put(Inst::VexLoadYmm {
+                    dst: Xmm::new(0),
+                    src: Mem::base(gpr(a_ptr), 0),
+                });
+                self.put(Inst::VexLoadYmm {
+                    dst: Xmm::new(1),
+                    src: Mem::base(gpr(b_ptr), 0),
+                });
+                self.put(Inst::VexVarShift {
+                    op,
+                    wide: true,
+                    dst: Xmm::new(0),
+                    src: Xmm::new(0),
+                    count: Xmm::new(1),
+                });
+                self.put(Inst::VexStoreYmm {
+                    dst: Mem::base(gpr(dst_ptr), 0),
+                    src: Xmm::new(0),
+                });
+                self.put(Inst::Vzeroupper);
+            }
             MInst::Logic { op, precision, dst, src } => self.put(Inst::Logic {
                 op,
                 precision,

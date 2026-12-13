@@ -320,6 +320,10 @@ pub fn nanorust_linker() -> Option<std::path::PathBuf> {
     linker.is_file().then_some(linker)
 }
 
+pub fn ensure_linker_shim() {
+    let _ = nanorust_linker_shim();
+}
+
 fn nanorust_linker_shim() -> Option<std::path::PathBuf> {
     let linker = nanorust_linker()?;
     let directory = linker.parent()?.join(LINKER_SHIM_DIRECTORY);

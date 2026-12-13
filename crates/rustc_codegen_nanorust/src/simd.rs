@@ -532,7 +532,10 @@ fn lower_simd_lanes<'tcx>(
             let b = lanes_of(fx, values[1])?;
             let c = lanes_of(fx, values[2])?;
             let out = dest_lanes(fx, dest)?;
-            if fx.tcx.sess.target.arch == rustc_target::spec::Arch::AArch64 {
+            if fx.tcx.sess.target.arch == rustc_target::spec::Arch::AArch64
+                || (fx.tcx.sess.target.arch == rustc_target::spec::Arch::X86_64
+                    && (function_features(fx) & nanorust_ir::features::FMA) != 0)
+            {
                 let op = if a.ty == Type::F32 { X86Op::Fmadd32 } else { X86Op::Fmadd64 };
                 for index in 0..a.count {
                     let x = load_lane(fx, &a, index);
@@ -1188,28 +1191,44 @@ fn lower_llvm_intrinsic_values<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, 
         | "llvm.x86.avx512.psrav.w.128"
         | "llvm.x86.avx512.psrav.w.256"
         | "llvm.x86.avx512.psrav.w.512" => {
-            if matches!(
-                name,
-                "llvm.x86.avx2.psrlv.d" | "llvm.x86.avx2.psrlv.d.256" | "llvm.x86.avx2.psrav.d" | "llvm.x86.avx2.psrav.d.256"
-            ) && fx.tcx.sess.target.arch == rustc_target::spec::Arch::X86_64
+            if fx.tcx.sess.target.arch == rustc_target::spec::Arch::X86_64
                 && (function_features(fx) & nanorust_ir::features::AVX2) != 0
                 && values.len() == 2
-                && matches!(values[0].layout.size.bytes(), 16 | 32)
             {
-                let chunks = (values[0].layout.size.bytes() / 16) as usize;
-                let a = load_v128_chunks(fx, values[0], chunks)?;
-                let b = load_v128_chunks(fx, values[1], chunks)?;
-                let intr = if name.contains("psrav") {
-                    "__nanorust_x86_vpsravd"
-                } else {
-                    "__nanorust_x86_vpsrlvd"
+                let shift_intr_128 = match name {
+                    "llvm.x86.avx2.psllv.d" => Some("__nanorust_x86_vpsllvd"),
+                    "llvm.x86.avx2.psrlv.d" => Some("__nanorust_x86_vpsrlvd"),
+                    "llvm.x86.avx2.psrav.d" => Some("__nanorust_x86_vpsravd"),
+                    "llvm.x86.avx2.psllv.q" => Some("__nanorust_x86_vpsllvq"),
+                    "llvm.x86.avx2.psrlv.q" => Some("__nanorust_x86_vpsrlvq"),
+                    _ => None,
                 };
-                let mut out = [a[0]; 4];
-                for c in 0..chunks {
-                    out[c] = call_x86_intrinsic(fx, intr, &[Type::V128, Type::V128], Type::V128, &[a[c], b[c]])?;
+                if let Some(intr) = shift_intr_128
+                    && values[0].layout.size.bytes() == 16
+                {
+                    let a = load_v128_chunks(fx, values[0], 1)?;
+                    let b = load_v128_chunks(fx, values[1], 1)?;
+                    let res = call_x86_intrinsic(fx, intr, &[Type::V128, Type::V128], Type::V128, &[a[0], b[0]])?;
+                    store_v128_chunks(fx, dest, 1, &[res])?;
+                    return Ok(true);
                 }
-                store_v128_chunks(fx, dest, chunks, &out[..chunks])?;
-                return Ok(true);
+                let shift_intr_256 = match name {
+                    "llvm.x86.avx2.psllv.d.256" => Some("__nanorust_x86_vpsllvd_256"),
+                    "llvm.x86.avx2.psrlv.d.256" => Some("__nanorust_x86_vpsrlvd_256"),
+                    "llvm.x86.avx2.psrav.d.256" => Some("__nanorust_x86_vpsravd_256"),
+                    "llvm.x86.avx2.psllv.q.256" => Some("__nanorust_x86_vpsllvq_256"),
+                    "llvm.x86.avx2.psrlv.q.256" => Some("__nanorust_x86_vpsrlvq_256"),
+                    _ => None,
+                };
+                if let Some(intr) = shift_intr_256
+                    && values[0].layout.size.bytes() == 32
+                {
+                    let a_ptr = vec_ptr(fx, values[0])?;
+                    let b_ptr = vec_ptr(fx, values[1])?;
+                    let (out_ptr, _) = dest.addr()?;
+                    call_x86_void_intrinsic(fx, intr, &[Type::Ptr, Type::Ptr, Type::Ptr], &[out_ptr, a_ptr, b_ptr])?;
+                    return Ok(true);
+                }
             }
             let ty = if name.contains("v.w") {
                 Type::I16
@@ -2731,6 +2750,12 @@ fn call_x86_intrinsic(fx: &mut FunctionCx<'_, '_>, name: &str, params: &[Type], 
     Ok(res[0])
 }
 
+fn call_x86_void_intrinsic(fx: &mut FunctionCx<'_, '_>, name: &str, params: &[Type], args: &[Value]) -> R<()> {
+    let id = x86_intrinsic(fx, name, params, &[])?;
+    fx.b.call(id, args, &[]);
+    Ok(())
+}
+
 fn function_features(fx: &FunctionCx<'_, '_>) -> u64 {
     match fx.mcx.instances.get(&fx.instance) {
         Some(id) => fx.mcx.module.funcs[id.index()].target_features,
@@ -4149,6 +4174,52 @@ fn try_wide_v128<'tcx>(
             }
             store_v128_chunks(fx, dest, dst.chunks, &out)?;
             Ok(true)
+        }
+        "simd_fma" | "simd_relaxed_fma"
+            if fx.tcx.sess.target.arch == rustc_target::spec::Arch::X86_64 && (function_features(fx) & nanorust_ir::features::FMA) != 0 =>
+        {
+            let (Some(src), Some(dst)) = (src_shape, dst_shape) else {
+                return Ok(false);
+            };
+            if src != dst || !src.lanes.is_float() || values.len() != 3 {
+                return Ok(false);
+            }
+            if src.chunks == 1 {
+                let intr = match src.lanes {
+                    VLanes::F32x4 => "__nanorust_x86_vfmadd213ps",
+                    VLanes::F64x2 => "__nanorust_x86_vfmadd213pd",
+                    _ => return Ok(false),
+                };
+                let a = load_v128_chunks(fx, values[0], 1)?;
+                let b = load_v128_chunks(fx, values[1], 1)?;
+                let c = load_v128_chunks(fx, values[2], 1)?;
+                let res = call_x86_intrinsic(fx, intr, &[Type::V128, Type::V128, Type::V128], Type::V128, &[a[0], b[0], c[0]])?;
+                store_v128_chunks(fx, dest, 1, &[res])?;
+                return Ok(true);
+            }
+            if src.chunks == 2 || src.chunks == 4 {
+                let intr = match src.lanes {
+                    VLanes::F32x4 => "__nanorust_x86_vfmadd213ps_256",
+                    VLanes::F64x2 => "__nanorust_x86_vfmadd213pd_256",
+                    _ => return Ok(false),
+                };
+                let a_ptr = vec_ptr(fx, values[0])?;
+                let b_ptr = vec_ptr(fx, values[1])?;
+                let c_ptr = vec_ptr(fx, values[2])?;
+                let (out_ptr, _) = dest.addr()?;
+                let params = [Type::Ptr, Type::Ptr, Type::Ptr, Type::Ptr];
+                call_x86_void_intrinsic(fx, intr, &params, &[out_ptr, a_ptr, b_ptr, c_ptr])?;
+                if src.chunks == 4 {
+                    let off = fx.b.iconst(Type::Ptr, 32);
+                    let a2 = fx.b.binary(BinaryOp::Iadd, a_ptr, off);
+                    let b2 = fx.b.binary(BinaryOp::Iadd, b_ptr, off);
+                    let c2 = fx.b.binary(BinaryOp::Iadd, c_ptr, off);
+                    let o2 = fx.b.binary(BinaryOp::Iadd, out_ptr, off);
+                    call_x86_void_intrinsic(fx, intr, &params, &[o2, a2, b2, c2])?;
+                }
+                return Ok(true);
+            }
+            Ok(false)
         }
         "simd_shl" | "simd_shr" => {
             let (Some(src), Some(dst)) = (src_shape, dst_shape) else {

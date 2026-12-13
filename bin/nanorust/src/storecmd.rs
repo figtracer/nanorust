@@ -6,7 +6,8 @@ use nanorust::sha256::Digest;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant, SystemTime};
 
 macro_rules! say {
     ($($argument:tt)*) => {{
@@ -103,23 +104,24 @@ pub fn run(args: &[String]) -> i32 {
         Some("verify") => verify(&store, args.iter().any(|arg| arg == "--repair")),
         Some("serve") => crate::serve::serve(store, &args[1..]),
         Some("push") => push_all(&store),
+        Some("warm") => warm(&store, &args[1..]),
         _ => {
             eprintln!(
-                "usage: nanorust store stats | gc [--max-size SIZE] | verify [--repair] | serve [--listen ADDR] [--read-only] [--max-size SIZE] [--upstream URL[,URL...]] | push"
+                "usage: nanorust store stats | gc [--max-size SIZE] | verify [--repair] | serve [--listen ADDR] [--read-only] [--max-size SIZE] [--upstream URL[,URL...]] [--token TOK] [--write-token TOK] [--write-tokens-file PATH] [--read-token TOK] [--read-tokens-file PATH] [--quarantine-dir DIR] | push | warm [--push] [--release] [--all-targets] [--locked] [--json] [--manifest-path PATH]..."
             );
             2
         }
     }
 }
 
-fn push_all(store: &Store) -> i32 {
-    let config = Config::from_env();
-    let Some(mirror) = crate::mirror::direct_from_env(&config.home) else {
-        eprintln!(
-            "nanorust store push: set NANORUST_REMOTE=http://host:port[,http://host2:port] (or it was unreachable in the last minute)"
-        );
-        return 2;
-    };
+struct PushSummary {
+    total: usize,
+    sent: usize,
+    skipped: usize,
+    failed: usize,
+}
+
+fn push_entries(store: &Store, mirror: &crate::mirror::Mirror, label: &str) -> PushSummary {
     let mut entries: Vec<(Digest, Digest)> = Vec::new();
     for (directory, _) in files_two_deep(&store.layout.manifests()) {
         let Some(pre_key) = directory.file_name().and_then(|name| name.to_str()).and_then(Digest::from_hex) else {
@@ -141,16 +143,192 @@ fn push_all(store: &Store) -> i32 {
             Err(error) => {
                 failed += 1;
                 if failed <= 3 {
-                    eprintln!("nanorust store push: {}: {error}", pre_key.hex());
+                    eprintln!("nanorust store {label}: {}: {error}", pre_key.hex());
                 }
             }
         }
     }
+    PushSummary {
+        total: entries.len(),
+        sent,
+        skipped,
+        failed,
+    }
+}
+
+fn push_all(store: &Store) -> i32 {
+    let config = Config::from_env();
+    let Some(mirror) = crate::mirror::direct_from_env(&config.home) else {
+        eprintln!(
+            "nanorust store push: set NANORUST_REMOTE=http://host:port[,http://host2:port] (or it was unreachable in the last minute)"
+        );
+        return 2;
+    };
+    let summary = push_entries(store, &mirror, "push");
     say!(
-        "nanorust store push: {} entries: {sent} sent, {skipped} already there, {failed} failed",
-        entries.len()
+        "nanorust store push: {} entries: {} sent, {} already there, {} failed",
+        summary.total,
+        summary.sent,
+        summary.skipped,
+        summary.failed
     );
-    if failed == 0 { 0 } else { 1 }
+    if summary.failed == 0 { 0 } else { 1 }
+}
+
+fn json_u64(value: &nanorust::json::Value, key: &str) -> u64 {
+    match value.get(key) {
+        Some(nanorust::json::Value::Number(text)) => text.parse::<u64>().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+fn warm(store: &Store, args: &[String]) -> i32 {
+    let mut push = false;
+    let mut release = false;
+    let mut all_targets = false;
+    let mut locked = false;
+    let mut json = false;
+    let mut target_dir: Option<String> = None;
+    let mut manifests: Vec<String> = Vec::new();
+    let mut index = 0usize;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        if arg == "--push" {
+            push = true;
+        } else if arg == "--release" {
+            release = true;
+        } else if arg == "--all-targets" {
+            all_targets = true;
+        } else if arg == "--locked" {
+            locked = true;
+        } else if arg == "--json" {
+            json = true;
+        } else if arg == "--manifest-path" {
+            let Some(path) = args.get(index + 1) else {
+                eprintln!("nanorust store warm: --manifest-path needs a path");
+                return 2;
+            };
+            manifests.push(path.clone());
+            index += 1;
+        } else if let Some(path) = arg.strip_prefix("--manifest-path=") {
+            if path.is_empty() {
+                eprintln!("nanorust store warm: --manifest-path needs a path");
+                return 2;
+            }
+            manifests.push(path.to_string());
+        } else if arg == "--target-dir" {
+            let Some(path) = args.get(index + 1) else {
+                eprintln!("nanorust store warm: --target-dir needs a path");
+                return 2;
+            };
+            target_dir = Some(path.clone());
+            index += 1;
+        } else if let Some(path) = arg.strip_prefix("--target-dir=") {
+            if path.is_empty() {
+                eprintln!("nanorust store warm: --target-dir needs a path");
+                return 2;
+            }
+            target_dir = Some(path.to_string());
+        } else {
+            eprintln!(
+                "usage: nanorust store warm [--push] [--release] [--all-targets] [--locked] [--json] [--target-dir DIR] [--manifest-path PATH]..."
+            );
+            return 2;
+        }
+        index += 1;
+    }
+    if manifests.is_empty() {
+        manifests.push("Cargo.toml".to_string());
+    }
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(error) => {
+            eprintln!("nanorust store warm: cannot find own executable: {error}");
+            return 1;
+        }
+    };
+    let clock = Instant::now();
+    let mut warmed = 0usize;
+    let mut restored = 0u64;
+    let mut compiled = 0u64;
+    let mut exit_code = 0i32;
+    for (step, manifest) in manifests.iter().enumerate() {
+        let telemetry = store.layout.tmp().join(crate::store::temporary_name(&format!("warm-{step}.jsonl")));
+        let mut command = Command::new(&exe);
+        command.arg("build").args(["--manifest-path", manifest]);
+        if release {
+            command.arg("--release");
+        }
+        if all_targets {
+            command.arg("--all-targets");
+        }
+        if locked {
+            command.arg("--locked");
+        }
+        if let Some(dir) = &target_dir {
+            command.args(["--target-dir", dir]);
+        }
+        command
+            .env("NANORUST_REMOTE_PUSH", "0")
+            .env("NANORUST_JOURNAL", "0")
+            .env("NANORUST_TELEMETRY_JSON", &telemetry)
+            .env_remove("NANORUST_WRAPPER")
+            .env_remove("NANORUST_SHIM_ACTIVE");
+        if json {
+            command.stdout(Stdio::null());
+        }
+        let status = match command.status() {
+            Ok(status) => status,
+            Err(error) => {
+                eprintln!("nanorust store warm: cannot build {manifest}: {error}");
+                let _ = fs::remove_file(&telemetry);
+                exit_code = 1;
+                break;
+            }
+        };
+        if let Ok(text) = fs::read_to_string(&telemetry) {
+            for line in text.lines() {
+                if let Ok(row) = nanorust::json::parse(line) {
+                    restored += json_u64(&row, "restored_local") + json_u64(&row, "restored_remote");
+                    compiled += json_u64(&row, "compiled");
+                }
+            }
+        }
+        let _ = fs::remove_file(&telemetry);
+        if !status.success() {
+            exit_code = status.code().unwrap_or(1);
+            break;
+        }
+        warmed += 1;
+    }
+    let mut uploaded = 0usize;
+    if exit_code == 0 && push {
+        let config = Config::from_env();
+        if crate::mirror::remote_url(&config.home).is_some() {
+            match crate::mirror::direct_from_env(&config.home) {
+                Some(mirror) => {
+                    let summary = push_entries(store, &mirror, "warm");
+                    uploaded = summary.sent;
+                    if summary.failed > 0 {
+                        exit_code = 1;
+                    }
+                }
+                None => {
+                    eprintln!("nanorust store warm: remote is unavailable");
+                    exit_code = 1;
+                }
+            }
+        }
+    }
+    let elapsed_ms = u64::try_from(clock.elapsed().as_millis()).unwrap_or(u64::MAX);
+    if json {
+        say!(
+            "{{\"manifests\":{warmed},\"restored\":{restored},\"compiled\":{compiled},\"uploaded\":{uploaded},\"elapsed_ms\":{elapsed_ms}}}"
+        );
+    } else {
+        say!("nanorust store warm: manifests={warmed} restored={restored} compiled={compiled} uploaded={uploaded} elapsed_ms={elapsed_ms}");
+    }
+    exit_code
 }
 
 fn stats(store: &Store) -> i32 {

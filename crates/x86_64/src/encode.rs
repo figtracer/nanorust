@@ -1,5 +1,6 @@
 use crate::inst::{
     AluOp, BitCountOp, BitImmOp, DoubleShiftOp, ExtendFrom, Inst, Label, LogicOp, Mem, ShiftOp, SseOp, Symbol, SymbolAccess, UnaryOp,
+    VexFmaKind, VexVarShiftOp,
 };
 use crate::regs::{Cond, Gpr, Precision, Width};
 
@@ -335,16 +336,33 @@ impl Encoder {
         self.moved_end(offset)
     }
 
-    fn vex3_0f38_66_rr(&mut self, opcode: u8, reg: u8, vvvv: u8, rm: u8) {
+    #[allow(clippy::too_many_arguments)]
+    fn vex3_rr(&mut self, map: u8, pp: u8, w: bool, l: bool, opcode: u8, reg: u8, vvvv: u8, rm: u8) {
         let r = (reg >> 3) & 1;
         let b = (rm >> 3) & 1;
-        let b1 = ((r ^ 1) << 7) | (1 << 6) | ((b ^ 1) << 5) | 2;
-        let b2 = (((!vvvv) & 0x0f) << 3) | 1;
+        let b1 = ((r ^ 1) << 7) | (1 << 6) | ((b ^ 1) << 5) | (map & 0x1f);
+        let b2 = (u8::from(w) << 7) | (((!vvvv) & 0x0f) << 3) | (u8::from(l) << 2) | (pp & 3);
         self.bytes.push(0xc4);
         self.bytes.push(b1);
         self.bytes.push(b2);
         self.bytes.push(opcode);
         self.bytes.push(0xc0 | ((reg & 7) << 3) | (rm & 7));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn vex3_rm(&mut self, map: u8, pp: u8, w: bool, l: bool, opcode: u8, reg: u8, vvvv: u8, mem: &Mem) {
+        let r = (reg >> 3) & 1;
+        let (x, b) = match *mem {
+            Mem::Base { base, index, .. } => (index.map_or(0, |(idx, _)| (idx.number() >> 3) & 1), (base.number() >> 3) & 1),
+            _ => (0, 0),
+        };
+        let b1 = ((r ^ 1) << 7) | ((x ^ 1) << 6) | ((b ^ 1) << 5) | (map & 0x1f);
+        let b2 = (u8::from(w) << 7) | (((!vvvv) & 0x0f) << 3) | (u8::from(l) << 2) | (pp & 3);
+        self.bytes.push(0xc4);
+        self.bytes.push(b1);
+        self.bytes.push(b2);
+        self.bytes.push(opcode);
+        self.mem_operand(reg, mem, 0);
     }
 
     fn removed_until(&self, offset: u32) -> u32 {
@@ -1181,14 +1199,47 @@ impl Encoder {
                 };
                 self.op_rr(&[prefix], false, &[0x0f, opcode], dst.number(), src.number(), false);
             }
-            Inst::VexVarShiftD {
-                arithmetic,
+            Inst::VexVarShift { op, wide, dst, src, count } => {
+                let (w, opcode) = match op {
+                    VexVarShiftOp::SllD => (false, 0x47),
+                    VexVarShiftOp::SrlD => (false, 0x45),
+                    VexVarShiftOp::SraD => (false, 0x46),
+                    VexVarShiftOp::SllQ => (true, 0x47),
+                    VexVarShiftOp::SrlQ => (true, 0x45),
+                };
+                self.vex3_rr(2, 1, w, wide, opcode, dst.number(), src.number(), count.number());
+            }
+            Inst::VexFma {
+                kind,
+                wide,
+                precision,
+                scalar,
                 dst,
-                src,
-                count,
+                src1,
+                src2,
             } => {
-                let opcode = if arithmetic { 0x46 } else { 0x45 };
-                self.vex3_0f38_66_rr(opcode, dst.number(), src.number(), count.number());
+                let w = precision == Precision::F64;
+                let l = wide && !scalar;
+                let opcode = match (kind, scalar) {
+                    (VexFmaKind::Fmadd213, false) => 0xa8,
+                    (VexFmaKind::Fmadd213, true) => 0xa9,
+                    (VexFmaKind::Fmsub213, false) => 0xaa,
+                    (VexFmaKind::Fmsub213, true) => 0xab,
+                    (VexFmaKind::Fnmadd213, false) => 0xac,
+                    (VexFmaKind::Fnmadd213, true) => 0xad,
+                    (VexFmaKind::Fnmsub213, false) => 0xae,
+                    (VexFmaKind::Fnmsub213, true) => 0xaf,
+                };
+                self.vex3_rr(2, 1, w, l, opcode, dst.number(), src1.number(), src2.number());
+            }
+            Inst::VexLoadYmm { dst, src } => {
+                self.vex3_rm(1, 0, false, true, 0x10, dst.number(), 0, &src);
+            }
+            Inst::VexStoreYmm { dst, src } => {
+                self.vex3_rm(1, 0, false, true, 0x11, src.number(), 0, &dst);
+            }
+            Inst::Vzeroupper => {
+                self.put_slice(&[0xc5, 0xf8, 0x77]);
             }
             Inst::SseRM { op, precision, dst, src } => {
                 self.op_rm(

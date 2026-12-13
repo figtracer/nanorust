@@ -566,10 +566,11 @@ pub struct Lower<'a> {
     fast: bool,
     has_invoke: bool,
     inst_index: usize,
-    current_block: u32,
+    pub current_block: u32,
     next_inst: Option<Inst>,
     prev_inst: Option<Inst>,
     pub pending_flag: Option<(Value, Cond)>,
+    pub last_wide_udiv: Option<(u32, Value, u128, VReg, VReg)>,
 }
 
 impl<'a> Lower<'a> {
@@ -629,6 +630,7 @@ impl<'a> Lower<'a> {
             next_inst: None,
             prev_inst: None,
             pending_flag: None,
+            last_wide_udiv: None,
         };
         for slot in &body.slots {
             if slot.align > FRAME_ALIGN_BYTES_MAX {
@@ -1377,9 +1379,7 @@ impl<'a> Lower<'a> {
             }
             for &inst in &body.blocks[b].insts {
                 let has_call = match body.insts[inst.index()] {
-                    InstData::Call { callee, .. } | InstData::TailCall { callee, .. } => {
-                        !matches!(callee, Callee::Direct(func) if is_x86_intrinsic_name(&self.module.func(func).name))
-                    }
+                    InstData::Call { callee, .. } | InstData::TailCall { callee, .. } => !self.is_inline_x86_call(callee),
                     InstData::Invoke { .. } | InstData::Memcpy { .. } | InstData::Memmove { .. } | InstData::Memset { .. } => true,
                     _ => false,
                 };
@@ -1654,6 +1654,36 @@ impl<'a> Lower<'a> {
 
     fn inlines(&self, len: Value, limit: u64) -> bool {
         self.const_of(len).is_some_and(|value| value <= u128::from(limit))
+    }
+
+    pub fn is_inline_x86_call(&self, callee: Callee) -> bool {
+        let Callee::Direct(func) = callee else {
+            return false;
+        };
+        let f = self.module.func(func);
+        if is_x86_intrinsic_name(&f.name) {
+            return true;
+        }
+        self.features & nanorust_ir::features::FMA != 0
+            && f.body.is_none()
+            && matches!(f.name.as_str(), "fma" | "fmaf")
+            && f.sig.params.len() == 3
+            && f.sig.returns.len() == 1
+    }
+
+    pub fn is_pure_inline_x86_call(&self, callee: Callee) -> bool {
+        let Callee::Direct(func) = callee else {
+            return false;
+        };
+        let f = self.module.func(func);
+        if is_x86_intrinsic_name(&f.name) {
+            return !f.name.ends_with("_256");
+        }
+        self.features & nanorust_ir::features::FMA != 0
+            && f.body.is_none()
+            && matches!(f.name.as_str(), "fma" | "fmaf")
+            && f.sig.params.len() == 3
+            && f.sig.returns.len() == 1
     }
 
     pub fn const_of(&self, value: Value) -> Option<u128> {
@@ -2295,7 +2325,7 @@ impl<'a> Lower<'a> {
             if index + 2 == insts.len()
                 && self.s.allow_tail_calls
                 && let InstData::Call { callee, args } = body.insts[inst.index()]
-                && !matches!(callee, Callee::Direct(func) if is_x86_intrinsic_name(&self.module.func(func).name))
+                && !self.is_inline_x86_call(callee)
             {
                 match body.insts[insts[index + 1].index()] {
                     InstData::Return { args: ret_args } => {
@@ -3642,9 +3672,7 @@ impl<'a> Lower<'a> {
         let mut uses_base = false;
         for &other in rest {
             let blocks_sink = match self.body.insts[other.index()] {
-                InstData::Call { callee, .. } | InstData::TailCall { callee, .. } => {
-                    !matches!(callee, Callee::Direct(func) if is_x86_intrinsic_name(&self.module.func(func).name))
-                }
+                InstData::Call { callee, .. } | InstData::TailCall { callee, .. } => !self.is_pure_inline_x86_call(callee),
                 InstData::Invoke { .. } | InstData::Trap | InstData::Unreachable | InstData::Return { .. } => true,
                 _ => false,
             };

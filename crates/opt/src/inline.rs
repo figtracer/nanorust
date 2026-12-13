@@ -594,6 +594,9 @@ pub(crate) fn is_known_nounwind_extern(name: &str) -> bool {
     ) {
         return true;
     }
+    if name.starts_with("__nanorust_x86_") {
+        return true;
+    }
     if name.contains("7___rustc")
         && (name.ends_with("11___rdl_alloc")
             || name.ends_with("18___rdl_alloc_zeroed")
