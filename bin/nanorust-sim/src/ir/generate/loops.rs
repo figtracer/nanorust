@@ -7,6 +7,11 @@ pub const SCAN_NOISE_PER_MILLE: u64 = 60;
 pub const SCAN_PLANT_PER_MILLE: u64 = 700;
 pub const SCAN_CHAIN_MAX: u64 = 3;
 pub const PREDICATE_DEPTH_MAX: u32 = 3;
+pub const COMPARE_TRIPS: [u64; 14] = [1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33, 48];
+pub const ZERO_CHECK_LENGTHS: [u64; 10] = [1, 2, 3, 4, 7, 8, 9, 16, 33, 64];
+pub const ZERO_CHECK_BURST: u64 = 52;
+pub const ZERO_CHECK_BURST_PER_MILLE: u64 = 200;
+pub const ZERO_CHECK_STEP_COST: u64 = 6;
 
 impl FunctionGen<'_> {
     fn bounded(&mut self, builder: &mut FunctionBuilder, ty: Type, max: u64) -> Value {
@@ -273,5 +278,181 @@ impl FunctionGen<'_> {
             let seen = builder.load(Type::I64, MemFlags::aligned(1), cell, 0);
             self.pool.push(seen);
         }
+    }
+
+    pub(super) fn byte_compare(&mut self, builder: &mut FunctionBuilder) {
+        if !self.spend(u64::from(SLOT_BYTES) * SHAPE_STEP_COST) {
+            return;
+        }
+        let common = *self.shape.pick(&SCAN_BYTES);
+        let stop = *self.shape.pick(&SCAN_BYTES);
+        let (slot, base) = self.scan_buffer(builder, common, stop, 1);
+        let start = self.shape.below(9);
+        let displacement = if self.shape.chance(300) { self.shape.between(1, 4) } else { 0 };
+        let room = u64::from(SLOT_BYTES) - start - displacement;
+        let trip = (*self.shape.pick(&COMPARE_TRIPS)).min(room);
+        let end = start + trip;
+        let displacement = i32::try_from(displacement).expect("small");
+        let kind = self.shape.below(4);
+        let iv_ty = if kind == 3 {
+            Type::I64
+        } else {
+            *self.shape.pick(&[Type::I64, Type::I64, Type::I32, Type::Ptr])
+        };
+        let zero_key = self.shape.chance(500);
+        let invariant = self.shape_value(builder, Type::I8);
+        let other = (kind == 3).then(|| {
+            let copy = builder.create_slot(SLOT_BYTES, 1);
+            let addr = builder.stack_addr(copy, 0);
+            let length = builder.iconst(Type::I64, u128::from(SLOT_BYTES));
+            builder.memcpy(addr, base, length);
+            if self.shape.chance(500) {
+                let changed = builder.iconst(Type::I8, u128::from(*self.shape.pick(&SCAN_BYTES)));
+                let at = self.shape.below(u64::from(SLOT_BYTES));
+                builder.store(MemFlags::aligned(1), changed, addr, i32::try_from(at).expect("small"));
+            }
+            addr
+        });
+        let exits = self.shape.below(if iv_ty == Type::I64 { 3 } else { 2 });
+        let outside = [self.shape_value(builder, Type::I64), self.shape_value(builder, Type::I64)];
+        let (first, last) = if iv_ty == Type::Ptr {
+            let first = builder.stack_addr(slot, i32::try_from(start).expect("small"));
+            let last = builder.stack_addr(slot, i32::try_from(end).expect("small"));
+            (first, Some(last))
+        } else {
+            (builder.iconst(iv_ty, u128::from(start)), None)
+        };
+        let header = builder.create_block();
+        let iv = builder.append_block_param(header, iv_ty);
+        let latch = builder.create_block();
+        let join = builder.create_block();
+        let result = builder.append_block_param(join, Type::I64);
+        builder.jump(header, &[first]);
+        builder.switch_to_block(header);
+        let last = match last {
+            Some(last) => last,
+            None => builder.iconst(iv_ty, u128::from(end)),
+        };
+        let done_arg = match exits {
+            0 => builder.iconst(Type::I64, 1),
+            1 => outside[0],
+            _ => iv,
+        };
+        self.loop_test(builder, iv, last, (latch, &[]), (join, &[done_arg]));
+        builder.switch_to_block(latch);
+        builder.seal_block(latch);
+        let addr = if iv_ty == Type::Ptr {
+            iv
+        } else {
+            self.element_addr(builder, base, iv, 1)
+        };
+        let byte = builder.load(Type::I8, MemFlags::aligned(1), addr, displacement);
+        let key = match (kind, other) {
+            (0, _) => builder.iconst(Type::I8, u128::from(common)),
+            (1, _) => builder.iconst(Type::I8, if zero_key { 0 } else { 0xff }),
+            (_, None) => invariant,
+            (_, Some(other)) => {
+                let addr = self.element_addr(builder, other, iv, 1);
+                builder.load(Type::I8, MemFlags::aligned(1), addr, displacement)
+            }
+        };
+        let one = builder.iconst(iv_ty, 1);
+        let next = builder.binary(BinaryOp::Iadd, iv, one);
+        let early_arg = match exits {
+            0 => builder.iconst(Type::I64, 0),
+            1 => outside[1],
+            _ => iv,
+        };
+        match self.shape.below(if kind == 1 && zero_key { 3 } else { 2 }) {
+            0 => {
+                let same = builder.icmp(IntCC::Eq, byte, key);
+                builder.brif(same, header, &[next], join, &[early_arg]);
+            }
+            1 => {
+                let differs = builder.icmp(IntCC::Ne, byte, key);
+                builder.brif(differs, join, &[early_arg], header, &[next]);
+            }
+            _ => builder.brif(byte, join, &[early_arg], header, &[next]),
+        }
+        builder.seal_block(header);
+        builder.switch_to_block(join);
+        builder.seal_block(join);
+        self.pool.push(result);
+    }
+
+    pub(super) fn zero_check(&mut self, builder: &mut FunctionBuilder) {
+        let burst = if self.multiplier == 1 && self.shape.chance(ZERO_CHECK_BURST_PER_MILLE) {
+            ZERO_CHECK_BURST
+        } else {
+            1
+        };
+        for _ in 0..burst {
+            self.zero_check_loop(builder);
+        }
+    }
+
+    fn zero_check_loop(&mut self, builder: &mut FunctionBuilder) {
+        let length = *self.shape.pick(&ZERO_CHECK_LENGTHS);
+        if !self.spend((length + 4) * ZERO_CHECK_STEP_COST) {
+            return;
+        }
+        let slot = builder.create_slot(SLOT_BYTES, 8);
+        let base = builder.stack_addr(slot, 0);
+        let zero = builder.iconst(Type::I8, 0);
+        let whole = builder.iconst(Type::I64, u128::from(SLOT_BYTES));
+        builder.memset(base, zero, whole);
+        if self.shape.chance(500) {
+            let value = self.shape_value(builder, Type::I8);
+            let at = self.shape.below(u64::from(SLOT_BYTES));
+            builder.store(MemFlags::aligned(1), value, base, i32::try_from(at).expect("small"));
+        }
+        let offset = self.shape.below(u64::from(SLOT_BYTES) - length + 1);
+        let start = builder.stack_addr(slot, i32::try_from(offset).expect("small"));
+        let length = builder.iconst(Type::Ptr, u128::from(length));
+        let end = builder.binary(BinaryOp::Iadd, start, length);
+        let header = builder.create_block();
+        let cursor = builder.append_block_param(header, Type::Ptr);
+        let body = builder.create_block();
+        let all_zero = builder.create_block();
+        let non_zero = builder.create_block();
+        let join = builder.create_block();
+        let result = builder.append_block_param(join, Type::I64);
+        builder.jump(header, &[start]);
+        builder.switch_to_block(header);
+        if self.shape.chance(500) {
+            let at_end = builder.icmp(IntCC::Eq, cursor, end);
+            builder.brif(at_end, all_zero, &[], body, &[]);
+        } else {
+            let more = builder.icmp(IntCC::Ne, cursor, end);
+            builder.brif(more, body, &[], all_zero, &[]);
+        }
+        builder.switch_to_block(body);
+        builder.seal_block(body);
+        let byte = builder.load(Type::I8, MemFlags::aligned(1), cursor, 0);
+        let one = builder.iconst(Type::Ptr, 1);
+        let next = builder.binary(BinaryOp::Iadd, cursor, one);
+        match self.shape.below(3) {
+            0 => {
+                let zero = builder.iconst(Type::I8, 0);
+                let clear = builder.icmp(IntCC::Eq, byte, zero);
+                builder.brif(clear, header, &[next], non_zero, &[]);
+            }
+            1 => {
+                let zero = builder.iconst(Type::I8, 0);
+                let set = builder.icmp(IntCC::Ne, byte, zero);
+                builder.brif(set, non_zero, &[], header, &[next]);
+            }
+            _ => builder.brif(byte, non_zero, &[], header, &[next]),
+        }
+        builder.seal_block(header);
+        for (block, marker) in [(all_zero, self.shape.next_u64()), (non_zero, 2)] {
+            builder.switch_to_block(block);
+            builder.seal_block(block);
+            let value = builder.iconst(Type::I64, u128::from(marker));
+            builder.jump(join, &[value]);
+        }
+        builder.switch_to_block(join);
+        builder.seal_block(join);
+        self.pool.push(result);
     }
 }

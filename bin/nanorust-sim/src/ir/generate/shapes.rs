@@ -10,7 +10,7 @@ type Emit<G> = dyn Fn(&mut G, &mut FunctionBuilder);
 
 impl FunctionGen<'_> {
     pub(super) fn shape(&mut self, builder: &mut FunctionBuilder, _depth: u32) {
-        let table: &[(u64, &Emit<Self>)] = &[(6, &Self::byte_scan)];
+        let table: &[(u64, &Emit<Self>)] = &[(6, &Self::byte_scan), (5, &Self::byte_compare), (3, &Self::zero_check)];
         let weights: Vec<u64> = table.iter().map(|(weight, _)| *weight).collect();
         table[self.shape.weighted(&weights)].1(self, builder);
     }
