@@ -552,6 +552,7 @@ fn magic_unsigned(bits: u32, d: u64) -> (u64, u32, bool) {
         }
     }
     let m = ((q2 + 1) & mask) as u64;
+    let m = if armed(Canary::OptMagicDivide) { m.wrapping_add(1) } else { m };
     let s = p - bits;
     assert!(!add || s >= 1);
     (m, s, add)
@@ -3018,7 +3019,7 @@ impl Folder<'_> {
                 let k_masked = k & mask;
                 let k1_masked = k1 & mask;
                 let (_, u_max_a) = unsigned_bounds(body, inner[0], 0);
-                if k1_masked != 0 && u_max_a.checked_add(k1_masked).is_some_and(|sum| sum <= mask) {
+                if k1_masked != 0 && (armed(Canary::OptFoldCompareWrap) || u_max_a.checked_add(k1_masked).is_some_and(|sum| sum <= mask)) {
                     if k_masked < k1_masked {
                         let res = matches!(cond, IntCC::Ugt | IntCC::Uge);
                         return self.const_result(body, inst, Type::I8, u128::from(res));

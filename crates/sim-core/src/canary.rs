@@ -16,6 +16,7 @@ pub enum Check {
     Syntax,
     Export,
     Front,
+    Smt,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -136,6 +137,8 @@ pub enum Canary {
     BackendParallelOrder,
     OptSroaAliasBounds,
     OptCopyFactCallArg,
+    OptMagicDivide,
+    OptFoldCompareWrap,
     LtoCrossCguIcfSpec,
     RegallocEdgeMoveCycle,
     IncrMultiCrateDepGraph,
@@ -195,6 +198,7 @@ impl Check {
         Check::Syntax,
         Check::Export,
         Check::Front,
+        Check::Smt,
     ];
 
     pub fn name(self) -> &'static str {
@@ -213,6 +217,7 @@ impl Check {
             Check::Syntax => "syntax",
             Check::Export => "export",
             Check::Front => "front",
+            Check::Smt => "smt",
         }
     }
 
@@ -338,6 +343,8 @@ impl Canary {
         Canary::BackendParallelOrder,
         Canary::OptSroaAliasBounds,
         Canary::OptCopyFactCallArg,
+        Canary::OptMagicDivide,
+        Canary::OptFoldCompareWrap,
         Canary::LtoCrossCguIcfSpec,
         Canary::RegallocEdgeMoveCycle,
         Canary::IncrMultiCrateDepGraph,
@@ -499,6 +506,8 @@ impl Canary {
             Canary::BackendParallelOrder => "backend-parallel-order",
             Canary::OptSroaAliasBounds => "opt-sroa-alias-bounds",
             Canary::OptCopyFactCallArg => "opt-copy-fact-call-arg",
+            Canary::OptMagicDivide => "opt-magic-divide",
+            Canary::OptFoldCompareWrap => "opt-fold-compare-wrap",
             Canary::LtoCrossCguIcfSpec => "lto-cross-cgu-icf-spec",
             Canary::RegallocEdgeMoveCycle => "regalloc-edge-move-cycle",
             Canary::IncrMultiCrateDepGraph => "incr-multi-crate-dep-graph",
@@ -581,6 +590,7 @@ impl Canary {
             | Canary::ExportStaleShard => Check::Export,
             Canary::FrontOverflowUnchecked | Canary::FrontDropIgnoresMoves => Check::Front,
             Canary::SimReducerKeepsEverything => Check::Reducer,
+            Canary::OptMagicDivide | Canary::OptFoldCompareWrap => Check::Smt,
             Canary::OptFold
             | Canary::OptDce
             | Canary::OptCfg
