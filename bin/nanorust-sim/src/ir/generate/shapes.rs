@@ -11,15 +11,21 @@ type Emit<G> = dyn Fn(&mut G, &mut FunctionBuilder);
 impl FunctionGen<'_> {
     pub(super) fn shape(&mut self, builder: &mut FunctionBuilder, depth: u32) {
         let libc = u64::from(self.libc.is_some());
+        let frame = u64::from(!self.big_frame);
         let table: &[(u64, &Emit<Self>)] = &[
             (6, &Self::byte_scan),
             (5, &Self::byte_compare),
             (5, &Self::reduce_loop),
             (3, &Self::zero_check),
+            (3, &Self::select_slots),
             (3, &move |this, builder| this.phased_loop(builder, depth)),
             (4 * libc, &Self::libc_compare),
             (3 * libc, &Self::heap),
+            (4, &Self::idiom),
             (3, &Self::range_facts),
+            (2, &Self::unreachable_arm),
+            (4, &Self::fused),
+            (frame, &Self::big_frame),
             (2, &Self::fill_single),
             (2, &Self::promoted_cell),
         ];
@@ -71,5 +77,20 @@ pub(super) fn swapped(cc: IntCC) -> IntCC {
         IntCC::Sle => IntCC::Sge,
         IntCC::Sge => IntCC::Sle,
         other => other,
+    }
+}
+
+pub(super) fn inverse(cc: IntCC) -> IntCC {
+    match cc {
+        IntCC::Eq => IntCC::Ne,
+        IntCC::Ne => IntCC::Eq,
+        IntCC::Ult => IntCC::Uge,
+        IntCC::Uge => IntCC::Ult,
+        IntCC::Ule => IntCC::Ugt,
+        IntCC::Ugt => IntCC::Ule,
+        IntCC::Slt => IntCC::Sge,
+        IntCC::Sge => IntCC::Slt,
+        IntCC::Sle => IntCC::Sgt,
+        IntCC::Sgt => IntCC::Sle,
     }
 }

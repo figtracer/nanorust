@@ -7,6 +7,7 @@ use nanorust_sim_core::Prng;
 
 mod calls;
 mod loops;
+mod peepholes;
 mod shapes;
 
 use calls::{LIBC_PER_MILLE, Libc, declare_libc};
@@ -129,6 +130,7 @@ struct FunctionGen<'a> {
     shape: &'a mut Prng,
     shapes: bool,
     libc: Option<Libc>,
+    big_frame: bool,
 }
 
 pub fn generate(seed: u64) -> Generated {
@@ -236,6 +238,7 @@ pub fn generate(seed: u64) -> Generated {
             shape: &mut shape,
             shapes,
             libc,
+            big_frame: false,
         };
         let slots = function.prng.between(0, SLOTS_MAX);
         let mut aligns = Vec::new();
