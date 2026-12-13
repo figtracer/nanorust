@@ -4401,11 +4401,11 @@ impl<'a> Lower<'a> {
         {
             return Ok(Some(val));
         }
-        if name == "into_raw"
+        if ((name == "into_raw" && self.world.tys.kind(ret_ty).is_ptr())
+            || (name == "leak" && matches!(self.world.tys.kind(ret_ty), K::Ref | K::RefMut)))
             && values.len() == 1
             && self.world.tys.kind(values[0].1) == K::Adt
             && self.world.path(self.world.tys.a(values[0].1)) == "alloc::boxed::Box"
-            && self.world.tys.kind(ret_ty).is_ptr()
         {
             return Ok(Some(values[0].0));
         }
