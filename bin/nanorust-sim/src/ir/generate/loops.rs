@@ -1,4 +1,4 @@
-use super::shapes::{SHAPE_STEP_COST, swapped};
+use super::shapes::{REGISTER_INTS, begin, swap_if, swapped};
 use super::{FunctionGen, LOOP_MULTIPLIER_MAX, REGION_DEPTH_MAX, SLOT_BYTES};
 use nanorust_ir::{AtomicOrdering, BinaryOp, Block, CastOp, FunctionBuilder, IntCC, MemFlags, StackSlot, Type, Value};
 
@@ -7,9 +7,10 @@ pub const SCAN_NOISE_PER_MILLE: u64 = 60;
 pub const SCAN_PLANT_PER_MILLE: u64 = 700;
 pub const SCAN_CHAIN_MAX: u64 = 3;
 pub const PREDICATE_DEPTH_MAX: u32 = 3;
+pub const IV_TYPES: [Type; 4] = [Type::I64, Type::I64, Type::I32, Type::Ptr];
 pub const COMPARE_TRIPS: [u64; 14] = [1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33, 48];
-pub const ZERO_CHECK_LENGTHS: [u64; 10] = [1, 2, 3, 4, 7, 8, 9, 16, 33, 64];
-pub const ZERO_CHECK_BURST: u64 = 52;
+pub const ZERO_CHECK_BYTES: [u64; 10] = [1, 2, 3, 4, 7, 8, 9, 16, 33, 64];
+pub const ZERO_CHECK_BURST_LOOPS: u64 = 52;
 pub const ZERO_CHECK_BURST_PER_MILLE: u64 = 200;
 pub const ZERO_CHECK_STEP_COST: u64 = 6;
 pub const PHASED_TRIPS_MIN: u64 = 3;
@@ -22,8 +23,7 @@ impl FunctionGen<'_> {
         if self.shape.chance(400) {
             let quarter = max / 4;
             let choices = [0, 1, quarter.saturating_sub(1), quarter, quarter + 1, max / 2, max - 1, max];
-            let count = (*self.shape.pick(&choices)).min(max);
-            return builder.iconst(ty, u128::from(count));
+            return builder.iconst(ty, u128::from(*self.shape.pick(&choices)));
         }
         self.masked(builder, ty, max - 1)
     }
@@ -55,8 +55,8 @@ impl FunctionGen<'_> {
 
     fn element_addr(&mut self, builder: &mut FunctionBuilder, base: Value, iv: Value, bytes: u32) -> Value {
         let index = match builder.body.value_type(iv) {
+            Type::Ptr => return iv,
             Type::I64 => builder.cast(CastOp::Bitcast, Type::Ptr, iv),
-            Type::Ptr => iv,
             _ => builder.cast(CastOp::Zext, Type::Ptr, iv),
         };
         let scaled = if bytes == 1 {
@@ -68,11 +68,8 @@ impl FunctionGen<'_> {
             let size = builder.iconst(Type::Ptr, u128::from(bytes));
             builder.binary(BinaryOp::Imul, index, size)
         };
-        if self.shape.chance(500) {
-            builder.binary(BinaryOp::Iadd, base, scaled)
-        } else {
-            builder.binary(BinaryOp::Iadd, scaled, base)
-        }
+        let (left, right) = swap_if(self.shape.chance(500), scaled, base);
+        builder.binary(BinaryOp::Iadd, left, right)
     }
 
     fn loop_test(&mut self, builder: &mut FunctionBuilder, iv: Value, end: Value, stay: (Block, &[Value]), leave: (Block, &[Value])) {
@@ -97,11 +94,8 @@ impl FunctionGen<'_> {
             0 => {
                 let cc = *self.shape.pick(IntCC::ALL);
                 let constant = builder.iconst(Type::I8, u128::from(*self.shape.pick(&SCAN_BYTES)));
-                if self.shape.chance(300) {
-                    builder.icmp(cc, constant, byte)
-                } else {
-                    builder.icmp(cc, byte, constant)
-                }
+                let (left, right) = swap_if(self.shape.chance(300), byte, constant);
+                builder.icmp(cc, left, right)
             }
             1 => {
                 let cc = *self.shape.pick(&[IntCC::Eq, IntCC::Ne]);
@@ -139,13 +133,10 @@ impl FunctionGen<'_> {
     }
 
     pub(super) fn byte_scan(&mut self, builder: &mut FunctionBuilder) {
-        if !self.spend(u64::from(SLOT_BYTES) * SHAPE_STEP_COST) {
-            return;
-        }
         let stop = *self.shape.pick(&SCAN_BYTES);
         let common = *self.shape.pick(&SCAN_BYTES);
         let (_, base) = self.scan_buffer(builder, common, stop, 1);
-        let iv_ty = *self.shape.pick(&[Type::I64, Type::I64, Type::I32, Type::Ptr]);
+        let iv_ty = *self.shape.pick(&IV_TYPES);
         let count_ty = if iv_ty == Type::I32 { Type::I32 } else { Type::I64 };
         let count = self.bounded(builder, count_ty, u64::from(SLOT_BYTES));
         let invariant = self.shape_value(builder, Type::I8);
@@ -204,23 +195,10 @@ impl FunctionGen<'_> {
         self.loop_test(builder, iv, end, (first, &[]), (done, &exit_args));
         let chain = self.shape.between(1, SCAN_CHAIN_MAX);
         let switch_at = if switch_mode { self.shape.below(chain) } else { chain };
-        let mut block = first;
-        let mut byte = None;
+        begin(builder, first);
+        let addr = self.element_addr(builder, base, iv, 1);
+        let loaded = builder.load(Type::I8, MemFlags::aligned(1), addr, 0);
         for step in 0..chain {
-            builder.switch_to_block(block);
-            builder.seal_block(block);
-            let loaded = match byte {
-                Some(loaded) => loaded,
-                None => {
-                    let addr = if iv_ty == Type::Ptr {
-                        iv
-                    } else {
-                        self.element_addr(builder, base, iv, 1)
-                    };
-                    builder.load(Type::I8, MemFlags::aligned(1), addr, 0)
-                }
-            };
-            byte = Some(loaded);
             let next = if step + 1 == chain { latch } else { builder.create_block() };
             if step == switch_at {
                 let first_case = self.shape.index(SCAN_BYTES.len());
@@ -239,10 +217,8 @@ impl FunctionGen<'_> {
                     builder.brif(stops, next, &[], found, &exit_args);
                 }
             }
-            block = next;
+            begin(builder, next);
         }
-        builder.switch_to_block(latch);
-        builder.seal_block(latch);
         let one = builder.iconst(iv_ty, 1);
         let next = builder.binary(BinaryOp::Iadd, iv, one);
         if let Some(cell) = cell {
@@ -255,8 +231,7 @@ impl FunctionGen<'_> {
         builder.jump(header, &back);
         builder.seal_block(header);
         for (block, marker) in [(found, 1u128), (done, 2)] {
-            builder.switch_to_block(block);
-            builder.seal_block(block);
+            begin(builder, block);
             let params = builder.block_params(block).to_vec();
             let marker = builder.iconst(Type::I64, marker);
             let at = params.first().copied().unwrap_or(iv);
@@ -266,8 +241,7 @@ impl FunctionGen<'_> {
             };
             builder.jump(join, &[at, marker]);
         }
-        builder.switch_to_block(join);
-        builder.seal_block(join);
+        begin(builder, join);
         let position = match iv_ty {
             Type::I64 => position,
             Type::I32 => builder.cast(CastOp::Zext, Type::I64, position),
@@ -285,9 +259,6 @@ impl FunctionGen<'_> {
     }
 
     pub(super) fn byte_compare(&mut self, builder: &mut FunctionBuilder) {
-        if !self.spend(u64::from(SLOT_BYTES) * SHAPE_STEP_COST) {
-            return;
-        }
         let common = *self.shape.pick(&SCAN_BYTES);
         let stop = *self.shape.pick(&SCAN_BYTES);
         let (slot, base) = self.scan_buffer(builder, common, stop, 1);
@@ -298,11 +269,7 @@ impl FunctionGen<'_> {
         let end = start + trip;
         let displacement = i32::try_from(displacement).expect("small");
         let kind = self.shape.below(4);
-        let iv_ty = if kind == 3 {
-            Type::I64
-        } else {
-            *self.shape.pick(&[Type::I64, Type::I64, Type::I32, Type::Ptr])
-        };
+        let iv_ty = if kind == 3 { Type::I64 } else { *self.shape.pick(&IV_TYPES) };
         let zero_key = self.shape.chance(500);
         let invariant = self.shape_value(builder, Type::I8);
         let other = (kind == 3).then(|| {
@@ -343,13 +310,8 @@ impl FunctionGen<'_> {
             _ => iv,
         };
         self.loop_test(builder, iv, last, (latch, &[]), (join, &[done_arg]));
-        builder.switch_to_block(latch);
-        builder.seal_block(latch);
-        let addr = if iv_ty == Type::Ptr {
-            iv
-        } else {
-            self.element_addr(builder, base, iv, 1)
-        };
+        begin(builder, latch);
+        let addr = self.element_addr(builder, base, iv, 1);
         let byte = builder.load(Type::I8, MemFlags::aligned(1), addr, displacement);
         let key = match (kind, other) {
             (0, _) => builder.iconst(Type::I8, u128::from(common)),
@@ -379,24 +341,20 @@ impl FunctionGen<'_> {
             _ => builder.brif(byte, join, &[early_arg], header, &[next]),
         }
         builder.seal_block(header);
-        builder.switch_to_block(join);
-        builder.seal_block(join);
+        begin(builder, join);
         self.pool.push(result);
     }
 
     pub(super) fn reduce_loop(&mut self, builder: &mut FunctionBuilder) {
-        if !self.spend(u64::from(SLOT_BYTES) * SHAPE_STEP_COST) {
-            return;
-        }
         let ty = *self.shape.pick(&[Type::I8, Type::I8, Type::I16, Type::I32, Type::I64]);
         let bytes = ty.bytes();
         let common = *self.shape.pick(&SCAN_BYTES);
         let stop = *self.shape.pick(&SCAN_BYTES);
         let (_, base) = self.scan_buffer(builder, common, stop, 16);
         let elements = u64::from(SLOT_BYTES / bytes);
-        let displaced = elements >= 2 && self.shape.chance(200);
+        let displaced = self.shape.chance(200);
         let displacement = if displaced { i32::try_from(bytes).expect("small") } else { 0 };
-        let iv_ty = *self.shape.pick(&[Type::I64, Type::I64, Type::I32, Type::Ptr]);
+        let iv_ty = *self.shape.pick(&IV_TYPES);
         let count_ty = if iv_ty == Type::I32 { Type::I32 } else { Type::I64 };
         let count = self.bounded(builder, count_ty, if displaced { elements / 2 } else { elements });
         let kind = self.shape.below(if ty == Type::I8 { 3 } else { 2 });
@@ -431,17 +389,12 @@ impl FunctionGen<'_> {
             builder.jump(header, &[start, initial]);
             builder.switch_to_block(header);
             self.loop_test(builder, iv, end, (body, &[]), (exit, &[acc]));
-            builder.switch_to_block(body);
-            builder.seal_block(body);
+            begin(builder, body);
         }
-        let loaded = if iv_ty == Type::Ptr {
-            builder.load(ty, MemFlags::aligned(bytes), iv, displacement)
-        } else {
-            let addr = self.element_addr(builder, base, iv, bytes);
-            builder.load(ty, MemFlags::aligned(bytes), addr, displacement)
-        };
+        let addr = self.element_addr(builder, base, iv, bytes);
+        let loaded = builder.load(ty, MemFlags::aligned(bytes), addr, displacement);
         let flip = self.shape.chance(500);
-        let (left, right) = if flip { (loaded, acc) } else { (acc, loaded) };
+        let (left, right) = swap_if(flip, acc, loaded);
         let reduced = match kind {
             0 => {
                 let op = *self.shape.pick(&[BinaryOp::Iadd, BinaryOp::Bxor, BinaryOp::Bor, BinaryOp::Band]);
@@ -459,18 +412,12 @@ impl FunctionGen<'_> {
                     IntCC::Sge,
                 ]);
                 let keep = builder.icmp(cc, left, right);
-                if self.shape.chance(500) {
-                    builder.select(keep, acc, loaded)
-                } else {
-                    builder.select(keep, loaded, acc)
-                }
+                let (kept, other) = swap_if(self.shape.chance(500), loaded, acc);
+                builder.select(keep, kept, other)
             }
             _ => {
-                let hit = if flip {
-                    builder.icmp(IntCC::Eq, needle, loaded)
-                } else {
-                    builder.icmp(IntCC::Eq, loaded, needle)
-                };
+                let (left, right) = swap_if(flip, loaded, needle);
+                let hit = builder.icmp(IntCC::Eq, left, right);
                 if self.shape.chance(500) {
                     let wide = builder.cast(CastOp::Zext, acc_ty, hit);
                     builder.binary(BinaryOp::Iadd, acc, wide)
@@ -483,11 +430,8 @@ impl FunctionGen<'_> {
         };
         let stride = if iv_ty == Type::Ptr { u128::from(bytes) } else { 1 };
         let step = builder.iconst(iv_ty, stride);
-        let next = if self.shape.chance(300) {
-            builder.binary(BinaryOp::Iadd, step, iv)
-        } else {
-            builder.binary(BinaryOp::Iadd, iv, step)
-        };
+        let (left, right) = swap_if(self.shape.chance(300), iv, step);
+        let next = builder.binary(BinaryOp::Iadd, left, right);
         if post_test {
             let cc = *self.shape.pick(&[IntCC::Ult, IntCC::Ne]);
             let more = builder.icmp(cc, next, end);
@@ -496,14 +440,13 @@ impl FunctionGen<'_> {
             builder.jump(header, &[next, reduced]);
         }
         builder.seal_block(header);
-        builder.switch_to_block(exit);
-        builder.seal_block(exit);
+        begin(builder, exit);
         self.pool.push(result);
     }
 
     pub(super) fn zero_check(&mut self, builder: &mut FunctionBuilder) {
         let burst = if self.multiplier == 1 && self.shape.chance(ZERO_CHECK_BURST_PER_MILLE) {
-            ZERO_CHECK_BURST
+            ZERO_CHECK_BURST_LOOPS
         } else {
             1
         };
@@ -513,7 +456,7 @@ impl FunctionGen<'_> {
     }
 
     fn zero_check_loop(&mut self, builder: &mut FunctionBuilder) {
-        let length = *self.shape.pick(&ZERO_CHECK_LENGTHS);
+        let length = *self.shape.pick(&ZERO_CHECK_BYTES);
         if !self.spend((length + 4) * ZERO_CHECK_STEP_COST) {
             return;
         }
@@ -547,8 +490,7 @@ impl FunctionGen<'_> {
             let more = builder.icmp(IntCC::Ne, cursor, end);
             builder.brif(more, body, &[], all_zero, &[]);
         }
-        builder.switch_to_block(body);
-        builder.seal_block(body);
+        begin(builder, body);
         let byte = builder.load(Type::I8, MemFlags::aligned(1), cursor, 0);
         let one = builder.iconst(Type::Ptr, 1);
         let next = builder.binary(BinaryOp::Iadd, cursor, one);
@@ -567,13 +509,11 @@ impl FunctionGen<'_> {
         }
         builder.seal_block(header);
         for (block, marker) in [(all_zero, self.shape.next_u64()), (non_zero, 2)] {
-            builder.switch_to_block(block);
-            builder.seal_block(block);
+            begin(builder, block);
             let value = builder.iconst(Type::I64, u128::from(marker));
             builder.jump(join, &[value]);
         }
-        builder.switch_to_block(join);
-        builder.seal_block(join);
+        begin(builder, join);
         self.pool.push(result);
     }
 
@@ -607,8 +547,7 @@ impl FunctionGen<'_> {
             let over = builder.icmp(IntCC::Uge, index, limit);
             builder.brif(over, exit, &[acc], split, &[]);
         }
-        builder.switch_to_block(split);
-        builder.seal_block(split);
+        begin(builder, split);
         let one = builder.iconst(Type::I32, 1);
         let next = builder.binary(BinaryOp::Iadd, index, one);
         let key = builder.iconst(Type::I32, u128::from(phase));
@@ -627,8 +566,7 @@ impl FunctionGen<'_> {
             }
         }
         builder.seal_block(outer);
-        builder.switch_to_block(inner);
-        builder.seal_block(inner);
+        begin(builder, inner);
         self.pool.extend([index, next, acc]);
         let before = self.multiplier;
         self.multiplier = before * (trips + 1);
@@ -644,11 +582,8 @@ impl FunctionGen<'_> {
     }
 
     pub(super) fn promoted_cell(&mut self, builder: &mut FunctionBuilder) {
-        if !self.spend(PROMOTED_TRIPS_MAX * SHAPE_STEP_COST) {
-            return;
-        }
         let extra = self.masked(builder, Type::I32, PROMOTED_TRIPS_MAX - 1);
-        let ty = *self.shape.pick(&[Type::I8, Type::I16, Type::I32, Type::I64]);
+        let ty = *self.shape.pick(&REGISTER_INTS);
         let flags = MemFlags::aligned(ty.bytes());
         let holder = builder.create_slot(8, 8);
         let cell = builder.create_slot(16, 8);
@@ -672,36 +607,27 @@ impl FunctionGen<'_> {
         builder.switch_to_block(header);
         let seen = builder.load(ty, flags, opaque, offset);
         let next = builder.binary(op, seen, operand);
-        if self.shape.chance(300) {
-            builder.store(flags, next, opaque, offset);
-            builder.jump(latch, &[]);
-        } else {
+        if !self.shape.chance(300) {
             let update = builder.create_block();
             let bit = builder.iconst(Type::I32, 1 << self.shape.below(3));
             let odd = builder.binary(BinaryOp::Band, index, bit);
             builder.brif(odd, update, &[], latch, &[]);
-            builder.switch_to_block(update);
-            builder.seal_block(update);
-            builder.store(flags, next, opaque, offset);
-            builder.jump(latch, &[]);
+            begin(builder, update);
         }
-        builder.switch_to_block(latch);
-        builder.seal_block(latch);
+        builder.store(flags, next, opaque, offset);
+        builder.jump(latch, &[]);
+        begin(builder, latch);
         let one = builder.iconst(Type::I32, 1);
         let stepped = builder.binary(BinaryOp::Iadd, index, one);
         let more = builder.icmp(IntCC::Ule, stepped, extra);
         builder.brif(more, header, &[stepped], exit, &[]);
         builder.seal_block(header);
-        builder.switch_to_block(exit);
-        builder.seal_block(exit);
+        begin(builder, exit);
         let last = builder.load(ty, flags, opaque, offset);
         self.pool.push(last);
     }
 
     pub(super) fn range_facts(&mut self, builder: &mut FunctionBuilder) {
-        if !self.spend(u64::from(SLOT_BYTES) * SHAPE_STEP_COST) {
-            return;
-        }
         let ty = *self.shape.pick(&[Type::I32, Type::I64]);
         let length = self.masked(builder, ty, 63);
         let join = builder.create_block();
@@ -744,8 +670,7 @@ impl FunctionGen<'_> {
             let zero = builder.iconst(Type::I64, 0);
             let inside = builder.icmp(IntCC::Ult, index, length);
             builder.brif(inside, inner, &[], join, &[zero]);
-            builder.switch_to_block(inner);
-            builder.seal_block(inner);
+            begin(builder, inner);
             let delta = builder.iconst(ty, u128::from(self.shape.below(4)));
             let moved = builder.binary(BinaryOp::Iadd, index, delta);
             let cc = *self.shape.pick(IntCC::ALL);
@@ -754,8 +679,7 @@ impl FunctionGen<'_> {
             let rest = builder.binary(BinaryOp::Isub, length, index);
             let fits = builder.icmp(IntCC::Ule, count, rest);
             builder.brif(fits, innermost, &[], join, &[first]);
-            builder.switch_to_block(innermost);
-            builder.seal_block(innermost);
+            begin(builder, innermost);
             let end = builder.binary(BinaryOp::Iadd, index, count);
             let delta = builder.iconst(ty, u128::from(self.shape.below(4)));
             let end = builder.binary(BinaryOp::Iadd, end, delta);
@@ -766,8 +690,7 @@ impl FunctionGen<'_> {
             let second = builder.binary(BinaryOp::Iadd, second, two);
             let before = builder.icmp(IntCC::Ult, other, index);
             builder.brif(before, last, &[], join, &[second]);
-            builder.switch_to_block(last);
-            builder.seal_block(last);
+            begin(builder, last);
             let cc = *self.shape.pick(IntCC::ALL);
             let third = builder.icmp(cc, other, length);
             let third = builder.cast(CastOp::Zext, Type::I64, third);
@@ -775,15 +698,11 @@ impl FunctionGen<'_> {
             let third = builder.binary(BinaryOp::Iadd, third, four);
             builder.jump(join, &[third]);
         }
-        builder.switch_to_block(join);
-        builder.seal_block(join);
+        begin(builder, join);
         self.pool.push(result);
     }
 
     pub(super) fn fill_single(&mut self, builder: &mut FunctionBuilder) {
-        if !self.spend(u64::from(SLOT_BYTES) * SHAPE_STEP_COST) {
-            return;
-        }
         let shift = self.shape.below(4) as u32;
         let stride = 1u32 << shift;
         let ty = Type::int_of_bytes(stride).expect("power of two up to 8");
@@ -809,21 +728,14 @@ impl FunctionGen<'_> {
         let addr = self.element_addr(builder, base, index, stride);
         builder.store(MemFlags::aligned(stride), value, addr, 0);
         let one = builder.iconst(Type::I64, 1);
-        let next = if self.shape.chance(300) {
-            builder.binary(BinaryOp::Iadd, one, index)
-        } else {
-            builder.binary(BinaryOp::Iadd, index, one)
-        };
+        let (left, right) = swap_if(self.shape.chance(300), index, one);
+        let next = builder.binary(BinaryOp::Iadd, left, right);
         let last = builder.iconst(Type::I64, u128::from(last));
-        let more = if self.shape.chance(300) {
-            builder.icmp(IntCC::Ne, last, index)
-        } else {
-            builder.icmp(IntCC::Ne, index, last)
-        };
+        let (left, right) = swap_if(self.shape.chance(300), index, last);
+        let more = builder.icmp(IntCC::Ne, left, right);
         builder.brif(more, header, &[next], exit, &[]);
         builder.seal_block(header);
-        builder.switch_to_block(exit);
-        builder.seal_block(exit);
+        begin(builder, exit);
         for offset in (0..SLOT_BYTES).step_by(8) {
             if self.shape.chance(400) {
                 let seen = builder.load(Type::I64, MemFlags::aligned(8), base, i32::try_from(offset).expect("small"));

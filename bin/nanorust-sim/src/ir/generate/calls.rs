@@ -1,5 +1,5 @@
 use super::loops::SCAN_BYTES;
-use super::shapes::SHAPE_STEP_COST;
+use super::shapes::{INT_OPS, REGISTER_INTS, VARIABLE_LENGTH_BYTES_MAX, begin, swap_if};
 use super::{DATA_BYTES, FunctionGen, SLOT_BYTES};
 use nanorust_ir::{
     BinaryOp, CastOp, Data, DataId, DataInit, FuncId, FunctionBuilder, IntCC, Linkage, MemFlags, Module, ParamKind, Reloc, SigId,
@@ -8,9 +8,8 @@ use nanorust_ir::{
 use nanorust_sim_core::Prng;
 
 pub const LIBC_PER_MILLE: u64 = 600;
-pub const COMPARE_LENGTHS: [u64; 17] = [0, 1, 2, 3, 4, 6, 7, 8, 10, 12, 16, 20, 24, 28, 32, 33, 64];
-pub const COMPARE_VARIABLE_LENGTH_MAX: u64 = 31;
-pub const HEAP_SIZES: [u64; 6] = [8, 16, 32, 64, 8192, 8193];
+pub const COMPARE_BYTES: [u64; 17] = [0, 1, 2, 3, 4, 6, 7, 8, 10, 12, 16, 20, 24, 28, 32, 33, 64];
+pub const HEAP_BYTES: [u64; 6] = [8, 16, 32, 64, 8192, 8193];
 pub const RECURSION_DEPTH_MAX: u64 = 7;
 pub const RECORD_FIELDS: u32 = 4;
 pub const CONST_DATA_RELOC_BYTES: u64 = 24;
@@ -68,15 +67,12 @@ pub(super) fn declare_helpers(module: &mut Module, shape: &mut Prng) -> Helpers 
     let own = DataId::new(module.datas.len());
     let mut bytes: Vec<u8> = (0..DATA_BYTES).map(|_| shape.next_u64() as u8).collect();
     bytes[..CONST_DATA_RELOC_BYTES as usize].fill(0);
-    let relocs = [
-        (SymbolRef::Func(recurse), 0),
-        (SymbolRef::Data(zeros), 8),
-        (SymbolRef::Data(own), 32),
-    ]
-    .into_iter()
-    .zip((0..).step_by(8))
-    .map(|((target, addend), offset)| Reloc { offset, target, addend })
-    .collect();
+    let reloc = |offset, target, addend| Reloc { offset, target, addend };
+    let relocs = vec![
+        reloc(0, SymbolRef::Func(recurse), 0),
+        reloc(8, SymbolRef::Data(zeros), 8),
+        reloc(16, SymbolRef::Data(own), 32),
+    ];
     let constants = module.declare_data(Data {
         name: "constants".to_string(),
         linkage: Linkage::Local,
@@ -155,12 +151,10 @@ fn declare_recurse(module: &mut Module, shape: &mut Prng) -> (FuncId, SigId) {
     let base = builder.create_block();
     let step = builder.create_block();
     builder.brif(done, base, &[], step, &[]);
-    builder.switch_to_block(base);
-    builder.seal_block(base);
+    begin(&mut builder, base);
     let seen = builder.load(Type::I64, MemFlags::aligned(8), local, 0);
     builder.ret(&[seen]);
-    builder.switch_to_block(step);
-    builder.seal_block(step);
+    begin(&mut builder, step);
     let one = builder.iconst(Type::I32, 1);
     let less = builder.binary(BinaryOp::Isub, depth, one);
     let seen = builder.load(Type::I64, MemFlags::aligned(8), local, 0);
@@ -216,8 +210,7 @@ fn declare_leaf(module: &mut Module, shape: &mut Prng) -> FuncId {
         builder.switch_to_block(header);
         let more = builder.icmp(IntCC::Ult, index, trips);
         builder.brif(more, body, &[], exit, &[]);
-        builder.switch_to_block(body);
-        builder.seal_block(body);
+        begin(&mut builder, body);
         values.push(index);
         (header, index, exit)
     });
@@ -236,12 +229,7 @@ fn declare_leaf(module: &mut Module, shape: &mut Prng) -> FuncId {
             leaf_cast(&mut builder, pick, ty)
         };
         let made = match shape.below(10) {
-            0 => builder.binary(BinaryOp::Iadd, a, b),
-            1 => builder.binary(BinaryOp::Isub, a, b),
-            2 => builder.binary(BinaryOp::Band, a, b),
-            3 => builder.binary(BinaryOp::Bor, a, b),
-            4 => builder.binary(BinaryOp::Bxor, a, b),
-            5 => builder.binary(BinaryOp::Imul, a, b),
+            op @ 0..=5 => builder.binary(INT_OPS[op as usize], a, b),
             6 => {
                 let op = *shape.pick(&[BinaryOp::Ishl, BinaryOp::Ushr, BinaryOp::Sshr]);
                 let amount = builder.iconst(ty, u128::from(shape.below(u64::from(ty.bits()))));
@@ -272,8 +260,7 @@ fn declare_leaf(module: &mut Module, shape: &mut Prng) -> FuncId {
         let next = builder.binary(BinaryOp::Iadd, index, one);
         builder.jump(header, &[next]);
         builder.seal_block(header);
-        builder.switch_to_block(exit);
-        builder.seal_block(exit);
+        begin(&mut builder, exit);
         values.truncate(params);
     }
     let mut result = builder.iconst(Type::I64, 0);
@@ -313,14 +300,11 @@ impl FunctionGen<'_> {
 
     pub(super) fn libc_compare(&mut self, builder: &mut FunctionBuilder) {
         let libc = self.libc.expect("weighted 0 without imports");
-        if !self.spend(SHAPE_STEP_COST) {
-            return;
-        }
         let variable = self.shape.chance(100);
         let length = if variable {
-            COMPARE_VARIABLE_LENGTH_MAX
+            VARIABLE_LENGTH_BYTES_MAX
         } else {
-            *self.shape.pick(&COMPARE_LENGTHS)
+            *self.shape.pick(&COMPARE_BYTES)
         };
         let a = self.compare_operand(builder, length);
         let b = if self.shape.chance(300) {
@@ -329,7 +313,7 @@ impl FunctionGen<'_> {
             self.compare_operand(builder, length)
         };
         let count = if variable {
-            let masked = self.masked(builder, Type::I64, COMPARE_VARIABLE_LENGTH_MAX);
+            let masked = self.masked(builder, Type::I64, VARIABLE_LENGTH_BYTES_MAX);
             builder.cast(CastOp::Bitcast, Type::Ptr, masked)
         } else if self.shape.chance(300) {
             let wide = builder.iconst(Type::I64, u128::from(length));
@@ -341,17 +325,15 @@ impl FunctionGen<'_> {
         let callee = if ordered { libc.memcmp } else { libc.bcmp };
         let order = builder.call(callee, &[a, b, count], &[Type::I32])[0];
         let zero = builder.iconst(Type::I32, 0);
-        match self.shape.below(if ordered { 8 } else { 5 }) {
+        let seen = match self.shape.below(if ordered { 8 } else { 5 }) {
             0 => {
                 let cc = *self.shape.pick(&[IntCC::Eq, IntCC::Ne]);
-                let seen = builder.icmp(cc, order, zero);
-                self.pool.push(seen);
+                builder.icmp(cc, order, zero)
             }
             1 => {
                 let x = self.shape_value(builder, Type::I64);
                 let y = self.shape_value(builder, Type::I64);
-                let seen = builder.select(order, x, y);
-                self.pool.push(seen);
+                builder.select(order, x, y)
             }
             2 => {
                 let differs = builder.create_block();
@@ -360,51 +342,42 @@ impl FunctionGen<'_> {
                 let x = self.shape_value(builder, Type::I64);
                 let y = self.shape_value(builder, Type::I64);
                 builder.brif(order, differs, &[], join, &[x]);
-                builder.switch_to_block(differs);
-                builder.seal_block(differs);
+                begin(builder, differs);
                 builder.jump(join, &[y]);
-                builder.switch_to_block(join);
-                builder.seal_block(join);
-                self.pool.push(seen);
+                begin(builder, join);
+                seen
             }
             3 => {
                 let twice = builder.binary(BinaryOp::Band, order, order);
-                let seen = builder.icmp(IntCC::Ne, twice, zero);
-                self.pool.push(seen);
+                builder.icmp(IntCC::Ne, twice, zero)
             }
             4 => {
                 let next = builder.create_block();
                 let carried = builder.append_block_param(next, Type::I32);
                 builder.jump(next, &[order]);
-                builder.switch_to_block(next);
-                builder.seal_block(next);
-                let seen = builder.icmp(IntCC::Eq, carried, zero);
-                self.pool.push(seen);
+                begin(builder, next);
+                builder.icmp(IntCC::Eq, carried, zero)
             }
             5 => {
                 let cc = *self.shape.pick(&[IntCC::Slt, IntCC::Sgt, IntCC::Sle, IntCC::Sge]);
-                let seen = builder.icmp(cc, order, zero);
-                self.pool.push(seen);
+                builder.icmp(cc, order, zero)
             }
             6 => {
                 let less = builder.icmp(IntCC::Slt, order, zero);
-                let same = builder.icmp(IntCC::Eq, order, zero);
-                self.pool.extend([less, same]);
+                self.pool.push(less);
+                builder.icmp(IntCC::Eq, order, zero)
             }
             _ => {
                 let amount = builder.iconst(Type::I32, 31);
-                let sign = builder.binary(BinaryOp::Sshr, order, amount);
-                self.pool.push(sign);
+                builder.binary(BinaryOp::Sshr, order, amount)
             }
-        }
+        };
+        self.pool.push(seen);
     }
 
     pub(super) fn heap(&mut self, builder: &mut FunctionBuilder) {
         let libc = self.libc.expect("weighted 0 without imports");
-        if !self.spend(2 * SHAPE_STEP_COST) {
-            return;
-        }
-        let size = *self.shape.pick(&HEAP_SIZES);
+        let size = *self.shape.pick(&HEAP_BYTES);
         let used = size.min(u64::from(SLOT_BYTES));
         let zeroed = self.shape.chance(400);
         let block = if zeroed {
@@ -463,7 +436,7 @@ impl FunctionGen<'_> {
             _ => {}
         }
         for _ in 0..self.shape.between(1, 3) {
-            let ty = *self.shape.pick(&[Type::I8, Type::I16, Type::I32, Type::I64]);
+            let ty = *self.shape.pick(&REGISTER_INTS);
             let bytes = ty.bytes();
             let offset = self.shape.below(used / u64::from(bytes)) * u64::from(bytes);
             let (addr, offset) = if self.shape.chance(500) {
@@ -477,8 +450,8 @@ impl FunctionGen<'_> {
                 builder.store(MemFlags::aligned(bytes), value, addr, offset);
             }
             let flags = MemFlags {
-                align_log2: bytes.trailing_zeros() as u8,
                 volatile,
+                ..MemFlags::aligned(bytes)
             };
             let loaded = builder.load(ty, flags, addr, offset);
             self.pool.push(loaded);
@@ -487,11 +460,8 @@ impl FunctionGen<'_> {
             let slot = self.slots[self.shape.index(self.slots.len())];
             let addr = builder.stack_addr(slot, 0);
             let length = builder.iconst(Type::I64, u128::from(used.min(32)));
-            if self.shape.chance(500) {
-                builder.memcpy(addr, block, length);
-            } else {
-                builder.memcpy(block, addr, length);
-            }
+            let (dst, src) = swap_if(self.shape.chance(500), block, addr);
+            builder.memcpy(dst, src, length);
         }
         builder.call(libc.free, &[block], &[]);
     }
@@ -503,9 +473,6 @@ impl FunctionGen<'_> {
 
     pub(super) fn const_load(&mut self, builder: &mut FunctionBuilder) {
         let helpers = self.helpers.expect("shape modules declare helpers");
-        if !self.spend(RECURSION_DEPTH_MAX * SHAPE_STEP_COST) {
-            return;
-        }
         let base = builder.data_addr(helpers.constants, 0);
         let made = match self.shape.below(5) {
             0 => {
@@ -519,7 +486,7 @@ impl FunctionGen<'_> {
                 builder.load(Type::I64, MemFlags::aligned(8), target, 0)
             }
             _ => {
-                let ty = *self.shape.pick(&[Type::I8, Type::I16, Type::I32, Type::I64]);
+                let ty = *self.shape.pick(&REGISTER_INTS);
                 let bytes = ty.bytes();
                 let room = (u64::from(DATA_BYTES) - CONST_DATA_RELOC_BYTES) / u64::from(bytes);
                 let offset = CONST_DATA_RELOC_BYTES + self.shape.below(room) * u64::from(bytes);
@@ -537,9 +504,6 @@ impl FunctionGen<'_> {
 
     pub(super) fn record_call(&mut self, builder: &mut FunctionBuilder) {
         let helpers = self.helpers.expect("shape modules declare helpers");
-        if !self.spend(4 * SHAPE_STEP_COST) {
-            return;
-        }
         let bytes = RECORD_FIELDS * 8;
         let temporary = builder.create_slot(bytes, 8);
         let out = builder.stack_addr(temporary, 0);
@@ -562,8 +526,8 @@ impl FunctionGen<'_> {
                 builder.memcpy(target, out, length);
                 let cell = builder.data_addr(self.cell, 0);
                 let volatile = MemFlags {
-                    align_log2: 3,
                     volatile: true,
+                    ..MemFlags::aligned(8)
                 };
                 builder.store(volatile, target, cell, 0);
             }

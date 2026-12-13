@@ -13,7 +13,7 @@ mod shapes;
 use calls::{Helpers, LIBC_PER_MILLE, Libc, declare_helpers, declare_libc};
 use shapes::{
     FLAT_HUGE_INSTS, FLAT_HUGE_PER_MILLE, FLAT_INSTS, FLAT_PER_MILLE, SHAPE_MODULE_PER_MILLE, SHAPE_PER_MILLE, SHAPE_SEED_SALT,
-    VARIABLE_LENGTH_MAX, VARIABLE_LENGTH_PER_MILLE, WIDE_ATOMIC_PER_MILLE,
+    VARIABLE_LENGTH_BYTES_MAX, VARIABLE_LENGTH_PER_MILLE, WIDE_ATOMIC_PER_MILLE, swap_if,
 };
 
 pub const FUNCTIONS_MAX: u64 = 5;
@@ -825,6 +825,7 @@ impl FunctionGen<'_> {
         let lanes = *self.prng.pick(Lanes::ALL);
         match self.prng.weighted(&[8, 3, 2, 3, 2, 2, 2, 1]) {
             0 => {
+                let arithmetic = |op: VectorOp| matches!(op, VectorOp::Add | VectorOp::Sub | VectorOp::Mul | VectorOp::Div);
                 let legal: Vec<VectorOp> = VectorOp::ALL
                     .iter()
                     .copied()
@@ -832,7 +833,7 @@ impl FunctionGen<'_> {
                     .filter(|op| !(*op == VectorOp::PackU && lanes == Lanes::I32x4))
                     .filter(|op| {
                         !lanes.is_float()
-                            || (self.shapes && matches!(op, VectorOp::Add | VectorOp::Sub | VectorOp::Mul | VectorOp::Div))
+                            || (self.shapes && arithmetic(*op))
                             || matches!(
                                 op,
                                 VectorOp::And
@@ -851,7 +852,7 @@ impl FunctionGen<'_> {
                 let op = legal[self.prng.index(legal.len())];
                 let b = self.vector_value(builder);
                 let made = builder.vector(op, lanes, a, b);
-                if lanes.is_float() && matches!(op, VectorOp::Add | VectorOp::Sub | VectorOp::Mul | VectorOp::Div) {
+                if lanes.is_float() && arithmetic(op) {
                     self.canonical_lanes(builder, lanes, made)
                 } else {
                     made
@@ -1126,13 +1127,13 @@ impl FunctionGen<'_> {
                 let start = self.prng.below(u64::from(SLOT_BYTES) - length);
                 let variable = self.shapes && self.shape.chance(VARIABLE_LENGTH_PER_MILLE);
                 let start = if variable {
-                    start.min(u64::from(SLOT_BYTES) - VARIABLE_LENGTH_MAX)
+                    start.min(u64::from(SLOT_BYTES) - VARIABLE_LENGTH_BYTES_MAX)
                 } else {
                     start
                 };
                 let dst = self.region_addr(builder, destination, i32::try_from(start).expect("small"));
                 let len = if variable {
-                    self.masked(builder, Type::I64, VARIABLE_LENGTH_MAX)
+                    self.masked(builder, Type::I64, VARIABLE_LENGTH_BYTES_MAX)
                 } else {
                     builder.iconst(Type::I64, u128::from(length))
                 };
@@ -1860,7 +1861,6 @@ fn fill_loop(builder: &mut FunctionBuilder, side: &mut Prng, params: &[Value], m
         },
         None => builder.iconst(Type::I64, u128::from(side.below(u64::from(elements)))),
     };
-    let displaced = displaced && elements >= 2;
     let mask = builder.iconst(Type::I64, u128::from(if displaced { elements / 2 - 1 } else { elements - 1 }));
     let bound = builder.binary(BinaryOp::Band, raw, mask);
     let bits = u128::from(side.next_u64()) & ty.mask();
@@ -1886,11 +1886,8 @@ fn fill_loop(builder: &mut FunctionBuilder, side: &mut Prng, params: &[Value], m
         let amount = builder.iconst(Type::Ptr, u128::from(shift));
         builder.binary(BinaryOp::Ishl, wide, amount)
     };
-    let addr = if commuted {
-        builder.binary(BinaryOp::Iadd, scaled, base)
-    } else {
-        builder.binary(BinaryOp::Iadd, base, scaled)
-    };
+    let (left, right) = swap_if(commuted, base, scaled);
+    let addr = builder.binary(BinaryOp::Iadd, left, right);
     builder.store(
         MemFlags::aligned(stride),
         value,
@@ -1898,11 +1895,8 @@ fn fill_loop(builder: &mut FunctionBuilder, side: &mut Prng, params: &[Value], m
         if displaced { i32::try_from(stride).expect("small") } else { 0 },
     );
     let one = builder.iconst(Type::I64, 1);
-    let next = if commuted {
-        builder.binary(BinaryOp::Iadd, one, index)
-    } else {
-        builder.binary(BinaryOp::Iadd, index, one)
-    };
+    let (left, right) = swap_if(commuted, index, one);
+    let next = builder.binary(BinaryOp::Iadd, left, right);
     builder.jump(header, &[next]);
     builder.seal_block(header);
     builder.switch_to_block(exit);

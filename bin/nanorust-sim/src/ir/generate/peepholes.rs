@@ -1,17 +1,15 @@
-use super::shapes::{inverse, swapped};
+use super::shapes::{INT_OPS, REGISTER_INTS, begin, inverse, swap_if, swapped};
 use super::{FunctionGen, SLOT_BYTES, scalar_bits};
 use nanorust_ir::{AtomicOrdering, BinaryOp, Block, CastOp, FunctionBuilder, IntCC, Lanes, MemFlags, OverflowOp, Type, UnaryOp};
 
 pub const BIG_FRAME_BYTES: [u32; 3] = [8192, 8192, 70_000];
 pub const BIG_FRAME_ALIGNS: [u32; 5] = [16, 4096, 8192, 8192, 65536];
 pub const PEEPHOLE_COST: u64 = 8;
+pub const PEEPHOLE_TYPES: [Type; 6] = [Type::I8, Type::I16, Type::I32, Type::I32, Type::I64, Type::I64];
 pub const INT_LANES: [Lanes; 4] = [Lanes::I8x16, Lanes::I16x8, Lanes::I32x4, Lanes::I64x2];
 
 impl FunctionGen<'_> {
     pub(super) fn select_slots(&mut self, builder: &mut FunctionBuilder) {
-        if !self.spend(PEEPHOLE_COST) {
-            return;
-        }
         let (first, second) = if self.slots.len() < 2 {
             let fresh = [builder.create_slot(SLOT_BYTES, 8), builder.create_slot(SLOT_BYTES, 8)];
             for slot in fresh {
@@ -36,7 +34,7 @@ impl FunctionGen<'_> {
             let eight = builder.iconst(Type::Ptr, 8);
             chosen = builder.binary(BinaryOp::Iadd, chosen, eight);
         }
-        let ty = *self.shape.pick(&[Type::I8, Type::I16, Type::I32, Type::I64]);
+        let ty = *self.shape.pick(&REGISTER_INTS);
         let bytes = ty.bytes();
         let offset = i32::try_from(self.shape.below(u64::from(8 / bytes)) * u64::from(bytes)).expect("small");
         match self.shape.below(8) {
@@ -71,17 +69,14 @@ impl FunctionGen<'_> {
     }
 
     pub(super) fn unreachable_arm(&mut self, builder: &mut FunctionBuilder) {
-        if !self.spend(PEEPHOLE_COST) {
-            return;
-        }
         let ty = *self.shape.pick(&[Type::I8, Type::I32, Type::I64]);
         let arms = *self.shape.pick(&[2u64, 4]);
         let key = self.masked(builder, ty, arms - 1);
         let holder = builder.create_slot(ty.bytes(), ty.bytes());
         let holder = builder.stack_addr(holder, 0);
         let opaque = MemFlags {
-            align_log2: ty.bytes().trailing_zeros() as u8,
             volatile: true,
+            ..MemFlags::aligned(ty.bytes())
         };
         builder.store(opaque, key, holder, 0);
         let key = builder.load(ty, opaque, holder, 0);
@@ -100,23 +95,17 @@ impl FunctionGen<'_> {
             cases.into_iter().map(|(_, block)| block).collect()
         };
         for block in live {
-            builder.switch_to_block(block);
-            builder.seal_block(block);
+            begin(builder, block);
             let value = self.shape_value(builder, Type::I64);
             builder.jump(join, &[value]);
         }
-        builder.switch_to_block(dead);
-        builder.seal_block(dead);
+        begin(builder, dead);
         builder.unreachable();
-        builder.switch_to_block(join);
-        builder.seal_block(join);
+        begin(builder, join);
         self.pool.push(result);
     }
 
     pub(super) fn big_frame(&mut self, builder: &mut FunctionBuilder) {
-        if !self.spend(PEEPHOLE_COST) {
-            return;
-        }
         self.big_frame = true;
         let bytes = *self.shape.pick(&BIG_FRAME_BYTES);
         let align = *self.shape.pick(&BIG_FRAME_ALIGNS);
@@ -136,10 +125,7 @@ impl FunctionGen<'_> {
     }
 
     pub(super) fn idiom(&mut self, builder: &mut FunctionBuilder) {
-        if !self.spend(PEEPHOLE_COST) {
-            return;
-        }
-        let ty = *self.shape.pick(&[Type::I8, Type::I16, Type::I32, Type::I32, Type::I64, Type::I64]);
+        let ty = *self.shape.pick(&PEEPHOLE_TYPES);
         let bits = u64::from(ty.bits());
         let a = self.shape_value(builder, ty);
         let b = self.shape_value(builder, ty);
@@ -176,16 +162,10 @@ impl FunctionGen<'_> {
                 } else {
                     (BinaryOp::Bor, BinaryOp::Band)
                 };
-                let mixed = if self.shape.chance(500) {
-                    builder.binary(inner, a, b)
-                } else {
-                    builder.binary(inner, b, a)
-                };
-                if flip {
-                    builder.binary(outer, mixed, a)
-                } else {
-                    builder.binary(outer, a, mixed)
-                }
+                let (left, right) = swap_if(self.shape.chance(500), b, a);
+                let mixed = builder.binary(inner, left, right);
+                let (left, right) = swap_if(flip, a, mixed);
+                builder.binary(outer, left, right)
             }
             3 => {
                 let (outer, inner) = if self.shape.chance(500) {
@@ -194,16 +174,10 @@ impl FunctionGen<'_> {
                     (BinaryOp::Band, BinaryOp::Bor)
                 };
                 let mask = self.shape_value(builder, ty);
-                let left = if self.shape.chance(500) {
-                    builder.binary(inner, a, mask)
-                } else {
-                    builder.binary(inner, mask, a)
-                };
-                let right = if self.shape.chance(500) {
-                    builder.binary(inner, b, mask)
-                } else {
-                    builder.binary(inner, mask, b)
-                };
+                let (first, second) = swap_if(self.shape.chance(500), mask, a);
+                let left = builder.binary(inner, first, second);
+                let (first, second) = swap_if(self.shape.chance(500), mask, b);
+                let right = builder.binary(inner, first, second);
                 builder.binary(outer, left, right)
             }
             4 => {
@@ -218,11 +192,8 @@ impl FunctionGen<'_> {
                 let low = builder.binary(BinaryOp::Ushr, a, right);
                 let high = builder.binary(BinaryOp::Ishl, a, left);
                 let op = if self.shape.chance(500) { BinaryOp::Bor } else { BinaryOp::Iadd };
-                if flip {
-                    builder.binary(op, high, low)
-                } else {
-                    builder.binary(op, low, high)
-                }
+                let (left, right) = swap_if(flip, low, high);
+                builder.binary(op, left, right)
             }
             5 => {
                 let factor = builder.iconst(ty, u128::from(self.shape.between(0, 20)));
@@ -248,20 +219,14 @@ impl FunctionGen<'_> {
                     };
                     let cc = *self.shape.pick(&[IntCC::Ule, IntCC::Ult]);
                     let fits = builder.icmp(cc, value, limit);
-                    if flip {
-                        builder.binary(BinaryOp::Band, fits, clean)
-                    } else {
-                        builder.binary(BinaryOp::Band, clean, fits)
-                    }
+                    let (left, right) = swap_if(flip, clean, fits);
+                    builder.binary(BinaryOp::Band, left, right)
                 } else {
                     let wrapped = builder.icmp(IntCC::Ne, flag, zero);
                     let cc = *self.shape.pick(&[IntCC::Ugt, IntCC::Uge]);
                     let over = builder.icmp(cc, value, limit);
-                    if flip {
-                        builder.binary(BinaryOp::Bor, over, wrapped)
-                    } else {
-                        builder.binary(BinaryOp::Bor, wrapped, over)
-                    }
+                    let (left, right) = swap_if(flip, wrapped, over);
+                    builder.binary(BinaryOp::Bor, left, right)
                 }
             }
             6 => {
@@ -306,11 +271,8 @@ impl FunctionGen<'_> {
                     }
                     _ => a,
                 };
-                let picked = if flip {
-                    builder.select(cond, other, constant)
-                } else {
-                    builder.select(cond, constant, other)
-                };
+                let (kept, replaced) = swap_if(flip, constant, other);
+                let picked = builder.select(cond, kept, replaced);
                 let again = builder.iconst(ty, key);
                 let cc = *self.shape.pick(&[IntCC::Eq, IntCC::Ne]);
                 builder.icmp(cc, picked, again)
@@ -386,27 +348,16 @@ impl FunctionGen<'_> {
     }
 
     pub(super) fn fused(&mut self, builder: &mut FunctionBuilder) {
-        if !self.spend(PEEPHOLE_COST) {
-            return;
-        }
-        let ty = *self.shape.pick(&[Type::I8, Type::I16, Type::I32, Type::I32, Type::I64, Type::I64]);
+        let ty = *self.shape.pick(&PEEPHOLE_TYPES);
         let bytes = ty.bytes();
         let bits = u64::from(ty.bits());
         let a = self.shape_value(builder, ty);
         let b = self.shape_value(builder, ty);
-        let ops = [
-            BinaryOp::Iadd,
-            BinaryOp::Isub,
-            BinaryOp::Band,
-            BinaryOp::Bor,
-            BinaryOp::Bxor,
-            BinaryOp::Imul,
-        ];
         let wide = u64::from(self.features.wide);
         let vectors = u64::from(self.features.vectors);
         let made = match self.shape.weighted(&[1, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, wide, vectors, vectors]) {
             0 => {
-                let op = *self.shape.pick(&ops[..5]);
+                let op = *self.shape.pick(&INT_OPS[..5]);
                 let dead = builder.binary(op, a, b);
                 let zero = builder.iconst(ty, 0);
                 let cc = *self.shape.pick(IntCC::ALL);
@@ -420,17 +371,14 @@ impl FunctionGen<'_> {
                 let mut last = a;
                 for _ in 0..self.shape.between(1, 3) {
                     let loaded = builder.load(ty, MemFlags::aligned(bytes), addr, 0);
-                    let op = *self.shape.pick(&ops);
+                    let op = *self.shape.pick(&INT_OPS);
                     let operand = if self.shape.chance(300) {
                         builder.iconst(ty, u128::from(self.shape.below(200)))
                     } else {
                         self.shape_value(builder, ty)
                     };
-                    last = if self.shape.chance(700) {
-                        builder.binary(op, loaded, operand)
-                    } else {
-                        builder.binary(op, operand, loaded)
-                    };
+                    let (left, right) = swap_if(self.shape.chance(700), operand, loaded);
+                    last = builder.binary(op, left, right);
                     if self.shape.chance(700) {
                         builder.store(MemFlags::aligned(bytes), last, addr, 0);
                     }
@@ -500,11 +448,8 @@ impl FunctionGen<'_> {
                     1 => builder.unary(UnaryOp::Bnot, b),
                     _ => builder.unary(UnaryOp::Ineg, b),
                 };
-                if self.shape.chance(500) {
-                    builder.select(cond, a, other)
-                } else {
-                    builder.select(cond, other, a)
-                }
+                let (kept, replaced) = swap_if(self.shape.chance(500), other, a);
+                builder.select(cond, kept, replaced)
             }
             5 => {
                 let product = builder.binary(BinaryOp::Imul, a, b);
@@ -532,13 +477,11 @@ impl FunctionGen<'_> {
                 let join = builder.create_block();
                 let result = builder.append_block_param(join, ty);
                 builder.brif(cond, target, &[], target, &[]);
-                builder.switch_to_block(target);
-                builder.seal_block(target);
+                begin(builder, target);
                 let bit = builder.iconst(ty, 1u128 << self.shape.below(bits));
                 let kept = builder.binary(BinaryOp::Band, a, bit);
                 builder.brif(kept, join, &[a], join, &[b]);
-                builder.switch_to_block(join);
-                builder.seal_block(join);
+                begin(builder, join);
                 result
             }
             9 => {
@@ -581,13 +524,9 @@ impl FunctionGen<'_> {
                 let wide = self.shape_value(builder, Type::I128);
                 let high = u128::from(self.shape.next_u64()) << 64;
                 match self.shape.below(3) {
-                    0 => {
+                    form @ (0 | 1) => {
                         let constant = builder.iconst(Type::I128, high);
-                        builder.binary(BinaryOp::Iadd, wide, constant)
-                    }
-                    1 => {
-                        let constant = builder.iconst(Type::I128, high);
-                        builder.binary(BinaryOp::Isub, wide, constant)
+                        builder.binary(if form == 0 { BinaryOp::Iadd } else { BinaryOp::Isub }, wide, constant)
                     }
                     _ => {
                         let divisor = builder.iconst(Type::I128, high | (1 << 127) | 1);
