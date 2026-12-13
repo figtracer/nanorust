@@ -589,30 +589,31 @@ impl ArmOp {
     }
 
     pub fn result_type(self) -> Type {
-        if self.crc_bytes().is_some() || self == ArmOp::Sha1h {
-            Type::I32
-        } else if matches!(
-            self,
-            ArmOp::Umaxv8
-                | ArmOp::Umaxv16
-                | ArmOp::Umaxv32
-                | ArmOp::Smaxv8
-                | ArmOp::Smaxv16
-                | ArmOp::Smaxv32
-                | ArmOp::Uminv8
-                | ArmOp::Uminv16
-                | ArmOp::Uminv32
-                | ArmOp::Sminv8
-                | ArmOp::Sminv16
-                | ArmOp::Sminv32
-                | ArmOp::Uaddlv8
-                | ArmOp::Uaddlv16
-                | ArmOp::Saddlv8
-                | ArmOp::Saddlv16
-                | ArmOp::Addv8
-                | ArmOp::Addv16
-                | ArmOp::Addv32
-        ) {
+        if self.crc_bytes().is_some()
+            || self == ArmOp::Sha1h
+            || matches!(
+                self,
+                ArmOp::Umaxv8
+                    | ArmOp::Umaxv16
+                    | ArmOp::Umaxv32
+                    | ArmOp::Smaxv8
+                    | ArmOp::Smaxv16
+                    | ArmOp::Smaxv32
+                    | ArmOp::Uminv8
+                    | ArmOp::Uminv16
+                    | ArmOp::Uminv32
+                    | ArmOp::Sminv8
+                    | ArmOp::Sminv16
+                    | ArmOp::Sminv32
+                    | ArmOp::Uaddlv8
+                    | ArmOp::Uaddlv16
+                    | ArmOp::Saddlv8
+                    | ArmOp::Saddlv16
+                    | ArmOp::Addv8
+                    | ArmOp::Addv16
+                    | ArmOp::Addv32
+            )
+        {
             Type::I32
         } else if matches!(self, ArmOp::Uaddlv32 | ArmOp::Saddlv32) {
             Type::I64
@@ -691,12 +692,12 @@ impl ArmOp {
                     let value = if selector < 16 { Lanes::I8x16.get(a, selector as u32) } else { 0 };
                     out = Lanes::I8x16.set(out, index, value);
                 }
-                return out;
+                out
             }
             ArmOp::Sqdmulh16 | ArmOp::Sqdmulh32 => {
                 let lanes = if self == ArmOp::Sqdmulh16 { Lanes::I16x8 } else { Lanes::I32x4 };
                 let bits = lanes.lane_bits();
-                return lanes.map2(a, b, |x, y| {
+                lanes.map2(a, b, |x, y| {
                     let sx = lanes.lane().sign_extend(x);
                     let sy = lanes.lane().sign_extend(y);
                     let product = sx * sy * 2;
@@ -704,7 +705,7 @@ impl ArmOp {
                     let min = -(1i128 << (bits - 1));
                     let max = (1i128 << (bits - 1)) - 1;
                     (high.clamp(min, max) as u128) & lanes.lane().mask()
-                });
+                })
             }
             ArmOp::Umaxp8
             | ArmOp::Umaxp16
@@ -746,7 +747,7 @@ impl ArmOp {
                     };
                     out = lanes.set(out, i, if pick { x } else { y });
                 }
-                return out;
+                out
             }
             ArmOp::Umaxv8
             | ArmOp::Umaxv16
@@ -785,7 +786,7 @@ impl ArmOp {
                         acc = v;
                     }
                 }
-                return acc;
+                acc
             }
             ArmOp::Uaddlv8 | ArmOp::Uaddlv16 | ArmOp::Uaddlv32 | ArmOp::Saddlv8 | ArmOp::Saddlv16 | ArmOp::Saddlv32 => {
                 let lanes = self.reduction_lanes();
@@ -800,12 +801,12 @@ impl ArmOp {
                 } else {
                     u32::MAX as u128
                 };
-                return (acc as u128) & mask;
+                (acc as u128) & mask
             }
             ArmOp::Uabd8 | ArmOp::Uabd16 | ArmOp::Uabd32 | ArmOp::Sabd8 | ArmOp::Sabd16 | ArmOp::Sabd32 => {
                 let lanes = self.pairwise_lanes();
                 let signed = matches!(self, ArmOp::Sabd8 | ArmOp::Sabd16 | ArmOp::Sabd32);
-                return lanes.map2(a, b, |x, y| {
+                lanes.map2(a, b, |x, y| {
                     let diff = if signed {
                         let sx = lanes.lane().sign_extend(x);
                         let sy = lanes.lane().sign_extend(y);
@@ -814,19 +815,19 @@ impl ArmOp {
                         x.abs_diff(y)
                     };
                     diff & lanes.lane().mask()
-                });
+                })
             }
             ArmOp::Uhadd8 | ArmOp::Uhadd16 | ArmOp::Uhadd32 | ArmOp::Shadd8 | ArmOp::Shadd16 | ArmOp::Shadd32 => {
                 let lanes = self.pairwise_lanes();
                 let signed = matches!(self, ArmOp::Shadd8 | ArmOp::Shadd16 | ArmOp::Shadd32);
-                return lanes.map2(a, b, |x, y| {
+                lanes.map2(a, b, |x, y| {
                     let sum = if signed {
                         lanes.lane().sign_extend(x) + lanes.lane().sign_extend(y)
                     } else {
                         x as i128 + y as i128
                     };
                     ((sum >> 1) as u128) & lanes.lane().mask()
-                });
+                })
             }
             ArmOp::Rbit8 => {
                 let mut out = 0u128;
@@ -835,7 +836,7 @@ impl ArmOp {
                     let reversed = byte.reverse_bits();
                     out = Lanes::I8x16.set(out, i, u128::from(reversed));
                 }
-                return out;
+                out
             }
             ArmOp::Clz8 | ArmOp::Clz16 | ArmOp::Clz32 => {
                 let lanes = match self {
@@ -850,7 +851,7 @@ impl ArmOp {
                     let lz = if v == 0 { bits } else { bits - 1 - (127 - v.leading_zeros()) };
                     out = lanes.set(out, i, u128::from(lz));
                 }
-                return out;
+                out
             }
             ArmOp::Fsqrt32 => {
                 let mut out = 0u128;
@@ -859,7 +860,7 @@ impl ArmOp {
                     let f = f32::from_bits(bits);
                     out = Lanes::F32x4.set(out, i, u128::from(f.sqrt().to_bits()));
                 }
-                return out;
+                out
             }
             ArmOp::Fsqrt64 => {
                 let mut out = 0u128;
@@ -868,7 +869,7 @@ impl ArmOp {
                     let f = f64::from_bits(bits);
                     out = Lanes::F64x2.set(out, i, u128::from(f.sqrt().to_bits()));
                 }
-                return out;
+                out
             }
             ArmOp::Fmla32 => {
                 let c = args[2];
@@ -879,7 +880,7 @@ impl ArmOp {
                     let fc = f32::from_bits(Lanes::F32x4.get(c, i) as u32);
                     out = Lanes::F32x4.set(out, i, u128::from(fa.mul_add(fb, fc).to_bits()));
                 }
-                return out;
+                out
             }
             ArmOp::Fmla64 => {
                 let c = args[2];
@@ -890,7 +891,7 @@ impl ArmOp {
                     let fc = f64::from_bits(Lanes::F64x2.get(c, i) as u64);
                     out = Lanes::F64x2.set(out, i, u128::from(fa.mul_add(fb, fc).to_bits()));
                 }
-                return out;
+                out
             }
             ArmOp::Shrn16 | ArmOp::Shrn32 | ArmOp::Shrn64 => {
                 let (src_lanes, dst_lanes) = match self {
@@ -904,7 +905,7 @@ impl ArmOp {
                     let v = src_lanes.get(a, i) >> shift;
                     out = dst_lanes.set(out, i, v & dst_lanes.lane().mask());
                 }
-                return out;
+                out
             }
             ArmOp::Sli8 | ArmOp::Sli16 | ArmOp::Sli32 | ArmOp::Sli64 => {
                 let lanes = match self {
@@ -917,7 +918,7 @@ impl ArmOp {
                 let shift = (c as u32).min(lanes.lane_bits() - 1);
                 let mask = lanes.lane().mask();
                 let insert_mask = (mask << shift) & mask;
-                return lanes.map2(a, b, |dst, src| (dst & !insert_mask) | ((src << shift) & insert_mask));
+                lanes.map2(a, b, |dst, src| (dst & !insert_mask) | ((src << shift) & insert_mask))
             }
             ArmOp::Tbl2 | ArmOp::Tbl3 | ArmOp::Tbl4 | ArmOp::Tbx1 | ArmOp::Tbx2 | ArmOp::Tbx3 | ArmOp::Tbx4 => {
                 let extended = matches!(self, ArmOp::Tbx1 | ArmOp::Tbx2 | ArmOp::Tbx3 | ArmOp::Tbx4);
@@ -938,7 +939,7 @@ impl ArmOp {
                     };
                     out = Lanes::I8x16.set(out, i, value);
                 }
-                return out;
+                out
             }
             ArmOp::Uzp1_8
             | ArmOp::Uzp1_16
@@ -961,7 +962,7 @@ impl ArmOp {
                     out = lanes.set(out, i, lanes.get(a, 2 * i + odd));
                     out = lanes.set(out, half + i, lanes.get(b, 2 * i + odd));
                 }
-                return out;
+                out
             }
             ArmOp::Zip1_8
             | ArmOp::Zip1_16
@@ -988,7 +989,7 @@ impl ArmOp {
                     out = lanes.set(out, 2 * i, lanes.get(a, base + i));
                     out = lanes.set(out, 2 * i + 1, lanes.get(b, base + i));
                 }
-                return out;
+                out
             }
             ArmOp::Sqxtn16
             | ArmOp::Sqxtn32
@@ -1026,7 +1027,7 @@ impl ArmOp {
                     let clamped = val.clamp(lo, hi) as u128 & dst_lanes.lane().mask();
                     out = dst_lanes.set(out, i, clamped);
                 }
-                return out;
+                out
             }
             ArmOp::Umull8 | ArmOp::Umull16 | ArmOp::Umull32 | ArmOp::Smull8 | ArmOp::Smull16 | ArmOp::Smull32 => {
                 let (src_lanes, dst_lanes) = match self {
@@ -1046,7 +1047,7 @@ impl ArmOp {
                     };
                     out = dst_lanes.set(out, i, prod & dst_lanes.lane().mask());
                 }
-                return out;
+                out
             }
             ArmOp::Uaddlp8 | ArmOp::Uaddlp16 | ArmOp::Uaddlp32 | ArmOp::Saddlp8 | ArmOp::Saddlp16 | ArmOp::Saddlp32 => {
                 let (src_lanes, dst_lanes) = match self {
@@ -1066,7 +1067,7 @@ impl ArmOp {
                     };
                     out = dst_lanes.set(out, i, sum & dst_lanes.lane().mask());
                 }
-                return out;
+                out
             }
             ArmOp::Addv8 | ArmOp::Addv16 | ArmOp::Addv32 => {
                 let lanes = match self {
@@ -1078,7 +1079,7 @@ impl ArmOp {
                 for i in 0..lanes.count() {
                     acc = acc.wrapping_add(lanes.get(a, i));
                 }
-                return acc & lanes.lane().mask();
+                acc & lanes.lane().mask()
             }
             ArmOp::Fmaxnmv32 | ArmOp::Fminnmv32 | ArmOp::Fmaxv32 | ArmOp::Fminv32 => {
                 let mut acc = f32::from_bits(Lanes::F32x4.get(a, 0) as u32);
@@ -1091,7 +1092,7 @@ impl ArmOp {
                         _ => arm_fmin_f32(acc, v),
                     };
                 }
-                return u128::from(acc.to_bits());
+                u128::from(acc.to_bits())
             }
             ArmOp::Fmaxnm32 | ArmOp::Fminnm32 | ArmOp::Fmax32 | ArmOp::Fmin32 => {
                 let mut out = 0u128;
@@ -1106,7 +1107,7 @@ impl ArmOp {
                     };
                     out = Lanes::F32x4.set(out, i, u128::from(r.to_bits()));
                 }
-                return out;
+                out
             }
             ArmOp::Fmaxnm64 | ArmOp::Fminnm64 | ArmOp::Fmax64 | ArmOp::Fmin64 => {
                 let mut out = 0u128;
@@ -1121,7 +1122,7 @@ impl ArmOp {
                     };
                     out = Lanes::F64x2.set(out, i, u128::from(r.to_bits()));
                 }
-                return out;
+                out
             }
             ArmOp::Fmaxp32 | ArmOp::Fminp32 | ArmOp::Fmaxnmp32 | ArmOp::Fminnmp32 => {
                 let mut out = 0u128;
@@ -1138,7 +1139,7 @@ impl ArmOp {
                     };
                     out = Lanes::F32x4.set(out, i, u128::from(r.to_bits()));
                 }
-                return out;
+                out
             }
             ArmOp::Fmaxp64 | ArmOp::Fminp64 | ArmOp::Fmaxnmp64 | ArmOp::Fminnmp64 => {
                 let mut out = 0u128;
@@ -1154,7 +1155,7 @@ impl ArmOp {
                     };
                     out = Lanes::F64x2.set(out, i, u128::from(r.to_bits()));
                 }
-                return out;
+                out
             }
             ArmOp::Frintn32 => {
                 let mut out = 0u128;
@@ -1162,7 +1163,7 @@ impl ArmOp {
                     let f = f32::from_bits(Lanes::F32x4.get(a, i) as u32);
                     out = Lanes::F32x4.set(out, i, u128::from(f.round_ties_even().to_bits()));
                 }
-                return out;
+                out
             }
             ArmOp::Frintn64 => {
                 let mut out = 0u128;
@@ -1170,7 +1171,7 @@ impl ArmOp {
                     let f = f64::from_bits(Lanes::F64x2.get(a, i) as u64);
                     out = Lanes::F64x2.set(out, i, u128::from(f.round_ties_even().to_bits()));
                 }
-                return out;
+                out
             }
             ArmOp::Fcvtns32
             | ArmOp::Fcvtnu32
@@ -1205,7 +1206,7 @@ impl ArmOp {
                     };
                     out = Lanes::I32x4.set(out, i, u128::from(bits));
                 }
-                return out;
+                out
             }
             ArmOp::Fcvtns64
             | ArmOp::Fcvtnu64
@@ -1240,7 +1241,7 @@ impl ArmOp {
                     };
                     out = Lanes::I64x2.set(out, i, u128::from(bits));
                 }
-                return out;
+                out
             }
             ArmOp::Frecpe32 => {
                 let mut out = 0u128;
@@ -1248,7 +1249,7 @@ impl ArmOp {
                     let f = f32::from_bits(Lanes::F32x4.get(a, i) as u32);
                     out = Lanes::F32x4.set(out, i, u128::from((1.0f32 / f).to_bits()));
                 }
-                return out;
+                out
             }
             ArmOp::Frecpe64 => {
                 let mut out = 0u128;
@@ -1256,7 +1257,7 @@ impl ArmOp {
                     let f = f64::from_bits(Lanes::F64x2.get(a, i) as u64);
                     out = Lanes::F64x2.set(out, i, u128::from((1.0f64 / f).to_bits()));
                 }
-                return out;
+                out
             }
             ArmOp::Frsqrte32 => {
                 let mut out = 0u128;
@@ -1264,7 +1265,7 @@ impl ArmOp {
                     let f = f32::from_bits(Lanes::F32x4.get(a, i) as u32);
                     out = Lanes::F32x4.set(out, i, u128::from((1.0f32 / f.sqrt()).to_bits()));
                 }
-                return out;
+                out
             }
             ArmOp::Frsqrte64 => {
                 let mut out = 0u128;
@@ -1272,7 +1273,7 @@ impl ArmOp {
                     let f = f64::from_bits(Lanes::F64x2.get(a, i) as u64);
                     out = Lanes::F64x2.set(out, i, u128::from((1.0f64 / f.sqrt()).to_bits()));
                 }
-                return out;
+                out
             }
             ArmOp::Aese => sub_bytes(shift_rows(a ^ b), false),
             ArmOp::Aesd => sub_bytes(inv_shift_rows(a ^ b), true),

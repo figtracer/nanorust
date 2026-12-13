@@ -1398,7 +1398,7 @@ fn known_trip_count(body: &Body, iv_init: Value, limit: Value, iv_ty: Type, step
             return Some(0);
         }
         let diff = lim_m.wrapping_sub(init_m) & mask;
-        if is_ne && diff % step != 0 {
+        if is_ne && !diff.is_multiple_of(step) {
             return None;
         }
         let trips = if diff == 0 { 0 } else { (diff - 1) / step + 1 };
@@ -1408,7 +1408,7 @@ fn known_trip_count(body: &Body, iv_init: Value, limit: Value, iv_ty: Type, step
     let (r_lim, o_lim) = crate::alias::root_of(body, limit, 0);
     if r_init == r_lim && o_lim >= o_init {
         let diff = (o_lim - o_init) as u128;
-        if is_ne && diff % step != 0 {
+        if is_ne && !diff.is_multiple_of(step) {
             return None;
         }
         let trips = if diff == 0 { 0 } else { (diff - 1) / step + 1 };

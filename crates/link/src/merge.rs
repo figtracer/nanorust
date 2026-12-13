@@ -1281,7 +1281,7 @@ impl SubstringIndex {
             self.insert(buf, pos);
             pos += step;
         }
-        if limit > start && (limit - 1 - start) % step != 0 {
+        if limit > start && !(limit - 1 - start).is_multiple_of(step) {
             self.insert(buf, limit - 1);
         }
     }

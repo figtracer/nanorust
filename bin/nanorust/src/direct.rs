@@ -1485,18 +1485,20 @@ fn unit_is_optimized(unit: &Unit) -> bool {
             return true;
         } else if arg == "-C" {
             if let Some(next) = args.get(i + 1) {
-                if let Some(val) = next.strip_prefix("opt-level=") {
-                    if !val.is_empty() && val != "0" {
-                        return true;
-                    }
+                if let Some(val) = next.strip_prefix("opt-level=")
+                    && !val.is_empty()
+                    && val != "0"
+                {
+                    return true;
                 }
                 i += 2;
                 continue;
             }
-        } else if let Some(val) = arg.strip_prefix("-Copt-level=") {
-            if !val.is_empty() && val != "0" {
-                return true;
-            }
+        } else if let Some(val) = arg.strip_prefix("-Copt-level=")
+            && !val.is_empty()
+            && val != "0"
+        {
+            return true;
         }
         i += 1;
     }
@@ -1661,10 +1663,10 @@ fn unit_source_body_only(unit: &Unit, changes: &[String], debug: bool) -> bool {
             prev_was_c = true;
             continue;
         }
-        if let Some(rest) = arg.strip_prefix("-Clto") {
-            if rest.is_empty() || rest.starts_with('=') {
-                lto_on = true;
-            }
+        if let Some(rest) = arg.strip_prefix("-Clto")
+            && (rest.is_empty() || rest.starts_with('='))
+        {
+            lto_on = true;
         }
         if arg.starts_with("-Clinker-plugin-lto") {
             lto_on = true;

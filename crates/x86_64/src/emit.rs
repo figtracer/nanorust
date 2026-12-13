@@ -2194,9 +2194,7 @@ fn can_elide_copy_store(
                 return false;
             }
             use_idx = Some(ni);
-        } else if ne.to == Location::Slot(slot) {
-            return false;
-        } else if use_idx.is_none() && ne.to == Location::Reg(src_p) {
+        } else if ne.to == Location::Slot(slot) || (use_idx.is_none() && ne.to == Location::Reg(src_p)) {
             return false;
         }
     }
@@ -4749,21 +4747,22 @@ fn emit_insts(
                 right: Reg::Physical(r),
             } if l == r => {
                 let next_uses_eq_ne = if inst + 1 < seg_end && copied == BLOCK_NONE {
-                    match code.func.insts[inst as usize + 1] {
+                    matches!(
+                        code.func.insts[inst as usize + 1],
                         MInst::Jcc {
-                            cond: Cond::E | Cond::Ne, ..
+                            cond: Cond::E | Cond::Ne,
+                            ..
+                        } | MInst::Setcc {
+                            cond: Cond::E | Cond::Ne,
+                            ..
+                        } | MInst::Cmov {
+                            cond: Cond::E | Cond::Ne,
+                            ..
+                        } | MInst::CmovMem {
+                            cond: Cond::E | Cond::Ne,
+                            ..
                         }
-                        | MInst::Setcc {
-                            cond: Cond::E | Cond::Ne, ..
-                        }
-                        | MInst::Cmov {
-                            cond: Cond::E | Cond::Ne, ..
-                        }
-                        | MInst::CmovMem {
-                            cond: Cond::E | Cond::Ne, ..
-                        } => true,
-                        _ => false,
-                    }
+                    )
                 } else {
                     false
                 };
@@ -6053,8 +6052,8 @@ fn block_order(func: &MachFunction<MInst>, tables: &[Vec<u32>], cold_blocks: &[b
             qpos += 1;
             let p_start = s.loop_preds_start[cur as usize] as usize;
             let p_end = s.loop_preds_start[cur as usize + 1] as usize;
-            for p in p_start..p_end {
-                let pred = s.loop_preds[p] as usize;
+            for &pred in &s.loop_preds[p_start..p_end] {
+                let pred = pred as usize;
                 if !cold[pred] && !reaches_loop[pred] {
                     reaches_loop[pred] = true;
                     queue.push(pred as u32);

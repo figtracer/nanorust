@@ -197,10 +197,10 @@ fn collect_elf_members<'a>(archive: &Archive<'a>, out: &mut Vec<FlatMember<'a>>,
                 data: member.data,
                 outer_offset,
             });
-        } else if is_archive(member.data) {
-            if let Ok(nested) = Archive::parse_headers(member.data) {
-                collect_elf_members(&nested, out, depth + 1);
-            }
+        } else if is_archive(member.data)
+            && let Ok(nested) = Archive::parse_headers(member.data)
+        {
+            collect_elf_members(&nested, out, depth + 1);
         }
     }
 }

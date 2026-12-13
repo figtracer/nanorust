@@ -3552,10 +3552,11 @@ pub fn coalesce_large_copy_slots(module: &Module, func: nanorust_ir::FuncId, bod
                     let mut bad_offset = false;
                     for &b in &body.layout {
                         for &ij in &body.blocks[b.index()].insts {
-                            if let InstData::StackAddr { slot: ss, offset } = body.insts[ij.index()] {
-                                if ss.0 == src_slot && offset < 0 {
-                                    bad_offset = true;
-                                }
+                            if let InstData::StackAddr { slot: ss, offset } = body.insts[ij.index()]
+                                && ss.0 == src_slot
+                                && offset < 0
+                            {
+                                bad_offset = true;
                             }
                         }
                     }
@@ -3617,13 +3618,12 @@ pub fn coalesce_large_copy_slots(module: &Module, func: nanorust_ir::FuncId, bod
                         if !inst_mem_uses_root(ij, src_target) {
                             continue;
                         }
-                        if !is_slot_dst {
-                            if let InstData::Invoke { cleanup, .. } = body.insts[ij.index()] {
-                                if cleanup_reaches_return(body, body.block_call(cleanup).block) {
-                                    src_safe = false;
-                                    break 'src_check;
-                                }
-                            }
+                        if !is_slot_dst
+                            && let InstData::Invoke { cleanup, .. } = body.insts[ij.index()]
+                            && cleanup_reaches_return(body, body.block_call(cleanup).block)
+                        {
+                            src_safe = false;
+                            break 'src_check;
                         }
                         if b == block {
                             if p > inst_pos {
@@ -3689,10 +3689,10 @@ pub fn coalesce_large_copy_slots(module: &Module, func: nanorust_ir::FuncId, bod
         if cand.is_slot_dst {
             for &blk in &body.layout {
                 for &i in &body.blocks[blk.index()].insts {
-                    if let InstData::StackAddr { slot: ref mut ss, .. } = body.insts[i.index()] {
-                        if ss.0 == cand.src_slot {
-                            *ss = StackSlot(cand.dst_slot);
-                        }
+                    if let InstData::StackAddr { slot: ref mut ss, .. } = body.insts[i.index()]
+                        && ss.0 == cand.src_slot
+                    {
+                        *ss = StackSlot(cand.dst_slot);
                     }
                 }
             }
@@ -3701,10 +3701,10 @@ pub fn coalesce_large_copy_slots(module: &Module, func: nanorust_ir::FuncId, bod
             let mut sret_rewrites: Vec<(Block, Inst, i32)> = Vec::new();
             for &blk in &body.layout {
                 for &i in &body.blocks[blk.index()].insts {
-                    if let InstData::StackAddr { slot: ss, offset: soff } = body.insts[i.index()] {
-                        if ss.0 == cand.src_slot {
-                            sret_rewrites.push((blk, i, soff));
-                        }
+                    if let InstData::StackAddr { slot: ss, offset: soff } = body.insts[i.index()]
+                        && ss.0 == cand.src_slot
+                    {
+                        sret_rewrites.push((blk, i, soff));
                     }
                 }
             }

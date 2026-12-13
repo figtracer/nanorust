@@ -570,7 +570,7 @@ fn check_monorepo(seed: u64, prng: &mut Prng) -> Result<(), Violation> {
             .iter()
             .copied()
             .skip(agent_id * n_leaf / n_agents)
-            .take((n_leaf + n_agents - 1) / n_agents)
+            .take(n_leaf.div_ceil(n_agents))
             .collect();
         let compile_order = topological_order(&dag, &assigned);
         agents.push(Agent {

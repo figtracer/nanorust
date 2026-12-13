@@ -3617,7 +3617,7 @@ impl<'a> Lower<'a> {
                     if dbits >= sbits {
                         self.b.iconst(Type::I8, 1)
                     } else {
-                        let max_v = self.b.iconst(Type::I64, ((1u128 << dbits) - 1) as u128);
+                        let max_v = self.b.iconst(Type::I64, (1u128 << dbits) - 1);
                         self.b.icmp(IntCC::Ule, s64, max_v)
                     }
                 } else if s_signed && !d_signed {
@@ -3626,7 +3626,7 @@ impl<'a> Lower<'a> {
                     if dbits >= sbits - 1 {
                         ge0
                     } else {
-                        let max_v = self.b.iconst(Type::I64, ((1u128 << dbits) - 1) as u128);
+                        let max_v = self.b.iconst(Type::I64, (1u128 << dbits) - 1);
                         let le_m = self.b.icmp(IntCC::Sle, s64, max_v);
                         self.b.binary(BinaryOp::Band, ge0, le_m)
                     }
@@ -3634,7 +3634,7 @@ impl<'a> Lower<'a> {
                     if dbits > sbits {
                         self.b.iconst(Type::I8, 1)
                     } else {
-                        let max_v = self.b.iconst(Type::I64, ((1u128 << (dbits - 1)) - 1) as u128);
+                        let max_v = self.b.iconst(Type::I64, (1u128 << (dbits - 1)) - 1);
                         self.b.icmp(IntCC::Ule, s64, max_v)
                     }
                 } else if dbits >= sbits {
@@ -3723,8 +3723,8 @@ impl<'a> Lower<'a> {
                     let lp = self.scalar(values[0].0, values[0].1)?;
                     let rp = self.scalar(values[1].0, values[1].1)?;
                     let it = crate::lower::ir_scalar(sc);
-                    let lv = self.b.load(it, MemFlags::aligned((it.bits() / 8) as u32), lp, 0);
-                    let rv = self.b.load(it, MemFlags::aligned((it.bits() / 8) as u32), rp, 0);
+                    let lv = self.b.load(it, MemFlags::aligned(it.bits() / 8), lp, 0);
+                    let rv = self.b.load(it, MemFlags::aligned(it.bits() / 8), rp, 0);
                     let cc = if name == "eq" { IntCC::Eq } else { IntCC::Ne };
                     return Ok(Some(V::Scalar(self.b.icmp(cc, lv, rv))));
                 }
@@ -4201,10 +4201,9 @@ impl<'a> Lower<'a> {
             && self.world.tys.args_of(ret_ty).len() == 2
             && self.world.tys.kind(self.world.tys.arg(ret_ty, 0)) == K::Adt
             && self.world.path(self.world.tys.a(self.world.tys.arg(ret_ty, 0))) == "alloc::ffi::c_str::CString"
+            && let Some(v) = self.try_lower_cstring_new(values[0], ret_ty, expr)?
         {
-            if let Some(v) = self.try_lower_cstring_new(values[0], ret_ty, expr)? {
-                return Ok(Some(v));
-            }
+            return Ok(Some(v));
         }
         if path == "core::any::TypeId::of"
             && values.is_empty()
@@ -5001,10 +5000,9 @@ impl<'a> Lower<'a> {
             if self.world.tys.kind(box_inner) == K::Dyn
                 && let Some((principal, _)) = self.world.dyn_principal_trait(self.world.tys.a(box_inner))
                 && self.world.path(principal) == "core::error::Error"
+                && let Some(res) = self.try_lower_into_box_dyn_error(val, src_ty, dst_ty, box_inner, expr)?
             {
-                if let Some(res) = self.try_lower_into_box_dyn_error(val, src_ty, dst_ty, box_inner, expr)? {
-                    return Ok(Some(res));
-                }
+                return Ok(Some(res));
             }
             if box_inner == Tys::STR
                 && sk.is_ref()
@@ -7959,20 +7957,20 @@ impl<'a> Lower<'a> {
 
         if values.len() == 1 && name == "into_inner" && rk == K::Adt {
             let p = self.world.path(self.world.tys.a(recv_ty));
-            if matches!(p.as_str(), "core::cell::UnsafeCell" | "core::cell::Cell" | "core::cell::RefCell") {
-                if let Some((v_off, v_ty)) = self.adt_field_by_name(recv_ty, "value")? {
-                    let place = self.spill(values[0].0, recv_ty)?;
-                    let addr = self.place_addr(place, recv_ty, expr)?;
-                    let v_addr = self.ptr_add(addr, v_off);
-                    if v_ty == ret_ty {
-                        return self.read(Place::Mem(v_addr, None), ret_ty).map(Some);
-                    }
-                    if let Some((iv_off, iv_ty)) = self.adt_field_by_name(v_ty, "value")?
-                        && iv_ty == ret_ty
-                    {
-                        let iv_addr = self.ptr_add(v_addr, iv_off);
-                        return self.read(Place::Mem(iv_addr, None), ret_ty).map(Some);
-                    }
+            if matches!(p.as_str(), "core::cell::UnsafeCell" | "core::cell::Cell" | "core::cell::RefCell")
+                && let Some((v_off, v_ty)) = self.adt_field_by_name(recv_ty, "value")?
+            {
+                let place = self.spill(values[0].0, recv_ty)?;
+                let addr = self.place_addr(place, recv_ty, expr)?;
+                let v_addr = self.ptr_add(addr, v_off);
+                if v_ty == ret_ty {
+                    return self.read(Place::Mem(v_addr, None), ret_ty).map(Some);
+                }
+                if let Some((iv_off, iv_ty)) = self.adt_field_by_name(v_ty, "value")?
+                    && iv_ty == ret_ty
+                {
+                    let iv_addr = self.ptr_add(v_addr, iv_off);
+                    return self.read(Place::Mem(iv_addr, None), ret_ty).map(Some);
                 }
             }
         }
@@ -14038,16 +14036,15 @@ impl<'a> Lower<'a> {
         let sk = self.world.tys.kind(self_ty);
         let opt_def = self.world.prelude_def("Option", true);
 
-        if sk.is_int() || matches!(sk, K::F32 | K::F64) {
-            if let Some(disp_trait) = self.world.path_def("core::fmt::Display")
-                && let Some(disp_fmt) = self.world.trait_method(disp_trait, "fmt")
-                && let Some((impl_fn, rlist)) = self.world.resolve_trait_call(disp_fmt, &[self_ty])
-            {
-                let rargs = self.world.tys.tuple(&rlist);
-                if !self.world.ext.def_src.contains_key(&impl_fn) || self.world.ext_mono(impl_fn, rargs).is_some() {
-                    let dabi = self.abi_for(impl_fn, rargs, expr)?;
-                    return self.call_args(&dabi, &[(recv_val, recv_ty), (fmt_val, fmt_ty)], ret_ty).map(Some);
-                }
+        if (sk.is_int() || matches!(sk, K::F32 | K::F64))
+            && let Some(disp_trait) = self.world.path_def("core::fmt::Display")
+            && let Some(disp_fmt) = self.world.trait_method(disp_trait, "fmt")
+            && let Some((impl_fn, rlist)) = self.world.resolve_trait_call(disp_fmt, &[self_ty])
+        {
+            let rargs = self.world.tys.tuple(&rlist);
+            if !self.world.ext.def_src.contains_key(&impl_fn) || self.world.ext_mono(impl_fn, rargs).is_some() {
+                let dabi = self.abi_for(impl_fn, rargs, expr)?;
+                return self.call_args(&dabi, &[(recv_val, recv_ty), (fmt_val, fmt_ty)], ret_ty).map(Some);
             }
         }
         if sk == K::Bool {

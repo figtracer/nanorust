@@ -1556,8 +1556,8 @@ fn lower_llvm_intrinsic_values<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, 
             for block in 0..blocks {
                 let base = block * 8;
                 let mut rows = [one; 8];
-                for bit in 0..8usize {
-                    rows[bit] = ld(fx, b, Type::I8, base + (7 - bit) as u64);
+                for (bit, row) in rows.iter_mut().enumerate() {
+                    *row = ld(fx, b, Type::I8, base + (7 - bit) as u64);
                 }
                 for lane in 0..8u64 {
                     let x = ld(fx, a, Type::I8, base + lane);
@@ -2492,8 +2492,8 @@ fn load_v128_chunks<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, value: CValue<'tcx>, ch
         return Ok(out);
     }
     let ptr = vec_ptr(fx, value)?;
-    for chunk in 0..chunks {
-        out[chunk] = ld(fx, ptr, Type::V128, (chunk * 16) as u64);
+    for (chunk, slot) in out.iter_mut().take(chunks).enumerate() {
+        *slot = ld(fx, ptr, Type::V128, (chunk * 16) as u64);
     }
     Ok(out)
 }
@@ -3280,6 +3280,7 @@ fn write_bitmask_result<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, dest: CPlace<'tcx>,
     unsupported(format!("simd_bitmask result of {bytes} bytes"))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn vshuffle_chunks<'tcx>(
     fx: &mut FunctionCx<'_, 'tcx>,
     a: CValue<'tcx>,
@@ -3520,8 +3521,8 @@ fn vreduce_single_chunk(fx: &mut FunctionCx<'_, '_>, name: &str, lanes: VLanes, 
     let width = lanes.lane().bytes() as usize;
     while step >= width {
         let mut mask = [0u8; 16];
-        for i in 0..16 {
-            mask[i] = ((i + step) & 15) as u8;
+        for (i, slot) in mask.iter_mut().enumerate() {
+            *slot = ((i + step) & 15) as u8;
         }
         let rotated = fx.b.shuffle(v, v, mask);
         v = vreduce_pair(fx, name, lanes, is_signed, v, rotated);
@@ -3553,7 +3554,7 @@ fn try_wide_v128<'tcx>(
             let vec = fx.b.splat(dst.lanes, scalar);
             let out = [vec; 4];
             store_v128_chunks(fx, dest, dst.chunks, &out)?;
-            return Ok(true);
+            Ok(true)
         }
         "simd_extract" => {
             let Some(src) = src_shape else {
@@ -3577,7 +3578,7 @@ fn try_wide_v128<'tcx>(
             };
             let lane = fx.b.extract_lane(src.lanes, vec, sub);
             write_scalar(fx, dest, lane)?;
-            return Ok(true);
+            Ok(true)
         }
         "simd_insert" => {
             let (Some(src), Some(dst)) = (src_shape, dst_shape) else {
@@ -3601,7 +3602,7 @@ fn try_wide_v128<'tcx>(
             let scalar = fx.convert_int_or_bits(scalar, src.lanes.lane())?;
             chunks[chunk] = fx.b.insert_lane(src.lanes, chunks[chunk], scalar, sub);
             store_v128_chunks(fx, dest, dst.chunks, &chunks)?;
-            return Ok(true);
+            Ok(true)
         }
         "simd_shuffle" => {
             let (Some(src), Some(dst)) = (src_shape, dst_shape) else {
@@ -3626,7 +3627,7 @@ fn try_wide_v128<'tcx>(
                 &indices,
                 dest,
             )?;
-            return Ok(true);
+            Ok(true)
         }
         "simd_bitmask" => {
             let Some(src) = src_shape else {
@@ -3638,7 +3639,7 @@ fn try_wide_v128<'tcx>(
             let chunks = load_v128_chunks(fx, *first, src.chunks)?;
             let mask_val = vchunks_movemask(fx, src.lanes, &chunks[..src.chunks]);
             write_bitmask_result(fx, dest, mask_val)?;
-            return Ok(true);
+            Ok(true)
         }
         "simd_select" => {
             let (Some(mask_shape), Some(dst)) = (src_shape, dst_shape) else {
@@ -3661,7 +3662,7 @@ fn try_wide_v128<'tcx>(
                 out[c] = vselect(fx, m[c], yes[c], no[c]);
             }
             store_v128_chunks(fx, dest, dst.chunks, &out)?;
-            return Ok(true);
+            Ok(true)
         }
         "simd_select_bitmask" => {
             let Some(dst) = dst_shape else {
@@ -3696,7 +3697,7 @@ fn try_wide_v128<'tcx>(
                 out[c] = vselect(fx, lane_mask, yes[c], no[c]);
             }
             store_v128_chunks(fx, dest, dst.chunks, &out)?;
-            return Ok(true);
+            Ok(true)
         }
         "simd_cast" | "simd_as" => {
             let (Some(src), Some(dst)) = (src_shape, dst_shape) else {
@@ -3804,7 +3805,7 @@ fn try_wide_v128<'tcx>(
                 store_v128_chunks(fx, dest, 1, &out)?;
                 return Ok(true);
             }
-            return Ok(false);
+            Ok(false)
         }
         "simd_reduce_any" | "simd_reduce_all" => {
             let Some(src) = src_shape else {
@@ -3836,7 +3837,7 @@ fn try_wide_v128<'tcx>(
                 fx.b.icmp(IntCC::Eq, mask, all_set)
             };
             write_scalar(fx, dest, flag)?;
-            return Ok(true);
+            Ok(true)
         }
         "simd_reduce_add_ordered"
         | "simd_reduce_add_unordered"
@@ -3902,7 +3903,7 @@ fn try_wide_v128<'tcx>(
                 scalar = fx.b.binary(op, init, scalar);
             }
             write_scalar(fx, dest, scalar)?;
-            return Ok(true);
+            Ok(true)
         }
         "simd_neg" | "simd_fabs" | "simd_bswap" | "simd_ctpop" | "simd_bitreverse" | "simd_ctlz" => {
             let (Some(src), Some(dst)) = (src_shape, dst_shape) else {
@@ -3978,7 +3979,7 @@ fn try_wide_v128<'tcx>(
                 _ => unreachable!(),
             }
             store_v128_chunks(fx, dest, dst.chunks, &out)?;
-            return Ok(true);
+            Ok(true)
         }
         "simd_fsqrt" if fx.tcx.sess.target.arch == rustc_target::spec::Arch::AArch64 => {
             let (Some(src), Some(dst)) = (src_shape, dst_shape) else {
@@ -3998,7 +3999,7 @@ fn try_wide_v128<'tcx>(
                 out[c] = fx.b.arm(arm, &[chunks[c]]);
             }
             store_v128_chunks(fx, dest, dst.chunks, &out)?;
-            return Ok(true);
+            Ok(true)
         }
         "simd_fma" | "simd_relaxed_fma" if fx.tcx.sess.target.arch == rustc_target::spec::Arch::AArch64 => {
             let (Some(src), Some(dst)) = (src_shape, dst_shape) else {
@@ -4020,7 +4021,7 @@ fn try_wide_v128<'tcx>(
                 out[c] = fx.b.arm(arm, &[a_chunks[c], b_chunks[c], c_chunks[c]]);
             }
             store_v128_chunks(fx, dest, dst.chunks, &out)?;
-            return Ok(true);
+            Ok(true)
         }
         "simd_shl" | "simd_shr" => {
             let (Some(src), Some(dst)) = (src_shape, dst_shape) else {
@@ -4048,7 +4049,7 @@ fn try_wide_v128<'tcx>(
                         out[c] = vshift_const_chunk(fx, src.lanes, op, a[c], amt);
                     }
                     store_v128_chunks(fx, dest, dst.chunks, &out)?;
-                    return Ok(true);
+                    Ok(true)
                 }
                 UniformLane::DynamicFirstLane => {
                     if !op.legal(src.lanes) {
@@ -4070,7 +4071,7 @@ fn try_wide_v128<'tcx>(
                         out[c] = fx.b.vector_shift(op, src.lanes, a[c], amt);
                     }
                     store_v128_chunks(fx, dest, dst.chunks, &out)?;
-                    return Ok(true);
+                    Ok(true)
                 }
             }
         }
@@ -4131,7 +4132,7 @@ fn try_wide_v128<'tcx>(
                         out[c] = fx.b.vector(VectorOp::Or, src.lanes, lo, hi);
                     }
                     store_v128_chunks(fx, dest, dst.chunks, &out)?;
-                    return Ok(true);
+                    Ok(true)
                 }
                 UniformLane::DynamicFirstLane => {
                     if !VectorShiftOp::Shl.legal(src.lanes) {
@@ -4167,7 +4168,7 @@ fn try_wide_v128<'tcx>(
                         out[c] = fx.b.vector(VectorOp::Or, src.lanes, lo, hi);
                     }
                     store_v128_chunks(fx, dest, dst.chunks, &out)?;
-                    return Ok(true);
+                    Ok(true)
                 }
             }
         }
@@ -4186,7 +4187,7 @@ fn try_wide_v128<'tcx>(
                 out[c] = vfminmax_chunk(fx, src.lanes, is_max, a[c], b[c]);
             }
             store_v128_chunks(fx, dest, dst.chunks, &out)?;
-            return Ok(true);
+            Ok(true)
         }
         "simd_eq" | "simd_ne" | "simd_lt" | "simd_le" | "simd_gt" | "simd_ge" => {
             let (Some(src), Some(dst)) = (src_shape, dst_shape) else {
@@ -4248,7 +4249,7 @@ fn try_wide_v128<'tcx>(
                 }
             }
             store_v128_chunks(fx, dest, dst.chunks, &out)?;
-            return Ok(true);
+            Ok(true)
         }
         "simd_add"
         | "simd_sub"
@@ -4289,9 +4290,9 @@ fn try_wide_v128<'tcx>(
                 out[c] = fx.b.vector(op, src.lanes, a[c], b[c]);
             }
             store_v128_chunks(fx, dest, dst.chunks, &out)?;
-            return Ok(true);
+            Ok(true)
         }
-        _ => return Ok(false),
+        _ => Ok(false),
     }
 }
 
@@ -4544,8 +4545,8 @@ fn try_x86_v128<'tcx>(
             let pointer = values[0].load_scalar(fx)?;
             let chunks = (bytes / 16) as usize;
             let mut out = [Value::new(0); 4];
-            for c in 0..chunks {
-                out[c] = ld(fx, pointer, Type::V128, (c * 16) as u64);
+            for (c, slot) in out.iter_mut().take(chunks).enumerate() {
+                *slot = ld(fx, pointer, Type::V128, (c * 16) as u64);
             }
             store_v128_chunks(fx, dest, chunks, &out)?;
             Ok(true)

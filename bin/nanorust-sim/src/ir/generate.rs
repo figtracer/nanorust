@@ -660,6 +660,10 @@ impl FunctionGen<'_> {
                 match op.result_type() {
                     Type::V128 => result,
                     Type::I64 => builder.splat(Lanes::I64x2, result),
+                    Type::I16 => builder.splat(Lanes::I16x8, result),
+                    Type::I8 => builder.splat(Lanes::I8x16, result),
+                    Type::F32 => builder.splat(Lanes::F32x4, result),
+                    Type::F64 => builder.splat(Lanes::F64x2, result),
                     _ => builder.splat(Lanes::I32x4, result),
                 }
             }

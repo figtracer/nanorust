@@ -559,6 +559,7 @@ fn unwrap_logic_not(
     (body.resolve(v), invert)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_brif_leaves(
     body: &Body,
     block: Block,
@@ -1379,6 +1380,7 @@ fn dom_covers_load(body: &Body, cfg: &Cfg, pred: Block, base: Value, start: i64,
     false
 }
 
+#[allow(clippy::too_many_arguments)]
 fn safe_speculate_load(
     module: Option<&nanorust_ir::Module>,
     body: &Body,
@@ -2428,7 +2430,7 @@ fn incoming(
                 _ => None,
             }
         }
-        InstData::Unary { op, arg } => match incoming(body, cfg.as_deref_mut(), block, arg, edge_args, edge, depth + 1)? {
+        InstData::Unary { op, arg } => match incoming(body, cfg, block, arg, edge_args, edge, depth + 1)? {
             Known::Const(x) => crate::fold::eval_unary(body.value_type(value), op, x).map(Known::Const),
             Known::NonZero => None,
         },
@@ -3071,10 +3073,8 @@ fn extract_eq_const_cmp(body: &Body, cond: Value, want_eq: bool) -> Option<(Valu
     }
     if let Some(k) = crate::util::iconst_of(body, b) {
         Some((a, k & ty.mask()))
-    } else if let Some(k) = crate::util::iconst_of(body, a) {
-        Some((b, k & ty.mask()))
     } else {
-        None
+        crate::util::iconst_of(body, a).map(|k| (b, k & ty.mask()))
     }
 }
 
@@ -3330,8 +3330,8 @@ fn fold_eq_chains_to_switch(body: &mut Body, sc: &mut CfgOptScratch, edges_valid
                     let low = ty.sign_extend(ulow);
                     let high = ty.sign_extend(uhigh);
                     high >= low
-                        && (high - low) as u128 + 1 <= u128::from(count) * 4
-                        && (high - low) as u128 + 1 <= 256
+                        && ((high - low) as u128) < u128::from(count) * 4
+                        && ((high - low) as u128) < 256
                         && i32::try_from(low).is_ok()
                 }));
         if !bitmask_ok && !table_ok {

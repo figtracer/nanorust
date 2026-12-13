@@ -361,7 +361,7 @@ pub fn seed(store: &Store, lineage: &Lineage) -> Result<bool, StoreError> {
                 if crate_directory.exists() && matches!(error.kind(), io::ErrorKind::AlreadyExists | io::ErrorKind::DirectoryNotEmpty) =>
             {
                 let _ = fs::remove_dir_all(&staging);
-                return Ok(());
+                Ok(())
             }
             Err(error) => Err(io_at(&crate_directory)(error)),
         }

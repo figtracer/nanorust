@@ -910,11 +910,11 @@ pub fn emit_inline_copy(fx: &mut FunctionCx<'_, '_>, src: Value, dst: Value, tot
         let chunks = (total / 16) as usize;
         let flags = MemFlags::aligned(1);
         let mut loaded = [Value::new(0); 4];
-        for chunk in 0..chunks {
-            loaded[chunk] = fx.b.load(Type::V128, flags, src, (chunk * 16) as i32);
+        for (chunk, slot) in loaded.iter_mut().take(chunks).enumerate() {
+            *slot = fx.b.load(Type::V128, flags, src, (chunk * 16) as i32);
         }
-        for chunk in 0..chunks {
-            fx.b.store(flags, loaded[chunk], dst, (chunk * 16) as i32);
+        for (chunk, &val) in loaded.iter().take(chunks).enumerate() {
+            fx.b.store(flags, val, dst, (chunk * 16) as i32);
         }
         return true;
     }

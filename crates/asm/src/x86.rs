@@ -752,10 +752,8 @@ fn vec_by_name(name: &str) -> Option<(u8, u16)> {
         (digits, 128)
     } else if let Some(digits) = name.strip_prefix("ymm") {
         (digits, 256)
-    } else if let Some(digits) = name.strip_prefix("zmm") {
-        (digits, 512)
     } else {
-        return None;
+        (name.strip_prefix("zmm")?, 512)
     };
     let number = digits.parse::<u8>().ok()?;
     (number < 32).then_some((number, bits))
@@ -1052,6 +1050,7 @@ struct EvexEntry {
     same_width: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 const fn ev(name: &'static str, pp: u8, map: u8, opcode: u8, form: Form, nds: bool, w: bool, tuple: Tuple) -> EvexEntry {
     EvexEntry {
         name,
@@ -1067,6 +1066,7 @@ const fn ev(name: &'static str, pp: u8, map: u8, opcode: u8, form: Form, nds: bo
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 const fn ev_min(name: &'static str, pp: u8, map: u8, opcode: u8, form: Form, nds: bool, w: bool, tuple: Tuple, min_bits: u16) -> EvexEntry {
     EvexEntry {
         min_bits,
@@ -1074,6 +1074,7 @@ const fn ev_min(name: &'static str, pp: u8, map: u8, opcode: u8, form: Form, nds
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 const fn ev_mix(name: &'static str, pp: u8, map: u8, opcode: u8, form: Form, nds: bool, w: bool, tuple: Tuple, min_bits: u16) -> EvexEntry {
     EvexEntry {
         min_bits,
@@ -1918,6 +1919,7 @@ fn legacy_entry(asm: &mut Asm, entry: &Entry, args: &[Arg]) -> Result<bool, AsmE
     Ok(true)
 }
 
+#[allow(clippy::type_complexity)]
 fn check_decors(args: &[Arg], decors: &[Decor]) -> Result<(u8, bool, Option<(usize, u8)>), AsmError> {
     let mut mask = 0u8;
     let mut zero = false;
@@ -2149,6 +2151,7 @@ fn evex_entry(
     Ok(true)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn evex_fma(
     asm: &mut Asm,
     mnemonic: &str,

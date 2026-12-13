@@ -919,6 +919,7 @@ fn inst_covers_range(body: &Body, inst: Inst, target_root: Value, total_off: i64
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn proven_deref(module: &Module, body: &Body, cfg: &Cfg, noalias: &[Option<u32>], header: Block, addr: Value, off: i64, len: u64) -> bool {
     let Some((root, total_off)) = peel_ptr_with_offset(body, addr, off) else {
         return false;

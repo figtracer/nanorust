@@ -576,14 +576,14 @@ pub fn lower_neon<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, values: &[CVa
             if values.len() != 1 {
                 return Ok(false);
             }
-            if let Some(arm) = neon_reduction_arm_op(op, shape) {
-                if is_simd128(fx.tcx, values[0].layout) {
-                    let v = crate::simd::v128(fx, values[0])?;
-                    let scalar = fx.b.arm(arm, &[v]);
-                    let converted = fx.convert_int(scalar, result_ty, false)?;
-                    crate::simd::write_scalar(fx, dest, converted)?;
-                    return Ok(true);
-                }
+            if let Some(arm) = neon_reduction_arm_op(op, shape)
+                && is_simd128(fx.tcx, values[0].layout)
+            {
+                let v = crate::simd::v128(fx, values[0])?;
+                let scalar = fx.b.arm(arm, &[v]);
+                let converted = fx.convert_int(scalar, result_ty, false)?;
+                crate::simd::write_scalar(fx, dest, converted)?;
+                return Ok(true);
             }
             let signed = op.starts_with('s');
             let ptr = ptr_of(fx, values[0])?;
@@ -1390,14 +1390,15 @@ pub fn lower_neon<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, values: &[CVa
             if vector_fast(fx, op, shape, values, dest)? {
                 return Ok(true);
             }
-            if let Some(arm) = neon_binary_arm_op(op, shape) {
-                if is_simd128(fx.tcx, dest.layout) && values.iter().all(|v| is_simd128(fx.tcx, v.layout)) {
-                    let a = crate::simd::v128(fx, values[0])?;
-                    let b = crate::simd::v128(fx, values[1])?;
-                    let r = fx.b.arm(arm, &[a, b]);
-                    dest.write_cvalue(fx, CValue::by_val(r, dest.layout))?;
-                    return Ok(true);
-                }
+            if let Some(arm) = neon_binary_arm_op(op, shape)
+                && is_simd128(fx.tcx, dest.layout)
+                && values.iter().all(|v| is_simd128(fx.tcx, v.layout))
+            {
+                let a = crate::simd::v128(fx, values[0])?;
+                let b = crate::simd::v128(fx, values[1])?;
+                let r = fx.b.arm(arm, &[a, b]);
+                dest.write_cvalue(fx, CValue::by_val(r, dest.layout))?;
+                return Ok(true);
             }
             let pairwise = op.ends_with('p');
             let a = ptr_of(fx, values[0])?;

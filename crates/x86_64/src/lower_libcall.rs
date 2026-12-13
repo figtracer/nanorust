@@ -314,6 +314,7 @@ impl Lower<'_> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn atomic_cas_16_libcall(
         &mut self,
         addr: VReg,

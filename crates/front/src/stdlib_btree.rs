@@ -145,8 +145,8 @@ impl<'a> Lower<'a> {
             }
             Some((tag_sc, tag_off, Encoding::Direct)) => {
                 let tag_ty = super::ir_scalar(tag_sc);
-                let none_discr = self.world.def_discr[none_v as usize] as u128;
-                let some_discr = self.world.def_discr[some_v as usize] as u128;
+                let none_discr = self.world.def_discr[none_v as usize];
+                let some_discr = self.world.def_discr[some_v as usize];
                 Some(OptDirectTag {
                     off: tag_off,
                     ty: tag_ty,
@@ -710,6 +710,7 @@ impl<'a> Lower<'a> {
         self.b.store(MemFlags::aligned(8), child, ep, 0);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn btree_move_elems(
         &mut self,
         dst_node: Value,
@@ -2239,6 +2240,7 @@ impl<'a> Lower<'a> {
         self.canonical_owned(slot, ret_ty).map(Some)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn btree_store_iter_edge(
         &mut self,
         iter_ptr: Value,
@@ -3252,7 +3254,7 @@ impl<'a> Lower<'a> {
             let saved_chain = std::mem::take(&mut self.chain_cache);
             let saved_pad = std::mem::take(&mut self.pad_cache);
             let saved_resume = self.resume_chain.take();
-            let saved_cached = std::mem::replace(&mut self.cached_scope_pad, (0, 0, None));
+            let saved_cached = std::mem::take(&mut self.cached_scope_pad);
 
             let entry = self.b.entry_block();
             let ps = self.b.block_params(entry).to_vec();

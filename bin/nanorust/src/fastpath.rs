@@ -87,18 +87,20 @@ fn classify_unit_fast(unit: &Unit) -> UnitKind {
             }
         } else if arg == "-C" {
             if let Some(next) = args.get(i + 1) {
-                if let Some(val) = next.strip_prefix("opt-level=") {
-                    if !val.is_empty() && val != "0" {
-                        has_optimized = true;
-                    }
+                if let Some(val) = next.strip_prefix("opt-level=")
+                    && !val.is_empty()
+                    && val != "0"
+                {
+                    has_optimized = true;
                 }
                 i += 2;
                 continue;
             }
-        } else if let Some(val) = arg.strip_prefix("-Copt-level=") {
-            if !val.is_empty() && val != "0" {
-                has_optimized = true;
-            }
+        } else if let Some(val) = arg.strip_prefix("-Copt-level=")
+            && !val.is_empty()
+            && val != "0"
+        {
+            has_optimized = true;
         }
         i += 1;
     }
@@ -3473,6 +3475,7 @@ fn append_delta_ws_remaps(args: &mut Vec<String>, ws: Option<&str>, cwd: &str, t
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_rustc_delta_command(
     root_unit: &Unit,
     driver_env: &[(String, String)],
@@ -11320,7 +11323,7 @@ mod elf_patch {
         }
         if !def_queries.is_empty() {
             let query_names: Vec<&[u8]> = def_queries.iter().map(|&(_, n, _)| n).collect();
-            let resolved = symtab.resolve_batch(&image_path, &query_names);
+            let resolved = symtab.resolve_batch(image_path, &query_names);
             for ((sym_idx, sym_name, mut old_addrs), (exact, v0_addrs)) in def_queries.into_iter().zip(resolved) {
                 if let Some(addr) = exact
                     && addr != 0
@@ -11711,7 +11714,7 @@ mod elf_patch {
         }
         if !reloc_misses.is_empty() {
             let miss_names: Vec<&[u8]> = reloc_misses.iter().map(|&(_, n)| n).collect();
-            let batch = symtab.resolve_batch(&image_path, &miss_names);
+            let batch = symtab.resolve_batch(image_path, &miss_names);
             for ((r_sym, _), (exact, v0_addrs)) in reloc_misses.into_iter().zip(batch) {
                 let sym = &obj.symbols[r_sym];
                 if let Some(addr) = exact {

@@ -2728,6 +2728,7 @@ impl Lower<'_> {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn lower_wide_shift_const(&mut self, op: BinaryOp, alo: VReg, ahi: VReg, a_zero_hi: bool, amount: u8, dlo: VReg, dhi: VReg) {
         let n = amount & 127;
         match op {

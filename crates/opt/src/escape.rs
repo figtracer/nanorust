@@ -90,10 +90,10 @@ impl UseGraph {
             for (pos, &inst) in insts.iter().enumerate() {
                 inst_loc[inst.index()] = (block, pos as u32);
                 let data = body.insts[inst.index()];
-                if let InstData::StackAddr { slot, .. } = data {
-                    if let Some(&res) = body.inst_results(inst).first() {
-                        slot_addrs[slot.index()].push((res, block, pos as u32));
-                    }
+                if let InstData::StackAddr { slot, .. } = data
+                    && let Some(&res) = body.inst_results(inst).first()
+                {
+                    slot_addrs[slot.index()].push((res, block, pos as u32));
                 }
                 stamp = stamp.wrapping_add(1);
                 if stamp == 0 {
@@ -416,6 +416,7 @@ fn validate_tracked_slot(body: &Body, graph: &UseGraph, slot: u32, byte_off: i64
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn analyze_alloc(
     module: &Module,
     body: &Body,
@@ -508,11 +509,13 @@ fn analyze_alloc(
                             return None;
                         };
                         let key = (slot, byte_off);
-                        if !tracked_slots.contains_key(&key) {
-                            let info = validate_tracked_slot(body, graph, slot, byte_off)?;
-                            tracked_slots.insert(key, info);
-                        }
-                        let entry = tracked_slots.get_mut(&key).expect("tracked slot");
+                        let entry = match tracked_slots.entry(key) {
+                            std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                            std::collections::btree_map::Entry::Vacant(e) => {
+                                let info = validate_tracked_slot(body, graph, slot, byte_off)?;
+                                e.insert(info)
+                            }
+                        };
                         if !k.is_base() {
                             entry.is_base = false;
                         }
@@ -563,9 +566,7 @@ fn analyze_alloc(
                             enqueue(&mut derived, &mut work, res, rk);
                         }
                         BinaryOp::Isub if rty == Type::Ptr && k.is_ptr() => {
-                            if args[0] == v && args[1] == v {
-                                ptr_diffs.insert(site.inst);
-                            } else if args[1] == v {
+                            if args[1] == v {
                                 ptr_diffs.insert(site.inst);
                             } else if args[0] == v {
                                 if derived[args[1].index()].is_some() {
@@ -687,9 +688,7 @@ fn analyze_alloc(
         let pk = derived[param.index()];
         for &call in &graph.incoming[block.index()] {
             let cargs = body.block_call_args(call);
-            let Some(&arg) = cargs.get(p_idx as usize) else {
-                return None;
-            };
+            let &arg = cargs.get(p_idx as usize)?;
             let ak = derived[arg.index()];
             if !ak.is_some() {
                 return None;

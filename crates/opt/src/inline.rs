@@ -334,10 +334,8 @@ fn analyze_site(callee: &Body, caller: &Body, args: &[Value]) -> SiteFold {
                         const_memops = const_memops.saturating_add(1);
                     }
                 }
-                InstData::Call { .. } | InstData::TailCall { .. } | InstData::Invoke { .. } => {
-                    if !cold {
-                        has_hot_call = true;
-                    }
+                InstData::Call { .. } | InstData::TailCall { .. } | InstData::Invoke { .. } if !cold => {
+                    has_hot_call = true;
                 }
                 _ => {}
             }

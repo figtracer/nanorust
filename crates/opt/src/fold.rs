@@ -1906,13 +1906,14 @@ impl Folder<'_> {
                     }
                 }
                 BinaryOp::Bor | BinaryOp::Bxor => {
-                    if op == BinaryOp::Bor && ty == Type::I8 {
-                        if let Some(folded) = fold_overflow_bound(body, out, op, a, b) {
-                            return match folded {
-                                Ok(data) => self.mutate(body, inst, data),
-                                Err(c) => self.const_result(body, inst, Type::I8, c),
-                            };
-                        }
+                    if op == BinaryOp::Bor
+                        && ty == Type::I8
+                        && let Some(folded) = fold_overflow_bound(body, out, op, a, b)
+                    {
+                        return match folded {
+                            Ok(data) => self.mutate(body, inst, data),
+                            Err(c) => self.const_result(body, inst, Type::I8, c),
+                        };
                     }
                     if op == BinaryOp::Bor {
                         if let Some(InstData::Binary {
@@ -2009,13 +2010,13 @@ impl Folder<'_> {
                     }
                 }
                 BinaryOp::Band => {
-                    if ty == Type::I8 {
-                        if let Some(folded) = fold_overflow_bound(body, out, op, a, b) {
-                            return match folded {
-                                Ok(data) => self.mutate(body, inst, data),
-                                Err(c) => self.const_result(body, inst, Type::I8, c),
-                            };
-                        }
+                    if ty == Type::I8
+                        && let Some(folded) = fold_overflow_bound(body, out, op, a, b)
+                    {
+                        return match folded {
+                            Ok(data) => self.mutate(body, inst, data),
+                            Err(c) => self.const_result(body, inst, Type::I8, c),
+                        };
                     }
                     if let Some(InstData::Binary {
                         op: BinaryOp::Band,

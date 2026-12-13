@@ -11495,6 +11495,7 @@ impl<'a> Lower<'a> {
         Ok(Some((ptr_off, cap_off, len_off, elem_ty)))
     }
 
+    #[allow(clippy::type_complexity)]
     pub(super) fn vec_deque_field_offsets(&mut self, ty: Ty) -> R<Option<(u64, u64, u64, u64, Ty)>> {
         if self.world.tys.kind(ty) != K::Adt {
             return Ok(None);

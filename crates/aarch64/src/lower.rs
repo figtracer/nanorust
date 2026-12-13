@@ -1444,28 +1444,28 @@ impl<'a> Lower<'a> {
                     } else {
                         None
                     };
-                    if let Some((src_vec, zero_vec, arr)) = widen_match {
-                        if !lower.is_absorbed_value(src_vec) {
-                            let mut actual_src = src_vec;
-                            let rsrc = lower.resolve(src_vec);
-                            if lower.use_counts[rsrc.index()] == 1
-                                && let ValueDef::Result(prod, 0) = body.values[rsrc.index()].def
-                                && def_block[prod.index()] == bid
-                                && !pinned[prod.index()]
-                                && !lower.absorbed[prod.index()]
-                                && let Some(Fused::GprToLowZeroHi { src: param }) = lower.fused_of(prod)
-                                && vec_i64_params.contains(&lower.resolve(param))
-                            {
-                                lower.absorbed[prod.index()] = true;
-                                actual_src = param;
-                            }
-                            if let Some(zprod) = can_absorb(&lower, zero_vec) {
-                                lower.absorbed[zprod.index()] = true;
-                            }
-                            lower.set_fused(inst, Fused::WidenZero { src: actual_src, arr });
-                            lower.vector = true;
-                            continue;
+                    if let Some((src_vec, zero_vec, arr)) = widen_match
+                        && !lower.is_absorbed_value(src_vec)
+                    {
+                        let mut actual_src = src_vec;
+                        let rsrc = lower.resolve(src_vec);
+                        if lower.use_counts[rsrc.index()] == 1
+                            && let ValueDef::Result(prod, 0) = body.values[rsrc.index()].def
+                            && def_block[prod.index()] == bid
+                            && !pinned[prod.index()]
+                            && !lower.absorbed[prod.index()]
+                            && let Some(Fused::GprToLowZeroHi { src: param }) = lower.fused_of(prod)
+                            && vec_i64_params.contains(&lower.resolve(param))
+                        {
+                            lower.absorbed[prod.index()] = true;
+                            actual_src = param;
                         }
+                        if let Some(zprod) = can_absorb(&lower, zero_vec) {
+                            lower.absorbed[zprod.index()] = true;
+                        }
+                        lower.set_fused(inst, Fused::WidenZero { src: actual_src, arr });
+                        lower.vector = true;
+                        continue;
                     }
                     let shuf_res = body.inst_results(*inst)[0];
                     if lower.use_counts[shuf_res.index()] == 1 {
@@ -4664,6 +4664,7 @@ fn swap_chunk_at(lower: &Lower<'_>, body: &Body, insts: &[IrInst], pos: usize) -
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn swap_bases_disjoint(
     lower: &Lower<'_>,
     body: &Body,

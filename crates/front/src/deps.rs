@@ -818,11 +818,12 @@ impl World {
                 }
                 parts.push(crate_name);
                 parts.reverse();
-                if parts.len() == segs.len() && parts.iter().zip(segs.iter()).all(|(a, b)| a == b) {
-                    if let Some(def) = self.def_for_rec_def(rec_id as u16, row) {
-                        self.ext.path_def_cache.insert(path.into(), Some(def));
-                        return Some(def);
-                    }
+                if parts.len() == segs.len()
+                    && parts.iter().zip(segs.iter()).all(|(a, b)| a == b)
+                    && let Some(def) = self.def_for_rec_def(rec_id as u16, row)
+                {
+                    self.ext.path_def_cache.insert(path.into(), Some(def));
+                    return Some(def);
                 }
             }
         }

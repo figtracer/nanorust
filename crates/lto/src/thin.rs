@@ -2287,10 +2287,10 @@ fn body_has_loop(body: &Body) -> bool {
                     }
                 }
             }
-            InstData::Invoke { normal, cleanup, .. } => {
-                if order[body.block_call(normal).block.index()] <= cur || order[body.block_call(cleanup).block.index()] <= cur {
-                    back = true;
-                }
+            InstData::Invoke { normal, cleanup, .. }
+                if order[body.block_call(normal).block.index()] <= cur || order[body.block_call(cleanup).block.index()] <= cur =>
+            {
+                back = true;
             }
             _ => {}
         }
@@ -3594,6 +3594,7 @@ fn rewrite_call_to_specialized(body: &mut Body, inst: Inst, spec_fid: FuncId, ke
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn optimize_modified_bodies(
     funcs: &mut Vec<Function>,
     upstream_funcs: Option<&[ShellFunc]>,

@@ -1572,7 +1572,8 @@ pub(crate) fn merge_for_lto(
         crate::fncache::restore_pinned_locals(&mut own, &pre_pinned);
         preopt_hits.extend(pre_lowered_hits);
         if preopt_hits.is_empty() && std::env::var("NANORUST_LTO_PRUNE").map_or(true, |value| value != "0") {
-            let detached_pending: Vec<(String, nanorust_fncache::Key, Vec<(bool, String)>, bool)> = preopt_pending
+            type DetachedPending = (String, nanorust_fncache::Key, Vec<(bool, String)>, bool);
+            let detached_pending: Vec<DetachedPending> = preopt_pending
                 .drain(..)
                 .filter(|item| item.func < own.funcs.len())
                 .map(|item| {

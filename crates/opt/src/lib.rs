@@ -703,12 +703,10 @@ fn late(
                 changed = true;
                 loop_changed = true;
             }
-            if !size_opt {
-                if vecopt::vectorize_loops(body) {
-                    loop_xformed = true;
-                    changed = true;
-                    loop_changed = true;
-                }
+            if !size_opt && vecopt::vectorize_loops(body) {
+                loop_xformed = true;
+                changed = true;
+                loop_changed = true;
             }
             if !loop_xformed {
                 let unroll_rounds = if size_opt { 1 } else { 3 };
@@ -788,11 +786,8 @@ fn late(
             step_ro(module, body, Pass::Fold, observer, noalias, readonly);
             step_facts(module, body, Pass::Gvn, observer, noalias, nounwind, readonly, nocapture);
             if step_ro(module, body, Pass::Cond, observer, noalias, readonly) {
-                if memcmp::run(module, body, profile) {
-                    step_ro(module, body, Pass::Fold, observer, noalias, readonly);
-                } else {
-                    step_ro(module, body, Pass::Fold, observer, noalias, readonly);
-                }
+                let _ = memcmp::run(module, body, profile);
+                step_ro(module, body, Pass::Fold, observer, noalias, readonly);
             }
             step_ro(module, body, Pass::Dce, observer, noalias, readonly);
         }

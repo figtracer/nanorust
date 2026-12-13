@@ -585,8 +585,8 @@ fn optimize_mach(func: &mut MachFunction<MInst>) {
         let old_start = func.blocks[block_idx].insts_start as usize;
         let old_end = func.blocks[block_idx].insts_end as usize;
         let new_start = write as u32;
-        for read in old_start..old_end {
-            if !dead[read] {
+        for (read, &is_dead) in dead.iter().enumerate().take(old_end).skip(old_start) {
+            if !is_dead {
                 if write != read {
                     func.insts.swap(write, read);
                 }

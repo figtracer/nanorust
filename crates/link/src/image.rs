@@ -499,12 +499,9 @@ impl<'l, 'a> Image<'l, 'a> {
             && self.linker.options.icf == crate::args::Icf::None;
         let (icf_mode, dedup_lsdas, skip_direct) = if incremental && self.linker.options.gc_sections && !self.linker.options.icf_explicit {
             (crate::args::Icf::Safe, true, true)
-        } else if size_opt && self.linker.options.gc_sections && !self.linker.options.icf_explicit {
-            (crate::args::Icf::Safe, true, false)
-        } else if !incremental
+        } else if (size_opt || (!incremental && self.linker.options.icf == crate::args::Icf::None))
             && self.linker.options.gc_sections
             && !self.linker.options.icf_explicit
-            && self.linker.options.icf == crate::args::Icf::None
         {
             (crate::args::Icf::Safe, true, false)
         } else {
