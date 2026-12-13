@@ -5,6 +5,11 @@ use nanorust_ir::{
 };
 use nanorust_sim_core::Prng;
 
+mod loops;
+mod shapes;
+
+use shapes::{SHAPE_MODULE_PER_MILLE, SHAPE_PER_MILLE, SHAPE_SEED_SALT};
+
 pub const FUNCTIONS_MAX: u64 = 5;
 pub const ARM_SEED_SALT: u64 = 0x6172_6d6f_7073_0001;
 pub const ARM_MODULE_PER_MILLE: u64 = 250;
@@ -119,6 +124,8 @@ struct FunctionGen<'a> {
     multiplier: u64,
     cost: u64,
     tiny: bool,
+    shape: &'a mut Prng,
+    shapes: bool,
 }
 
 pub fn generate(seed: u64) -> Generated {
@@ -139,6 +146,8 @@ pub fn generate(seed: u64) -> Generated {
     let scalars = features.scalars();
     let abi_scalars = features.abi_scalars();
     let mut module = Module::new();
+    let mut shape = Prng::new(seed ^ SHAPE_SEED_SALT);
+    let shapes = shape.chance(SHAPE_MODULE_PER_MILLE);
     let count = prng.between(1, FUNCTIONS_MAX);
     let mut declared: Vec<(FuncId, Signature, u64, SigId)> = Vec::new();
     let mut datas = Vec::new();
@@ -220,6 +229,8 @@ pub fn generate(seed: u64) -> Generated {
             multiplier: 1,
             cost: 0,
             tiny,
+            shape: &mut shape,
+            shapes,
         };
         let slots = function.prng.between(0, SLOTS_MAX);
         let mut aligns = Vec::new();
@@ -1361,6 +1372,9 @@ impl FunctionGen<'_> {
     fn region(&mut self, builder: &mut FunctionBuilder, depth: u32) {
         let count = self.prng.between(1, if self.tiny { 4 } else { INSTS_PER_REGION_MAX });
         for _ in 0..count {
+            if self.shapes && !self.tiny && self.shape.chance(SHAPE_PER_MILLE) {
+                self.shape(builder, depth);
+            }
             let nested = if depth < REGION_DEPTH_MAX && !self.tiny { 1 } else { 0 };
             match self.prng.weighted(&[20, 2 * nested, 2 * nested, nested]) {
                 0 => self.inst(builder),
