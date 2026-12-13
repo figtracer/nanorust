@@ -39,7 +39,7 @@ const USAGE: &str = "usage: nanorust <command> [args]
                          build and run with LLVM and with nanorust, compare results;
                          --bisect narrows a disagreement to one nanorust crate
   store stats            what the store holds and how builds used it
-  store gc [--max-size SIZE]
+  store gc [--max-size SIZE] [--background]
                          evict the least recently used results (default 20G)
   store verify [--repair]
                          rehash every blob and check every record
@@ -74,6 +74,8 @@ environment:
                          neither seed rustc's incremental state from the store nor snapshot it
   NANORUST_STORE_MAX_SIZE
                          size the background store gc keeps the store under (default 20G)
+  NANORUST_STORE_COMPRESS=0
+                         disable LZ4 compression for store blobs
   NANORUST_LINKER=default
                          link with rustc's default linker instead of nanorust-ld (or mold)
   NANORUST_LINKER=mold   link with ld.mold instead of the nanorust-ld beside this driver
@@ -170,6 +172,7 @@ fn run(args: &[String]) -> i32 {
         Some("__native-ar") => return native::run_ar(&args[1..]),
         Some("__record-script") if args.len() >= 3 => return buildscript::run_deferred(&args[1], &args[2], &args[3..]),
         Some("__incremental-snapshot") => return incremental::run_snapshot(&args[1..]),
+        Some("__store-bg-gc") => return storecmd::run_bg_gc(&args[1..]),
         Some("__record") => return wrapper::run_record(&args[1..]),
         _ => {}
     }

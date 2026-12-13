@@ -10,7 +10,7 @@ pub const NATIVE_FILES_MAX: usize = 4096;
 pub const NATIVE_DIRECTORY_BYTES_MAX: u64 = 2 * 1024 * 1024 * 1024;
 pub const OUT_DIR_PLACEHOLDER: &str = relocate::OUT_DIR_TOKEN;
 
-pub const DRIVER_VARIABLES: [&str; 62] = [
+pub const DRIVER_VARIABLES: [&str; 64] = [
     "NANORUST_FNCACHE",
     "NANORUST_FNCACHE_SALT",
     "NANORUST_FNCACHE_STATS",
@@ -73,6 +73,8 @@ pub const DRIVER_VARIABLES: [&str; 62] = [
     "NANORUST_DRIVER_RETRY",
     "NANORUST_RETRY_LLVM_CRATES",
     "NANORUST_MAX_THREADS",
+    "NANORUST_ALLOW_THP",
+    "NANORUST_FULL_DEBUG",
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -530,4 +532,89 @@ pub fn script_manifest(
         env: env.into_iter().collect(),
         pins,
     })
+}
+
+fn rlib_rmeta_digest(path: &str) -> Option<Digest> {
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.len() < 8 || &bytes[..8] != b"!<arch>\n" {
+        return None;
+    }
+    let mut pos = 8usize;
+    while pos + 60 <= bytes.len() {
+        let header = &bytes[pos..pos + 60];
+        if &header[58..60] != b"`\n" {
+            return None;
+        }
+        let raw_name = std::str::from_utf8(&header[0..16]).ok()?.trim_end();
+        let size: usize = std::str::from_utf8(&header[48..58]).ok()?.trim().parse().ok()?;
+        let data_start = pos + 60;
+        let data_end = data_start.checked_add(size)?;
+        if data_end > bytes.len() {
+            return None;
+        }
+        let name = raw_name.trim_end_matches('/');
+        if name == "lib.rmeta" {
+            return Some(crate::sha256::digest(&bytes[data_start..data_end]));
+        }
+        if let Some(ext_len_str) = raw_name.strip_prefix("#1/")
+            && let Ok(ext_len) = ext_len_str.trim().parse::<usize>()
+            && ext_len <= size
+        {
+            let ext_name = std::str::from_utf8(&bytes[data_start..data_start + ext_len])
+                .ok()?
+                .trim_end_matches('\0');
+            if ext_name == "lib.rmeta" {
+                return Some(crate::sha256::digest(&bytes[data_start + ext_len..data_end]));
+            }
+        }
+        pos = data_end + (size & 1);
+    }
+    None
+}
+
+pub fn check_reuse_key(invocation: &Invocation, roots: &Roots, cwd: &str, toolchain: &str, facts: &dyn Facts) -> Result<Digest, String> {
+    assert!(cwd.starts_with('/'));
+    let normalize = |text: &str| roots.normalize(text);
+    let args: Vec<String> = key::check_reuse_args(&invocation.args).iter().map(|arg| normalize(arg)).collect();
+    let mut env: BTreeMap<String, String> = BTreeMap::new();
+    for (name, value) in facts.variables() {
+        if keyed_variable(&name) {
+            env.insert(name, normalize(&value));
+        }
+    }
+    let env: Vec<(String, String)> = env.into_iter().collect();
+    let mut externs: BTreeMap<String, Digest> = BTreeMap::new();
+    for item in &invocation.externs {
+        if let Some(path) = &item.path {
+            let real = absolute(cwd, path);
+            let digest = if real.ends_with(".rlib") {
+                match rlib_rmeta_digest(&real) {
+                    Some(digest) => digest,
+                    None => facts.digest(&real).map_err(|error| format!("extern {}: {error}", item.name))?,
+                }
+            } else {
+                facts.digest(&real).map_err(|error| format!("extern {}: {error}", item.name))?
+            };
+            externs.insert(item.name.clone(), digest);
+        }
+    }
+    let externs: Vec<(String, Digest)> = externs.into_iter().collect();
+    let mut inputs: Vec<(String, Digest)> = Vec::new();
+    for manifest in [facts.variable("CARGO_MANIFEST_PATH"), Some(format!("{cwd}/Cargo.toml"))]
+        .into_iter()
+        .flatten()
+    {
+        if facts.kind(&manifest) == Kind::File {
+            inputs.push((normalize(&manifest), facts.digest(&manifest)?));
+        }
+    }
+    let normalized_cwd = normalize(cwd);
+    Ok(key::check_reuse_key(&key::CheckReuseKeyInput {
+        toolchain,
+        args: &args,
+        cwd: &normalized_cwd,
+        env: &env,
+        externs: &externs,
+        inputs: &inputs,
+    }))
 }

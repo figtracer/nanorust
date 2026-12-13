@@ -1180,7 +1180,7 @@ pub fn compile_owned_with_mono(
     result
 }
 
-const PREOPT_KEY_DOMAIN: &[u8] = b"nanorust-preopt-v7";
+const PREOPT_KEY_DOMAIN: &[u8] = b"nanorust-preopt-v8";
 const PREOPT_CALLEES_MAX: usize = 256;
 const PREOPT_DATA_MAX: usize = 256;
 const PREOPT_DATA_BYTES_MAX: usize = 64 * 1024;
@@ -1399,11 +1399,17 @@ pub fn preopt_prepare(
     let mut address_taken = vec![false; count];
     let mut data_referenced = vec![false; count];
     let mut data_hashes: Vec<Option<Key>> = vec![None; data_count];
+    let mut data_loc_offsets: Vec<Option<(usize, usize)>> = vec![None; data_count];
     let mut resume_present = false;
     for (di, data) in module.datas.iter().enumerate() {
         if let Some(DataInit::Bytes { bytes, relocs }) = &data.init {
-            if !data.mutable && !data.tls && bytes.len() <= PREOPT_DATA_BYTES_MAX {
-                data_hashes[di] = Some(nanorust_fncache::digest(bytes));
+            if !data.mutable
+                && !data.tls
+                && bytes.len() <= PREOPT_DATA_BYTES_MAX
+                && let Some((hash, loc_offsets)) = Key::hash_data_normalized(module, DataId::new(di))
+            {
+                data_hashes[di] = Some(hash);
+                data_loc_offsets[di] = loc_offsets;
             }
             for r in relocs {
                 if let SymbolRef::Func(f) = r.target {
@@ -1549,6 +1555,7 @@ pub fn preopt_prepare(
     let shared_module: &Module = module;
     let func_keys_ref: &[Option<(Key, Vec<SymbolRef>)>] = &func_keys;
     let data_hashes_ref: &[Option<Key>] = &data_hashes;
+    let data_loc_offsets_ref: &[Option<(usize, usize)>] = &data_loc_offsets;
     let direct_callers_ref: &[u32] = &direct_callers;
     let address_taken_ref: &[bool] = &address_taken;
     let cand_work_ref = cand_work.as_slice();
@@ -1693,6 +1700,16 @@ pub fn preopt_prepare(
                                                 };
                                                 digest.u8(2);
                                                 digest.u64(bytes.len() as u64);
+                                                match data_loc_offsets_ref[di] {
+                                                    Some((line_off, col_off)) => {
+                                                        digest.u8(1);
+                                                        digest.u8(line_off as u8);
+                                                        digest.u8(col_off as u8);
+                                                    }
+                                                    None => {
+                                                        digest.u8(0);
+                                                    }
+                                                }
                                                 digest.u64(bh.0[0]);
                                                 digest.u64(bh.0[1]);
                                                 digest.u32(relocs.len() as u32);

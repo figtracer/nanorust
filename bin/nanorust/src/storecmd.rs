@@ -19,6 +19,197 @@ macro_rules! say {
 pub const GC_SIZE_DEFAULT_BYTES: u64 = 20 * 1024 * 1024 * 1024;
 pub const GC_GRACE: Duration = Duration::from_secs(600);
 pub const STAT_RECORD_AGE_MAX: Duration = Duration::from_secs(7 * 24 * 3600);
+pub const BG_GC_LOCK_FILE: &str = "gc-bg.lock";
+pub const BG_GC_EST_FILE: &str = "gc-est";
+pub const BG_GC_STAMP_FILE: &str = "gc-stamp";
+pub const BG_GC_LOCK_AGE_MAX: Duration = Duration::from_secs(3600);
+const BG_GC_LOCK_FRESH_GRACE: Duration = Duration::from_secs(2);
+
+pub fn store_budget_bytes() -> u64 {
+    std::env::var("NANORUST_STORE_MAX_SIZE")
+        .ok()
+        .and_then(|text| parse_size(&text))
+        .unwrap_or(GC_SIZE_DEFAULT_BYTES)
+}
+
+#[cfg(target_os = "linux")]
+fn lower_background_priority() {
+    const PRIO_PROCESS: i32 = 0;
+    const BG_NICE_LEVEL: i32 = 19;
+    const IOPRIO_WHO_PROCESS: i64 = 1;
+    const IOPRIO_CLASS_IDLE: i64 = 3;
+    const IOPRIO_CLASS_SHIFT: u32 = 13;
+    #[cfg(target_arch = "x86_64")]
+    const SYS_IOPRIO_SET: i64 = 251;
+    #[cfg(target_arch = "aarch64")]
+    const SYS_IOPRIO_SET: i64 = 30;
+    unsafe extern "C" {
+        fn setpriority(which: i32, who: u32, prio: i32) -> i32;
+        fn syscall(num: i64, ...) -> i64;
+    }
+    unsafe {
+        let _ = setpriority(PRIO_PROCESS, 0, BG_NICE_LEVEL);
+        let _ = syscall(SYS_IOPRIO_SET, IOPRIO_WHO_PROCESS, 0i64, IOPRIO_CLASS_IDLE << IOPRIO_CLASS_SHIFT);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn lower_background_priority() {}
+
+#[cfg(unix)]
+fn pid_alive(pid: i32) -> bool {
+    if pid <= 0 {
+        return false;
+    }
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    let rc = unsafe { kill(pid, 0) };
+    if rc == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() != Some(3)
+}
+
+#[cfg(not(unix))]
+fn pid_alive(_pid: i32) -> bool {
+    true
+}
+
+fn lock_stale(lock: &Path) -> bool {
+    let Ok(meta) = fs::metadata(lock) else {
+        return false;
+    };
+    if old(&meta, BG_GC_LOCK_AGE_MAX) {
+        return true;
+    }
+    if let Ok(text) = fs::read_to_string(lock)
+        && let Some(line) = text.strip_suffix('\n')
+        && let Ok(pid) = line.trim().parse::<i32>()
+        && !pid_alive(pid)
+    {
+        return true;
+    }
+    if old(&meta, BG_GC_LOCK_FRESH_GRACE)
+        && let Ok(text) = fs::read_to_string(lock)
+    {
+        if let Ok(pid) = text.trim().parse::<i32>() {
+            return !pid_alive(pid);
+        }
+        return text.trim().is_empty();
+    }
+    false
+}
+
+pub fn bg_gc_lock_active(store_root: &Path) -> bool {
+    let lock = store_root.join(BG_GC_LOCK_FILE);
+    lock.exists() && !lock_stale(&lock)
+}
+
+struct BgGcLockGuard {
+    path: PathBuf,
+}
+
+impl BgGcLockGuard {
+    fn acquire(store_root: &Path) -> Option<Self> {
+        use std::io::Write as _;
+        let path = store_root.join(BG_GC_LOCK_FILE);
+        for _ in 0..2 {
+            match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(mut file) => {
+                    let _ = writeln!(file, "{}", std::process::id());
+                    return Some(Self { path });
+                }
+                Err(_) => {
+                    if lock_stale(&path) {
+                        let _ = fs::remove_file(&path);
+                        continue;
+                    }
+                    return None;
+                }
+            }
+        }
+        None
+    }
+}
+
+impl Drop for BgGcLockGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+pub fn store_disk_bytes(store: &Store) -> u64 {
+    let blobs: u64 = files_two_deep(&store.layout.blobs()).iter().map(|(_, m)| m.len()).sum();
+    let actions: u64 = files_two_deep(&store.layout.actions()).iter().map(|(_, m)| m.len()).sum();
+    let inc: u64 = files_two_deep(&crate::incremental::records_dir(store))
+        .iter()
+        .map(|(_, m)| m.len())
+        .sum();
+    let fns = crate::fnstore::total_bytes(&store.layout.root);
+    blobs.saturating_add(actions).saturating_add(inc).saturating_add(fns)
+}
+
+fn write_bg_est(store_root: &Path, bytes: u64) {
+    let _ = crate::store::write_atomic(
+        &store_root.join(BG_GC_EST_FILE),
+        format!(
+            "{bytes}
+"
+        )
+        .as_bytes(),
+        0o644,
+    );
+}
+
+pub fn spawn_bg_gc(store_root: &Path, budget_bytes: u64) -> bool {
+    if budget_bytes == 0 || bg_gc_lock_active(store_root) {
+        return false;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    use std::os::unix::process::CommandExt;
+    Command::new(exe)
+        .args(["__store-bg-gc", "--max-size", &budget_bytes.to_string()])
+        .env("NANORUST_STORE", store_root)
+        .env_remove("NANORUST_WRAPPER")
+        .env_remove("NANORUST_SHIM_ACTIVE")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .is_ok()
+}
+
+pub fn run_bg_gc(args: &[String]) -> i32 {
+    lower_background_priority();
+    let store = match open() {
+        Ok(store) => store,
+        Err(_) => return 1,
+    };
+    let Some(_guard) = BgGcLockGuard::acquire(&store.layout.root) else {
+        return 0;
+    };
+    let mut budget = store_budget_bytes();
+    if let Some(index) = args.iter().position(|arg| arg == "--max-size")
+        && let Some(bytes) = args.get(index + 1).and_then(|text| parse_size(text))
+    {
+        budget = bytes;
+    }
+    let used = store_disk_bytes(&store);
+    if retain::should_trigger_bg_gc(used, budget) {
+        let target = retain::low_watermark_bytes(budget);
+        gc_internal(&store, target, true);
+        let after = store_disk_bytes(&store);
+        write_bg_est(&store.layout.root, after);
+    } else {
+        write_bg_est(&store.layout.root, used);
+    }
+    let _ = crate::store::write_atomic(&store.layout.root.join(BG_GC_STAMP_FILE), b"", 0o644);
+    0
+}
 
 fn files_two_deep(directory: &Path) -> Vec<(PathBuf, fs::Metadata)> {
     let mut out = Vec::new();
@@ -89,7 +280,7 @@ pub fn run(args: &[String]) -> i32 {
     match args.first().map(String::as_str) {
         Some("stats") => stats(&store),
         Some("gc") => {
-            let mut limit = GC_SIZE_DEFAULT_BYTES;
+            let mut limit = store_budget_bytes();
             if let Some(index) = args.iter().position(|arg| arg == "--max-size") {
                 match args.get(index + 1).and_then(|text| parse_size(text)) {
                     Some(bytes) => limit = bytes,
@@ -99,7 +290,12 @@ pub fn run(args: &[String]) -> i32 {
                     }
                 }
             }
-            gc(&store, limit)
+            if args.iter().any(|arg| arg == "--background") {
+                let _ = spawn_bg_gc(&store.layout.root, limit);
+                0
+            } else {
+                gc(&store, limit)
+            }
         }
         Some("verify") => verify(&store, args.iter().any(|arg| arg == "--repair")),
         Some("serve") => crate::serve::serve(store, &args[1..]),
@@ -418,6 +614,10 @@ fn old(metadata: &fs::Metadata, age: Duration) -> bool {
 }
 
 pub fn gc(store: &Store, limit: u64) -> i32 {
+    gc_internal(store, limit, false)
+}
+
+fn gc_internal(store: &Store, limit: u64, quiet: bool) -> i32 {
     let now = SystemTime::now();
     let age = |metadata: &fs::Metadata| {
         metadata
@@ -483,7 +683,7 @@ pub fn gc(store: &Store, limit: u64) -> i32 {
     let live_bytes = plan.live_bytes;
     let mut removed_blobs = 0u64;
     let mut freed = 0u64;
-    for digest in retain::blobs_to_remove(&entries, &removed, &blobs) {
+    for digest in retain::evictable_blobs(&entries, &removed, &blobs, limit) {
         let (path, metadata) = &files[&digest];
         if fs::remove_file(path).is_ok() {
             removed_blobs += 1;
@@ -524,14 +724,16 @@ pub fn gc(store: &Store, limit: u64) -> i32 {
             }
         }
     }
-    say!(
-        "removed {removed_actions} actions, {removed_records} incremental records ({expired_records} unused for 3 days), {removed_blobs} blobs ({}), {removed_manifests} manifests, {removed_stats} stat records; {} referenced, limit {}",
-        human_bytes(freed),
-        human_bytes(live_bytes),
-        human_bytes(limit)
-    );
+    if !quiet {
+        say!(
+            "removed {removed_actions} actions, {removed_records} incremental records ({expired_records} unused for 3 days), {removed_blobs} blobs ({}), {removed_manifests} manifests, {removed_stats} stat records; {} referenced, limit {}",
+            human_bytes(freed),
+            human_bytes(live_bytes),
+            human_bytes(limit)
+        );
+    }
     let functions = crate::fnstore::gc(&store.layout.root, now);
-    if functions.removed > 0 {
+    if !quiet && functions.removed > 0 {
         say!(
             "removed {} function record sets ({}) unused for 3 days; {} kept",
             functions.removed,
@@ -539,6 +741,7 @@ pub fn gc(store: &Store, limit: u64) -> i32 {
             functions.kept
         );
     }
+    write_bg_est(&store.layout.root, store_disk_bytes(store));
     0
 }
 
@@ -558,7 +761,7 @@ fn verify(store: &Store, repair: bool) -> i32 {
             report("stray file".to_string(), &path);
             continue;
         };
-        match fs::File::open(&path).and_then(crate::store::hash_reader) {
+        match crate::store::hash_blob_file(&path) {
             Ok((digest, _)) if digest == expected => {}
             Ok((digest, _)) => report(format!("blob hashes to {digest}"), &path),
             Err(error) => report(format!("unreadable blob ({error})"), &path),

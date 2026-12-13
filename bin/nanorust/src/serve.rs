@@ -1,6 +1,6 @@
 use crate::config::{FileStamp, TokenSource, file_stamp};
 use crate::http::{self, RequestBuffers, S3Client, S3Config, s3_manifest_prefix, s3_object_key};
-use crate::mirror::{Mirror, object_path, store_object, store_object_verified};
+use crate::mirror::{Mirror, object_path, store_object_verified};
 use crate::store::Store;
 use nanorust::batch::{self, BorrowedRecord, BorrowedStatus, Route, Slot};
 use nanorust::cas_core::{
@@ -674,7 +674,34 @@ fn store_has_existing_files(store: &Store) -> bool {
 }
 
 fn verify_upload_object(object: &Object, bytes: &[u8]) -> Result<(), String> {
+    if nanorust::tier::admit(object, bytes).is_ok() {
+        return Ok(());
+    }
+    if matches!(object, Object::Blob(_)) && nanorust::lz4::is_frame(bytes) {
+        let decoded = nanorust::lz4::decompress_frame(bytes).map_err(|err| err.to_string())?;
+        return nanorust::tier::admit(object, &decoded);
+    }
     nanorust::tier::admit(object, bytes)
+}
+
+fn logical_upload_bytes<'a>(object: &Object, bytes: &'a [u8]) -> Result<(std::borrow::Cow<'a, [u8]>, bool), String> {
+    if let Object::Blob(expected) = object
+        && nanorust::lz4::is_frame(bytes)
+        && nanorust::sha256::digest(bytes) != *expected
+    {
+        return nanorust::lz4::decompress_frame(bytes)
+            .map(|decoded| (std::borrow::Cow::Owned(decoded), true))
+            .map_err(|err| err.to_string());
+    }
+    Ok((std::borrow::Cow::Borrowed(bytes), false))
+}
+
+fn store_object_on_disk(store: &Store, object: &Object, raw_or_framed: &[u8], already_framed: bool) -> Result<bool, String> {
+    if matches!(object, Object::Blob(_)) && !already_framed {
+        let encoded = nanorust::lz4::maybe_compress(raw_or_framed);
+        return store_object_verified(store, object, &encoded);
+    }
+    store_object_verified(store, object, raw_or_framed)
 }
 
 fn read_manifest_dir_entries(path: &Path) -> Vec<ManifestEntry> {
@@ -760,6 +787,13 @@ impl Server {
         }
         let read_bytes = file.read_to_end(out)?;
         debug_assert_eq!(out.len() - start, read_bytes);
+        if matches!(object, Object::Blob(_)) && nanorust::lz4::is_frame(&out[start..]) {
+            let decoded = nanorust::lz4::decompress_frame(&out[start..])
+                .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
+            out.truncate(start);
+            out.extend_from_slice(&decoded);
+            return Ok(decoded.len());
+        }
         Ok(read_bytes)
     }
 
@@ -877,11 +911,16 @@ impl Server {
         {
             return None;
         }
-        let metadata = fs::metadata(object_path(&self.store, object)).ok()?;
+        let path = object_path(&self.store, object);
+        let metadata = fs::metadata(&path).ok()?;
         if !metadata.is_file() {
             return None;
         }
-        let size = metadata.len();
+        let size = if matches!(object, Object::Blob(_)) {
+            crate::store::peek_blob_uncompressed_len(&path).unwrap_or(metadata.len())
+        } else {
+            metadata.len()
+        };
         let mut scratch = Vec::new();
         let _ = self.record_object(object, size, metadata_mtime_ns(&metadata), &mut scratch);
         Some(size)
@@ -959,7 +998,12 @@ impl Server {
                         ObjectKind::Incremental => Object::Incremental(digest),
                         ObjectKind::Manifest => continue,
                     };
-                    let _ = self.record_object(&obj, metadata.len(), metadata_mtime_ns(&metadata), &mut evict_scratch);
+                    let logical_len = if kind == ObjectKind::Blob {
+                        crate::store::peek_blob_uncompressed_len(&child.path()).unwrap_or(metadata.len())
+                    } else {
+                        metadata.len()
+                    };
+                    let _ = self.record_object(&obj, logical_len, metadata_mtime_ns(&metadata), &mut evict_scratch);
                 }
             }
         };
@@ -1163,7 +1207,9 @@ impl Server {
         let Some(bytes) = s3.get_object(&key)? else {
             return Ok(false);
         };
-        store_object(&self.store, object, &bytes)?;
+        verify_upload_object(object, &bytes)?;
+        let (_, framed) = logical_upload_bytes(object, &bytes)?;
+        let _ = store_object_on_disk(&self.store, object, &bytes, framed)?;
         if self.record_object(object, bytes.len() as u64, now_ns(), evict_scratch).is_ok() {
             self.hot_cache_put(object, &bytes);
         }
@@ -1512,7 +1558,14 @@ impl Server {
         let ts = now_ns();
         for record in &records {
             let BorrowedStatus::Present(bytes) = record.status else { continue };
-            if role == Role::Write && (bytes.len() as u64) > self.total_max_bytes() {
+            let (logical, already_framed) = match logical_upload_bytes(&record.object, bytes) {
+                Ok(data) => data,
+                Err(error) => {
+                    self.stats.uploads_rejected.fetch_add(1, Ordering::Relaxed);
+                    return reply_text(&mut slabs.resp_body, 400, &format!("{error}\n"));
+                }
+            };
+            if role == Role::Write && (logical.len() as u64) > self.total_max_bytes() {
                 self.stats.uploads_rejected.fetch_add(1, Ordering::Relaxed);
                 return reply_text(
                     &mut slabs.resp_body,
@@ -1520,7 +1573,7 @@ impl Server {
                     &format!(
                         "{}\n",
                         Refusal::ObjectTooLarge {
-                            bytes: bytes.len() as u64,
+                            bytes: logical.len() as u64,
                             max_bytes: self.total_max_bytes(),
                         }
                     ),
@@ -1528,19 +1581,19 @@ impl Server {
             }
             if role == Role::Write
                 && let Some(s3) = &self.s3
-                && let Err(error) = s3.put_object(&s3_object_key(&record.object), bytes)
+                && let Err(error) = s3.put_object(&s3_object_key(&record.object), &logical)
             {
                 self.stats.upstream_errors.fetch_add(1, Ordering::Relaxed);
                 return reply_text(&mut slabs.resp_body, 503, &format!("{error}\n"));
             }
-            match store_object_verified(target_store, &record.object, bytes) {
+            match store_object_on_disk(target_store, &record.object, bytes, already_framed) {
                 Ok(created) => {
                     if role == Role::Write {
-                        if let Err(refusal) = self.record_object(&record.object, bytes.len() as u64, ts, &mut slabs.evict_scratch) {
+                        if let Err(refusal) = self.record_object(&record.object, logical.len() as u64, ts, &mut slabs.evict_scratch) {
                             self.stats.uploads_rejected.fetch_add(1, Ordering::Relaxed);
                             return reply_text(&mut slabs.resp_body, 503, &format!("{refusal}\n"));
                         }
-                        self.hot_cache_put(&record.object, bytes);
+                        self.hot_cache_put(&record.object, &logical);
                         if created {
                             stored += 1;
                         }
@@ -1647,7 +1700,14 @@ impl Server {
                     self.stats.uploads_rejected.fetch_add(1, Ordering::Relaxed);
                     return reply_text(&mut slabs.resp_body, 400, &format!("{error}\n"));
                 }
-                if role == Role::Write && (slabs.req.body.len() as u64) > self.total_max_bytes() {
+                let (logical, already_framed) = match logical_upload_bytes(object, &slabs.req.body) {
+                    Ok(data) => data,
+                    Err(error) => {
+                        self.stats.uploads_rejected.fetch_add(1, Ordering::Relaxed);
+                        return reply_text(&mut slabs.resp_body, 400, &format!("{error}\n"));
+                    }
+                };
+                if role == Role::Write && (logical.len() as u64) > self.total_max_bytes() {
                     self.stats.uploads_rejected.fetch_add(1, Ordering::Relaxed);
                     return reply_text(
                         &mut slabs.resp_body,
@@ -1655,7 +1715,7 @@ impl Server {
                         &format!(
                             "{}\n",
                             Refusal::ObjectTooLarge {
-                                bytes: slabs.req.body.len() as u64,
+                                bytes: logical.len() as u64,
                                 max_bytes: self.total_max_bytes(),
                             }
                         ),
@@ -1663,12 +1723,12 @@ impl Server {
                 }
                 if role == Role::Write
                     && let Some(s3) = &self.s3
-                    && let Err(error) = s3.put_object(&s3_object_key(object), &slabs.req.body)
+                    && let Err(error) = s3.put_object(&s3_object_key(object), &logical)
                 {
                     self.stats.upstream_errors.fetch_add(1, Ordering::Relaxed);
                     return reply_text(&mut slabs.resp_body, 503, &format!("{error}\n"));
                 }
-                match store_object_verified(target_store, object, &slabs.req.body) {
+                match store_object_on_disk(target_store, object, &slabs.req.body, already_framed) {
                     Err(error) => {
                         self.stats.uploads_rejected.fetch_add(1, Ordering::Relaxed);
                         reply_text(&mut slabs.resp_body, 400, &format!("{error}\n"))
@@ -1676,13 +1736,11 @@ impl Server {
                     Ok(created) => {
                         match role {
                             Role::Write => {
-                                if let Err(refusal) =
-                                    self.record_object(object, slabs.req.body.len() as u64, now_ns(), &mut slabs.evict_scratch)
-                                {
+                                if let Err(refusal) = self.record_object(object, logical.len() as u64, now_ns(), &mut slabs.evict_scratch) {
                                     self.stats.uploads_rejected.fetch_add(1, Ordering::Relaxed);
                                     return reply_text(&mut slabs.resp_body, 503, &format!("{refusal}\n"));
                                 }
-                                self.hot_cache_put(object, &slabs.req.body);
+                                self.hot_cache_put(object, &logical);
                                 if created && self.tier.is_some() {
                                     self.forward(shard::key_of(object), vec![object.clone()]);
                                 }

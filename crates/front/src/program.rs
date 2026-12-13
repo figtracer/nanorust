@@ -187,6 +187,8 @@ pub struct ColdProgram {
     pub unresolved_extern_counts: BTreeMap<String, usize>,
     pub signature_errors: usize,
     pub refused: Vec<(String, Error)>,
+    pub verdict_hits: usize,
+    pub verdict_misses: usize,
 }
 
 pub fn expand_file(
@@ -324,8 +326,10 @@ pub fn build(root: SourceFile, load: &mut dyn FnMut(&str, &str, &str) -> Option<
     let start = clock();
     for def in items.bodies.clone() {
         let mut cx = Cx::new(&mut world, &items, def);
-        match cx.check_fn() {
-            Ok(()) => checked.push(cx.t),
+        let res = cx.check_fn();
+        let (t, _) = cx.into_parts();
+        match res {
+            Ok(()) => checked.push(t),
             Err(error) => outcomes.push(Outcome { def, result: Err(error) }),
         }
     }
@@ -435,7 +439,7 @@ pub fn build_crate_with_deps_timed(
     deps: Vec<&'static [u8]>,
     config: ColdConfig,
 ) -> R<(ColdProgram, ColdTimings)> {
-    build_crate_with_deps_impl(root, load, deps, config, false)
+    build_crate_with_deps_impl(root, load, deps, config, false, None)
 }
 
 pub fn build_crate_with_deps_timed_fail_fast(
@@ -444,7 +448,18 @@ pub fn build_crate_with_deps_timed_fail_fast(
     deps: Vec<&'static [u8]>,
     config: ColdConfig,
 ) -> R<(ColdProgram, ColdTimings)> {
-    build_crate_with_deps_impl(root, load, deps, config, true)
+    build_crate_with_deps_impl(root, load, deps, config, true, None)
+}
+
+pub fn build_crate_with_deps_timed_cached(
+    root: SourceFile,
+    load: &mut dyn FnMut(&str, &str, &str) -> Option<SourceFile>,
+    deps: Vec<&'static [u8]>,
+    config: ColdConfig,
+    fail_fast: bool,
+    verdict_cache: Option<&mut crate::verdict::ItemVerdictCache>,
+) -> R<(ColdProgram, ColdTimings)> {
+    build_crate_with_deps_impl(root, load, deps, config, fail_fast, verdict_cache)
 }
 
 fn build_crate_with_deps_impl(
@@ -453,6 +468,7 @@ fn build_crate_with_deps_impl(
     deps: Vec<&'static [u8]>,
     config: ColdConfig,
     fail_fast: bool,
+    verdict_cache: Option<&mut crate::verdict::ItemVerdictCache>,
 ) -> R<(ColdProgram, ColdTimings)> {
     let strict = ColdConfig::strict_no_fallback();
     let crate_name_for_diag = config.crate_name.clone();
@@ -493,6 +509,8 @@ fn build_crate_with_deps_impl(
     let local_defs_end: u32;
     let mut checked_map: Vec<Option<Typeck>> = Vec::new();
     let mut checked_count = 0usize;
+    let mut verdict_hits = 0usize;
+    let mut verdict_misses = 0usize;
     let mut refused = Vec::new();
     let mut bodies = 0usize;
     let collect_err: Option<Error>;
@@ -693,9 +711,38 @@ fn build_crate_with_deps_impl(
             }
             crate::pool::put_check_scratch(check_scratch);
         }
+        let mut verdict_env = if !stopped && !regular_bodies.is_empty() && verdict_cache.is_some() {
+            Some(crate::verdict::VerdictEnv::new(&world, local_defs_end))
+        } else {
+            None
+        };
         if !stopped && !regular_bodies.is_empty() {
+            let regular_bodies = if let (Some(cache), Some(env)) = (verdict_cache.as_deref(), verdict_env.as_mut()) {
+                let mut misses = Vec::with_capacity(regular_bodies.len());
+                for def in regular_bodies {
+                    if let Some(tc) = crate::verdict::try_replay_verdict(cache, &mut world, &items, env, def) {
+                        let idx = def as usize;
+                        if idx >= checked_map.len() {
+                            checked_map.resize_with(idx + 1, || None);
+                        }
+                        if checked_map[idx].is_none() {
+                            checked_count += 1;
+                        }
+                        checked_map[idx] = Some(tc);
+                        verdict_hits += 1;
+                    } else {
+                        misses.push(def);
+                        verdict_misses += 1;
+                    }
+                }
+                misses
+            } else {
+                regular_bodies
+            };
+            let checked_now = regular_bodies.clone();
             let check_workers = crate::pool::workers_for(regular_bodies.len(), crate::pool::MIN_ITEMS_PER_WORKER_CHECK);
-            if check_workers <= 1 {
+            if regular_bodies.is_empty() {
+            } else if check_workers <= 1 {
                 let mut check_scratch = crate::pool::take_check_scratch();
                 for def in regular_bodies {
                     let mut cx = Cx::new_with_scratch(&mut world, &items, def, check_scratch);
@@ -897,6 +944,13 @@ fn build_crate_with_deps_impl(
                     }
                 }
             }
+            if let (Some(cache), Some(env)) = (verdict_cache, verdict_env.as_mut()) {
+                for def in checked_now {
+                    if let Some(tc) = checked_map.get(def as usize).and_then(Option::as_ref) {
+                        crate::verdict::record_verdict(cache, &world, &items, env, def, tc);
+                    }
+                }
+            }
         }
         timings.check_ns = t3.elapsed().as_nanos() as u64;
     }
@@ -915,6 +969,8 @@ fn build_crate_with_deps_impl(
                 unresolved_extern_counts: BTreeMap::new(),
                 signature_errors,
                 refused,
+                verdict_hits,
+                verdict_misses,
             },
             timings,
         ));
@@ -1060,6 +1116,8 @@ fn build_crate_with_deps_impl(
                 unresolved_extern_counts: ctx.unresolved_extern_counts,
                 signature_errors,
                 refused,
+                verdict_hits,
+                verdict_misses,
             },
             timings,
         ));
@@ -1109,6 +1167,8 @@ fn build_crate_with_deps_impl(
                             unresolved_extern_counts: ctx.unresolved_extern_counts,
                             signature_errors,
                             refused,
+                            verdict_hits,
+                            verdict_misses,
                         },
                         timings,
                     ));
@@ -1129,6 +1189,8 @@ fn build_crate_with_deps_impl(
                         unresolved_extern_counts: ctx.unresolved_extern_counts,
                         signature_errors,
                         refused,
+                        verdict_hits,
+                        verdict_misses,
                     },
                     timings,
                 ));
@@ -1274,7 +1336,7 @@ fn build_crate_with_deps_impl(
                 }
                 *count += 1;
                 let idx = def as usize;
-                if checked_map.get(idx).and_then(|o| o.as_ref()).is_some() && def < local_defs_end {
+                if checked_map.get(idx).and_then(|o| o.as_ref()).is_some() {
                     active_items.push((def, subst, abi, sym, false));
                 } else if (def >= local_defs_end || world.ext.def_src.contains_key(&def)) && items.def_file.contains_key(&def) {
                     if !lazy_checked.contains_key(&def) {
@@ -1755,6 +1817,8 @@ fn build_crate_with_deps_impl(
                 unresolved_extern_counts: ctx.unresolved_extern_counts,
                 signature_errors,
                 refused,
+                verdict_hits,
+                verdict_misses,
             },
             timings,
         ));
@@ -1876,6 +1940,8 @@ fn build_crate_with_deps_impl(
             unresolved_extern_counts: ctx.unresolved_extern_counts,
             signature_errors,
             refused,
+            verdict_hits,
+            verdict_misses,
         },
         timings,
     ))
@@ -2213,6 +2279,13 @@ fn translate_typeck_from_delta(
         for (ty, cval) in tc.body_consts.values_mut() {
             *ty = world.translate_ty_from_delta_with_closures(delta, cl, *ty, memo);
             translate_const_val_from_delta(world, delta, cval);
+        }
+    }
+    if has_defs && !tc.read_defs.is_empty() {
+        for d in &mut tc.read_defs {
+            if *d >= base_defs {
+                *d = world.translate_def_from_delta(delta, *d);
+            }
         }
     }
 }

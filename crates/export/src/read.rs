@@ -445,6 +445,10 @@ impl<'a> Record<'a> {
     pub fn none() -> u32 {
         NONE
     }
+
+    pub fn public_api_digest(&self) -> Option<[u8; 32]> {
+        crate::api::public_api_digest(self)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]

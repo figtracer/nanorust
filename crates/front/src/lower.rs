@@ -3396,6 +3396,29 @@ impl<'a> Lower<'a> {
                 self.construct(ty, NONE, &values)
             }
             N::ExprArray => {
+                if let Some(raw) = self.t.batch_arrays.get(&expr) {
+                    let lay = self.lay(ty)?;
+                    assert_eq!(raw.len(), lay.size as usize, "batch array byte length mismatch");
+                    let name = format!("__front_arr_{}", self.module.datas.len());
+                    let data_id = self.module.declare_data(Data {
+                        name,
+                        linkage: Linkage::Local,
+                        visibility: Visibility::Default,
+                        align: lay.align.max(1),
+                        mutable: false,
+                        tls: false,
+                        section: None,
+                        init: Some(DataInit::Bytes {
+                            bytes: raw.clone(),
+                            relocs: Vec::new(),
+                        }),
+                    });
+                    let src_ptr = self.b.data_addr(data_id, 0);
+                    let addr = self.slot(lay.size, lay.align)?;
+                    let len = self.b.iconst(Type::I64, lay.size as u128);
+                    self.b.memcpy(addr, src_ptr, len);
+                    return self.canonical_owned(addr, ty);
+                }
                 let elems = self.src.children(expr);
                 let lay = self.lay(ty)?;
                 let elem_ty = self.world.tys.inner(ty);
@@ -7836,8 +7859,8 @@ impl<'a> Lower<'a> {
         let ret_ty = *parts.last().ok_or(Error::Unsupported("ctor ret", expr))?;
         let param_tys = &parts[..parts.len() - 1];
         let (sig, arg_passes, ret_pass) = fn_abi(self.world, fn_ptr_ty)?;
-        let id = self.ctx.ctor_fns.len();
-        let symbol = format!("nanorust.front.ctor.{}.{id}", self.world.path(def).replace("::", "."));
+        let ty_hash = self.stable_ty_hash(fn_ptr_ty);
+        let symbol = format!("nanorust.front.ctor.{}.{:016x}", self.world.path(def).replace("::", "."), ty_hash);
         let func = self
             .ctx
             .get_or_declare_func(self.module, &symbol, sig.clone(), Linkage::Local, Visibility::Default);

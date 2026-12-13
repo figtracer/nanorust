@@ -1,4 +1,4 @@
-use crate::inst::{CselOp, FpToIntOp, FpUnOp, Inst, MulOp};
+use crate::inst::{CselOp, FpToIntOp, FpUnOp, Inst};
 use crate::lower::{Lower, Lowered, Vals, unsupported};
 use crate::minst::{def, mod_, use_, v, x};
 use crate::neon::{AesOp, Arr, Elem, Neon, Op2, Op3, ShaOp, ShaTwoOp, ShiftOp};
@@ -280,30 +280,34 @@ impl Lower<'_> {
         dst
     }
 
-    fn lanes_via_gprs(&mut self, op: VectorOp, a: VReg, b: VReg) -> Lowered<VReg> {
-        if op != VectorOp::Mul {
-            return unsupported(format!("vector {op} on 64-bit lanes"));
-        }
-        let dst = self.float();
-        let mut out = [self.int(), self.int()];
-        for (index, slot) in out.iter_mut().enumerate() {
-            let (left, right) = (self.int(), self.int());
-            self.umov(Elem::D, left, a, index as u8);
-            self.umov(Elem::D, right, b, index as u8);
-            self.op(
-                Inst::MulAdd {
-                    op: MulOp::Madd,
-                    size: Size::X,
-                    rd: x(0),
-                    rn: x(1),
-                    rm: x(2),
-                    ra: Hw::ZR,
-                },
-                &[def(*slot), use_(left), use_(right)],
-            );
-        }
-        self.vector_from_pair(dst, out[0], out[1]);
-        Ok(dst)
+    fn i64x2_mul(&mut self, a: VReg, b: VReg) -> VReg {
+        let a_lo = self.v3(Op3::Uzp1, Arr::S4, a, a);
+        let a_hi = self.v3(Op3::Uzp2, Arr::S4, a, a);
+        let b_lo = self.v3(Op3::Uzp1, Arr::S4, b, b);
+        let b_hi = self.v3(Op3::Uzp2, Arr::S4, b, b);
+        let cross = self.v3(Op3::Umull, Arr::S2, a_hi, b_lo);
+        self.neon(
+            Neon::Mlal {
+                unsigned: true,
+                arr: Arr::S2,
+                rd: v(0),
+                rn: v(1),
+                rm: v(2),
+            },
+            &[mod_(cross), use_(a_lo), use_(b_hi)],
+        );
+        let out = self.shift_imm(ShiftOp::Shl, Arr::D2, cross, 32);
+        self.neon(
+            Neon::Mlal {
+                unsigned: true,
+                arr: Arr::S2,
+                rd: v(0),
+                rn: v(1),
+                rm: v(2),
+            },
+            &[mod_(out), use_(a_lo), use_(b_lo)],
+        );
+        out
     }
 
     fn v3_into(&mut self, op: Op3, arr: Arr, dst: VReg, a: VReg, b: VReg) {
@@ -418,7 +422,7 @@ impl Lower<'_> {
             VectorOp::Add => self.v3(if float { Op3::Fadd } else { Op3::Add }, arr, a, b),
             VectorOp::Sub => self.v3(if float { Op3::Fsub } else { Op3::Sub }, arr, a, b),
             VectorOp::Mul if float => self.v3(Op3::Fmul, arr, a, b),
-            VectorOp::Mul if wide => self.lanes_via_gprs(op, a, b)?,
+            VectorOp::Mul if wide => self.i64x2_mul(a, b),
             VectorOp::Mul => self.v3(Op3::Mul, arr, a, b),
             VectorOp::Div => self.v3(Op3::Fdiv, arr, a, b),
             VectorOp::MinS | VectorOp::MaxS | VectorOp::MinU | VectorOp::MaxU if wide => {

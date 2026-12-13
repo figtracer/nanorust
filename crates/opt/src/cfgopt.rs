@@ -10,6 +10,12 @@ pub const THREAD_COPIES_MAX: usize = 192;
 pub const FACT_DEPTH_MAX: u32 = 8;
 pub const DEDUP_PARAMS_MAX: usize = 64;
 const SPEC_PATH_BLOCKS_MAX: usize = 24;
+const SPEC_PAGE_BYTES_MAX: i64 = 4096;
+const SPEC_DOM_STEPS_MAX: usize = 8;
+const CHAIN_DEPTH_MAX: usize = 4;
+const CHAIN_BLOCKS_MAX: usize = 8;
+const CHAIN_INSTS_MAX: usize = 12;
+const CHAIN_LOADS_MAX: usize = 4;
 
 pub(crate) fn is_cold_symbol(name: &str) -> bool {
     if matches!(name, "_Unwind_Resume" | "abort" | "rust_panic" | "rust_oom") {
@@ -980,7 +986,7 @@ fn borrow_cfgopt_scratch() -> PooledCfgOptScratch {
     PooledCfgOptScratch { scratch: Some(scratch) }
 }
 
-fn run_with(module: Option<&nanorust_ir::Module>, body: &mut Body, _noalias: &[Option<u32>], repair: bool, allow_thread: bool) -> bool {
+fn run_with(module: Option<&nanorust_ir::Module>, body: &mut Body, noalias: &[Option<u32>], repair: bool, allow_thread: bool) -> bool {
     let mut sc = borrow_cfgopt_scratch();
     let mut changed = remove_unreachable(body);
     let mut edges_valid = false;
@@ -988,7 +994,7 @@ fn run_with(module: Option<&nanorust_ir::Module>, body: &mut Body, _noalias: &[O
     let rounds_max = if repair { THREAD_ROUNDS_MAX } else { ROUNDS_MAX };
     for round_idx in 0..rounds_max {
         let mut round = false;
-        if if_convert(module, body, &mut sc, &mut cfg_cache, &mut edges_valid) {
+        if if_convert(module, body, noalias, &mut sc, &mut cfg_cache, &mut edges_valid) {
             round = true;
             edges_valid = false;
             cfg_cache = None;
@@ -1036,6 +1042,9 @@ fn run_with(module: Option<&nanorust_ir::Module>, body: &mut Body, _noalias: &[O
         remove_unreachable(body);
     }
     if repair_invoke_normal_edges_with(body, &mut sc) {
+        changed = true;
+    }
+    if module.is_some() && !repair && allow_thread && crate::vecopt::run_fp_slp(body, noalias) {
         changed = true;
     }
     changed
@@ -1287,44 +1296,87 @@ pub(crate) fn is_spec_barrier(data: InstData) -> bool {
     )
 }
 
-fn block_covers_load_before_barrier(body: &Body, blk: Block, base: Value, start: i64, end: i64) -> bool {
-    for &inst in &body.blocks[blk.index()].insts {
-        let data = body.insts[inst.index()];
-        if is_spec_barrier(data) {
-            return false;
-        }
-        if let InstData::Load { ty, flags, addr, offset } = data
-            && !flags.volatile
-            && let Some((b, s, e)) = load_range(body, addr, i64::from(offset), ty)
-            && b == base
-            && s <= start
-            && end <= e
-        {
-            return true;
-        }
-    }
-    false
+fn is_spec_barrier_or_trap(data: InstData) -> bool {
+    is_spec_barrier(data)
+        || matches!(
+            data,
+            InstData::Binary {
+                op: BinaryOp::Sdiv | BinaryOp::Udiv | BinaryOp::Srem | BinaryOp::Urem,
+                ..
+            }
+        )
 }
 
-fn block_covers_load_after_barrier(body: &Body, blk: Block, base: Value, start: i64, end: i64) -> (bool, bool) {
+fn inst_read_range(body: &Body, data: InstData) -> Option<(Value, i64, i64)> {
+    match data {
+        InstData::Load { ty, flags, addr, offset } if !flags.volatile => load_range(body, addr, i64::from(offset), ty),
+        InstData::Memcpy { args } | InstData::Memmove { args } => {
+            let len = iconst_of(body, args[2])?;
+            if len == 0 {
+                return None;
+            }
+            let len_i64 = i64::try_from(len).ok()?;
+            let (base, start) = peel_ptr_offset(body, args[1], 0)?;
+            let end = start.checked_add(len_i64)?;
+            Some((base, start, end))
+        }
+        _ => None,
+    }
+}
+
+fn block_covers_load_before_barrier(body: &Body, blk: Block, base: Value, start: i64, end: i64) -> bool {
+    let mut min_s = i64::MAX;
+    let mut max_e = i64::MIN;
+    for &inst in &body.blocks[blk.index()].insts {
+        let data = body.insts[inst.index()];
+        if is_spec_barrier_or_trap(data) {
+            break;
+        }
+        if let Some((b, s, e)) = inst_read_range(body, data)
+            && b == base
+        {
+            if s <= start && end <= e {
+                return true;
+            }
+            if s < min_s {
+                min_s = s;
+            }
+            if e > max_e {
+                max_e = e;
+            }
+        }
+    }
+    min_s <= start && end <= max_e && max_e.checked_sub(min_s).is_some_and(|span| span <= SPEC_PAGE_BYTES_MAX)
+}
+
+fn block_read_bounds_after_barrier(body: &Body, blk: Block, base: Value, start: i64, end: i64) -> (bool, Option<(i64, i64)>, bool) {
     let mut saw_barrier = false;
+    let mut min_s = i64::MAX;
+    let mut max_e = i64::MIN;
+    let mut any = false;
     for &inst in body.blocks[blk.index()].insts.iter().rev() {
         let data = body.insts[inst.index()];
         if is_spec_barrier(data) {
             saw_barrier = true;
             break;
         }
-        if let InstData::Load { ty, flags, addr, offset } = data
-            && !flags.volatile
-            && let Some((b, s, e)) = load_range(body, addr, i64::from(offset), ty)
+        if let Some((b, s, e)) = inst_read_range(body, data)
             && b == base
-            && s <= start
-            && end <= e
         {
-            return (true, false);
+            if s <= start && end <= e {
+                return (true, Some((s, e)), false);
+            }
+            any = true;
+            if s < min_s {
+                min_s = s;
+            }
+            if e > max_e {
+                max_e = e;
+            }
         }
     }
-    (false, saw_barrier)
+    let bounds = if any { Some((min_s, max_e)) } else { None };
+    (false, bounds, saw_barrier)
 }
 
 fn block_has_spec_barrier(body: &Body, blk: Block) -> bool {
@@ -1354,25 +1406,34 @@ pub(crate) fn paths_have_spec_barrier(body: &Body, cfg: &Cfg, dom: Block, preds:
     false
 }
 
-fn dom_covers_load(body: &Body, cfg: &Cfg, pred: Block, base: Value, start: i64, end: i64) -> bool {
-    let (covered, pred_barrier) = block_covers_load_after_barrier(body, pred, base, start, end);
-    if covered {
-        return true;
-    }
-    if pred_barrier {
-        return false;
-    }
+fn dom_known_nonzero(body: &Body, cfg: &Cfg, value: Value, pred: Block) -> bool {
     let mut cur = pred;
-    for _ in 0..8 {
+    for _ in 0..4 {
+        let preds = cfg.preds(cur);
+        if preds.len() == 1 {
+            let p = preds[0];
+            if let Some(term) = body.terminator(p) {
+                let mut edge_call = None;
+                let mut count = 0usize;
+                crate::cfg::for_each_successor(body, term, |call| {
+                    if body.block_call(call).block == cur {
+                        edge_call = Some(call);
+                        count += 1;
+                    }
+                });
+                if count == 1
+                    && let Some(call) = edge_call
+                    && matches!(
+                        edge_known(body, p, call, cur, value),
+                        Some(Known::NonZero) | Some(Known::Const(1..))
+                    )
+                {
+                    return true;
+                }
+            }
+        }
         let Some(idom) = cfg.idom_of(cur) else { break };
         if idom == cur {
-            break;
-        }
-        let (dom_covered, _) = block_covers_load_after_barrier(body, idom, base, start, end);
-        if dom_covered {
-            return !paths_have_spec_barrier(body, cfg, idom, cfg.preds(pred).iter().copied());
-        }
-        if block_has_spec_barrier(body, idom) {
             break;
         }
         cur = idom;
@@ -1380,10 +1441,240 @@ fn dom_covers_load(body: &Body, cfg: &Cfg, pred: Block, base: Value, start: i64,
     false
 }
 
+fn peel_scaled_index(body: &Body, base: Value) -> Option<(Value, Value, i64)> {
+    let Some(InstData::Binary { op: BinaryOp::Iadd, args }) = crate::util::def_data(body, base) else {
+        return None;
+    };
+    for &(arr_base, scaled) in &[(args[0], args[1]), (args[1], args[0])] {
+        match crate::util::def_data(body, scaled) {
+            Some(InstData::Binary {
+                op: BinaryOp::Imul,
+                args: margs,
+            }) => {
+                for &(idx_raw, stride_val) in &[(margs[0], margs[1]), (margs[1], margs[0])] {
+                    if let Some(stride_u) = iconst_of(body, stride_val)
+                        && let Ok(stride) = i64::try_from(stride_u)
+                        && stride > 0
+                    {
+                        let idx = match crate::util::def_data(body, idx_raw) {
+                            Some(InstData::Cast {
+                                op: CastOp::Bitcast,
+                                to: Type::Ptr,
+                                arg,
+                            }) => arg,
+                            _ => idx_raw,
+                        };
+                        return Some((arr_base, idx, stride));
+                    }
+                }
+            }
+            Some(InstData::Binary {
+                op: BinaryOp::Ishl,
+                args: sargs,
+            }) => {
+                if let Some(sh) = iconst_of(body, sargs[1])
+                    && sh < 62
+                {
+                    let stride = 1i64 << sh;
+                    let idx = match crate::util::def_data(body, sargs[0]) {
+                        Some(InstData::Cast {
+                            op: CastOp::Bitcast,
+                            to: Type::Ptr,
+                            arg,
+                        }) => arg,
+                        _ => sargs[0],
+                    };
+                    return Some((arr_base, idx, stride));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn edge_proves_ult(body: &Body, from: Block, edge_call: BlockCall, arg: Value, bound: Value) -> bool {
+    let Some(term) = body.terminator(from) else {
+        return false;
+    };
+    let InstData::Brif {
+        cond,
+        then_dest,
+        else_dest,
+    } = body.insts[term.index()]
+    else {
+        return false;
+    };
+    let is_then = edge_call == then_dest;
+    let is_else = edge_call == else_dest;
+    if is_then == is_else {
+        return false;
+    }
+    if iconst_of(body, arg) == Some(0) {
+        if is_then && cond == bound {
+            return true;
+        }
+        if let Some(InstData::Icmp { cond: fc, args: fargs }) = crate::util::def_data(body, cond) {
+            let eff = if is_then { fc } else { crate::fold::invert_cond(fc) };
+            if eff == IntCC::Ne
+                && ((fargs[0] == bound && iconst_of(body, fargs[1]) == Some(0))
+                    || (fargs[1] == bound && iconst_of(body, fargs[0]) == Some(0)))
+            {
+                return true;
+            }
+            if (eff == IntCC::Ugt && fargs[0] == bound && iconst_of(body, fargs[1]) == Some(0))
+                || (eff == IntCC::Ult && fargs[1] == bound && iconst_of(body, fargs[0]) == Some(0))
+            {
+                return true;
+            }
+        }
+    }
+    if let Some(InstData::Icmp { cond: fc, args: fargs }) = crate::util::def_data(body, cond) {
+        let eff = if is_then { fc } else { crate::fold::invert_cond(fc) };
+        if (eff == IntCC::Ult && fargs[0] == arg && fargs[1] == bound) || (eff == IntCC::Ugt && fargs[0] == bound && fargs[1] == arg) {
+            return true;
+        }
+    }
+    false
+}
+
+fn idx_proven_ult_bound(body: &Body, cfg: &Cfg, idx: Value, bound: Value) -> bool {
+    let ValueDef::Param(idx_blk, param_idx) = body.values[idx.index()].def else {
+        return false;
+    };
+    let preds = cfg.preds(idx_blk);
+    if preds.is_empty() || preds.len() > 8 {
+        return false;
+    }
+    for &p in preds {
+        let Some(term) = body.terminator(p) else {
+            return false;
+        };
+        let mut saw_edge = false;
+        let mut all_ok = true;
+        crate::cfg::for_each_successor(body, term, |call| {
+            let bc = body.block_call(call);
+            if bc.block == idx_blk {
+                saw_edge = true;
+                let args = body.list(bc.args);
+                let p_usize = param_idx as usize;
+                if p_usize >= args.len() || !edge_proves_ult(body, p, call, args[p_usize], bound) {
+                    all_ok = false;
+                }
+            }
+        });
+        if !saw_edge || !all_ok {
+            return false;
+        }
+    }
+    true
+}
+
+fn dom_covers_indexed_slice_load(body: &Body, noalias: &[Option<u32>], cfg: &Cfg, pred: Block, base: Value, start: i64, end: i64) -> bool {
+    let Some((arr_base, idx, stride)) = peel_scaled_index(body, base) else {
+        return false;
+    };
+    if start < 0 || end > stride {
+        return false;
+    }
+    let ValueDef::Param(pblk, pidx) = body.values[arr_base.index()].def else {
+        return false;
+    };
+    if pblk != body.entry() || noalias.get(pidx as usize).copied().flatten().is_none() {
+        return false;
+    }
+    let mut cur = pred;
+    for _ in 0..SPEC_DOM_STEPS_MAX {
+        let Some(idom) = cfg.idom_of(cur) else { break };
+        if idom == cur {
+            break;
+        }
+        if paths_have_spec_barrier(body, cfg, idom, cfg.preds(pred).iter().copied()) {
+            break;
+        }
+        let mut saw_barrier = false;
+        for &inst in body.blocks[idom.index()].insts.iter().rev() {
+            let data = body.insts[inst.index()];
+            if is_spec_barrier(data) {
+                saw_barrier = true;
+                break;
+            }
+            if let Some((rb, rs, _re)) = inst_read_range(body, data)
+                && rs >= 0
+                && let Some((r_arr, bound, r_stride)) = peel_scaled_index(body, rb)
+                && r_arr == arr_base
+                && r_stride == stride
+                && bound != idx
+                && idx_proven_ult_bound(body, cfg, idx, bound)
+            {
+                return true;
+            }
+        }
+        if saw_barrier {
+            break;
+        }
+        cur = idom;
+    }
+    false
+}
+
+fn dom_covers_or_derefs(body: &Body, cfg: &Cfg, pred: Block, base: Value, start: i64, end: i64) -> (bool, bool, bool) {
+    let (exact, pred_bounds, pred_barrier) = block_read_bounds_after_barrier(body, pred, base, start, end);
+    if exact {
+        return (true, true, false);
+    }
+    let mut any_deref = pred_bounds.is_some();
+    let (mut min_s, mut max_e) = pred_bounds.unwrap_or((i64::MAX, i64::MIN));
+    if pred_barrier {
+        let hull = any_deref && min_s <= start && end <= max_e && max_e.checked_sub(min_s).is_some_and(|span| span <= SPEC_PAGE_BYTES_MAX);
+        return (hull, any_deref, false);
+    }
+    let entry = body.entry();
+    let mut reached_entry = pred == entry;
+    let mut cur = pred;
+    for _ in 0..SPEC_DOM_STEPS_MAX {
+        if cur == entry {
+            reached_entry = true;
+            break;
+        }
+        let Some(idom) = cfg.idom_of(cur) else { break };
+        if idom == cur {
+            break;
+        }
+        if paths_have_spec_barrier(body, cfg, idom, cfg.preds(pred).iter().copied()) {
+            break;
+        }
+        let (dom_exact, dom_bounds, dom_barrier) = block_read_bounds_after_barrier(body, idom, base, start, end);
+        if dom_exact {
+            return (true, true, false);
+        }
+        if let Some((s, e)) = dom_bounds {
+            any_deref = true;
+            if s < min_s {
+                min_s = s;
+            }
+            if e > max_e {
+                max_e = e;
+            }
+        }
+        if dom_barrier {
+            break;
+        }
+        if idom == entry {
+            reached_entry = true;
+            break;
+        }
+        cur = idom;
+    }
+    let hull = any_deref && min_s <= start && end <= max_e && max_e.checked_sub(min_s).is_some_and(|span| span <= SPEC_PAGE_BYTES_MAX);
+    (hull, any_deref, reached_entry)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn safe_speculate_load(
     module: Option<&nanorust_ir::Module>,
     body: &Body,
+    noalias: &[Option<u32>],
     cfg: &mut Option<crate::cfg::PooledCfg>,
     pred: Block,
     merge: Block,
@@ -1433,12 +1724,29 @@ fn safe_speculate_load(
         return true;
     }
     let cfg_ref = cfg.get_or_insert_with(|| crate::cfg::borrow_cfg(body));
-    dom_covers_load(body, cfg_ref, pred, base, total_off, end)
+    let (covered, any_deref, reached_entry) = dom_covers_or_derefs(body, cfg_ref, pred, base, total_off, end);
+    if covered {
+        return true;
+    }
+    if reached_entry
+        && total_off >= 0
+        && let ValueDef::Param(pblk, pidx) = body.values[base.index()].def
+        && pblk == body.entry()
+        && let Some(bytes) = noalias.get(pidx as usize).copied().flatten()
+        && bytes > 0
+        && end <= i64::from(bytes)
+        && (any_deref || dom_known_nonzero(body, cfg_ref, base, pred))
+    {
+        return true;
+    }
+    any_deref && dom_covers_indexed_slice_load(body, noalias, cfg_ref, pred, base, total_off, end)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn safe_speculate_inst(
     module: Option<&nanorust_ir::Module>,
     body: &Body,
+    noalias: &[Option<u32>],
     cfg: &mut Option<crate::cfg::PooledCfg>,
     pred: Block,
     merge: Block,
@@ -1466,7 +1774,7 @@ fn safe_speculate_inst(
             }
         }
         InstData::Load { ty, flags, addr, offset } => {
-            if safe_speculate_load(module, body, cfg, pred, merge, flags, addr, i64::from(offset), ty) {
+            if safe_speculate_load(module, body, noalias, cfg, pred, merge, flags, addr, i64::from(offset), ty) {
                 Some(true)
             } else {
                 None
@@ -1476,9 +1784,11 @@ fn safe_speculate_inst(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn simple_jump_arm(
     module: Option<&nanorust_ir::Module>,
     body: &Body,
+    noalias: &[Option<u32>],
     cfg: &mut Option<crate::cfg::PooledCfg>,
     pred: Block,
     edges_in: &[usize],
@@ -1506,7 +1816,7 @@ fn simple_jump_arm(
     let target = call.block;
     let mut loads = 0usize;
     for &inst in rest {
-        let is_load = safe_speculate_inst(module, body, cfg, pred, target, body.insts[inst.index()])?;
+        let is_load = safe_speculate_inst(module, body, noalias, cfg, pred, target, body.insts[inst.index()])?;
         if is_load {
             loads += 1;
             if loads > 2 {
@@ -1787,9 +2097,356 @@ fn clear_block_inline(body: &mut Body, block: Block) {
     data.insts.clear();
 }
 
+enum ChainNode {
+    Direct(Vec<Value>),
+    Leaf {
+        block: Block,
+        args: Vec<Value>,
+    },
+    Branch {
+        block: Option<Block>,
+        cond: Value,
+        then_node: Box<ChainNode>,
+        else_node: Box<ChainNode>,
+    },
+}
+
+struct ChainBudget {
+    blocks: Vec<Block>,
+    insts: usize,
+    loads: usize,
+    branches: usize,
+}
+
+fn chain_arm_plausible(body: &Body, edges_in: &[usize], entry: Block, block: Block) -> bool {
+    if block == entry || edges_in[block.index()] != 1 {
+        return false;
+    }
+    let data = &body.blocks[block.index()];
+    if data.cold || data.catch || !data.params.is_empty() {
+        return false;
+    }
+    let Some((term, rest)) = data.insts.split_last() else {
+        return false;
+    };
+    if rest.len() > CHAIN_INSTS_MAX {
+        return false;
+    }
+    matches!(body.insts[term.index()], InstData::Jump { .. } | InstData::Brif { .. })
+}
+
+fn find_chain_merge(
+    body: &Body,
+    edges_in: &[usize],
+    consumed: &[bool],
+    root: Block,
+    call: BlockCall,
+    depth: usize,
+    seen: &mut Vec<Block>,
+) -> Option<Block> {
+    let b = body.block_call(call).block;
+    if b == root {
+        return None;
+    }
+    if depth == 0 || b == body.entry() || edges_in[b.index()] != 1 || consumed[b.index()] || seen.contains(&b) {
+        return Some(b);
+    }
+    let data = &body.blocks[b.index()];
+    if data.cold || data.catch || !data.params.is_empty() {
+        return Some(b);
+    }
+    let (term, rest) = data.insts.split_last()?;
+    if rest.len() > CHAIN_INSTS_MAX {
+        return Some(b);
+    }
+    match body.insts[term.index()] {
+        InstData::Jump { dest } => Some(body.block_call(dest).block),
+        InstData::Brif { then_dest, else_dest, .. } => {
+            seen.push(b);
+            let m = find_chain_merge(body, edges_in, consumed, root, then_dest, depth - 1, seen)
+                .or_else(|| find_chain_merge(body, edges_in, consumed, root, else_dest, depth - 1, seen));
+            seen.pop();
+            m
+        }
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_chain_node(
+    module: Option<&nanorust_ir::Module>,
+    body: &Body,
+    noalias: &[Option<u32>],
+    cfg: &mut Option<crate::cfg::PooledCfg>,
+    edges_in: &[usize],
+    consumed: &[bool],
+    root: Block,
+    merge: Block,
+    call: BlockCall,
+    depth: usize,
+    budget: &mut ChainBudget,
+) -> Option<ChainNode> {
+    let bc = body.block_call(call);
+    if bc.block == merge {
+        return Some(ChainNode::Direct(body.list(bc.args).to_vec()));
+    }
+    if depth == 0 || budget.blocks.len() >= CHAIN_BLOCKS_MAX {
+        return None;
+    }
+    let b = bc.block;
+    if b == root || b == body.entry() || edges_in[b.index()] != 1 || consumed[b.index()] || budget.blocks.contains(&b) {
+        return None;
+    }
+    let data = &body.blocks[b.index()];
+    if data.cold || data.catch || !data.params.is_empty() {
+        return None;
+    }
+    let (term, rest) = data.insts.split_last()?;
+    if budget.insts + rest.len() > CHAIN_INSTS_MAX {
+        return None;
+    }
+    let mut arm_loads = 0usize;
+    for &inst in rest {
+        let is_load = safe_speculate_inst(module, body, noalias, cfg, root, merge, body.insts[inst.index()])?;
+        if is_load {
+            arm_loads += 1;
+            if budget.loads + arm_loads > CHAIN_LOADS_MAX {
+                return None;
+            }
+        }
+    }
+    budget.blocks.push(b);
+    budget.insts += rest.len();
+    budget.loads += arm_loads;
+    match body.insts[term.index()] {
+        InstData::Jump { dest } => {
+            let dc = body.block_call(dest);
+            if dc.block != merge {
+                return None;
+            }
+            Some(ChainNode::Leaf {
+                block: b,
+                args: body.list(dc.args).to_vec(),
+            })
+        }
+        InstData::Brif {
+            cond,
+            then_dest,
+            else_dest,
+        } => {
+            budget.branches += 1;
+            let then_node = parse_chain_node(
+                module,
+                body,
+                noalias,
+                cfg,
+                edges_in,
+                consumed,
+                root,
+                merge,
+                then_dest,
+                depth - 1,
+                budget,
+            )?;
+            let else_node = parse_chain_node(
+                module,
+                body,
+                noalias,
+                cfg,
+                edges_in,
+                consumed,
+                root,
+                merge,
+                else_dest,
+                depth - 1,
+                budget,
+            )?;
+            Some(ChainNode::Branch {
+                block: Some(b),
+                cond,
+                then_node: Box::new(then_node),
+                else_node: Box::new(else_node),
+            })
+        }
+        _ => None,
+    }
+}
+
+fn collect_chain_leaves<'a>(node: &'a ChainNode, out: &mut Vec<&'a [Value]>) {
+    match node {
+        ChainNode::Direct(args) | ChainNode::Leaf { args, .. } => out.push(args.as_slice()),
+        ChainNode::Branch { then_node, else_node, .. } => {
+            collect_chain_leaves(then_node, out);
+            collect_chain_leaves(else_node, out);
+        }
+    }
+}
+
+fn chain_selects_ok(body: &Body, node: &ChainNode, budget: &ChainBudget) -> bool {
+    let mut leaves: Vec<&[Value]> = Vec::new();
+    collect_chain_leaves(node, &mut leaves);
+    if leaves.len() < 2 {
+        return false;
+    }
+    let arity = leaves[0].len();
+    if leaves.iter().any(|args| args.len() != arity) {
+        return false;
+    }
+    let mut diffs = 0usize;
+    let mut diff_ty: Option<Type> = None;
+    for pos in 0..arity {
+        let first = leaves[0][pos];
+        let ty = body.value_type(first);
+        let mut differs = false;
+        for args in &leaves[1..] {
+            if args[pos] != first {
+                if body.value_type(args[pos]) != ty || !select_supported(ty) {
+                    return false;
+                }
+                differs = true;
+            }
+        }
+        if differs {
+            diffs += 1;
+            if diffs > 1 {
+                return false;
+            }
+            diff_ty = Some(ty);
+        }
+    }
+    match diff_ty {
+        None => budget.insts <= 6 && budget.loads <= 2,
+        Some(Type::I8) => budget.insts <= CHAIN_INSTS_MAX && budget.loads <= CHAIN_LOADS_MAX,
+        Some(_) => (budget.branches >= 1 && budget.insts <= 6 && budget.loads <= 2) || (budget.insts <= 4 && budget.loads <= 1),
+    }
+}
+
+fn emit_chain_node(body: &mut Body, root: Block, node: &ChainNode) -> Vec<Value> {
+    match node {
+        ChainNode::Direct(args) => args.clone(),
+        ChainNode::Leaf { block, args } => {
+            hoist_arm_insts(body, root, *block);
+            args.clone()
+        }
+        ChainNode::Branch {
+            block,
+            cond,
+            then_node,
+            else_node,
+        } => {
+            if let Some(b) = *block {
+                hoist_arm_insts(body, root, b);
+            }
+            let t_args = emit_chain_node(body, root, then_node);
+            let e_args = emit_chain_node(body, root, else_node);
+            assert_eq!(t_args.len(), e_args.len());
+            let mut out = Vec::with_capacity(t_args.len());
+            for (&va, &vb) in t_args.iter().zip(&e_args) {
+                if va == vb {
+                    out.push(va);
+                } else {
+                    let ty = body.value_type(va);
+                    let sel = body.append_inst(root, InstData::Select { args: [*cond, va, vb] }, &[ty]);
+                    out.push(body.inst_results(sel)[0]);
+                }
+            }
+            out
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_flatten_chain(
+    module: Option<&nanorust_ir::Module>,
+    body: &mut Body,
+    noalias: &[Option<u32>],
+    cfg: &mut Option<crate::cfg::PooledCfg>,
+    edges_in: &[usize],
+    consumed: &mut [bool],
+    root: Block,
+    cond: Value,
+    then_dest: BlockCall,
+    else_dest: BlockCall,
+) -> bool {
+    let mut seen = Vec::new();
+    let m1 = find_chain_merge(body, edges_in, consumed, root, then_dest, CHAIN_DEPTH_MAX, &mut seen);
+    seen.clear();
+    let m2 = find_chain_merge(body, edges_in, consumed, root, else_dest, CHAIN_DEPTH_MAX, &mut seen);
+    let mut candidates = [None, None];
+    let mut cand_len = 0usize;
+    for m in [m1, m2].into_iter().flatten() {
+        if m != root && !body.blocks[m.index()].cold && !body.blocks[m.index()].catch && !candidates[..cand_len].contains(&Some(m)) {
+            candidates[cand_len] = Some(m);
+            cand_len += 1;
+        }
+    }
+    for merge in candidates[..cand_len].iter().copied().flatten() {
+        let mut budget = ChainBudget {
+            blocks: Vec::new(),
+            insts: 0,
+            loads: 0,
+            branches: 0,
+        };
+        let Some(then_node) = parse_chain_node(
+            module,
+            body,
+            noalias,
+            cfg,
+            edges_in,
+            consumed,
+            root,
+            merge,
+            then_dest,
+            CHAIN_DEPTH_MAX,
+            &mut budget,
+        ) else {
+            continue;
+        };
+        let Some(else_node) = parse_chain_node(
+            module,
+            body,
+            noalias,
+            cfg,
+            edges_in,
+            consumed,
+            root,
+            merge,
+            else_dest,
+            CHAIN_DEPTH_MAX,
+            &mut budget,
+        ) else {
+            continue;
+        };
+        if budget.blocks.is_empty() {
+            continue;
+        }
+        let tree = ChainNode::Branch {
+            block: None,
+            cond,
+            then_node: Box::new(then_node),
+            else_node: Box::new(else_node),
+        };
+        if !chain_selects_ok(body, &tree, &budget) {
+            continue;
+        }
+        *cfg = None;
+        let _term = body.blocks[root.index()].insts.pop().expect("brif terminator");
+        let out_args = emit_chain_node(body, root, &tree);
+        let dest = body.make_block_call(merge, &out_args);
+        body.append_inst(root, InstData::Jump { dest }, &[]);
+        for b in budget.blocks {
+            consumed[b.index()] = true;
+            clear_block_inline(body, b);
+        }
+        return true;
+    }
+    false
+}
+
 fn if_convert(
     module: Option<&nanorust_ir::Module>,
     body: &mut Body,
+    noalias: &[Option<u32>],
     sc: &mut CfgOptScratch,
     cfg_cache: &mut Option<crate::cfg::PooledCfg>,
     edges_valid: &mut bool,
@@ -1807,6 +2464,7 @@ fn if_convert(
     sc.is_cand.clear();
     sc.is_cand.resize(n, false);
     let mut has_same_dest = false;
+    let mut has_chain_cand = false;
     for &block in &body.layout {
         let Some(term) = body.terminator(block) else { continue };
         if let InstData::Brif { then_dest, else_dest, .. } = body.insts[term.index()] {
@@ -1818,6 +2476,10 @@ fn if_convert(
             }
             if tb == block || eb == block {
                 continue;
+            }
+            if !has_chain_cand && (chain_arm_plausible(body, &sc.edges_in, entry, tb) || chain_arm_plausible(body, &sc.edges_in, entry, eb))
+            {
+                has_chain_cand = true;
             }
             let tj = jump_target_if_plausible(body, &sc.edges_in, entry, tb);
             let ej = jump_target_if_plausible(body, &sc.edges_in, entry, eb);
@@ -1838,7 +2500,7 @@ fn if_convert(
             }
         }
     }
-    if sc.arm_candidates.is_empty() && !has_same_dest {
+    if sc.arm_candidates.is_empty() && !has_same_dest && !has_chain_cand {
         return false;
     }
     if !sc.arm_candidates.is_empty() {
@@ -1885,10 +2547,10 @@ fn if_convert(
             continue;
         }
         let t_arm = (sc.is_cand[tb.index()] && !sc.consumed[tb.index()])
-            .then(|| simple_jump_arm(module, body, cfg_cache, block, &sc.edges_in, &sc.used_elsewhere, tb))
+            .then(|| simple_jump_arm(module, body, noalias, cfg_cache, block, &sc.edges_in, &sc.used_elsewhere, tb))
             .flatten();
         let e_arm = (sc.is_cand[eb.index()] && !sc.consumed[eb.index()])
-            .then(|| simple_jump_arm(module, body, cfg_cache, block, &sc.edges_in, &sc.used_elsewhere, eb))
+            .then(|| simple_jump_arm(module, body, noalias, cfg_cache, block, &sc.edges_in, &sc.used_elsewhere, eb))
             .flatten();
         if let Some((t_target, t_args, t_len, t_loads)) = &t_arm
             && *t_target == eb
@@ -1957,6 +2619,24 @@ fn if_convert(
                 changed = true;
                 continue;
             }
+        }
+        if has_chain_cand
+            && try_flatten_chain(
+                module,
+                body,
+                noalias,
+                cfg_cache,
+                &sc.edges_in,
+                &mut sc.consumed,
+                block,
+                cond,
+                then_dest,
+                else_dest,
+            )
+        {
+            any_removed = true;
+            changed = true;
+            continue;
         }
         if sc.is_cand[tb.index()]
             && !sc.consumed[tb.index()]

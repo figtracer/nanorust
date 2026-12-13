@@ -6,7 +6,7 @@ mod rlib;
 
 use nanorust_front::macros::MacroEnv;
 use nanorust_front::program::{
-    ColdConfig, ColdProgram, WorkspaceDep, build, build_crate_with_deps_timed, expand_file_with_library, parse_file,
+    ColdConfig, ColdProgram, WorkspaceDep, build, build_crate_with_deps_timed_cached, expand_file_with_library, parse_file,
 };
 use nanorust_front::{Error, collect::SourceFile};
 use nanorust_interp::{BasicHost, Host, Interp, Memory, Trap};
@@ -807,6 +807,9 @@ fn cmd_compile_crate(args: &[String]) -> ExitCode {
     let mut emit_obj: Option<std::path::PathBuf> = None;
     let mut emit_rlib: Option<std::path::PathBuf> = None;
     let mut emit_nrx: Option<std::path::PathBuf> = None;
+    let mut verdict_cache_path: Option<std::path::PathBuf> = std::env::var_os("NANORUST_VERDICT_CACHE")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from);
     let mut use_sysroot = true;
     let mut edition = Edition::E2024;
     let mut strict = strict_from_env();
@@ -856,6 +859,10 @@ fn cmd_compile_crate(args: &[String]) -> ExitCode {
             }
             "--emit-nrx" if i + 1 < args.len() => {
                 emit_nrx = Some(std::path::PathBuf::from(&args[i + 1]));
+                i += 2;
+            }
+            "--verdict-cache" if i + 1 < args.len() => {
+                verdict_cache_path = Some(std::path::PathBuf::from(&args[i + 1]));
                 i += 2;
             }
             "--edition" if i + 1 < args.len() => {
@@ -1205,7 +1212,13 @@ fn cmd_compile_crate(args: &[String]) -> ExitCode {
         panic_symbols: std::collections::BTreeMap::new(),
         workspace_deps,
     };
-    match build_crate_with_deps_timed(root, &mut load, deps, config) {
+    let mut loaded_verdict_cache = verdict_cache_path.as_ref().map(|p| {
+        std::fs::read(p)
+            .ok()
+            .and_then(|bytes| nanorust_front::verdict::ItemVerdictCache::decode(&bytes))
+            .unwrap_or_default()
+    });
+    match build_crate_with_deps_timed_cached(root, &mut load, deps, config, false, loaded_verdict_cache.as_mut()) {
         Ok((mut built, timings)) => {
             let compile_ms = compile_start.elapsed().as_secs_f64() * 1000.0;
             if strict {
@@ -1239,6 +1252,19 @@ fn cmd_compile_crate(args: &[String]) -> ExitCode {
                         return ExitCode::from(1);
                     }
                 }
+            }
+            if let (Some(vc_path), Some(vc)) = (&verdict_cache_path, &loaded_verdict_cache) {
+                if let Some(parent) = vc_path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let encoded = vc.encode();
+                std::fs::write(vc_path, encoded).expect("write verdict cache");
+                obj_info.push_str(&format!(
+                    " verdict_hits={} verdict_misses={}",
+                    built.verdict_hits, built.verdict_misses
+                ));
             }
             if let Some(nrx_path) = emit_nrx {
                 let nrx_bytes = nrx::emit_nrx(&crate_label, &mut built);

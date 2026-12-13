@@ -1,7 +1,7 @@
 use nanorust_backend::{OptLevel, Target};
 use nanorust_ir::{
-    Block, BlockCall, Body, Callee, FuncId, InstData, Linkage, Module, ParamKind, Signature, SymbolRef, Value, ValueDef, ValueList,
-    Visibility,
+    Block, BlockCall, Body, Callee, DataId, DataInit, FuncId, InstData, Linkage, Module, ParamKind, Signature, SymbolRef, Value, ValueDef,
+    ValueList, Visibility,
 };
 use nanorust_sim_core::{Canary, armed};
 use std::hash::{Hash, Hasher};
@@ -16,6 +16,9 @@ const SECRET: [u64; 5] = [
     0x1d8e_4e27_c47d_124f,
 ];
 const BLOCK_BYTES: usize = 32;
+const LOCATION_DATA_BYTES: usize = 24;
+const LOCATION_FILE_LEN_MIN_BYTES: usize = 4;
+const LOCATION_FILE_LEN_MAX_BYTES: usize = 4096;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct Key(pub [u64; 2]);
@@ -36,6 +39,120 @@ impl Key {
         let low = u64::from_le_bytes(bytes[..8].try_into().expect("eight bytes"));
         let high = u64::from_le_bytes(bytes[8..].try_into().expect("eight bytes"));
         Key([low, high])
+    }
+
+    pub fn location_field_offsets(module: &Module, data_id: DataId) -> Option<(usize, usize)> {
+        let data = module.datas.get(data_id.index())?;
+        if data.mutable || data.tls || data.align < 4 {
+            return None;
+        }
+        let Some(DataInit::Bytes { bytes, relocs }) = &data.init else {
+            return None;
+        };
+        if bytes.len() != LOCATION_DATA_BYTES || relocs.len() != 1 {
+            return None;
+        }
+        let reloc = &relocs[0];
+        let (ptr_off, len_off, line_off, col_off) = match reloc.offset {
+            0 => (0usize, 8usize, 16usize, 20usize),
+            8 => (8usize, 16usize, 0usize, 4usize),
+            _ => return None,
+        };
+        if bytes[ptr_off..ptr_off + 8] != [0u8; 8] {
+            return None;
+        }
+        let SymbolRef::Data(file_id) = reloc.target else {
+            return None;
+        };
+        let start = usize::try_from(reloc.addend).ok()?;
+        let file_data = module.datas.get(file_id.index())?;
+        if file_data.mutable || file_data.tls {
+            return None;
+        }
+        let Some(DataInit::Bytes {
+            bytes: file_bytes,
+            relocs: file_relocs,
+        }) = &file_data.init
+        else {
+            return None;
+        };
+        if !file_relocs.is_empty() {
+            return None;
+        }
+        let file_len = u64::from_le_bytes(bytes[len_off..len_off + 8].try_into().ok()?) as usize;
+        if !(LOCATION_FILE_LEN_MIN_BYTES..=LOCATION_FILE_LEN_MAX_BYTES).contains(&file_len) {
+            return None;
+        }
+        let end = start.checked_add(file_len)?;
+        let exact_or_nul = end == file_bytes.len() || (end + 1 == file_bytes.len() && file_bytes[end] == 0);
+        if !exact_or_nul {
+            return None;
+        }
+        let path_bytes = &file_bytes[start..end];
+        if path_bytes.iter().any(|&b| b < 0x20 || b == 0x7f) {
+            return None;
+        }
+        let path = std::str::from_utf8(path_bytes).ok()?;
+        if !path.ends_with(".rs") {
+            return None;
+        }
+        let (line, col) = Key::read_location_line_col(bytes, line_off, col_off)?;
+        if line == 0 || col == 0 {
+            return None;
+        }
+        Some((line_off, col_off))
+    }
+
+    pub fn read_location_line_col(bytes: &[u8], line_off: usize, col_off: usize) -> Option<(u32, u32)> {
+        let line_slice = bytes.get(line_off..line_off.checked_add(4)?)?;
+        let col_slice = bytes.get(col_off..col_off.checked_add(4)?)?;
+        let line = u32::from_le_bytes([line_slice[0], line_slice[1], line_slice[2], line_slice[3]]);
+        let col = u32::from_le_bytes([col_slice[0], col_slice[1], col_slice[2], col_slice[3]]);
+        Some((line, col))
+    }
+
+    pub fn patch_location_bytes(bytes: &mut [u8], line_off: usize, col_off: usize, line: u32, col: u32) -> bool {
+        let Some(line_end) = line_off.checked_add(4) else {
+            return false;
+        };
+        let Some(col_end) = col_off.checked_add(4) else {
+            return false;
+        };
+        if line_end > bytes.len() || col_end > bytes.len() {
+            return false;
+        }
+        bytes[line_off..line_end].copy_from_slice(&line.to_le_bytes());
+        bytes[col_off..col_end].copy_from_slice(&col.to_le_bytes());
+        true
+    }
+
+    pub fn restore_location_rodata(canonical: &[u8], line_off: usize, col_off: usize, live_line: u32, live_col: u32) -> Option<Vec<u8>> {
+        let mut restored = canonical.to_vec();
+        if !Key::patch_location_bytes(&mut restored, line_off, col_off, live_line, live_col) {
+            return None;
+        }
+        Some(restored)
+    }
+
+    pub fn hash_data_normalized(module: &Module, data_id: DataId) -> Option<(Key, Option<(usize, usize)>)> {
+        let data = module.datas.get(data_id.index())?;
+        if data.mutable || data.tls {
+            return None;
+        }
+        let Some(DataInit::Bytes { bytes, .. }) = &data.init else {
+            return None;
+        };
+        if let Some((line_off, col_off)) = Key::location_field_offsets(module, data_id) {
+            let mut canonical = [0u8; 3 + LOCATION_DATA_BYTES];
+            canonical[0] = b'L';
+            canonical[1] = line_off as u8;
+            canonical[2] = col_off as u8;
+            canonical[3..].copy_from_slice(bytes);
+            canonical[3 + line_off..3 + line_off + 4].fill(0);
+            canonical[3 + col_off..3 + col_off + 4].fill(0);
+            return Some((digest(&canonical), Some((line_off, col_off))));
+        }
+        Some((digest(bytes), None))
     }
 }
 

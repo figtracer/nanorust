@@ -185,6 +185,11 @@ pub enum Canary {
     CasEvictsPinnedEntry,
     FrontParallelOrderDrift,
     OptParallelOrderDrift,
+    CasHotCacheGhostEntry,
+    CasHotCacheBudgetExceeded,
+    CasKeepAliveStaleReuse,
+    CasKeepAlivePoolOverflow,
+    StoreLz4CorruptLength,
 }
 
 impl Check {
@@ -396,6 +401,11 @@ impl Canary {
         Canary::CasEvictsPinnedEntry,
         Canary::FrontParallelOrderDrift,
         Canary::OptParallelOrderDrift,
+        Canary::CasHotCacheGhostEntry,
+        Canary::CasHotCacheBudgetExceeded,
+        Canary::CasKeepAliveStaleReuse,
+        Canary::CasKeepAlivePoolOverflow,
+        Canary::StoreLz4CorruptLength,
     ];
 
     pub fn name(self) -> &'static str {
@@ -564,6 +574,11 @@ impl Canary {
             Canary::CasEvictsPinnedEntry => "cas-evicts-pinned-entry",
             Canary::FrontParallelOrderDrift => "front-parallel-order-drift",
             Canary::OptParallelOrderDrift => "opt-parallel-order-drift",
+            Canary::CasHotCacheGhostEntry => "cas-hot-cache-ghost-entry",
+            Canary::CasHotCacheBudgetExceeded => "cas-hot-cache-budget-exceeded",
+            Canary::CasKeepAliveStaleReuse => "cas-keep-alive-stale-reuse",
+            Canary::CasKeepAlivePoolOverflow => "cas-keep-alive-pool-overflow",
+            Canary::StoreLz4CorruptLength => "store-lz4-corrupt-length",
         }
     }
 
@@ -726,7 +741,12 @@ impl Canary {
             | Canary::ScriptRootsDropHome
             | Canary::CasManifestOrderWrong
             | Canary::CasByteAccountingDrift
-            | Canary::CasEvictsPinnedEntry => Check::StoreKeys,
+            | Canary::CasEvictsPinnedEntry
+            | Canary::CasHotCacheGhostEntry
+            | Canary::CasHotCacheBudgetExceeded
+            | Canary::CasKeepAliveStaleReuse
+            | Canary::CasKeepAlivePoolOverflow
+            | Canary::StoreLz4CorruptLength => Check::StoreKeys,
         }
     }
 

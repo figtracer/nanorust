@@ -48,3 +48,4 @@ pub fn type_error<T>(what: impl Into<String>, node: u32) -> R<T> {
 }
 pub mod patch;
 pub mod pool;
+pub mod verdict;

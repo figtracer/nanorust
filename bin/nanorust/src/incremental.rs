@@ -1,4 +1,4 @@
-use crate::store::{Store, StoreError, copy_file_fast, io_at, temporary_name, write_atomic};
+use crate::store::{Store, StoreError, io_at, materialize_blob_file, temporary_name, write_atomic};
 use nanorust::sha256::{Digest, Sha256};
 use std::fs;
 use std::io;
@@ -14,7 +14,6 @@ pub const SEED_THREADS_MAX: usize = 256;
 pub const STAGING_HINT: &str = "nanorust-snapshot";
 pub const STAGING_AGE_MAX: Duration = Duration::from_secs(3600);
 pub const GC_INTERVAL: Duration = Duration::from_secs(15 * 60);
-pub const GC_LOCK_AGE_MAX: Duration = Duration::from_secs(3600);
 
 pub fn ws_remap(ws: &str, cwd: &str, remapped: &str) -> String {
     if Path::new(ws) == Path::new(cwd) {
@@ -109,22 +108,29 @@ pub fn begin(
         Ok(false) => {}
         Err(error) => eprintln!("nanorust: {crate_name}: incremental seed skipped: {error}"),
     }
+    prune_matching_crate_dirs(&lineage.directory, &lineage.prefix, None);
     Some(lineage)
 }
 
 pub fn finish(lineage: &Lineage, elapsed_millis: u128) {
     if elapsed_millis < SNAPSHOT_MILLIS_MIN {
+        prune_matching_crate_dirs(&lineage.directory, &lineage.prefix, None);
         return;
     }
     let clock = Instant::now();
     let pinned = match pin(lineage) {
         Ok(Some(pinned)) => pinned,
-        Ok(None) => return,
+        Ok(None) => {
+            prune_matching_crate_dirs(&lineage.directory, &lineage.prefix, None);
+            return;
+        }
         Err(error) => {
+            prune_matching_crate_dirs(&lineage.directory, &lineage.prefix, None);
             eprintln!("nanorust: incremental snapshot skipped: {error}");
             return;
         }
     };
+    prune_superseded_sessions(&lineage.directory.join(&pinned.crate_directory), Some(&pinned.session));
     if !spawn_snapshot(&lineage.key, &pinned) {
         let _ = fs::remove_dir_all(&pinned.staging);
         eprintln!("nanorust: incremental snapshot skipped: cannot start the snapshot process");
@@ -217,6 +223,66 @@ fn sessions(directory: &Path, prefix: &str) -> Vec<Session> {
     found
 }
 
+pub fn prune_superseded_sessions(crate_dir: &Path, keep_session: Option<&str>) -> usize {
+    let Ok(entries) = fs::read_dir(crate_dir) else {
+        return 0;
+    };
+    let mut finalized_sessions: Vec<(SystemTime, String)> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with("s-") && name.ends_with("-working") {
+            return 0;
+        }
+        if !finalized(&name) || !entry.path().is_dir() {
+            continue;
+        }
+        let modified = entry
+            .metadata()
+            .and_then(|metadata| metadata.modified())
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        finalized_sessions.push((modified, name));
+    }
+    if finalized_sessions.len() <= 1 {
+        return 0;
+    }
+    finalized_sessions.sort_by(|left, right| right.0.cmp(&left.0).then(right.1.cmp(&left.1)));
+    let keep = keep_session
+        .filter(|target| finalized_sessions.iter().any(|(_, name)| name == target))
+        .unwrap_or_else(|| finalized_sessions[0].1.as_str())
+        .to_string();
+    let keep_lock = lock_name(&keep);
+    let mut removed = 0usize;
+    for (_, name) in finalized_sessions {
+        if name == keep {
+            continue;
+        }
+        if fs::remove_dir_all(crate_dir.join(&name)).is_ok() {
+            removed += 1;
+            if let Some(stale_lock) = lock_name(&name)
+                && keep_lock.as_deref() != Some(stale_lock.as_str())
+            {
+                let _ = fs::remove_file(crate_dir.join(stale_lock));
+            }
+        }
+    }
+    removed
+}
+
+fn prune_matching_crate_dirs(directory: &Path, prefix: &str, keep_session: Option<&str>) {
+    let Ok(entries) = fs::read_dir(directory) else {
+        return;
+    };
+    let mut crate_dirs: Vec<PathBuf> = entries
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with(prefix) && entry.path().is_dir())
+        .map(|entry| entry.path())
+        .collect();
+    crate_dirs.sort();
+    for crate_dir in crate_dirs {
+        let _ = prune_superseded_sessions(&crate_dir, keep_session);
+    }
+}
+
 fn lock_name(session: &str) -> Option<String> {
     let mut parts = session.splitn(4, '-');
     let (first, time, random) = (parts.next()?, parts.next()?, parts.next()?);
@@ -295,7 +361,7 @@ fn copy_parallel(jobs: &[(PathBuf, PathBuf, u64)]) -> Result<(), StoreError> {
                             return Ok(());
                         };
                         let (source, destination, bytes) = &jobs[index];
-                        if let Err(err) = fs::copy(source, destination).map_err(io_at(destination)) {
+                        if let Err(err) = materialize_blob_file(source, destination).map_err(io_at(destination)) {
                             failed.store(true, std::sync::atomic::Ordering::Relaxed);
                             return Err(err);
                         }
@@ -390,10 +456,11 @@ pub fn seed(store: &Store, lineage: &Lineage) -> Result<bool, StoreError> {
     if result.is_err() {
         let _ = fs::remove_dir_all(&staging);
     }
-    if result.is_ok()
-        && let Ok(file) = fs::File::open(&path)
-    {
-        let _ = file.set_modified(SystemTime::now());
+    if result.is_ok() {
+        let _ = prune_superseded_sessions(&crate_directory, Some(&record.session));
+        if let Ok(file) = fs::File::open(&path) {
+            let _ = file.set_modified(SystemTime::now());
+        }
     }
     result.map(|()| true)
 }
@@ -543,19 +610,7 @@ fn store_session(
         let meta = fs::metadata(&path).map_err(io_at(&path))?;
         let digest = store.file_digest_with_meta(&path, &meta)?;
         let bytes = meta.len();
-        let blob = store.layout.blob(&digest);
-        if !blob.is_file() {
-            let temporary = store.layout.tmp().join(temporary_name("incremental"));
-            let res = (|| -> Result<(), StoreError> {
-                copy_file_fast(&path, &temporary).map_err(io_at(&path))?;
-                fs::set_permissions(&temporary, fs::Permissions::from_mode(0o444)).map_err(io_at(&temporary))?;
-                crate::store::commit_immutable(&temporary, &blob, false).map_err(io_at(&blob))
-            })();
-            if res.is_err() {
-                let _ = fs::remove_file(&temporary);
-            }
-            res?;
-        }
+        store.store_file_as_blob(&path, &digest, bytes, false)?;
         Ok((name.to_string(), digest, bytes))
     };
     let files: Vec<(String, Digest, u64)> = if names.len() <= 8 {
@@ -653,18 +708,8 @@ fn collect_garbage(store: &Store) {
     if fs::metadata(&stamp).is_ok() && !older_than(&stamp, GC_INTERVAL) {
         return;
     }
-    let lock = directory.join("gc-lock");
-    if fs::metadata(&lock).is_ok() && older_than(&lock, GC_LOCK_AGE_MAX) {
-        let _ = fs::remove_file(&lock);
+    let limit = crate::storecmd::store_budget_bytes();
+    if crate::storecmd::spawn_bg_gc(&store.layout.root, limit) {
+        let _ = write_atomic(&stamp, b"", 0o644);
     }
-    if fs::OpenOptions::new().write(true).create_new(true).open(&lock).is_err() {
-        return;
-    }
-    let limit = std::env::var("NANORUST_STORE_MAX_SIZE")
-        .ok()
-        .and_then(|text| crate::storecmd::parse_size(&text))
-        .unwrap_or(crate::storecmd::GC_SIZE_DEFAULT_BYTES);
-    crate::storecmd::gc(store, limit);
-    let _ = write_atomic(&stamp, b"", 0o644);
-    let _ = fs::remove_file(&lock);
 }

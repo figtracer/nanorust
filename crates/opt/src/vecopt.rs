@@ -1,5 +1,8 @@
-use crate::util::{def_data, iconst_of, new_value};
-use nanorust_ir::{BinaryOp, Block, Body, Inst, InstData, Lanes, Type, Value, VectorOp, VectorShiftOp};
+use crate::util::{def_data, def_inst, iconst_of, new_value};
+use nanorust_ir::{
+    BinaryOp, Block, Body, CastOp, FloatCC, Inst, InstData, Lanes, MemFlags, Type, UnaryOp, Value, ValueDef, VectorOp, VectorShiftOp,
+};
+use std::collections::BTreeMap;
 
 const SLOT_TRACK_BYTES_MAX: usize = 256;
 
@@ -431,6 +434,9 @@ fn combine_zero_check_branches(body: &mut Body) -> bool {
 
 pub fn run(body: &mut Body) -> bool {
     let mut changed = combine_zero_check_branches(body);
+    if run_fp_slp(body, &[]) {
+        changed = true;
+    }
     if body.slots.is_empty() || !has_v128_mem(body) {
         return changed;
     }
@@ -4290,4 +4296,1392 @@ fn vectorize_byte_scans(body: &mut Body) -> bool {
         apply_byte_scan(body, plan);
     }
     true
+}
+
+const SLP_DEPTH_MAX: usize = 8;
+const SLP_ADDR_STEPS_MAX: usize = 8;
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum SlpBase {
+    Slot(u32),
+    Data(u32),
+    Val(u32),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct SlpAddrKey {
+    base: SlpBase,
+    index: Option<(u32, i64)>,
+    byte_offset: i64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SlpSignKind {
+    Abs,
+    Neg,
+    NegAbs,
+}
+
+enum SlpNode {
+    Load {
+        load_inst0: Inst,
+        addr0: Value,
+        offset0: i32,
+        align: u32,
+    },
+    Splat(Value),
+    Const(u128),
+    SignOp {
+        kind: SlpSignKind,
+        arg: Box<SlpNode>,
+    },
+    BinOp {
+        op: VectorOp,
+        lhs: Box<SlpNode>,
+        rhs: Box<SlpNode>,
+    },
+    FMinMax {
+        op: VectorOp,
+        lhs: Box<SlpNode>,
+        rhs: Box<SlpNode>,
+    },
+    FcmpSelect {
+        cond: FloatCC,
+        cmp_a: Box<SlpNode>,
+        cmp_b: Box<SlpNode>,
+        when_true: Box<SlpNode>,
+        when_false: Box<SlpNode>,
+    },
+}
+
+struct SlpStoreEntry {
+    inst: Inst,
+    pos: usize,
+    val: Value,
+    addr: Value,
+    offset: i32,
+    align: u32,
+    key: SlpAddrKey,
+}
+
+struct SlpMemOp {
+    pos: usize,
+    is_barrier: bool,
+    is_load: bool,
+    mem_key: Option<(SlpAddrKey, i64)>,
+}
+
+struct SlpPlan {
+    lanes: Lanes,
+    store_pos_max: usize,
+    store_addr0: Value,
+    store_offset0: i32,
+    store_align: u32,
+    tree: SlpNode,
+}
+
+fn peel_idx_add_i64(body: &Body, mut v: Value) -> (Value, i64) {
+    let mut addend = 0i64;
+    for _ in 0..SLP_ADDR_STEPS_MAX {
+        v = body.resolve(v);
+        match def_data(body, v) {
+            Some(InstData::Binary { op: BinaryOp::Iadd, args }) if matches!(body.value_type(v), Type::I64 | Type::Ptr) => {
+                if let Some(k) = iconst_of(body, args[1]) {
+                    addend = addend.wrapping_add(k as i64);
+                    v = args[0];
+                    continue;
+                }
+                if let Some(k) = iconst_of(body, args[0]) {
+                    addend = addend.wrapping_add(k as i64);
+                    v = args[1];
+                    continue;
+                }
+            }
+            Some(InstData::Binary { op: BinaryOp::Isub, args }) if matches!(body.value_type(v), Type::I64 | Type::Ptr) => {
+                if let Some(k) = iconst_of(body, args[1]) {
+                    addend = addend.wrapping_sub(k as i64);
+                    v = args[0];
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        break;
+    }
+    (body.resolve(v), addend)
+}
+
+fn peel_scaled_term(body: &Body, v: Value) -> Option<(Value, i64, i64)> {
+    let v = body.resolve(v);
+    match def_data(body, v) {
+        Some(InstData::Binary { op: BinaryOp::Ishl, args }) => {
+            let sh = iconst_of(body, args[1])?;
+            if sh >= 62 {
+                return None;
+            }
+            let scale = 1i64 << sh;
+            let raw = body.resolve(args[0]);
+            let inner = match def_data(body, raw) {
+                Some(InstData::Cast {
+                    op: CastOp::Bitcast,
+                    to: Type::Ptr,
+                    arg,
+                }) => body.resolve(arg),
+                _ => raw,
+            };
+            if !matches!(body.value_type(inner), Type::I64 | Type::Ptr) {
+                return None;
+            }
+            let (idx, addend) = peel_idx_add_i64(body, inner);
+            let off = addend.checked_mul(scale)?;
+            Some((idx, scale, off))
+        }
+        Some(InstData::Binary { op: BinaryOp::Imul, args }) => {
+            for &(raw_a, raw_b) in &[(args[0], args[1]), (args[1], args[0])] {
+                if let Some(k) = iconst_of(body, raw_b)
+                    && let Ok(scale) = i64::try_from(k)
+                    && scale > 0
+                {
+                    let raw = body.resolve(raw_a);
+                    let inner = match def_data(body, raw) {
+                        Some(InstData::Cast {
+                            op: CastOp::Bitcast,
+                            to: Type::Ptr,
+                            arg,
+                        }) => body.resolve(arg),
+                        _ => raw,
+                    };
+                    if !matches!(body.value_type(inner), Type::I64 | Type::Ptr) {
+                        return None;
+                    }
+                    let (idx, addend) = peel_idx_add_i64(body, inner);
+                    let off = addend.checked_mul(scale)?;
+                    return Some((idx, scale, off));
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn slp_base_of(body: &Body, mut cur: Value, mut total_off: i64) -> Option<(SlpBase, i64)> {
+    for _ in 0..SLP_ADDR_STEPS_MAX {
+        cur = body.resolve(cur);
+        match def_data(body, cur) {
+            Some(InstData::StackAddr { slot, offset }) => {
+                total_off = total_off.checked_add(i64::from(offset))?;
+                return Some((SlpBase::Slot(slot.0), total_off));
+            }
+            Some(InstData::DataAddr { data, offset }) => {
+                total_off = total_off.checked_add(i64::from(offset))?;
+                return Some((SlpBase::Data(data.0), total_off));
+            }
+            Some(InstData::Binary { op: BinaryOp::Iadd, args }) => {
+                if let Some(k) = iconst_of(body, args[1]) {
+                    total_off = total_off.checked_add(k as i64)?;
+                    cur = args[0];
+                    continue;
+                }
+                if let Some(k) = iconst_of(body, args[0]) {
+                    total_off = total_off.checked_add(k as i64)?;
+                    cur = args[1];
+                    continue;
+                }
+            }
+            Some(InstData::Binary { op: BinaryOp::Isub, args }) => {
+                if let Some(k) = iconst_of(body, args[1]) {
+                    total_off = total_off.checked_sub(k as i64)?;
+                    cur = args[0];
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        break;
+    }
+    Some((SlpBase::Val(cur.0), total_off))
+}
+
+fn decompose_slp_addr(body: &Body, addr: Value, offset: i32) -> Option<SlpAddrKey> {
+    let mut cur = body.resolve(addr);
+    let mut total_off = i64::from(offset);
+    let mut index: Option<(u32, i64)> = None;
+    for _ in 0..SLP_ADDR_STEPS_MAX {
+        cur = body.resolve(cur);
+        match def_data(body, cur) {
+            Some(InstData::Binary { op: BinaryOp::Iadd, args }) => {
+                if let Some(k) = iconst_of(body, args[1]) {
+                    total_off = total_off.checked_add(k as i64)?;
+                    cur = args[0];
+                    continue;
+                }
+                if let Some(k) = iconst_of(body, args[0]) {
+                    total_off = total_off.checked_add(k as i64)?;
+                    cur = args[1];
+                    continue;
+                }
+                if index.is_none() {
+                    if let Some((idx, scale, off)) = peel_scaled_term(body, args[1]) {
+                        total_off = total_off.checked_add(off)?;
+                        index = Some((idx.0, scale));
+                        cur = args[0];
+                        continue;
+                    }
+                    if let Some((idx, scale, off)) = peel_scaled_term(body, args[0]) {
+                        total_off = total_off.checked_add(off)?;
+                        index = Some((idx.0, scale));
+                        cur = args[1];
+                        continue;
+                    }
+                }
+            }
+            Some(InstData::Binary { op: BinaryOp::Isub, args }) => {
+                if let Some(k) = iconst_of(body, args[1]) {
+                    total_off = total_off.checked_sub(k as i64)?;
+                    cur = args[0];
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        break;
+    }
+    let (base, byte_offset) = slp_base_of(body, cur, total_off)?;
+    Some(SlpAddrKey { base, index, byte_offset })
+}
+
+fn is_slp_barrier(data: InstData) -> bool {
+    matches!(
+        data,
+        InstData::Call { .. }
+            | InstData::TailCall { .. }
+            | InstData::Invoke { .. }
+            | InstData::Memcpy { .. }
+            | InstData::Memmove { .. }
+            | InstData::Memset { .. }
+            | InstData::AtomicLoad { .. }
+            | InstData::AtomicStore { .. }
+            | InstData::AtomicRmw { .. }
+            | InstData::AtomicCas { .. }
+            | InstData::Fence { .. }
+            | InstData::Trap
+            | InstData::Unreachable
+            | InstData::Arm { .. }
+            | InstData::X86 { .. }
+            | InstData::Binary {
+                op: BinaryOp::Sdiv | BinaryOp::Udiv | BinaryOp::Srem | BinaryOp::Urem,
+                ..
+            }
+    ) || matches!(
+        data,
+        InstData::Load { flags, .. } | InstData::Store { flags, .. } if flags.volatile
+    )
+}
+
+fn slp_bases_disjoint(body: &Body, noalias: &[Option<u32>], a: SlpBase, b: SlpBase) -> bool {
+    if a == b {
+        return false;
+    }
+    match (a, b) {
+        (SlpBase::Slot(s1), SlpBase::Slot(s2)) => s1 != s2,
+        (SlpBase::Slot(_), SlpBase::Data(_)) | (SlpBase::Data(_), SlpBase::Slot(_)) => true,
+        (SlpBase::Slot(_), SlpBase::Val(v)) | (SlpBase::Val(v), SlpBase::Slot(_)) => {
+            matches!(body.values[v as usize].def, ValueDef::Param(pblk, _) if pblk == body.entry())
+        }
+        (SlpBase::Data(_), SlpBase::Val(v)) | (SlpBase::Val(v), SlpBase::Data(_)) => {
+            matches!(
+                body.values[v as usize].def,
+                ValueDef::Param(pblk, pidx)
+                    if pblk == body.entry() && noalias.get(pidx as usize).copied().flatten().is_some()
+            )
+        }
+        (SlpBase::Val(v1), SlpBase::Val(v2)) => {
+            let entry = body.entry();
+            if let (ValueDef::Param(b1, i1), ValueDef::Param(b2, i2)) = (body.values[v1 as usize].def, body.values[v2 as usize].def)
+                && b1 == entry
+                && b2 == entry
+                && i1 != i2
+            {
+                let na1 = noalias.get(i1 as usize).copied().flatten().is_some();
+                let na2 = noalias.get(i2 as usize).copied().flatten().is_some();
+                na1 || na2
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+fn slp_ranges_disjoint(body: &Body, noalias: &[Option<u32>], a: SlpAddrKey, a_len: i64, b: SlpAddrKey, b_len: i64) -> bool {
+    if a.base == b.base && a.index == b.index {
+        let Some(a_end) = a.byte_offset.checked_add(a_len) else {
+            return false;
+        };
+        let Some(b_end) = b.byte_offset.checked_add(b_len) else {
+            return false;
+        };
+        return a_end <= b.byte_offset || b_end <= a.byte_offset;
+    }
+    slp_bases_disjoint(body, noalias, a.base, b.base)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn slp_has_intervening_conflict(
+    body: &Body,
+    noalias: &[Option<u32>],
+    mem_ops: &[SlpMemOp],
+    lo_pos: usize,
+    hi_pos: usize,
+    target_key: SlpAddrKey,
+    target_len: i64,
+    ignore_positions: &[usize],
+) -> bool {
+    for op in mem_ops {
+        if op.pos <= lo_pos || op.pos >= hi_pos {
+            continue;
+        }
+        if ignore_positions.contains(&op.pos) {
+            continue;
+        }
+        if op.is_barrier {
+            return true;
+        }
+        if op.is_load {
+            continue;
+        }
+        let Some((skey, slen)) = op.mem_key else {
+            return true;
+        };
+        if !slp_ranges_disjoint(body, noalias, skey, slen, target_key, target_len) {
+            return true;
+        }
+    }
+    false
+}
+
+fn slp_has_intervening_load_conflict(
+    body: &Body,
+    noalias: &[Option<u32>],
+    mem_ops: &[SlpMemOp],
+    group_store_keys: &[(usize, SlpAddrKey, i64)],
+    max_spos: usize,
+) -> bool {
+    for op in mem_ops {
+        if !op.is_load || op.pos >= max_spos {
+            continue;
+        }
+        for &(spos, skey, slen) in group_store_keys {
+            if spos < op.pos {
+                let Some((lkey, llen)) = op.mem_key else {
+                    return true;
+                };
+                if !slp_ranges_disjoint(body, noalias, skey, slen, lkey, llen) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+struct SlpBlockCtx<'a> {
+    body: &'a Body,
+    noalias: &'a [Option<u32>],
+    inst_pos: &'a [u32],
+    mem_ops: &'a [SlpMemOp],
+    group_store_keys: &'a [(usize, SlpAddrKey, i64)],
+    max_store_pos: usize,
+}
+
+fn match_slp_node(ctx: &SlpBlockCtx<'_>, vals: &[Value], lanes: Lanes, depth: usize) -> Option<SlpNode> {
+    if depth >= SLP_DEPTH_MAX {
+        return None;
+    }
+    let count = lanes.count() as usize;
+    assert_eq!(vals.len(), count);
+    let ty = lanes.lane();
+    let lane_bytes = i64::from(ty.bytes());
+    let mut resolved = [Value(0); 4];
+    for (i, &v) in vals.iter().enumerate() {
+        let r = ctx.body.resolve(v);
+        if ctx.body.value_type(r) != ty {
+            return None;
+        }
+        resolved[i] = r;
+    }
+    let rvals = &resolved[..count];
+
+    if rvals.iter().all(|&v| v == rvals[0]) {
+        if let Some(InstData::Fconst { bits, .. }) = def_data(ctx.body, rvals[0]) {
+            let mut packed = 0u128;
+            for i in 0..count {
+                packed = lanes.set(packed, i as u32, u128::from(bits));
+            }
+            return Some(SlpNode::Const(packed));
+        }
+        if let Some(def_i) = def_inst(ctx.body, rvals[0]) {
+            let p = ctx.inst_pos[def_i.index()];
+            if p != u32::MAX && (p as usize) >= ctx.max_store_pos {
+                return None;
+            }
+        }
+        return Some(SlpNode::Splat(rvals[0]));
+    }
+
+    let mut all_fconst = true;
+    let mut packed = 0u128;
+    for (i, &v) in rvals.iter().enumerate() {
+        if let Some(InstData::Fconst { ty: cty, bits }) = def_data(ctx.body, v)
+            && cty == ty
+        {
+            packed = lanes.set(packed, i as u32, u128::from(bits));
+        } else {
+            all_fconst = false;
+            break;
+        }
+    }
+    if all_fconst {
+        return Some(SlpNode::Const(packed));
+    }
+
+    if let Some(node) = match_slp_load(ctx, rvals, lanes, lane_bytes) {
+        return Some(node);
+    }
+
+    if let Some(node) = match_slp_sign(ctx, rvals, lanes, depth) {
+        return Some(node);
+    }
+
+    if let Some(node) = match_slp_fcmp_select(ctx, rvals, lanes, depth) {
+        return Some(node);
+    }
+
+    if let Some(node) = match_slp_binop(ctx, rvals, lanes, depth) {
+        return Some(node);
+    }
+
+    None
+}
+
+fn match_slp_load(ctx: &SlpBlockCtx<'_>, rvals: &[Value], lanes: Lanes, lane_bytes: i64) -> Option<SlpNode> {
+    let count = rvals.len();
+    let ty = lanes.lane();
+    let mut load_insts = [Inst(0); 4];
+    let mut load_positions = [0usize; 4];
+    let mut keys = [SlpAddrKey {
+        base: SlpBase::Val(0),
+        index: None,
+        byte_offset: 0,
+    }; 4];
+    let mut addr0 = Value(0);
+    let mut offset0 = 0i32;
+    let mut align0 = 1u32;
+
+    for (i, &v) in rvals.iter().enumerate() {
+        let inst = def_inst(ctx.body, v)?;
+        let pos = ctx.inst_pos[inst.index()];
+        if pos == u32::MAX || (pos as usize) >= ctx.max_store_pos {
+            return None;
+        }
+        let InstData::Load {
+            ty: lty,
+            flags,
+            offset,
+            addr,
+        } = ctx.body.insts[inst.index()]
+        else {
+            return None;
+        };
+        if flags.volatile || lty != ty {
+            return None;
+        }
+        let key = decompose_slp_addr(ctx.body, addr, offset)?;
+        if i == 0 {
+            addr0 = ctx.body.resolve(addr);
+            offset0 = offset;
+            align0 = flags.align().min(ty.bytes());
+        } else {
+            if key.base != keys[0].base || key.index != keys[0].index {
+                return None;
+            }
+            let expected_off = keys[0].byte_offset.checked_add((i as i64) * lane_bytes)?;
+            if key.byte_offset != expected_off {
+                return None;
+            }
+        }
+        load_insts[i] = inst;
+        load_positions[i] = pos as usize;
+        keys[i] = key;
+    }
+
+    let pos0 = load_positions[0];
+    let vec_bytes = lane_bytes * (count as i64);
+    for i in 0..count {
+        let pi = load_positions[i];
+        let (lo, hi) = if pos0 <= pi { (pos0, pi) } else { (pi, pos0) };
+        if lo < hi && slp_has_intervening_conflict(ctx.body, ctx.noalias, ctx.mem_ops, lo, hi, keys[i], lane_bytes, &[]) {
+            return None;
+        }
+        for &(spos, skey, slen) in ctx.group_store_keys {
+            if spos < pi && !slp_ranges_disjoint(ctx.body, ctx.noalias, skey, slen, keys[i], lane_bytes) {
+                return None;
+            }
+        }
+    }
+    let min_lp = *load_positions[..count].iter().min().unwrap();
+    let max_lp = *load_positions[..count].iter().max().unwrap();
+    if min_lp < max_lp && slp_has_intervening_conflict(ctx.body, ctx.noalias, ctx.mem_ops, min_lp, max_lp, keys[0], vec_bytes, &[]) {
+        let mut group_pos = [0usize; 4];
+        for (idx, &(spos, _, _)) in ctx.group_store_keys.iter().enumerate() {
+            group_pos[idx] = spos;
+        }
+        if slp_has_intervening_conflict(
+            ctx.body,
+            ctx.noalias,
+            ctx.mem_ops,
+            min_lp,
+            max_lp,
+            keys[0],
+            vec_bytes,
+            &group_pos[..ctx.group_store_keys.len()],
+        ) {
+            return None;
+        }
+        for &(spos, skey, slen) in ctx.group_store_keys {
+            if spos > min_lp && spos < max_lp {
+                for i in 0..count {
+                    if spos < load_positions[i] && !slp_ranges_disjoint(ctx.body, ctx.noalias, skey, slen, keys[i], lane_bytes) {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+
+    Some(SlpNode::Load {
+        load_inst0: load_insts[0],
+        addr0,
+        offset0,
+        align: align0,
+    })
+}
+
+fn match_slp_sign(ctx: &SlpBlockCtx<'_>, rvals: &[Value], lanes: Lanes, depth: usize) -> Option<SlpNode> {
+    let count = rvals.len();
+    let mut first_op: Option<UnaryOp> = None;
+    let mut inner = [Value(0); 4];
+    for (i, &v) in rvals.iter().enumerate() {
+        let InstData::Unary { op, arg } = def_data(ctx.body, v)? else {
+            return None;
+        };
+        if !matches!(op, UnaryOp::Fabs | UnaryOp::Fneg) {
+            return None;
+        }
+        match first_op {
+            None => first_op = Some(op),
+            Some(prev) if prev != op => return None,
+            _ => {}
+        }
+        inner[i] = ctx.body.resolve(arg);
+    }
+    let op = first_op?;
+    let mut inner2 = [Value(0); 4];
+    if op == UnaryOp::Fneg {
+        let mut all_fabs = true;
+        for (i, &iv) in inner[..count].iter().enumerate() {
+            if let Some(InstData::Unary { op: UnaryOp::Fabs, arg }) = def_data(ctx.body, iv) {
+                inner2[i] = ctx.body.resolve(arg);
+            } else {
+                all_fabs = false;
+                break;
+            }
+        }
+        if all_fabs && let Some(arg_node) = match_slp_node(ctx, &inner2[..count], lanes, depth + 1) {
+            return Some(SlpNode::SignOp {
+                kind: SlpSignKind::NegAbs,
+                arg: Box::new(arg_node),
+            });
+        }
+    } else if op == UnaryOp::Fabs {
+        let mut all_fneg = true;
+        for (i, &iv) in inner[..count].iter().enumerate() {
+            if let Some(InstData::Unary { op: UnaryOp::Fneg, arg }) = def_data(ctx.body, iv) {
+                inner2[i] = ctx.body.resolve(arg);
+            } else {
+                all_fneg = false;
+                break;
+            }
+        }
+        if all_fneg && let Some(arg_node) = match_slp_node(ctx, &inner2[..count], lanes, depth + 1) {
+            return Some(SlpNode::SignOp {
+                kind: SlpSignKind::Abs,
+                arg: Box::new(arg_node),
+            });
+        }
+    }
+    let arg_node = match_slp_node(ctx, &inner[..count], lanes, depth + 1)?;
+    let kind = if op == UnaryOp::Fabs { SlpSignKind::Abs } else { SlpSignKind::Neg };
+    Some(SlpNode::SignOp {
+        kind,
+        arg: Box::new(arg_node),
+    })
+}
+
+fn match_slp_binop(ctx: &SlpBlockCtx<'_>, rvals: &[Value], lanes: Lanes, depth: usize) -> Option<SlpNode> {
+    let count = rvals.len();
+    let mut first_op: Option<VectorOp> = None;
+    let mut lhs = [Value(0); 4];
+    let mut rhs = [Value(0); 4];
+    for (i, &v) in rvals.iter().enumerate() {
+        let InstData::Binary { op, args } = def_data(ctx.body, v)? else {
+            return None;
+        };
+        let vop = match op {
+            BinaryOp::Fadd => VectorOp::Add,
+            BinaryOp::Fsub => VectorOp::Sub,
+            BinaryOp::Fmul => VectorOp::Mul,
+            BinaryOp::Fdiv => VectorOp::Div,
+            _ => return None,
+        };
+        match first_op {
+            None => first_op = Some(vop),
+            Some(prev) if prev != vop => return None,
+            _ => {}
+        }
+        lhs[i] = ctx.body.resolve(args[0]);
+        rhs[i] = ctx.body.resolve(args[1]);
+    }
+    let op = first_op?;
+    let lhs_node = match_slp_node(ctx, &lhs[..count], lanes, depth + 1)?;
+    let rhs_node = match_slp_node(ctx, &rhs[..count], lanes, depth + 1)?;
+    Some(SlpNode::BinOp {
+        op,
+        lhs: Box::new(lhs_node),
+        rhs: Box::new(rhs_node),
+    })
+}
+
+fn match_slp_fcmp_select(ctx: &SlpBlockCtx<'_>, rvals: &[Value], lanes: Lanes, depth: usize) -> Option<SlpNode> {
+    let count = rvals.len();
+    let ty = lanes.lane();
+    let mut expected_cond: Option<FloatCC> = None;
+    let mut cmp_a = [Value(0); 4];
+    let mut cmp_b = [Value(0); 4];
+    let mut when_t = [Value(0); 4];
+    let mut when_f = [Value(0); 4];
+
+    for (i, &v) in rvals.iter().enumerate() {
+        let InstData::Select { args: [c, t, f] } = def_data(ctx.body, v)? else {
+            return None;
+        };
+        let InstData::Fcmp { cond, args: [a, b] } = def_data(ctx.body, c)? else {
+            return None;
+        };
+        let ra = ctx.body.resolve(a);
+        let rb = ctx.body.resolve(b);
+        if ctx.body.value_type(ra) != ty || ctx.body.value_type(rb) != ty {
+            return None;
+        }
+        match expected_cond {
+            None => expected_cond = Some(cond),
+            Some(prev) if prev != cond => return None,
+            _ => {}
+        }
+        cmp_a[i] = ra;
+        cmp_b[i] = rb;
+        when_t[i] = ctx.body.resolve(t);
+        when_f[i] = ctx.body.resolve(f);
+    }
+
+    let cond = expected_cond?;
+    let t_eq_a = (0..count).all(|i| when_t[i] == cmp_a[i]);
+    let f_eq_b = (0..count).all(|i| when_f[i] == cmp_b[i]);
+    let t_eq_b = (0..count).all(|i| when_t[i] == cmp_b[i]);
+    let f_eq_a = (0..count).all(|i| when_f[i] == cmp_a[i]);
+
+    if cond == FloatCC::Olt && t_eq_a && f_eq_b {
+        let a_node = match_slp_node(ctx, &cmp_a[..count], lanes, depth + 1)?;
+        let b_node = match_slp_node(ctx, &cmp_b[..count], lanes, depth + 1)?;
+        return Some(SlpNode::FMinMax {
+            op: VectorOp::FMin,
+            lhs: Box::new(a_node),
+            rhs: Box::new(b_node),
+        });
+    }
+    if cond == FloatCC::Olt && t_eq_b && f_eq_a {
+        let b_node = match_slp_node(ctx, &cmp_b[..count], lanes, depth + 1)?;
+        let a_node = match_slp_node(ctx, &cmp_a[..count], lanes, depth + 1)?;
+        return Some(SlpNode::FMinMax {
+            op: VectorOp::FMax,
+            lhs: Box::new(b_node),
+            rhs: Box::new(a_node),
+        });
+    }
+    if cond == FloatCC::Ogt && t_eq_a && f_eq_b {
+        let a_node = match_slp_node(ctx, &cmp_a[..count], lanes, depth + 1)?;
+        let b_node = match_slp_node(ctx, &cmp_b[..count], lanes, depth + 1)?;
+        return Some(SlpNode::FMinMax {
+            op: VectorOp::FMax,
+            lhs: Box::new(a_node),
+            rhs: Box::new(b_node),
+        });
+    }
+    if cond == FloatCC::Ogt && t_eq_b && f_eq_a {
+        let b_node = match_slp_node(ctx, &cmp_b[..count], lanes, depth + 1)?;
+        let a_node = match_slp_node(ctx, &cmp_a[..count], lanes, depth + 1)?;
+        return Some(SlpNode::FMinMax {
+            op: VectorOp::FMin,
+            lhs: Box::new(b_node),
+            rhs: Box::new(a_node),
+        });
+    }
+
+    let a_node = match_slp_node(ctx, &cmp_a[..count], lanes, depth + 1)?;
+    let b_node = match_slp_node(ctx, &cmp_b[..count], lanes, depth + 1)?;
+    let t_node = match_slp_node(ctx, &when_t[..count], lanes, depth + 1)?;
+    let f_node = match_slp_node(ctx, &when_f[..count], lanes, depth + 1)?;
+    Some(SlpNode::FcmpSelect {
+        cond,
+        cmp_a: Box::new(a_node),
+        cmp_b: Box::new(b_node),
+        when_true: Box::new(t_node),
+        when_false: Box::new(f_node),
+    })
+}
+
+fn slp_tree_is_profitable(node: &SlpNode) -> bool {
+    matches!(
+        node,
+        SlpNode::SignOp { .. } | SlpNode::BinOp { .. } | SlpNode::FMinMax { .. } | SlpNode::FcmpSelect { .. }
+    )
+}
+
+fn collect_slp_loads(node: &SlpNode, out: &mut BTreeMap<u32, (Value, i32, u32)>) {
+    match node {
+        SlpNode::Load {
+            load_inst0,
+            addr0,
+            offset0,
+            align,
+        } => {
+            out.entry(load_inst0.0).or_insert((*addr0, *offset0, *align));
+        }
+        SlpNode::Splat(_) | SlpNode::Const(_) => {}
+        SlpNode::SignOp { arg, .. } => collect_slp_loads(arg, out),
+        SlpNode::BinOp { lhs, rhs, .. } | SlpNode::FMinMax { lhs, rhs, .. } => {
+            collect_slp_loads(lhs, out);
+            collect_slp_loads(rhs, out);
+        }
+        SlpNode::FcmpSelect {
+            cmp_a,
+            cmp_b,
+            when_true,
+            when_false,
+            ..
+        } => {
+            collect_slp_loads(cmp_a, out);
+            collect_slp_loads(cmp_b, out);
+            collect_slp_loads(when_true, out);
+            collect_slp_loads(when_false, out);
+        }
+    }
+}
+
+fn slp_lane_pattern(lanes: Lanes, lane_bits: u128) -> u128 {
+    let mut out = 0u128;
+    for i in 0..lanes.count() {
+        out = lanes.set(out, i, lane_bits);
+    }
+    out
+}
+
+fn emit_slp_node(body: &mut Body, out: &mut Vec<Inst>, lanes: Lanes, loaded: &BTreeMap<u32, Value>, node: &SlpNode) -> Value {
+    match node {
+        SlpNode::Load { load_inst0, .. } => *loaded.get(&load_inst0.0).expect("emitted vector load"),
+        SlpNode::Splat(v) => emit_inst(body, out, Type::V128, InstData::Splat { lanes, arg: *v }),
+        SlpNode::Const(bits) => emit_inst(
+            body,
+            out,
+            Type::V128,
+            InstData::Iconst {
+                ty: Type::V128,
+                imm: *bits,
+            },
+        ),
+        SlpNode::SignOp { kind, arg } => {
+            let v = emit_slp_node(body, out, lanes, loaded, arg);
+            let sign_lane = if lanes == Lanes::F32x4 {
+                0x8000_0000u128
+            } else {
+                0x8000_0000_0000_0000u128
+            };
+            let abs_lane = if lanes == Lanes::F32x4 {
+                0x7fff_ffffu128
+            } else {
+                0x7fff_ffff_ffff_ffffu128
+            };
+            let (op, mask_bits) = match kind {
+                SlpSignKind::Abs => (VectorOp::And, slp_lane_pattern(lanes, abs_lane)),
+                SlpSignKind::Neg => (VectorOp::Xor, slp_lane_pattern(lanes, sign_lane)),
+                SlpSignKind::NegAbs => (VectorOp::Or, slp_lane_pattern(lanes, sign_lane)),
+            };
+            let mask = emit_inst(
+                body,
+                out,
+                Type::V128,
+                InstData::Iconst {
+                    ty: Type::V128,
+                    imm: mask_bits,
+                },
+            );
+            emit_inst(
+                body,
+                out,
+                Type::V128,
+                InstData::Vector {
+                    op,
+                    lanes,
+                    args: [v, mask],
+                },
+            )
+        }
+        SlpNode::BinOp { op, lhs, rhs } | SlpNode::FMinMax { op, lhs, rhs } => {
+            let a = emit_slp_node(body, out, lanes, loaded, lhs);
+            let b = emit_slp_node(body, out, lanes, loaded, rhs);
+            emit_inst(
+                body,
+                out,
+                Type::V128,
+                InstData::Vector {
+                    op: *op,
+                    lanes,
+                    args: [a, b],
+                },
+            )
+        }
+        SlpNode::FcmpSelect {
+            cond,
+            cmp_a,
+            cmp_b,
+            when_true,
+            when_false,
+        } => {
+            let a = emit_slp_node(body, out, lanes, loaded, cmp_a);
+            let b = emit_slp_node(body, out, lanes, loaded, cmp_b);
+            let t = emit_slp_node(body, out, lanes, loaded, when_true);
+            let f = emit_slp_node(body, out, lanes, loaded, when_false);
+            let (mask, swap_tf) = match cond {
+                FloatCC::Oeq => (
+                    emit_inst(
+                        body,
+                        out,
+                        Type::V128,
+                        InstData::Vector {
+                            op: VectorOp::CmpEq,
+                            lanes,
+                            args: [a, b],
+                        },
+                    ),
+                    false,
+                ),
+                FloatCC::Une => (
+                    emit_inst(
+                        body,
+                        out,
+                        Type::V128,
+                        InstData::Vector {
+                            op: VectorOp::CmpEq,
+                            lanes,
+                            args: [a, b],
+                        },
+                    ),
+                    true,
+                ),
+                FloatCC::Olt => (
+                    emit_inst(
+                        body,
+                        out,
+                        Type::V128,
+                        InstData::Vector {
+                            op: VectorOp::CmpLt,
+                            lanes,
+                            args: [a, b],
+                        },
+                    ),
+                    false,
+                ),
+                FloatCC::Uge => (
+                    emit_inst(
+                        body,
+                        out,
+                        Type::V128,
+                        InstData::Vector {
+                            op: VectorOp::CmpLt,
+                            lanes,
+                            args: [a, b],
+                        },
+                    ),
+                    true,
+                ),
+                FloatCC::Ole => (
+                    emit_inst(
+                        body,
+                        out,
+                        Type::V128,
+                        InstData::Vector {
+                            op: VectorOp::CmpLe,
+                            lanes,
+                            args: [a, b],
+                        },
+                    ),
+                    false,
+                ),
+                FloatCC::Ugt => (
+                    emit_inst(
+                        body,
+                        out,
+                        Type::V128,
+                        InstData::Vector {
+                            op: VectorOp::CmpLe,
+                            lanes,
+                            args: [a, b],
+                        },
+                    ),
+                    true,
+                ),
+                FloatCC::Ogt => (
+                    emit_inst(
+                        body,
+                        out,
+                        Type::V128,
+                        InstData::Vector {
+                            op: VectorOp::CmpLt,
+                            lanes,
+                            args: [b, a],
+                        },
+                    ),
+                    false,
+                ),
+                FloatCC::Ule => (
+                    emit_inst(
+                        body,
+                        out,
+                        Type::V128,
+                        InstData::Vector {
+                            op: VectorOp::CmpLt,
+                            lanes,
+                            args: [b, a],
+                        },
+                    ),
+                    true,
+                ),
+                FloatCC::Oge => (
+                    emit_inst(
+                        body,
+                        out,
+                        Type::V128,
+                        InstData::Vector {
+                            op: VectorOp::CmpLe,
+                            lanes,
+                            args: [b, a],
+                        },
+                    ),
+                    false,
+                ),
+                FloatCC::Ult => (
+                    emit_inst(
+                        body,
+                        out,
+                        Type::V128,
+                        InstData::Vector {
+                            op: VectorOp::CmpLe,
+                            lanes,
+                            args: [b, a],
+                        },
+                    ),
+                    true,
+                ),
+                FloatCC::Uno => (
+                    emit_inst(
+                        body,
+                        out,
+                        Type::V128,
+                        InstData::Vector {
+                            op: VectorOp::CmpUnord,
+                            lanes,
+                            args: [a, b],
+                        },
+                    ),
+                    false,
+                ),
+                FloatCC::Ord => (
+                    emit_inst(
+                        body,
+                        out,
+                        Type::V128,
+                        InstData::Vector {
+                            op: VectorOp::CmpUnord,
+                            lanes,
+                            args: [a, b],
+                        },
+                    ),
+                    true,
+                ),
+                FloatCC::Ueq => {
+                    let eq = emit_inst(
+                        body,
+                        out,
+                        Type::V128,
+                        InstData::Vector {
+                            op: VectorOp::CmpEq,
+                            lanes,
+                            args: [a, b],
+                        },
+                    );
+                    let uno = emit_inst(
+                        body,
+                        out,
+                        Type::V128,
+                        InstData::Vector {
+                            op: VectorOp::CmpUnord,
+                            lanes,
+                            args: [a, b],
+                        },
+                    );
+                    (
+                        emit_inst(
+                            body,
+                            out,
+                            Type::V128,
+                            InstData::Vector {
+                                op: VectorOp::Or,
+                                lanes,
+                                args: [eq, uno],
+                            },
+                        ),
+                        false,
+                    )
+                }
+                FloatCC::One => {
+                    let eq = emit_inst(
+                        body,
+                        out,
+                        Type::V128,
+                        InstData::Vector {
+                            op: VectorOp::CmpEq,
+                            lanes,
+                            args: [a, b],
+                        },
+                    );
+                    let uno = emit_inst(
+                        body,
+                        out,
+                        Type::V128,
+                        InstData::Vector {
+                            op: VectorOp::CmpUnord,
+                            lanes,
+                            args: [a, b],
+                        },
+                    );
+                    (
+                        emit_inst(
+                            body,
+                            out,
+                            Type::V128,
+                            InstData::Vector {
+                                op: VectorOp::Or,
+                                lanes,
+                                args: [eq, uno],
+                            },
+                        ),
+                        true,
+                    )
+                }
+            };
+            let (vt, vf) = if swap_tf { (f, t) } else { (t, f) };
+            let sel_t = emit_inst(
+                body,
+                out,
+                Type::V128,
+                InstData::Vector {
+                    op: VectorOp::And,
+                    lanes,
+                    args: [mask, vt],
+                },
+            );
+            let sel_f = emit_inst(
+                body,
+                out,
+                Type::V128,
+                InstData::Vector {
+                    op: VectorOp::AndNot,
+                    lanes,
+                    args: [mask, vf],
+                },
+            );
+            emit_inst(
+                body,
+                out,
+                Type::V128,
+                InstData::Vector {
+                    op: VectorOp::Or,
+                    lanes,
+                    args: [sel_t, sel_f],
+                },
+            )
+        }
+    }
+}
+
+pub(crate) fn run_fp_slp(body: &mut Body, noalias: &[Option<u32>]) -> bool {
+    let mut changed = false;
+    let mut inst_pos = vec![u32::MAX; body.insts.len()];
+
+    for block in body.layout.clone() {
+        let block_insts = &body.blocks[block.index()].insts;
+        if block_insts.len() < 4 {
+            continue;
+        }
+        let mut has_fp_store = false;
+        for &inst in block_insts {
+            if let InstData::Store { flags, args, .. } = body.insts[inst.index()]
+                && !flags.volatile
+                && matches!(body.value_type(body.resolve(args[0])), Type::F32 | Type::F64)
+            {
+                has_fp_store = true;
+                break;
+            }
+        }
+        if !has_fp_store {
+            continue;
+        }
+
+        if inst_pos.len() < body.insts.len() {
+            inst_pos.resize(body.insts.len(), u32::MAX);
+        }
+        for (pos, &inst) in block_insts.iter().enumerate() {
+            inst_pos[inst.index()] = pos as u32;
+        }
+
+        let mut mem_ops: Vec<SlpMemOp> = Vec::new();
+        let mut segments: Vec<Vec<SlpStoreEntry>> = vec![Vec::new()];
+        for (pos, &inst) in block_insts.iter().enumerate() {
+            let data = body.insts[inst.index()];
+            if is_slp_barrier(data) {
+                mem_ops.push(SlpMemOp {
+                    pos,
+                    is_barrier: true,
+                    is_load: false,
+                    mem_key: None,
+                });
+                if !segments.last().unwrap().is_empty() {
+                    segments.push(Vec::new());
+                }
+                continue;
+            }
+            if let InstData::Load { ty, flags, offset, addr } = data
+                && !flags.volatile
+            {
+                let key = decompose_slp_addr(body, addr, offset);
+                mem_ops.push(SlpMemOp {
+                    pos,
+                    is_barrier: false,
+                    is_load: true,
+                    mem_key: key.map(|k| (k, i64::from(ty.bytes()))),
+                });
+                continue;
+            }
+            if let InstData::Store { flags, offset, args } = data
+                && !flags.volatile
+            {
+                let val = body.resolve(args[0]);
+                let ty = body.value_type(val);
+                let key = decompose_slp_addr(body, args[1], offset);
+                mem_ops.push(SlpMemOp {
+                    pos,
+                    is_barrier: false,
+                    is_load: false,
+                    mem_key: key.map(|k| (k, i64::from(ty.bytes()))),
+                });
+                if matches!(ty, Type::F32 | Type::F64)
+                    && let Some(k) = key
+                {
+                    segments.last_mut().unwrap().push(SlpStoreEntry {
+                        inst,
+                        pos,
+                        val,
+                        addr: body.resolve(args[1]),
+                        offset,
+                        align: flags.align().min(ty.bytes()),
+                        key: k,
+                    });
+                }
+            }
+        }
+
+        let mut plans: Vec<SlpPlan> = Vec::new();
+        let mut claimed_stores: Vec<Inst> = Vec::new();
+
+        for seg in segments {
+            if seg.len() < 2 {
+                continue;
+            }
+            type SlpStoreGroupKey = (Type, SlpBase, Option<(u32, i64)>);
+            let mut groups: BTreeMap<SlpStoreGroupKey, Vec<SlpStoreEntry>> = BTreeMap::new();
+            for entry in seg {
+                let ty = body.value_type(entry.val);
+                groups.entry((ty, entry.key.base, entry.key.index)).or_default().push(entry);
+            }
+            for ((ty, _, _), mut entries) in groups {
+                let lanes = if ty == Type::F32 { Lanes::F32x4 } else { Lanes::F64x2 };
+                let count = lanes.count() as usize;
+                let lane_bytes = i64::from(ty.bytes());
+                if entries.len() < count {
+                    continue;
+                }
+                entries.sort_by_key(|e| (e.key.byte_offset, e.pos));
+                let mut i = 0usize;
+                while i + count <= entries.len() {
+                    let base_off = entries[i].key.byte_offset;
+                    let mut contiguous = true;
+                    for lane in 1..count {
+                        let Some(expected) = base_off.checked_add((lane as i64) * lane_bytes) else {
+                            contiguous = false;
+                            break;
+                        };
+                        if entries[i + lane].key.byte_offset != expected {
+                            contiguous = false;
+                            break;
+                        }
+                    }
+                    if !contiguous {
+                        i += 1;
+                        continue;
+                    }
+                    let slice = &entries[i..i + count];
+                    if slice.iter().any(|e| claimed_stores.contains(&e.inst)) {
+                        i += 1;
+                        continue;
+                    }
+                    let min_spos = slice.iter().map(|e| e.pos).min().unwrap();
+                    let max_spos = slice.iter().map(|e| e.pos).max().unwrap();
+                    let store_positions: Vec<usize> = slice.iter().map(|e| e.pos).collect();
+                    let vec_bytes = lane_bytes * (count as i64);
+                    if slp_has_intervening_conflict(
+                        body,
+                        noalias,
+                        &mem_ops,
+                        min_spos,
+                        max_spos,
+                        slice[0].key,
+                        vec_bytes,
+                        &store_positions,
+                    ) {
+                        i += 1;
+                        continue;
+                    }
+                    let mut group_store_keys: Vec<(usize, SlpAddrKey, i64)> = Vec::with_capacity(count);
+                    let mut vals = [Value(0); 4];
+                    for (lane, e) in slice.iter().enumerate() {
+                        group_store_keys.push((e.pos, e.key, lane_bytes));
+                        vals[lane] = e.val;
+                    }
+                    if slp_has_intervening_load_conflict(body, noalias, &mem_ops, &group_store_keys, max_spos) {
+                        i += 1;
+                        continue;
+                    }
+                    let ctx = SlpBlockCtx {
+                        body,
+                        noalias,
+                        inst_pos: &inst_pos,
+                        mem_ops: &mem_ops,
+                        group_store_keys: &group_store_keys,
+                        max_store_pos: max_spos,
+                    };
+                    if let Some(tree) = match_slp_node(&ctx, &vals[..count], lanes, 0)
+                        && slp_tree_is_profitable(&tree)
+                    {
+                        for e in slice {
+                            claimed_stores.push(e.inst);
+                        }
+                        plans.push(SlpPlan {
+                            lanes,
+                            store_pos_max: max_spos,
+                            store_addr0: slice[0].addr,
+                            store_offset0: slice[0].offset,
+                            store_align: slice[0].align,
+                            tree,
+                        });
+                        i += count;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+        }
+
+        for &inst in block_insts {
+            inst_pos[inst.index()] = u32::MAX;
+        }
+
+        if plans.is_empty() {
+            continue;
+        }
+
+        let mut needed_loads: BTreeMap<u32, (Value, i32, u32)> = BTreeMap::new();
+        for plan in &plans {
+            collect_slp_loads(&plan.tree, &mut needed_loads);
+        }
+        let mut plan_by_max_pos: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for (idx, plan) in plans.iter().enumerate() {
+            plan_by_max_pos.entry(plan.store_pos_max).or_default().push(idx);
+        }
+
+        let orig_insts = std::mem::take(&mut body.blocks[block.index()].insts);
+        let mut out: Vec<Inst> = Vec::with_capacity(orig_insts.len() + plans.len() * 8);
+        let mut emitted_loads: BTreeMap<u32, Value> = BTreeMap::new();
+
+        for (pos, inst) in orig_insts.into_iter().enumerate() {
+            if let Some(&(addr0, offset0, align)) = needed_loads.get(&inst.0) {
+                let vload = emit_inst(
+                    body,
+                    &mut out,
+                    Type::V128,
+                    InstData::Load {
+                        ty: Type::V128,
+                        flags: MemFlags::aligned(align),
+                        offset: offset0,
+                        addr: addr0,
+                    },
+                );
+                emitted_loads.insert(inst.0, vload);
+            }
+            if !claimed_stores.contains(&inst) {
+                out.push(inst);
+            }
+            if let Some(plan_indices) = plan_by_max_pos.get(&pos) {
+                for &pidx in plan_indices {
+                    let plan = &plans[pidx];
+                    let res = emit_slp_node(body, &mut out, plan.lanes, &emitted_loads, &plan.tree);
+                    let store_inst = Inst::new(body.insts.len());
+                    body.insts.push(InstData::Store {
+                        flags: MemFlags::aligned(plan.store_align),
+                        offset: plan.store_offset0,
+                        args: [res, plan.store_addr0],
+                    });
+                    body.results.push(nanorust_ir::ValueList::EMPTY);
+                    out.push(store_inst);
+                }
+            }
+        }
+        body.blocks[block.index()].insts = out;
+        changed = true;
+    }
+
+    if changed {
+        crate::dce::run(body);
+    }
+    changed
 }

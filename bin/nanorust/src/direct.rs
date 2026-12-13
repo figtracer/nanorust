@@ -1116,8 +1116,7 @@ nanorust: 1 crates: 0 restored, 1 compiled and stored, 0 not cacheable; compiled
     let mut rmeta_propagates_change: BTreeSet<usize> = BTreeSet::new();
     let mut metadata_ready: BTreeSet<usize> = BTreeSet::new();
     let mut started: BTreeSet<usize> = BTreeSet::new();
-    type Before = (Option<nanorust::sha256::Digest>, Option<nanorust::sha256::Digest>);
-    let mut before: BTreeMap<usize, Before> = BTreeMap::new();
+    let mut before: BTreeMap<usize, BeforeSnapshot> = BTreeMap::new();
     let mut body_only_units: BTreeSet<usize> = BTreeSet::new();
     let mut body_only_checked: BTreeSet<usize> = BTreeSet::new();
     if only_rs_changed {
@@ -1175,10 +1174,10 @@ nanorust: 1 crates: 0 restored, 1 compiled and stored, 0 not cacheable; compiled
                         && !sidecar_added.contains(&index)
                         && !dependents[index].is_empty()
                         && unit_is_rlib_only(unit);
-                    let digests = if can_cutoff {
-                        (unit_rmeta_digest(unit), rmeta_file_digest(unit))
+                    let snap = if can_cutoff {
+                        snapshot_before_unit(unit, target.as_deref())
                     } else {
-                        (None, None)
+                        BeforeSnapshot::default()
                     };
                     if can_cutoff
                         && root_dirty.contains(&index)
@@ -1187,7 +1186,7 @@ nanorust: 1 crates: 0 restored, 1 compiled and stored, 0 not cacheable; compiled
                     {
                         body_only_units.insert(index);
                     }
-                    before.insert(index, digests);
+                    before.insert(index, snap);
                     started.insert(index);
                     running += 1;
                     let (wrapper, log, driver_env, target_ref) = (&wrapper, &log, &units.driver_env, target.as_deref());
@@ -1211,12 +1210,15 @@ nanorust: 1 crates: 0 restored, 1 compiled and stored, 0 not cacheable; compiled
                 return Err("direct scheduler lost its workers".to_string());
             };
             let unit = &units.units[index];
-            let (full_before, file_before) = before.get(&index).copied().unwrap_or((None, None));
             match event {
                 None => {
                     metadata_ready.insert(index);
+                    let snap = before.get(&index);
+                    let full_before = snap.and_then(|s| s.full_rmeta);
+                    let file_before = snap.and_then(|s| s.file_rmeta);
+                    let has_api = snap.is_some_and(|s| s.api.is_some());
                     let changed = full_before.is_none() || (file_before.is_some() && file_before != rmeta_file_digest(unit));
-                    if changed && !body_only_units.contains(&index) {
+                    if changed && !body_only_units.contains(&index) && !has_api {
                         rmeta_propagates_change.insert(index);
                     }
                 }
@@ -1228,11 +1230,27 @@ nanorust: 1 crates: 0 restored, 1 compiled and stored, 0 not cacheable; compiled
                     running -= 1;
                     done.insert(index);
                     rebuilt.insert(index);
-                    let unchanged = full_before.is_some() && full_before == unit_rmeta_digest(unit);
-                    if !unchanged {
+                    let snap = before.remove(&index).unwrap_or_default();
+                    let raw_unchanged = snap.full_rmeta.is_some() && snap.full_rmeta == unit_rmeta_digest(unit);
+                    let api_unchanged = if raw_unchanged {
+                        false
+                    } else if let Some((before_api, before_mtime)) = snap.api {
+                        matches!(
+                            unit_public_api_digest(unit, target.as_deref()),
+                            Some((after_api, after_mtime))
+                                if after_mtime > before_mtime && after_api == before_api && restore_rmeta_snapshot(&snap)
+                        )
+                    } else {
+                        false
+                    };
+                    if !raw_unchanged && !api_unchanged {
                         rmeta_propagates_change.insert(index);
                     } else if debug {
-                        eprintln!("nanorust: debug: direct unit {} rmeta unchanged", index);
+                        if api_unchanged {
+                            eprintln!("nanorust: debug: direct unit {} public API unchanged (rmeta grafted)", index);
+                        } else {
+                            eprintln!("nanorust: debug: direct unit {} rmeta unchanged", index);
+                        }
                     }
                 }
             }
@@ -1786,6 +1804,346 @@ fn unit_rmeta_digest(unit: &Unit) -> Option<nanorust::sha256::Digest> {
         }
     }
     (count > 0).then(|| hasher.finish())
+}
+
+#[derive(Default)]
+struct BeforeSnapshot {
+    full_rmeta: Option<nanorust::sha256::Digest>,
+    file_rmeta: Option<nanorust::sha256::Digest>,
+    api: Option<([u8; 32], i128)>,
+    rmeta_files: Vec<(String, Vec<u8>)>,
+    rlib_rmeta: Vec<(String, Vec<u8>, Option<Vec<u8>>)>,
+}
+
+fn snapshot_before_unit(unit: &Unit, target: Option<&Path>) -> BeforeSnapshot {
+    let full_rmeta = unit_rmeta_digest(unit);
+    let file_rmeta = rmeta_file_digest(unit);
+    let api = unit_public_api_digest(unit, target);
+    let mut rmeta_files = Vec::new();
+    let mut rlib_rmeta = Vec::new();
+    if api.is_some() {
+        for out in &unit.outputs {
+            if out.ends_with(".rmeta") {
+                if let Ok(bytes) = fs::read(out) {
+                    rmeta_files.push((out.clone(), bytes));
+                }
+            } else if out.ends_with(".rlib")
+                && let Some((rmeta, rmeta_link)) = read_ar_rmeta_members(out)
+            {
+                rlib_rmeta.push((out.clone(), rmeta, rmeta_link));
+            }
+        }
+    }
+    BeforeSnapshot {
+        full_rmeta,
+        file_rmeta,
+        api: if api.is_some() && (!rmeta_files.is_empty() || !rlib_rmeta.is_empty()) {
+            api
+        } else {
+            None
+        },
+        rmeta_files,
+        rlib_rmeta,
+    }
+}
+
+fn restore_rmeta_snapshot(snap: &BeforeSnapshot) -> bool {
+    if snap.rmeta_files.is_empty() && snap.rlib_rmeta.is_empty() {
+        return false;
+    }
+    for (rlib_path, old_rmeta, old_link) in &snap.rlib_rmeta {
+        if !graft_ar_rmeta(rlib_path, old_rmeta, old_link.as_deref()) {
+            return false;
+        }
+    }
+    for (rmeta_path, bytes) in &snap.rmeta_files {
+        if crate::store::write_atomic(Path::new(rmeta_path), bytes, 0o644).is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+fn unit_crate_name(unit: &Unit) -> Option<&str> {
+    let mut i = 1usize;
+    while i < unit.argv.len() {
+        let arg = unit.argv[i].as_str();
+        if arg == "--crate-name" && i + 1 < unit.argv.len() {
+            return Some(unit.argv[i + 1].as_str());
+        }
+        if let Some(name) = arg.strip_prefix("--crate-name=") {
+            return Some(name);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn unit_public_api_digest(unit: &Unit, target: Option<&Path>) -> Option<([u8; 32], i128)> {
+    let target = target?;
+    let crate_name = unit_crate_name(unit)?;
+    let export_dir = target.join(crate::fastpath::EXPORT_DIRECTORY);
+    let prefix = format!("{crate_name}-");
+    let mut best: Option<(i128, PathBuf)> = None;
+    for entry in fs::read_dir(&export_dir).ok()?.flatten() {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else { continue };
+        let Some(rest) = name.strip_prefix(&prefix) else { continue };
+        let Some(hex) = rest.strip_suffix(".nrx") else { continue };
+        if hex.len() != 16 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        if !meta.is_file() {
+            continue;
+        }
+        let mtime = crate::store::mtime_nanos(&meta);
+        if best.as_ref().is_none_or(|(best_mtime, _)| mtime > *best_mtime) {
+            best = Some((mtime, entry.path()));
+        }
+    }
+    let (mtime, path) = best?;
+    let bytes = fs::read(&path).ok()?;
+    let record = nanorust_export::Record::parse(&bytes).ok()?;
+    if record.krate() != crate_name {
+        return None;
+    }
+    let digest = record.public_api_digest()?;
+    Some((digest, mtime))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ArKind {
+    Sym32Be,
+    Sym64Be,
+    BsdSym32Le(usize),
+    StrTab,
+    Rmeta,
+    RmetaLink,
+    Other,
+}
+
+struct ArMember {
+    old_offset: usize,
+    hdr: [u8; 60],
+    data: Vec<u8>,
+    kind: ArKind,
+}
+
+fn parse_ar_members(bytes: &[u8]) -> Option<Vec<ArMember>> {
+    if bytes.len() < 8
+        || &bytes[..8]
+            != b"!<arch>
+"
+    {
+        return None;
+    }
+    let mut pos = 8usize;
+    let mut strtab: &[u8] = &[];
+    let mut members = Vec::new();
+    while pos + 60 <= bytes.len() {
+        let mut hdr = [0u8; 60];
+        hdr.copy_from_slice(&bytes[pos..pos + 60]);
+        if hdr[58] != b'`' || hdr[59] != b'\n' {
+            return None;
+        }
+        let size: usize = std::str::from_utf8(&hdr[48..58]).ok()?.trim().parse().ok()?;
+        let data_start = pos + 60;
+        let data_end = data_start.checked_add(size)?;
+        if data_end > bytes.len() {
+            return None;
+        }
+        let data = &bytes[data_start..data_end];
+        let raw_name = &hdr[0..16];
+        let kind = if raw_name[0] == b'/' && raw_name[1] == b'/' && raw_name[2] == b' ' {
+            strtab = data;
+            ArKind::StrTab
+        } else if raw_name[0] == b'/' && raw_name[1] == b' ' {
+            ArKind::Sym32Be
+        } else if raw_name.starts_with(b"/SYM64/") && raw_name[7] == b' ' {
+            ArKind::Sym64Be
+        } else if raw_name.starts_with(b"#1/") {
+            let name_len: usize = std::str::from_utf8(&raw_name[3..]).ok()?.trim().parse().ok()?;
+            if name_len > data.len() {
+                return None;
+            }
+            let name_bytes = &data[..name_len];
+            let end = name_bytes.iter().position(|&b| b == 0).unwrap_or(name_bytes.len());
+            match &name_bytes[..end] {
+                b"__.SYMDEF" | b"__.SYMDEF SORTED" => ArKind::BsdSym32Le(name_len),
+                b"lib.rmeta" => ArKind::Rmeta,
+                b"lib.rmeta-link" => ArKind::RmetaLink,
+                _ => ArKind::Other,
+            }
+        } else if raw_name[0] == b'/' && raw_name[1].is_ascii_digit() {
+            let off: usize = std::str::from_utf8(&raw_name[1..]).ok()?.trim().parse().ok()?;
+            let tail = strtab.get(off..)?;
+            let end = tail.iter().position(|&b| b == b'/' || b == b'\n' || b == 0).unwrap_or(tail.len());
+            match &tail[..end] {
+                b"lib.rmeta" => ArKind::Rmeta,
+                b"lib.rmeta-link" => ArKind::RmetaLink,
+                _ => ArKind::Other,
+            }
+        } else {
+            let trimmed = raw_name.iter().position(|&b| b == b'/').unwrap_or(raw_name.len());
+            let mut slice = &raw_name[..trimmed];
+            while slice.last() == Some(&b' ') {
+                slice = &slice[..slice.len() - 1];
+            }
+            match slice {
+                b"__.SYMDEF" | b"__.SYMDEF SORTED" => ArKind::BsdSym32Le(0),
+                b"lib.rmeta" => ArKind::Rmeta,
+                b"lib.rmeta-link" => ArKind::RmetaLink,
+                _ => ArKind::Other,
+            }
+        };
+        members.push(ArMember {
+            old_offset: pos,
+            hdr,
+            data: data.to_vec(),
+            kind,
+        });
+        pos = data_end + (size & 1);
+    }
+    Some(members)
+}
+
+fn read_ar_rmeta_members(path: &str) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
+    let bytes = fs::read(path).ok()?;
+    let members = parse_ar_members(&bytes)?;
+    let mut rmeta = None;
+    let mut rmeta_link = None;
+    for member in members {
+        match member.kind {
+            ArKind::Rmeta => rmeta = Some(member.data),
+            ArKind::RmetaLink => rmeta_link = Some(member.data),
+            _ => {}
+        }
+    }
+    Some((rmeta?, rmeta_link))
+}
+
+fn write_ar_size(hdr: &mut [u8; 60], size: usize) -> bool {
+    let text = size.to_string();
+    if text.len() > 10 {
+        return false;
+    }
+    hdr[48..58].fill(b' ');
+    hdr[48..48 + text.len()].copy_from_slice(text.as_bytes());
+    true
+}
+
+fn graft_ar_rmeta(rlib_path: &str, old_rmeta: &[u8], old_rmeta_link: Option<&[u8]>) -> bool {
+    let Ok(bytes) = fs::read(rlib_path) else {
+        return false;
+    };
+    let Some(mut members) = parse_ar_members(&bytes) else {
+        return false;
+    };
+    let mut replaced_rmeta = false;
+    for member in &mut members {
+        match member.kind {
+            ArKind::Rmeta => {
+                if !write_ar_size(&mut member.hdr, old_rmeta.len()) {
+                    return false;
+                }
+                member.data = old_rmeta.to_vec();
+                replaced_rmeta = true;
+            }
+            ArKind::RmetaLink => {
+                if let Some(link) = old_rmeta_link {
+                    if !write_ar_size(&mut member.hdr, link.len()) {
+                        return false;
+                    }
+                    member.data = link.to_vec();
+                }
+            }
+            _ => {}
+        }
+    }
+    if !replaced_rmeta {
+        return false;
+    }
+    let mut new_offsets: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut pos = 8usize;
+    for member in &members {
+        new_offsets.insert(member.old_offset, pos);
+        pos = pos.saturating_add(60 + member.data.len() + (member.data.len() & 1));
+    }
+    for member in &mut members {
+        match member.kind {
+            ArKind::Sym32Be => {
+                if member.data.len() < 4 {
+                    return false;
+                }
+                let count = u32::from_be_bytes([member.data[0], member.data[1], member.data[2], member.data[3]]) as usize;
+                let end = match count.checked_mul(4).and_then(|n| n.checked_add(4)) {
+                    Some(end) if end <= member.data.len() => end,
+                    _ => return false,
+                };
+                for chunk in member.data[4..end].as_chunks_mut::<4>().0 {
+                    let old_off = u32::from_be_bytes(*chunk) as usize;
+                    let Some(&new_off) = new_offsets.get(&old_off) else {
+                        return false;
+                    };
+                    let Ok(new_u32) = u32::try_from(new_off) else {
+                        return false;
+                    };
+                    *chunk = new_u32.to_be_bytes();
+                }
+            }
+            ArKind::Sym64Be => {
+                if member.data.len() < 8 {
+                    return false;
+                }
+                let count = u64::from_be_bytes(member.data[0..8].try_into().expect("8 bytes")) as usize;
+                let end = match count.checked_mul(8).and_then(|n| n.checked_add(8)) {
+                    Some(end) if end <= member.data.len() => end,
+                    _ => return false,
+                };
+                for chunk in member.data[8..end].as_chunks_mut::<8>().0 {
+                    let old_off = u64::from_be_bytes(*chunk) as usize;
+                    let Some(&new_off) = new_offsets.get(&old_off) else {
+                        return false;
+                    };
+                    *chunk = (new_off as u64).to_be_bytes();
+                }
+            }
+            ArKind::BsdSym32Le(prefix) => {
+                if member.data.len() < prefix + 4 {
+                    return false;
+                }
+                let ran_bytes = u32::from_le_bytes(member.data[prefix..prefix + 4].try_into().expect("4 bytes")) as usize;
+                if !ran_bytes.is_multiple_of(8) || prefix + 4 + ran_bytes > member.data.len() {
+                    return false;
+                }
+                for entry in member.data[prefix + 4..prefix + 4 + ran_bytes].as_chunks_mut::<8>().0 {
+                    let old_off = u32::from_le_bytes(entry[4..8].try_into().expect("4 bytes")) as usize;
+                    let Some(&new_off) = new_offsets.get(&old_off) else {
+                        return false;
+                    };
+                    let Ok(new_u32) = u32::try_from(new_off) else {
+                        return false;
+                    };
+                    entry[4..8].copy_from_slice(&new_u32.to_le_bytes());
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::with_capacity(pos);
+    out.extend_from_slice(
+        b"!<arch>
+",
+    );
+    for member in &members {
+        out.extend_from_slice(&member.hdr);
+        out.extend_from_slice(&member.data);
+        if (member.data.len() & 1) != 0 {
+            out.push(b'\n');
+        }
+    }
+    crate::store::write_atomic(Path::new(rlib_path), &out, 0o644).is_ok()
 }
 
 fn update_journals(plan: &Plan, units: &Units, dirty: &BTreeSet<usize>, changes: &[String], target: Option<&Path>) {

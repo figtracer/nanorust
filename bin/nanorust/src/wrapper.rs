@@ -123,6 +123,9 @@ fn rustc_command(rustc: &str) -> Command {
     if let Some(sysroot) = sysroot_records() {
         command.env("NANORUST_RECORDS_SYSROOT", sysroot);
     }
+    if !crate::driver::thp_allowed() && std::env::var_os("MIMALLOC_ALLOW_THP").is_none() {
+        command.env("MIMALLOC_ALLOW_THP", "0");
+    }
     command
 }
 
@@ -1385,6 +1388,7 @@ struct Prepared {
     cwd: String,
     pre_key: Digest,
     relocatable: Digest,
+    check_key: Option<Digest>,
     strip_lto: bool,
 }
 
@@ -1651,7 +1655,13 @@ fn prepare(store: &Store, invocation: &Invocation, toolchain: &Toolchain, plan: 
         backend: &backend_identity,
         linker: &linker,
     };
-    let derived = derive::pre_key(invocation, &roots, cwd, &identity, &Machine::for_roots(store, &roots))?;
+    let machine = Machine::for_roots(store, &roots);
+    let derived = derive::pre_key(invocation, &roots, cwd, &identity, &machine)?;
+    let check_key = if invocation.emits.contains(&Emit::Metadata) {
+        derive::check_reuse_key(invocation, &roots, cwd, &toolchain.version, &machine).ok()
+    } else {
+        None
+    };
     let root_file = nanorust_syntax::crate_table::normalize(&absolute(cwd, &invocation.source));
     let syntax = match roots.get(Root::Ws) {
         Some(ws) if under(&root_file, ws) => crate::neutral::analyze(&root_file, crate::neutral::edition_of(&invocation.args), ws),
@@ -1665,6 +1675,7 @@ fn prepare(store: &Store, invocation: &Invocation, toolchain: &Toolchain, plan: 
         cwd: cwd.to_string(),
         pre_key: derived.pre_key,
         relocatable: derived.relocatable,
+        check_key,
         strip_lto: plan.strip_lto,
     })
 }
@@ -1675,7 +1686,146 @@ fn syntax_table_path(store: &Store, prepared: &Prepared) -> PathBuf {
     store.layout.root.join("tables").join(prepared.pre_key.hex())
 }
 
-fn lookup(store: &Store, prepared: &Prepared) -> Option<(Digest, Action, Digest)> {
+fn check_index_path(store: &Store, check_key: &Digest) -> PathBuf {
+    store.layout.root.join("check-index").join(check_key.hex())
+}
+
+fn write_check_index(
+    store: &Store,
+    check_key: &Digest,
+    pre_key: Digest,
+    manifest: Digest,
+    action_key: Digest,
+    build_stem: &str,
+    build_out_dir: &str,
+) {
+    let dir = store.layout.root.join("check-index");
+    if fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let entry = key::CheckIndexEntry {
+        pre_key,
+        manifest,
+        action_key,
+        build_stem: build_stem.to_string(),
+        build_out_dir: build_out_dir.to_string(),
+    };
+    let _ = write_atomic(&check_index_path(store, check_key), entry.encode().as_bytes(), 0o644);
+}
+
+fn rewrite_check_dep_info(text: &str, build_out_dir: &str, check_out_dir: &str, build_stem: &str, check_stem: &str) -> String {
+    let prefix = format!("{build_out_dir}/");
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        if let Some((target, _)) = line.split_once(": ") {
+            let trimmed = target.trim();
+            if trimmed.starts_with(&prefix) && !trimmed.ends_with(".rmeta") && !trimmed.ends_with(".d") {
+                continue;
+            }
+        }
+        let rewritten = line.replace(build_out_dir, check_out_dir).replace(build_stem, check_stem);
+        out.push_str(&rewritten);
+    }
+    out
+}
+
+fn rewrite_check_stderr(text: &str, build_out_dir: &str, check_out_dir: &str, build_stem: &str, check_stem: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        if line.contains("\"$message_type\":\"artifact\"") && line.contains("\"emit\":\"link\"") {
+            continue;
+        }
+        let rewritten = line.replace(build_out_dir, check_out_dir).replace(build_stem, check_stem);
+        out.push_str(&rewritten);
+    }
+    out
+}
+
+fn restore_check_reuse(
+    store: &Store,
+    invocation: &Invocation,
+    prepared: &Prepared,
+    check_key: &Digest,
+) -> Result<(Backend, Vec<u8>, Vec<u8>), String> {
+    let index_text = fs::read_to_string(check_index_path(store, check_key)).map_err(|_| "no check index".to_string())?;
+    let entry = key::CheckIndexEntry::decode(&index_text).map_err(|error| format!("check index: {error:?}"))?;
+    let manifest_path = store.layout.manifest(&entry.pre_key, &entry.manifest);
+    let manifest = store.read_manifest(&manifest_path).map_err(|error| error.to_string())?;
+    let machine = Machine::for_roots(store, &prepared.roots);
+    let facts = crate::neutral::Neutral::new(&machine, &prepared.neutral);
+    if manifest.digest() != entry.manifest || !derive::matches(&manifest, &prepared.roots, &prepared.cwd, &facts) {
+        return Err("check manifest stale".to_string());
+    }
+    let Some(action) = store.read_action(&entry.action_key).map_err(|error| error.to_string())? else {
+        return Err("check action missing".to_string());
+    };
+    let expected = invocation.outputs();
+    let check_rmeta_name = expected
+        .iter()
+        .find(|(emit, _)| *emit == Emit::Metadata)
+        .map(|(_, name)| name.as_str())
+        .ok_or_else(|| "no metadata output".to_string())?;
+    let stored_rmeta = action
+        .outputs
+        .iter()
+        .find(|output| output.name.ends_with(".rmeta"))
+        .ok_or_else(|| "action lacks rmeta".to_string())?;
+    if !store.has_blob(&stored_rmeta.digest) {
+        return Err(format!("rmeta blob {} missing", stored_rmeta.digest));
+    }
+    let needs_dep_info = invocation.emits.contains(&Emit::DepInfo);
+    if needs_dep_info {
+        let Some(digest) = &action.dep_info else {
+            return Err("action lacks dep-info".to_string());
+        };
+        if !store.has_blob(digest) {
+            return Err(format!("dep-info blob {digest} missing"));
+        }
+    }
+    let build_out_dir = prepared
+        .roots
+        .expand(&entry.build_out_dir)
+        .map_err(|root| format!("check-index out-dir names {root}"))?;
+    let check_out_dir = absolute(&prepared.cwd, &invocation.out_dir);
+    let check_stem = invocation.stem();
+    let out_dir = PathBuf::from(&check_out_dir);
+    fs::create_dir_all(&out_dir).map_err(|error| io_at(&out_dir)(error).to_string())?;
+    store
+        .restore_blob_for_ws(
+            &stored_rmeta.digest,
+            stored_rmeta.bytes,
+            &out_dir.join(check_rmeta_name),
+            stored_rmeta.executable,
+            prepared.roots.get(Root::Ws),
+        )
+        .map_err(|error| error.to_string())?;
+    if needs_dep_info && let Some(digest) = &action.dep_info {
+        let raw = String::from_utf8(store.read_blob(digest).map_err(|error| error.to_string())?).map_err(|_| "dep-info is not UTF-8")?;
+        let expanded = prepared.roots.expand(&raw).map_err(|root| format!("dep-info names {root}"))?;
+        let rewritten = rewrite_check_dep_info(&expanded, &build_out_dir, &check_out_dir, &entry.build_stem, &check_stem);
+        let path = out_dir.join(format!("{check_stem}.d"));
+        write_atomic(&path, rewritten.as_bytes(), 0o644).map_err(|error| error.to_string())?;
+    }
+    let expand_stdout = |bytes: &[u8]| -> Result<Vec<u8>, String> {
+        let raw = std::str::from_utf8(bytes).map_err(|_| "stored stdout is not UTF-8")?;
+        let expanded = prepared.roots.expand(raw).map_err(|root| format!("stdout names {root}"))?;
+        Ok(expanded
+            .replace(&build_out_dir, &check_out_dir)
+            .replace(&entry.build_stem, &check_stem)
+            .into_bytes())
+    };
+    let expand_stderr = |bytes: &[u8]| -> Result<Vec<u8>, String> {
+        let raw = std::str::from_utf8(bytes).map_err(|_| "stored stderr is not UTF-8")?;
+        let expanded = prepared.roots.expand(raw).map_err(|root| format!("stderr names {root}"))?;
+        Ok(rewrite_check_stderr(&expanded, &build_out_dir, &check_out_dir, &entry.build_stem, &check_stem).into_bytes())
+    };
+    let stdout = expand_stdout(&action.stdout)?;
+    let stderr = expand_stderr(&action.stderr)?;
+    store.touch_action(&entry.action_key);
+    Ok((action.backend, stdout, stderr))
+}
+
+fn lookup(store: &Store, prepared: &Prepared) -> Option<(Digest, Action, Digest, Digest)> {
     for (manifest_digest, path) in store.manifests(&prepared.pre_key) {
         let Ok(manifest) = store.read_manifest(&path) else { continue };
         let machine = Machine::for_roots(store, &prepared.roots);
@@ -1690,7 +1840,7 @@ fn lookup(store: &Store, prepared: &Prepared) -> Option<(Digest, Action, Digest)
                 .and_then(|text| Digest::from_hex(text.trim()))
                 .unwrap_or_else(|| derive::program(&prepared.relocatable, &manifest, &facts));
             note_identities(store, &program, &action);
-            return Some((action_key, action, program));
+            return Some((action_key, action, program, manifest_digest));
         }
     }
     None
@@ -1777,6 +1927,7 @@ struct Recording {
     cwd: String,
     pre_key: Digest,
     relocatable: Digest,
+    check_index: Option<(Digest, String, String)>,
     hold_all: bool,
     backend: Backend,
     fallback: Option<String>,
@@ -1786,12 +1937,21 @@ struct Recording {
 }
 
 fn recording(invocation: &Invocation, prepared: &Prepared, compiled: &Compiled, started: SystemTime) -> Recording {
+    let check_index = if invocation.emits.contains(&Emit::Metadata) && invocation.emits.contains(&Emit::Link) {
+        prepared.check_key.map(|check_key| {
+            let out_dir = absolute(&prepared.cwd, &invocation.out_dir);
+            (check_key, invocation.stem(), prepared.roots.normalize(&out_dir))
+        })
+    } else {
+        None
+    };
     Recording {
         neutral: prepared.neutral.clone(),
         roots: prepared.roots.clone(),
         cwd: prepared.cwd.clone(),
         pre_key: prepared.pre_key,
         relocatable: prepared.relocatable,
+        check_index,
         hold_all: invocation.bitcode_only && compiled.backend == Backend::Llvm && !prepared.strip_lto,
         backend: compiled.backend,
         fallback: compiled.fallback.clone(),
@@ -1912,12 +2072,23 @@ fn conclude(
         let _ = store.write_atomic_checked(&program_path, format!("{}\n", program.hex()).as_bytes(), 0o644);
     }
     note_identities(store, &program, &action);
+    if let Some((check_key, build_stem, build_out_dir)) = &recording.check_index {
+        write_check_index(
+            store,
+            check_key,
+            recording.pre_key,
+            manifest_digest,
+            action_key,
+            build_stem,
+            build_out_dir,
+        );
+    }
     Ok((detail, program, manifest_digest))
 }
 
 pub const DETACHED_RECORD_BYTES_MIN: u64 = 64 * 1024 * 1024;
 pub const DETACHED_RECORD_HINT: &str = "nanorust-record";
-pub const DETACHED_RECORD_SCHEMA: &str = "nanorust-detached-record-v1";
+pub const DETACHED_RECORD_SCHEMA: &str = "nanorust-detached-record-v2";
 pub const DETACHED_OUTPUTS_MAX: usize = 64;
 
 fn collect_split_dwo_outputs(invocation: &Invocation, out_dir: &Path) -> Vec<String> {
@@ -2061,6 +2232,12 @@ fn detach_record(
             }
             text.push_str(&format!("{path}\n"));
         }
+        match &recording.check_index {
+            Some((check_key, build_stem, build_out_dir)) => {
+                text.push_str(&format!("1\n{}\n{build_stem}\n{build_out_dir}\n", check_key.hex()));
+            }
+            None => text.push_str("0\n"),
+        }
         let mut dep_info = false;
         let mut produced = invocation.outputs();
         if let Some(name) = fresh_record(invocation, &out_dir, started) {
@@ -2183,6 +2360,14 @@ fn recorded_job(job: &Path) -> Result<(), String> {
     for _ in 0..neutral_count.min(crate::neutral::SOURCES_MAX) {
         neutral.insert(next()?.to_string());
     }
+    let check_index = if next()? == "1" {
+        let check_key = Digest::from_hex(next()?).ok_or("check-key")?;
+        let build_stem = next()?.to_string();
+        let build_out_dir = next()?.to_string();
+        Some((check_key, build_stem, build_out_dir))
+    } else {
+        None
+    };
     let mut pinned: Vec<(bool, u64, i128, String)> = Vec::new();
     for line in lines.by_ref() {
         let mut parts = line.splitn(4, ' ');
@@ -2248,6 +2433,7 @@ fn recorded_job(job: &Path) -> Result<(), String> {
         cwd,
         pre_key,
         relocatable,
+        check_index,
         hold_all,
         backend,
         fallback,
@@ -2455,6 +2641,7 @@ fn note_unit(rustc: &str, args: &[String]) {
 }
 
 pub fn run(rustc: &str, args: &[String]) -> i32 {
+    crate::driver::disable_thp();
     note_unit(rustc, args);
     let host_args = host_speed(args);
     let args = host_args.as_deref().unwrap_or(args);
@@ -2669,7 +2856,7 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
                     }
                 }
             }
-            if let Some((action_key, action, program)) = found {
+            if let Some((action_key, action, program, manifest_digest)) = found {
                 if let Some(mirror) = &mirror {
                     let mut blobs: Vec<Digest> = action.outputs.iter().map(|output| output.digest).collect();
                     blobs.extend(action.dep_info);
@@ -2682,6 +2869,21 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
                 match restore(store, &invocation, prepared, &action) {
                     Ok((stdout, stderr)) => {
                         store.touch_action(&action_key);
+                        if invocation.emits.contains(&Emit::Metadata)
+                            && invocation.emits.contains(&Emit::Link)
+                            && let Some(check_key) = prepared.check_key
+                        {
+                            let out_dir = absolute(&prepared.cwd, &invocation.out_dir);
+                            write_check_index(
+                                store,
+                                &check_key,
+                                prepared.pre_key,
+                                manifest_digest,
+                                action_key,
+                                &invocation.stem(),
+                                &prepared.roots.normalize(&out_dir),
+                            );
+                        }
                         if !prepared.syntax.is_empty() {
                             let _ = write_atomic(&syntax_table_path(store, prepared), &prepared.syntax, 0o644);
                         }
@@ -2729,6 +2931,23 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
                         log_event(&config, Some(store), "restore-failed", &invocation, action.backend, 0, &reason);
                     }
                 }
+            }
+            if invocation.emits.contains(&Emit::Metadata)
+                && !invocation.generates_code()
+                && let Some(check_key) = prepared.check_key
+                && let Ok((backend, stdout, stderr)) = restore_check_reuse(store, &invocation, prepared, &check_key)
+            {
+                emit(&stdout, &stderr);
+                log_event(
+                    &config,
+                    Some(store),
+                    "hit",
+                    &invocation,
+                    backend,
+                    clock.elapsed().as_millis(),
+                    "check-reuse",
+                );
+                return 0;
             }
             let tables = syntax_table_path(store, prepared);
             let previous_table = fs::read(&tables).ok().filter(|_| !prepared.syntax.is_empty());

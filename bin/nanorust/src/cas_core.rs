@@ -1738,7 +1738,12 @@ impl HotCacheShard {
 
     pub fn put(&mut self, key: ObjectKey, payload: Arc<[u8]>) -> bool {
         let size_bytes = payload.len() as u64;
-        if self.entries_max == 0 || self.max_bytes == 0 || payload.len() > HOT_CACHE_ENTRY_BYTES_MAX || size_bytes > self.max_bytes {
+        let budget_canary = armed(Canary::CasHotCacheBudgetExceeded);
+        if self.entries_max == 0
+            || self.max_bytes == 0
+            || payload.len() > HOT_CACHE_ENTRY_BYTES_MAX
+            || (!budget_canary && size_bytes > self.max_bytes)
+        {
             return false;
         }
         if let Some((_, idx)) = self.find_table_pos(&key) {
@@ -1750,7 +1755,7 @@ impl HotCacheShard {
                 self.unlink_lru(idx);
                 self.push_front_lru(idx);
             }
-            while self.bytes > self.max_bytes && self.entries > 1 {
+            while !budget_canary && self.bytes > self.max_bytes && self.entries > 1 {
                 if self.tail == idx {
                     break;
                 }
@@ -1760,7 +1765,9 @@ impl HotCacheShard {
             }
             return true;
         }
-        while self.entries >= self.entries_max as u64 || (self.bytes.saturating_add(size_bytes) > self.max_bytes && self.entries > 0) {
+        while self.entries >= self.entries_max as u64
+            || (!budget_canary && self.bytes.saturating_add(size_bytes) > self.max_bytes && self.entries > 0)
+        {
             if self.evict_one().is_none() {
                 return false;
             }
@@ -2057,7 +2064,9 @@ impl CasCore {
                 for item in &evicted {
                     self.total_entries -= 1;
                     self.total_bytes -= item.bytes;
-                    self.hot_cache[item.key.shard()].remove(&item.key);
+                    if !armed(Canary::CasHotCacheGhostEntry) {
+                        self.hot_cache[item.key.shard()].remove(&item.key);
+                    }
                     if item.key.kind == ObjectKind::Manifest {
                         let m_shard = shard_of_digest(&item.key.primary);
                         self.manifests[m_shard].remove_manifest(&item.key.primary, &item.key.secondary);
@@ -2085,7 +2094,9 @@ impl CasCore {
                                     Some(item) => {
                                         self.total_entries -= 1;
                                         self.total_bytes -= item.bytes;
-                                        self.hot_cache[item.key.shard()].remove(&item.key);
+                                        if !armed(Canary::CasHotCacheGhostEntry) {
+                                            self.hot_cache[item.key.shard()].remove(&item.key);
+                                        }
                                         if item.key.kind == ObjectKind::Manifest {
                                             let m_shard = shard_of_digest(&item.key.primary);
                                             self.manifests[m_shard].remove_manifest(&item.key.primary, &item.key.secondary);
@@ -2156,7 +2167,9 @@ impl CasCore {
                     };
                 };
                 let removed = self.objects[key.shard()].remove(&key);
-                self.hot_cache[key.shard()].remove(&key);
+                if !armed(Canary::CasHotCacheGhostEntry) {
+                    self.hot_cache[key.shard()].remove(&key);
+                }
                 if let Some(bytes) = removed {
                     self.total_entries -= 1;
                     self.total_bytes -= bytes;

@@ -1,6 +1,6 @@
 use crate::collect::{Items, PathRes, TyCx, seg_generic_args, seg_name, segments};
 use crate::syn::Src;
-use crate::ty::{K, Ty, Tys};
+use crate::ty::{K, ScratchTys, Ty, Tys};
 use crate::world::{CaptureMode, ClosureCapture, ClosureInfo, ClosureKind, DefKind, NONE, World};
 use crate::{Error, R, type_error, unsupported};
 use nanorust_ir::FastMap;
@@ -115,6 +115,8 @@ pub struct Typeck {
     pub body: u32,
     pub iter_chains: FastMap<u32, IterChain>,
     pub body_consts: FastMap<u32, (Ty, crate::world::ConstVal)>,
+    pub batch_arrays: FastMap<u32, Vec<u8>>,
+    pub read_defs: Vec<u32>,
 }
 
 impl Typeck {
@@ -175,23 +177,231 @@ pub struct Cx<'a> {
     opaque_ret_fn: Option<(Vec<Ty>, Ty)>,
     probe_args: Vec<Ty>,
     probe_inherent: Vec<u32>,
+    pending_batch_arrays: Vec<u32>,
+}
+
+pub const BATCH_ARRAY_ELEMS_MIN: usize = 64;
+
+#[inline]
+fn is_batch_array_prim(kind: K) -> bool {
+    matches!(kind, K::U8 | K::U16 | K::U32 | K::U64 | K::I32 | K::I64 | K::F32 | K::F64)
+}
+
+#[inline]
+fn float_suffix(text: &str) -> Option<K> {
+    if text.ends_with("f32") {
+        Some(K::F32)
+    } else if text.ends_with("f64") {
+        Some(K::F64)
+    } else {
+        None
+    }
+}
+
+fn parse_float_lit<T: std::str::FromStr>(text: &str) -> Option<T> {
+    let owned;
+    let s = if text.contains('_') {
+        owned = text.replace('_', "");
+        owned.as_str()
+    } else {
+        text
+    };
+    let s = s.trim_end_matches("f32").trim_end_matches("f64");
+    if s.starts_with("0x") || s.starts_with("0b") || s.starts_with("0o") {
+        return None;
+    }
+    s.parse().ok()
+}
+
+fn encode_batch_elem(src: &Src<'_>, elem: u32, kind: K, out: &mut Vec<u8>) -> bool {
+    match src.kind(elem) {
+        N::ExprLit => {
+            let token = src.lo(elem);
+            let tok = src.tok(token);
+            let text = src.text(token);
+            match tok {
+                T::Byte if kind == K::U8 => {
+                    let Some(bytes) = crate::lower::unescape_bytes(text) else {
+                        return false;
+                    };
+                    if bytes.len() != 1 {
+                        return false;
+                    }
+                    out.push(bytes[0]);
+                    true
+                }
+                T::Int if kind.is_int() => {
+                    if let Some(suf) = int_suffix(text)
+                        && suf != kind
+                    {
+                        return false;
+                    }
+                    let Some(v) = parse_int(text) else {
+                        return false;
+                    };
+                    match kind {
+                        K::U8 if v <= u8::MAX as u128 => out.push(v as u8),
+                        K::U16 if v <= u16::MAX as u128 => out.extend_from_slice(&(v as u16).to_le_bytes()),
+                        K::U32 if v <= u32::MAX as u128 => out.extend_from_slice(&(v as u32).to_le_bytes()),
+                        K::U64 if v <= u64::MAX as u128 => out.extend_from_slice(&(v as u64).to_le_bytes()),
+                        K::I32 if v <= i32::MAX as u128 => out.extend_from_slice(&(v as i32).to_le_bytes()),
+                        K::I64 if v <= i64::MAX as u128 => out.extend_from_slice(&(v as i64).to_le_bytes()),
+                        _ => return false,
+                    }
+                    true
+                }
+                T::Float if kind.is_float() => {
+                    if let Some(suf) = float_suffix(text)
+                        && suf != kind
+                    {
+                        return false;
+                    }
+                    if kind == K::F32 {
+                        let Some(v) = parse_float_lit::<f32>(text) else {
+                            return false;
+                        };
+                        out.extend_from_slice(&v.to_le_bytes());
+                    } else {
+                        let Some(v) = parse_float_lit::<f64>(text) else {
+                            return false;
+                        };
+                        out.extend_from_slice(&v.to_le_bytes());
+                    }
+                    true
+                }
+                T::Int if kind.is_float() => {
+                    if float_suffix(text) != Some(kind) {
+                        return false;
+                    }
+                    if kind == K::F32 {
+                        let Some(v) = parse_float_lit::<f32>(text) else {
+                            return false;
+                        };
+                        out.extend_from_slice(&v.to_le_bytes());
+                    } else {
+                        let Some(v) = parse_float_lit::<f64>(text) else {
+                            return false;
+                        };
+                        out.extend_from_slice(&v.to_le_bytes());
+                    }
+                    true
+                }
+                _ => false,
+            }
+        }
+        N::ExprUnary if matches!(kind, K::I32 | K::I64 | K::F32 | K::F64) => {
+            if src.tok(src.lo(elem)) != T::Minus {
+                return false;
+            }
+            let children = src.children(elem);
+            if children.len() != 1 || src.kind(children[0]) != N::ExprLit {
+                return false;
+            }
+            let inner = children[0];
+            let token = src.lo(inner);
+            let tok = src.tok(token);
+            let text = src.text(token);
+            match tok {
+                T::Int if matches!(kind, K::I32 | K::I64) => {
+                    if let Some(suf) = int_suffix(text)
+                        && suf != kind
+                    {
+                        return false;
+                    }
+                    let Some(v) = parse_int(text) else {
+                        return false;
+                    };
+                    if kind == K::I32 {
+                        if v > (i32::MAX as u128) + 1 {
+                            return false;
+                        }
+                        let neg = 0i32.wrapping_sub(v as i32);
+                        out.extend_from_slice(&neg.to_le_bytes());
+                    } else {
+                        if v > (i64::MAX as u128) + 1 {
+                            return false;
+                        }
+                        let neg = 0i64.wrapping_sub(v as i64);
+                        out.extend_from_slice(&neg.to_le_bytes());
+                    }
+                    true
+                }
+                T::Float if kind.is_float() => {
+                    if let Some(suf) = float_suffix(text)
+                        && suf != kind
+                    {
+                        return false;
+                    }
+                    if kind == K::F32 {
+                        let Some(v) = parse_float_lit::<f32>(text) else {
+                            return false;
+                        };
+                        out.extend_from_slice(&(-v).to_le_bytes());
+                    } else {
+                        let Some(v) = parse_float_lit::<f64>(text) else {
+                            return false;
+                        };
+                        out.extend_from_slice(&(-v).to_le_bytes());
+                    }
+                    true
+                }
+                T::Int if kind.is_float() => {
+                    if float_suffix(text) != Some(kind) {
+                        return false;
+                    }
+                    if kind == K::F32 {
+                        let Some(v) = parse_float_lit::<f32>(text) else {
+                            return false;
+                        };
+                        out.extend_from_slice(&(-v).to_le_bytes());
+                    } else {
+                        let Some(v) = parse_float_lit::<f64>(text) else {
+                            return false;
+                        };
+                        out.extend_from_slice(&(-v).to_le_bytes());
+                    }
+                    true
+                }
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+fn try_pack_batch_array(src: &Src<'_>, elems: &[u32], kind: K) -> Option<Vec<u8>> {
+    assert!(is_batch_array_prim(kind));
+    let elem_bytes = kind.int_bytes() as usize;
+    assert!(elem_bytes > 0);
+    let total_bytes = elems.len().checked_mul(elem_bytes)?;
+    let mut raw = Vec::with_capacity(total_bytes);
+    for &el in elems {
+        if !encode_batch_elem(src, el, kind, &mut raw) {
+            return None;
+        }
+    }
+    assert_eq!(raw.len(), total_bytes);
+    Some(raw)
 }
 
 pub fn parse_int(text: &str) -> Option<u128> {
-    let text = text.replace('_', "");
-    let (digits, radix) = if let Some(rest) = text.strip_prefix("0x") {
+    let owned;
+    let s = if text.contains('_') {
+        owned = text.replace('_', "");
+        owned.as_str()
+    } else {
+        text
+    };
+    let (digits, radix) = if let Some(rest) = s.strip_prefix("0x") {
         (rest, 16)
-    } else if let Some(rest) = text.strip_prefix("0o") {
+    } else if let Some(rest) = s.strip_prefix("0o") {
         (rest, 8)
-    } else if let Some(rest) = text.strip_prefix("0b") {
+    } else if let Some(rest) = s.strip_prefix("0b") {
         (rest, 2)
     } else {
-        (text.as_str(), 10)
+        (s, 10)
     };
-    let end = digits
-        .char_indices()
-        .find(|(_, c)| !c.is_digit(radix))
-        .map_or(digits.len(), |(index, _)| index);
+    let end = digits.bytes().position(|b| !(b as char).is_digit(radix)).unwrap_or(digits.len());
     u128::from_str_radix(&digits[..end], radix).ok()
 }
 
@@ -230,6 +440,16 @@ pub struct CheckScratch {
     try_err_defaults: Vec<(Ty, Ty)>,
     probe_args: Vec<Ty>,
     probe_inherent: Vec<u32>,
+    pending_batch_arrays: Vec<u32>,
+    scratch_tys: Option<Box<ScratchTys>>,
+}
+
+impl Drop for Cx<'_> {
+    fn drop(&mut self) {
+        if self.world.tys.has_scratch() {
+            let _ = self.world.tys.detach_scratch();
+        }
+    }
 }
 
 impl<'a> Cx<'a> {
@@ -257,6 +477,7 @@ impl<'a> Cx<'a> {
         scratch.try_err_defaults.clear();
         scratch.probe_args.clear();
         scratch.probe_inherent.clear();
+        scratch.pending_batch_arrays.clear();
         let file = items.def_file[&def];
         let node = world.def_node[def as usize];
         let src = items.files[file as usize].src();
@@ -278,6 +499,8 @@ impl<'a> Cx<'a> {
             file,
             body_scope,
         };
+        let scratch_tys = scratch.scratch_tys.take().unwrap_or_else(|| Box::new(ScratchTys::new()));
+        world.tys.attach_scratch(scratch_tys);
         let closure_start = world.closures.len();
         let mut cx = Cx {
             world,
@@ -298,6 +521,8 @@ impl<'a> Cx<'a> {
                 body: NONE,
                 iter_chains: FastMap::default(),
                 body_consts: FastMap::default(),
+                batch_arrays: FastMap::default(),
+                read_defs: Vec::new(),
             },
             var_parent: scratch.var_parent,
             var_value: scratch.var_value,
@@ -318,6 +543,7 @@ impl<'a> Cx<'a> {
             opaque_ret_fn: None,
             probe_args: scratch.probe_args,
             probe_inherent: scratch.probe_inherent,
+            pending_batch_arrays: scratch.pending_batch_arrays,
         };
         if let Some(uses) = items.body_uses.get(&def) {
             let uses = uses.clone();
@@ -328,28 +554,49 @@ impl<'a> Cx<'a> {
         cx
     }
 
-    pub fn into_parts(self) -> (Typeck, CheckScratch) {
-        (
-            self.t,
-            CheckScratch {
-                var_parent: self.var_parent,
-                var_value: self.var_value,
-                var_kind: self.var_kind,
-                var_trail: self.var_trail,
-                scopes: self.scopes,
-                loops: self.loops,
-                closure_stack: self.closure_stack,
-                local_consts: self.local_consts,
-                local_uses: self.local_uses,
-                local_globs: self.local_globs,
-                local_types: self.local_types,
-                deferred_cmps: self.deferred_cmps,
-                deferred_collects: self.deferred_collects,
-                try_err_defaults: self.try_err_defaults,
-                probe_args: self.probe_args,
-                probe_inherent: self.probe_inherent,
+    pub fn into_parts(mut self) -> (Typeck, CheckScratch) {
+        let scratch_tys = self.world.tys.detach_scratch();
+        let t = std::mem::replace(
+            &mut self.t,
+            Typeck {
+                def: NONE,
+                file: 0,
+                base: 0,
+                ty: Vec::new(),
+                res: Vec::new(),
+                args: Vec::new(),
+                adj: Vec::new(),
+                locals: Vec::new(),
+                params: Vec::new(),
+                ret: Ty::NONE,
+                body: NONE,
+                iter_chains: FastMap::default(),
+                body_consts: FastMap::default(),
+                batch_arrays: FastMap::default(),
+                read_defs: Vec::new(),
             },
-        )
+        );
+        let scratch = CheckScratch {
+            var_parent: std::mem::take(&mut self.var_parent),
+            var_value: std::mem::take(&mut self.var_value),
+            var_kind: std::mem::take(&mut self.var_kind),
+            var_trail: std::mem::take(&mut self.var_trail),
+            scopes: std::mem::take(&mut self.scopes),
+            loops: std::mem::take(&mut self.loops),
+            closure_stack: std::mem::take(&mut self.closure_stack),
+            local_consts: std::mem::take(&mut self.local_consts),
+            local_uses: std::mem::take(&mut self.local_uses),
+            local_globs: std::mem::take(&mut self.local_globs),
+            local_types: std::mem::take(&mut self.local_types),
+            deferred_cmps: std::mem::take(&mut self.deferred_cmps),
+            deferred_collects: std::mem::take(&mut self.deferred_collects),
+            try_err_defaults: std::mem::take(&mut self.try_err_defaults),
+            probe_args: std::mem::take(&mut self.probe_args),
+            probe_inherent: std::mem::take(&mut self.probe_inherent),
+            pending_batch_arrays: std::mem::take(&mut self.pending_batch_arrays),
+            scratch_tys,
+        };
+        (t, scratch)
     }
 
     fn set_ty(&mut self, node: u32, ty: Ty) {
@@ -514,13 +761,13 @@ impl<'a> Cx<'a> {
             }
             K::Param => tys.a(a) == tys.a(b),
             K::Dyn => {
-                let da = tys.a(a) as usize;
-                let db = tys.a(b) as usize;
+                let da = tys.a(a);
+                let db = tys.a(b);
                 if da == db {
                     return true;
                 }
-                let pa = self.world.ext.dyn_preds[da].clone();
-                let pb = self.world.ext.dyn_preds[db].clone();
+                let pa = self.world.dyn_preds_of(da).expect("dyn preds a").to_vec();
+                let pb = self.world.dyn_preds_of(db).expect("dyn preds b").to_vec();
                 if pa.len() != pb.len() {
                     return false;
                 }
@@ -766,8 +1013,8 @@ impl<'a> Cx<'a> {
                 rebuilt
             }
             K::Dyn => {
-                let dyn_id = self.world.tys.a(ty) as usize;
-                let preds = self.world.ext.dyn_preds[dyn_id].clone();
+                let dyn_id = self.world.tys.a(ty);
+                let preds = self.world.dyn_preds_of(dyn_id).expect("dyn preds").to_vec();
                 let mut changed = false;
                 let mut new_preds = Vec::with_capacity(preds.len());
                 for (pkind, pdef_hash, pargs, term) in preds {
@@ -819,8 +1066,20 @@ impl<'a> Cx<'a> {
         *STRICT.get_or_init(|| std::env::var_os("NANORUST_FRONT_STRICT").is_some_and(|v| v == "1" || v == "true"))
     }
 
+    fn cleanup_failed_closures(&mut self) {
+        if self.world.closures.len() > self.closure_start {
+            self.world.closures.truncate(self.closure_start);
+            if let Some(list) = self.world.closures_by_parent.get_mut(&self.t.def) {
+                list.retain(|&id| (id as usize) < self.closure_start);
+            }
+        }
+    }
+
     pub fn check_fn(&mut self) -> R<()> {
         let res = self.check_fn_inner();
+        if res.is_err() {
+            self.cleanup_failed_closures();
+        }
         if let Err(ref err) = res
             && Self::front_strict()
             && !self.world.ext.recs.is_empty()
@@ -835,7 +1094,11 @@ impl<'a> Cx<'a> {
     }
 
     pub fn check_fn_nonstrict(&mut self) -> R<()> {
-        self.check_fn_inner()
+        let res = self.check_fn_inner();
+        if res.is_err() {
+            self.cleanup_failed_closures();
+        }
+        res
     }
 
     fn check_fn_inner(&mut self) -> R<()> {
@@ -905,10 +1168,12 @@ impl<'a> Cx<'a> {
         {
             let concrete = self.zonk(self.t.ret);
             if !self.has_unresolved(concrete) {
+                assert!(!concrete.is_scratch());
                 self.t.ret = concrete;
                 self.world.opaque_concrete.insert(opaque_def, concrete);
             }
         }
+
         res
     }
 
@@ -1161,25 +1426,113 @@ impl<'a> Cx<'a> {
             }
             self.t.locals[index].ty = ty;
         }
+        if !self.t.ret.is_none() {
+            let ret = self.zonk(self.t.ret);
+            if self.has_unresolved(ret) {
+                return unsupported("return type annotations needed", self.t.body);
+            }
+            assert!(!ret.is_scratch());
+            self.t.ret = ret;
+        }
+        for index in 0..self.t.adj.len() {
+            if let Coerce::UnsizeDyn(ty) = self.t.adj[index].coerce
+                && !ty.is_none()
+            {
+                let z = self.zonk(ty);
+                if self.has_unresolved(z) {
+                    return unsupported("dyn coercion type annotations needed", self.t.base + index as u32);
+                }
+                assert!(!z.is_scratch());
+                self.t.adj[index].coerce = Coerce::UnsizeDyn(z);
+            }
+        }
+        let const_keys: Vec<u32> = self.t.body_consts.keys().copied().collect();
+        for key in const_keys {
+            let (ty, val) = self.t.body_consts.remove(&key).expect("body const");
+            let z = self.zonk(ty);
+            if self.has_unresolved(z) {
+                return unsupported("const type annotations needed", key);
+            }
+            assert!(!z.is_scratch());
+            self.t.body_consts.insert(key, (z, val));
+        }
         let chain_keys: Vec<u32> = self.t.iter_chains.keys().copied().collect();
         for key in chain_keys {
             let mut chain = self.t.iter_chains.remove(&key).expect("chain");
             chain.base_iter_ty = self.zonk(chain.base_iter_ty);
             chain.base_item_ty = self.zonk(chain.base_item_ty);
             chain.out_item_ty = self.zonk(chain.out_item_ty);
+            if self.has_unresolved(chain.base_iter_ty) || self.has_unresolved(chain.base_item_ty) || self.has_unresolved(chain.out_item_ty)
+            {
+                return unsupported("iterator type annotations needed", key);
+            }
+            assert!(!chain.base_iter_ty.is_scratch());
+            assert!(!chain.base_item_ty.is_scratch());
+            assert!(!chain.out_item_ty.is_scratch());
             for stage in &mut chain.stages {
                 match stage {
                     IterStage::Map(_, ty) | IterStage::Copied(ty) | IterStage::Cloned(ty, _) => {
                         *ty = self.zonk(*ty);
+                        if self.has_unresolved(*ty) {
+                            return unsupported("iterator stage type annotations needed", key);
+                        }
+                        assert!(!ty.is_scratch());
                     }
                     IterStage::FilterMap(_, opt_ty, out_ty) => {
                         *opt_ty = self.zonk(*opt_ty);
                         *out_ty = self.zonk(*out_ty);
+                        if self.has_unresolved(*opt_ty) || self.has_unresolved(*out_ty) {
+                            return unsupported("iterator stage type annotations needed", key);
+                        }
+                        assert!(!opt_ty.is_scratch());
+                        assert!(!out_ty.is_scratch());
                     }
                     _ => {}
                 }
             }
             self.t.iter_chains.insert(key, chain);
+        }
+        let pending_arrays = std::mem::take(&mut self.pending_batch_arrays);
+        for expr in pending_arrays {
+            let arr_ty = self.t.ty(expr);
+            if arr_ty.is_none() || self.world.tys.kind(arr_ty) != K::Array {
+                continue;
+            }
+            let elem_ty = self.world.tys.inner(arr_ty);
+            let ek = self.world.tys.kind(elem_ty);
+            let elems = self.src.children(expr);
+            if is_batch_array_prim(ek)
+                && let Some(raw) = try_pack_batch_array(&self.src, &elems, ek)
+            {
+                self.t.batch_arrays.insert(expr, raw);
+                continue;
+            }
+            for &el in &elems {
+                self.set_ty(el, elem_ty);
+                if self.src.kind(el) == N::ExprUnary {
+                    self.set_res(el, Res::Builtin);
+                    let inner = self.src.children(el)[0];
+                    self.set_ty(inner, elem_ty);
+                }
+            }
+        }
+        for &ty in &self.t.ty {
+            assert!(!ty.is_scratch(), "scratch type leaked into Typeck::ty");
+        }
+        for &ty in &self.t.args {
+            assert!(!ty.is_scratch(), "scratch type leaked into Typeck::args");
+        }
+        for local in &self.t.locals {
+            assert!(!local.ty.is_scratch(), "scratch type leaked into Typeck::locals");
+        }
+        for closure in &self.world.closures[self.closure_start..] {
+            for &p in &closure.params {
+                assert!(!p.is_scratch(), "scratch type leaked into ClosureInfo::params");
+            }
+            assert!(!closure.ret.is_scratch(), "scratch type leaked into ClosureInfo::ret");
+            for cap in &closure.captures {
+                assert!(!cap.ty.is_scratch(), "scratch type leaked into ClosureInfo::captures");
+            }
         }
         Ok(())
     }
@@ -1913,6 +2266,7 @@ impl<'a> Cx<'a> {
                     }
                 }
                 if self.world.kind(def) == DefKind::TyAlias {
+                    self.t.read_defs.push(def);
                     let target = self.world.ext_def_ty(def);
                     if target.is_none() {
                         return unsupported("partially inferred type", node);
@@ -2996,6 +3350,11 @@ impl<'a> Cx<'a> {
             }
             N::ExprArray => {
                 let elems = self.src.children(expr);
+                if elems.len() >= BATCH_ARRAY_ELEMS_MIN
+                    && let Some(batch_ty) = self.try_check_batch_array(expr, &elems, expect)
+                {
+                    return Ok(batch_ty);
+                }
                 let e = expect.ty();
                 let elem_ty = if !e.is_none() && matches!(self.kind_of(e), K::Array | K::Slice) {
                     let s = self.shallow(e);
@@ -4022,6 +4381,111 @@ impl<'a> Cx<'a> {
             }
             _ => unsupported("unary operator", expr),
         }
+    }
+
+    fn try_check_batch_array(&mut self, expr: u32, elems: &[u32], expect: Expect) -> Option<Ty> {
+        if elems.len() < BATCH_ARRAY_ELEMS_MIN {
+            return None;
+        }
+        let e = expect.ty();
+        let mut hinted = None;
+        let mut expected_inner = Ty::NONE;
+        if !e.is_none() && matches!(self.kind_of(e), K::Array | K::Slice) {
+            let s = self.shallow(e);
+            let inner = self.shallow(self.world.tys.inner(s));
+            let ik = self.world.tys.kind(inner);
+            if is_batch_array_prim(ik) {
+                hinted = Some(ik);
+            } else if ik.is_infer() {
+                expected_inner = inner;
+            } else {
+                return None;
+            }
+        }
+        if let Some(k) = hinted {
+            let raw = try_pack_batch_array(&self.src, elems, k)?;
+            self.t.batch_arrays.insert(expr, raw);
+            return Some(self.world.tys.array(Tys::prim(k), elems.len() as u32));
+        }
+        let mut found_suffix: Option<K> = None;
+        let mut all_int = true;
+        let mut all_float = true;
+        for &el in elems {
+            let lit = match self.src.kind(el) {
+                N::ExprLit => el,
+                N::ExprUnary => {
+                    if self.src.tok(self.src.lo(el)) != T::Minus {
+                        return None;
+                    }
+                    let ch = self.src.children(el);
+                    if ch.len() != 1 || self.src.kind(ch[0]) != N::ExprLit {
+                        return None;
+                    }
+                    ch[0]
+                }
+                _ => return None,
+            };
+            let token = self.src.lo(lit);
+            let text = self.src.text(token);
+            match self.src.tok(token) {
+                T::Byte => {
+                    all_float = false;
+                    if found_suffix.is_some_and(|s| s != K::U8) {
+                        return None;
+                    }
+                    found_suffix = Some(K::U8);
+                }
+                T::Int => {
+                    if let Some(suf) = int_suffix(text) {
+                        if !is_batch_array_prim(suf) {
+                            return None;
+                        }
+                        if suf.is_float() {
+                            all_int = false;
+                        } else {
+                            all_float = false;
+                        }
+                        if found_suffix.is_some_and(|s| s != suf) {
+                            return None;
+                        }
+                        found_suffix = Some(suf);
+                    } else {
+                        all_float = false;
+                    }
+                }
+                T::Float => {
+                    all_int = false;
+                    if let Some(suf) = float_suffix(text) {
+                        if found_suffix.is_some_and(|s| s != suf) {
+                            return None;
+                        }
+                        found_suffix = Some(suf);
+                    }
+                }
+                _ => return None,
+            }
+        }
+        if let Some(k) = found_suffix {
+            let raw = try_pack_batch_array(&self.src, elems, k)?;
+            if !expected_inner.is_none() && !self.unify(expected_inner, Tys::prim(k)) {
+                return None;
+            }
+            self.t.batch_arrays.insert(expr, raw);
+            return Some(self.world.tys.array(Tys::prim(k), elems.len() as u32));
+        }
+        let var_kind = if all_int {
+            K::IntVar
+        } else if all_float {
+            K::FloatVar
+        } else {
+            return None;
+        };
+        let elem_ty = self.fresh(var_kind);
+        if !expected_inner.is_none() && !self.unify(expected_inner, elem_ty) {
+            return None;
+        }
+        self.pending_batch_arrays.push(expr);
+        Some(self.world.tys.array(elem_ty, elems.len() as u32))
     }
 
     fn check_lit(&mut self, expr: u32, expect: Expect) -> R<Ty> {

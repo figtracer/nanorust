@@ -1,3 +1,4 @@
+mod api;
 pub mod mir;
 mod mir_text;
 mod read;

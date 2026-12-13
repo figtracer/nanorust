@@ -1169,6 +1169,17 @@ fn prepare_cargo_command(
         .env("NANORUST_BUILD_LOG", &log)
         .env_remove("CARGO_BUILD_RUSTC_WRAPPER")
         .env_remove("NANORUST_SHIM_ACTIVE");
+    if !thp_allowed() && std::env::var_os("MIMALLOC_ALLOW_THP").is_none() {
+        command.env("MIMALLOC_ALLOW_THP", "0");
+    }
+    if !full_debug_requested() {
+        if std::env::var_os("CARGO_PROFILE_DEV_DEBUG").is_none() {
+            command.env("CARGO_PROFILE_DEV_DEBUG", "line-tables-only");
+        }
+        if std::env::var_os("CARGO_PROFILE_TEST_DEBUG").is_none() {
+            command.env("CARGO_PROFILE_TEST_DEBUG", "line-tables-only");
+        }
+    }
     if let Some((_, ws)) = &workspace {
         command.env("NANORUST_WS", ws);
     }
@@ -1415,7 +1426,37 @@ fn ir_marker(cargo_args: &[String], llvm: bool) -> Option<PathBuf> {
     Some(config.home.join("ir-libraries-off").join(&hasher.finish().hex()[..32]))
 }
 
+pub(crate) fn thp_allowed() -> bool {
+    std::env::var("NANORUST_ALLOW_THP").is_ok_and(|value| value == "1")
+}
+
+fn full_debug_requested() -> bool {
+    std::env::var("NANORUST_FULL_DEBUG").is_ok_and(|value| value == "1")
+}
+
+#[cfg(target_os = "linux")]
+unsafe extern "C" {
+    fn prctl(
+        option: std::ffi::c_int,
+        arg2: std::ffi::c_ulong,
+        arg3: std::ffi::c_ulong,
+        arg4: std::ffi::c_ulong,
+        arg5: std::ffi::c_ulong,
+    ) -> std::ffi::c_int;
+}
+
+pub(crate) fn disable_thp() {
+    if thp_allowed() {
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    unsafe {
+        let _ = prctl(41, 1, 0, 0, 0);
+    }
+}
+
 pub fn cargo(args: &[String]) -> i32 {
+    disable_thp();
     let clock = Instant::now();
     let (filtered_args, flags) = split_driver_flags(args);
     let parsed = parse_cargo_invocation(&filtered_args);

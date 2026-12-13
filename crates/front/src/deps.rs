@@ -1406,6 +1406,19 @@ impl World {
                 hash = mix(hash, tty.0 as u128);
             }
         }
+        let mut extra = 0u8;
+        for (_, _, pargs, term) in &preds {
+            for &a in pargs {
+                extra |= self.tys.flags_of(a);
+            }
+            if let Some(tty) = *term {
+                extra |= self.tys.flags_of(tty);
+            }
+        }
+        if (extra & crate::ty::FLAG_INFER) != 0 && self.tys.has_scratch() {
+            let dyn_id = self.tys.intern_scratch_dyn_preds(hash, preds);
+            return self.tys.dyn_ty(dyn_id, extra);
+        }
         let dyn_id = if let Some(&existing) = self.ext.dyn_index.get(&hash) {
             existing
         } else {
@@ -1415,15 +1428,6 @@ impl World {
             self.ext.dyn_index.insert(hash, next);
             next
         };
-        let mut extra = 0u8;
-        for (_, _, pargs, term) in &self.ext.dyn_preds[dyn_id as usize] {
-            for &a in pargs {
-                extra |= self.tys.flags_of(a);
-            }
-            if let Some(tty) = *term {
-                extra |= self.tys.flags_of(tty);
-            }
-        }
         self.tys.dyn_ty(dyn_id, extra)
     }
 
@@ -1441,8 +1445,8 @@ impl World {
                 if index < args.len() { args[index] } else { ty }
             }
             K::Dyn => {
-                let dyn_id = self.tys.a(ty) as usize;
-                let preds = self.ext.dyn_preds[dyn_id].clone();
+                let dyn_id = self.tys.a(ty);
+                let preds = self.dyn_preds_of(dyn_id).expect("dyn preds").to_vec();
                 let mut changed = false;
                 let mut new_preds = Vec::with_capacity(preds.len());
                 for (pkind, pdef_hash, pargs, term) in preds {
@@ -1520,7 +1524,7 @@ impl World {
             self.ext.lang.get("sized").copied(),
         ];
         let mut found: Option<(u128, Vec<Ty>)> = None;
-        for (pkind, pdef_hash, pargs, _) in self.ext.dyn_preds.get(dyn_id as usize)? {
+        for (pkind, pdef_hash, pargs, _) in self.dyn_preds_of(dyn_id)? {
             if *pkind != 0 || auto_hashes.contains(&Some(*pdef_hash)) {
                 continue;
             }
@@ -1538,7 +1542,7 @@ impl World {
     }
 
     pub fn dyn_fn_sig(&mut self, dyn_id: u32) -> Option<(crate::world::ClosureKind, Vec<Ty>, Ty)> {
-        let preds = self.ext.dyn_preds.get(dyn_id as usize)?.clone();
+        let preds = self.dyn_preds_of(dyn_id)?.to_vec();
         let fn_h = self.ext.lang.get("fn").copied();
         let fn_mut_h = self.ext.lang.get("fn_mut").copied();
         let fn_once_h = self.ext.lang.get("fn_once").copied();
@@ -1904,7 +1908,7 @@ impl World {
             K::RefMut => tag(11, 1),
             K::FnPtr => tag(12, self.tys.args_of(ty).len() as u128),
             K::Dyn => {
-                let dyn_id = self.tys.a(ty) as usize;
+                let dyn_id = self.tys.a(ty);
                 let auto_hashes = [
                     self.ext.lang.get("send").copied(),
                     self.ext.lang.get("sync").copied(),
@@ -1912,7 +1916,7 @@ impl World {
                     self.ext.lang.get("freeze").copied(),
                     self.ext.lang.get("sized").copied(),
                 ];
-                let principal = self.ext.dyn_preds.get(dyn_id).and_then(|preds| {
+                let principal = self.dyn_preds_of(dyn_id).and_then(|preds| {
                     preds
                         .iter()
                         .find(|(pkind, pdef_hash, _, _)| *pkind == 0 && !auto_hashes.contains(&Some(*pdef_hash)))
@@ -2158,12 +2162,17 @@ impl World {
         if kind != K::Adt || self.ext.recs.is_empty() {
             return None;
         }
-        self.sync_ext_caches();
-        if let Some(&cached) = self.ext.deref_cache.get(&ty) {
-            return cached;
+        let cacheable = !ty.is_scratch() && !self.tys.has_infer(ty);
+        if cacheable {
+            self.sync_ext_caches();
+            if let Some(&cached) = self.ext.deref_cache.get(&ty) {
+                return cached;
+            }
         }
         let res = self.deref_target_uncached(ty);
-        self.ext.deref_cache.insert(ty, res);
+        if cacheable && !res.is_some_and(|(t, _)| t.is_scratch() || self.tys.has_infer(t)) {
+            self.ext.deref_cache.insert(ty, res);
+        }
         res
     }
 
@@ -2462,7 +2471,7 @@ impl World {
         } else {
             ty
         };
-        if trait_args.is_empty() {
+        if trait_args.is_empty() && !ty.is_scratch() && !self.tys.has_infer(ty) {
             self.sync_ext_caches();
             let assoc_sym = self.syms.intern(assoc);
             let cache_key = (trait_hash, ty, assoc_sym);
@@ -2470,7 +2479,7 @@ impl World {
                 return cached;
             }
             let res = self.normalize_with_uncached(trait_hash, ty, trait_args, assoc);
-            if !self.tys.has_infer(ty) && !res.is_some_and(|t| self.tys.has_infer(t)) {
+            if !res.is_some_and(|t| t.is_scratch() || self.tys.has_infer(t)) {
                 self.ext.assoc_cache.insert(cache_key, res);
             }
             return res;
@@ -3465,6 +3474,9 @@ impl World {
 
     #[inline]
     fn set_drop_memo(&mut self, ty: Ty, val: u8) {
+        if ty.is_scratch() {
+            return;
+        }
         let idx = ty.0 as usize;
         if idx >= self.ext.drop_memo.len() {
             self.ext.drop_memo.resize(idx + 1, 0);
@@ -3473,7 +3485,8 @@ impl World {
     }
 
     pub fn needs_drop(&mut self, ty: Ty) -> Option<bool> {
-        if let Some(&cached) = self.ext.drop_memo.get(ty.0 as usize)
+        if !ty.is_scratch()
+            && let Some(&cached) = self.ext.drop_memo.get(ty.0 as usize)
             && cached != 0
         {
             return Some(cached == 2);

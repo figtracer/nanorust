@@ -109,73 +109,55 @@ impl Lower<'_> {
         Some(self.packed(op, left, right))
     }
 
-    fn lanes_via_gprs(&mut self, op: VectorOp, a: VReg, b: VReg) -> Lowered<VReg> {
-        let (a0, a1) = (self.int(), self.int());
-        let (b0, b1) = (self.int(), self.int());
-        self.unpack_vector(a, Vals::Two(a0, a1));
-        self.unpack_vector(b, Vals::Two(b0, b1));
-        let mut out = [self.int(), self.int()];
-        for (index, (x, y)) in [(a0, b0), (a1, b1)].into_iter().enumerate() {
-            let dst = out[index];
-            match op {
-                VectorOp::Mul => {
-                    self.copy(RegClass::Int, dst, x);
-                    self.push(MInst::Imul {
-                        width: Width::W64,
-                        dst: virt(dst),
-                        src: virt(y),
-                    });
-                }
-                VectorOp::MinS | VectorOp::MaxS | VectorOp::MinU | VectorOp::MaxU => {
-                    self.copy(RegClass::Int, dst, x);
-                    self.push(MInst::Alu {
-                        op: AluOp::Cmp,
-                        width: Width::W64,
-                        dst: virt(x),
-                        src: virt(y),
-                    });
-                    let cond = match op {
-                        VectorOp::MinS => Cond::G,
-                        VectorOp::MaxS => Cond::L,
-                        VectorOp::MinU => Cond::A,
-                        _ => Cond::B,
-                    };
-                    self.push(MInst::Cmov {
-                        cond,
-                        width: Width::W64,
-                        dst: virt(dst),
-                        src: virt(y),
-                    });
-                }
-                VectorOp::CmpGtS | VectorOp::CmpEq => {
-                    let flag = self.int();
-                    self.mov_imm(dst, 0);
-                    self.push(MInst::Alu {
-                        op: AluOp::Cmp,
-                        width: Width::W64,
-                        dst: virt(x),
-                        src: virt(y),
-                    });
-                    let cond = if op == VectorOp::CmpEq { Cond::E } else { Cond::G };
-                    self.push(MInst::Setcc { cond, dst: virt(flag) });
-                    self.push(MInst::Extend {
-                        signed: false,
-                        from: Width::W8,
-                        to: Width::W32,
-                        dst: virt(dst),
-                        src: virt(flag),
-                    });
-                    self.push(MInst::Unary {
-                        op: crate::inst::UnaryOp::Neg,
-                        width: Width::W64,
-                        dst: virt(dst),
-                    });
-                }
-                other => return unsupported(format!("vector {other} on 64-bit lanes")),
-            }
-            out[index] = dst;
+    fn i64x2_gt(&mut self, a: VReg, b: VReg, unsigned: bool) -> VReg {
+        let (lhs, rhs) = if unsigned {
+            let bias = self.vector_const(Self::lane_pattern(Lanes::I64x2, 1u128 << 63));
+            (self.packed(PackedOp::Pxor, a, bias), self.packed(PackedOp::Pxor, b, bias))
+        } else {
+            (a, b)
+        };
+        if self.has(features::SSE42) {
+            return self.packed(PackedOp::Pcmpgtq, lhs, rhs);
         }
-        Ok(self.pack_vector(Vals::Two(out[0], out[1])))
+        let gt_s = self.packed(PackedOp::Pcmpgtd, lhs, rhs);
+        let eq = self.packed(PackedOp::Pcmpeqd, lhs, rhs);
+        let bias32 = self.vector_const(Self::lane_pattern(Lanes::I32x4, 1u128 << 31));
+        let lhs_u = self.packed(PackedOp::Pxor, lhs, bias32);
+        let rhs_u = self.packed(PackedOp::Pxor, rhs, bias32);
+        let gt_u = self.packed(PackedOp::Pcmpgtd, lhs_u, rhs_u);
+        let gt_u_hi = self.pshufd(gt_u, 0xa0);
+        let lo_win = self.packed(PackedOp::Pand, eq, gt_u_hi);
+        let hi_res = self.packed(PackedOp::Por, gt_s, lo_win);
+        self.pshufd(hi_res, 0xf5)
+    }
+
+    fn i64x2_mul(&mut self, a: VReg, b: VReg) -> VReg {
+        let a_hi = self.float();
+        self.copy(RegClass::Float, a_hi, a);
+        self.push(MInst::PackedShiftImm {
+            op: PackedShiftOp::Psrlq,
+            dst: virt(a_hi),
+            imm: 32,
+        });
+        let b_hi = self.float();
+        self.copy(RegClass::Float, b_hi, b);
+        self.push(MInst::PackedShiftImm {
+            op: PackedShiftOp::Psrlq,
+            dst: virt(b_hi),
+            imm: 32,
+        });
+        let p_lo = self.packed(PackedOp::Pmuludq, a, b);
+        let p_hl = self.packed(PackedOp::Pmuludq, a_hi, b);
+        let p_lh = self.packed(PackedOp::Pmuludq, a, b_hi);
+        let cross = self.packed(PackedOp::Paddq, p_hl, p_lh);
+        let cross_hi = self.float();
+        self.copy(RegClass::Float, cross_hi, cross);
+        self.push(MInst::PackedShiftImm {
+            op: PackedShiftOp::Psllq,
+            dst: virt(cross_hi),
+            imm: 32,
+        });
+        self.packed(PackedOp::Paddq, p_lo, cross_hi)
     }
 
     pub fn lower_vector(&mut self, inst: Inst, op: VectorOp, lanes: Lanes, args: [Value; 2]) -> Lowered<()> {
@@ -196,6 +178,7 @@ impl Lower<'_> {
                 | VectorOp::MinU
                 | VectorOp::MaxU
                 | VectorOp::CmpEq
+                | VectorOp::CmpUnord
         );
         let (a_val, b_val) = if commutative && self.use_count(args[0]) > 1 && self.use_count(args[1]) == 1 {
             (args[1], args[0])
@@ -277,8 +260,7 @@ impl Lower<'_> {
                 _ => self.packed(by_lane(lanes, [P::Pcmpeqb, P::Pcmpeqw, P::Pcmpeqd, P::Pcmpeqq]), a, b),
             },
             VectorOp::CmpGtS => match lanes {
-                Lanes::I64x2 if self.has(features::SSE42) => self.packed(P::Pcmpgtq, a, b),
-                Lanes::I64x2 => self.lanes_via_gprs(op, a, b)?,
+                Lanes::I64x2 => self.i64x2_gt(a, b, false),
                 _ => self.signed_gt(lanes, a, b, false).expect("narrow lanes compare"),
             },
             VectorOp::Mul => match lanes {
@@ -318,7 +300,7 @@ impl Lower<'_> {
                     let hi = self.packed(P::Pand, hi, mask);
                     self.packed(P::Packuswb, lo, hi)
                 }
-                _ => self.lanes_via_gprs(op, a, b)?,
+                _ => self.i64x2_mul(a, b),
             },
             VectorOp::MinS | VectorOp::MaxS | VectorOp::MinU | VectorOp::MaxU => self.min_max(op, lanes, a, b)?,
         })
@@ -345,11 +327,12 @@ impl Lower<'_> {
         if let Some(direct) = direct {
             return Ok(self.packed(direct, a, b));
         }
-        if lanes == Lanes::I64x2 {
-            return self.lanes_via_gprs(op, a, b);
-        }
         let unsigned = matches!(op, VectorOp::MinU | VectorOp::MaxU);
-        let greater = self.signed_gt(lanes, a, b, unsigned).expect("narrow lanes compare");
+        let greater = if lanes == Lanes::I64x2 {
+            self.i64x2_gt(a, b, unsigned)
+        } else {
+            self.signed_gt(lanes, a, b, unsigned).expect("narrow lanes compare")
+        };
         Ok(if matches!(op, VectorOp::MinS | VectorOp::MinU) {
             self.blend(greater, b, a)
         } else {
@@ -523,15 +506,6 @@ impl Lower<'_> {
         Ok(())
     }
 
-    fn vector_temp(&mut self, vector: VReg) -> u32 {
-        let slot = self.temp_slot(32, 16);
-        self.push(MInst::VectorStore {
-            src: virt(vector),
-            dst: Amode::Slot { slot, offset: 0 },
-        });
-        slot
-    }
-
     pub fn lower_extract_lane(&mut self, inst: Inst, lanes: Lanes, lane: u8, arg: Value) -> Lowered<()> {
         let vector = self.get_one(arg)?;
         let dst = self.result(inst, 0).one();
@@ -669,7 +643,7 @@ impl Lower<'_> {
                     src: virt(scalar),
                     imm: lane,
                 });
-                return Ok(());
+                Ok(())
             }
             Lanes::I64x2 if self.has(features::SSE41) => {
                 self.copy(RegClass::Float, dst, vector);
@@ -679,7 +653,7 @@ impl Lower<'_> {
                     src: virt(scalar),
                     imm: lane,
                 });
-                return Ok(());
+                Ok(())
             }
             Lanes::I64x2 => {
                 if lane == 1 {
@@ -708,7 +682,7 @@ impl Lower<'_> {
                         imm: 0xe4,
                     });
                 }
-                return Ok(());
+                Ok(())
             }
             Lanes::F64x2 => {
                 if lane == 1 {
@@ -727,7 +701,7 @@ impl Lower<'_> {
                         imm: 0xe4,
                     });
                 }
-                return Ok(());
+                Ok(())
             }
             Lanes::I32x4 if self.has(features::SSE41) => {
                 self.copy(RegClass::Float, dst, vector);
@@ -737,7 +711,7 @@ impl Lower<'_> {
                     src: virt(scalar),
                     imm: lane,
                 });
-                return Ok(());
+                Ok(())
             }
             Lanes::I32x4 | Lanes::F32x4 => {
                 let elem = if lanes == Lanes::I32x4 {
@@ -818,7 +792,7 @@ impl Lower<'_> {
                     }
                     _ => unreachable!("lane out of range"),
                 }
-                return Ok(());
+                Ok(())
             }
             Lanes::I8x16 if self.has(features::SSE41) => {
                 self.copy(RegClass::Float, dst, vector);
@@ -828,23 +802,60 @@ impl Lower<'_> {
                     src: virt(scalar),
                     imm: lane,
                 });
-                return Ok(());
+                Ok(())
             }
-            Lanes::I8x16 => {}
+            Lanes::I8x16 => {
+                let word_index = lane / 2;
+                let word = self.int();
+                self.push(MInst::Pextrw {
+                    dst: virt(word),
+                    src: virt(vector),
+                    imm: word_index,
+                });
+                let byte_val = self.int();
+                self.push(MInst::Extend {
+                    signed: false,
+                    from: Width::W8,
+                    to: Width::W32,
+                    dst: virt(byte_val),
+                    src: virt(scalar),
+                });
+                if lane % 2 == 0 {
+                    self.push(MInst::AluImm {
+                        op: AluOp::And,
+                        width: Width::W32,
+                        dst: virt(word),
+                        imm: 0xff00,
+                    });
+                } else {
+                    self.push(MInst::AluImm {
+                        op: AluOp::And,
+                        width: Width::W32,
+                        dst: virt(word),
+                        imm: 0x00ff,
+                    });
+                    self.push(MInst::Shift {
+                        op: ShiftOp::Shl,
+                        width: Width::W32,
+                        dst: virt(byte_val),
+                        amount: 8,
+                    });
+                }
+                self.push(MInst::Alu {
+                    op: AluOp::Or,
+                    width: Width::W32,
+                    dst: virt(word),
+                    src: virt(byte_val),
+                });
+                self.copy(RegClass::Float, dst, vector);
+                self.push(MInst::Pinsrw {
+                    dst: virt(dst),
+                    src: virt(word),
+                    imm: word_index,
+                });
+                Ok(())
+            }
         }
-        let slot = self.vector_temp(vector);
-        let offset = i32::from(lane) * (lanes.lane_bits() / 8) as i32;
-        let at = Amode::Slot { slot, offset };
-        self.push(MInst::Store {
-            width: crate::lower::int_width(lanes.lane()),
-            src: virt(scalar),
-            dst: at,
-        });
-        self.push(MInst::VectorLoad {
-            dst: virt(dst),
-            src: Amode::Slot { slot, offset: 0 },
-        });
-        Ok(())
     }
 
     pub fn lower_movemask(&mut self, inst: Inst, lanes: Lanes, arg: Value) -> Lowered<()> {
@@ -1076,6 +1087,68 @@ impl Lower<'_> {
             let mask_b = self.vector_const(u128::from_le_bytes(from_b));
             let right = self.packed(PackedOp::Pshufb, b, mask_b);
             return self.packed(PackedOp::Por, left, right);
+        }
+        let b0 = bytes[0];
+        if bytes.iter().all(|&select| select == b0) {
+            let src = if b0 < 16 { a } else { b };
+            let lane = b0 % 16;
+            let word = self.int();
+            self.push(MInst::Pextrw {
+                dst: virt(word),
+                src: virt(src),
+                imm: lane / 2,
+            });
+            if lane % 2 == 1 {
+                self.push(MInst::Shift {
+                    op: ShiftOp::Shr,
+                    width: Width::W32,
+                    dst: virt(word),
+                    amount: 8,
+                });
+            }
+            let moved = self.float();
+            self.push(MInst::MovToXmm {
+                width: Width::W32,
+                dst: virt(moved),
+                src: virt(word),
+            });
+            self.push(MInst::Packed {
+                op: PackedOp::Punpcklbw,
+                dst: virt(moved),
+                src: virt(moved),
+            });
+            let low = self.float();
+            self.push(MInst::PackedImm {
+                op: PackedImmOp::Pshuflw,
+                dst: virt(low),
+                src: virt(moved),
+                imm: 0,
+            });
+            return self.pshufd(low, 0);
+        }
+        if b0 % 2 == 0 && bytes[1] == b0 + 1 && bytes.as_chunks::<2>().0.iter().all(|chunk| chunk[0] == b0 && chunk[1] == b0 + 1) {
+            let src = if b0 < 16 { a } else { b };
+            let word_lane = (b0 % 16) / 2;
+            let word = self.int();
+            self.push(MInst::Pextrw {
+                dst: virt(word),
+                src: virt(src),
+                imm: word_lane,
+            });
+            let moved = self.float();
+            self.push(MInst::MovToXmm {
+                width: Width::W32,
+                dst: virt(moved),
+                src: virt(word),
+            });
+            let low = self.float();
+            self.push(MInst::PackedImm {
+                op: PackedImmOp::Pshuflw,
+                dst: virt(low),
+                src: virt(moved),
+                imm: 0,
+            });
+            return self.pshufd(low, 0);
         }
         let source = self.temp_slot(32, 16);
         self.push(MInst::VectorStore {

@@ -452,13 +452,26 @@ impl World {
     }
 
     #[inline]
+    pub fn dyn_preds_of(&self, dyn_id: u32) -> Option<&[crate::deps::DynPred]> {
+        if (dyn_id & crate::ty::SCRATCH_BIT) != 0 {
+            self.tys.scratch_dyn_preds(dyn_id)
+        } else {
+            self.ext.dyn_preds.get(dyn_id as usize).map(Vec::as_slice)
+        }
+    }
+
+    #[inline]
     pub fn layout_id(&self, ty: Ty) -> Option<u32> {
+        if ty.is_scratch() {
+            return None;
+        }
         let id = *self.layout_of.get(ty.0 as usize)?;
         if id == NONE { None } else { Some(id) }
     }
 
     #[inline]
     pub fn set_layout_id(&mut self, ty: Ty, id: u32) {
+        assert!(!ty.is_scratch(), "cannot cache layout for scratch type");
         let idx = ty.0 as usize;
         if idx >= self.layout_of.len() {
             self.layout_of.resize(idx + 1, NONE);
@@ -607,6 +620,7 @@ impl World {
     }
 
     pub fn extract_delta_with_syms(&self, base_tys: u32, base_defs: u32, base_dyns: u32, base_syms: u32) -> WorkerWorldDelta {
+        assert!(!self.tys.has_scratch(), "cannot extract delta while scratch overlay is active");
         let bt = base_tys as usize;
         let base_args = self.tys.args_start[bt] as usize;
         let kind = self.tys.kind[bt..].to_vec();
@@ -880,6 +894,7 @@ pub struct WorldSnapshot {
 
 impl WorldSnapshot {
     pub fn from_world(world: &World, _dep_records: Vec<&'static [u8]>, impls_index: Option<ImplsBySelfIndex>) -> WorldSnapshot {
+        assert!(!world.tys.has_scratch(), "cannot snapshot world while scratch overlay is active");
         WorldSnapshot {
             base_tys: world.tys.len() as u32,
             base_defs: world.def_kind.len() as u32,

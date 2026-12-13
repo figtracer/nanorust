@@ -1215,7 +1215,8 @@ pub fn check(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
     }
 
     let core_steps = check_core_hot_cache_and_keepalive(seed, &mut prng, &blob_pool, &pre_keys)?;
-    stats.keys += steps + core_steps;
+    let lz4_steps = check_lz4_codec(seed, &mut prng)?;
+    stats.keys += steps + core_steps + lz4_steps;
     Ok(())
 }
 
@@ -1281,7 +1282,7 @@ impl KeepAlivePoolSim {
 
     fn take_pooled(&mut self, now_tick: u64) -> Option<SimConn> {
         while let Some(conn) = self.idle_pool.pop() {
-            if now_tick.saturating_sub(conn.idle_since_tick) < POOL_IDLE_TTL_TICKS {
+            if armed(Canary::CasKeepAliveStaleReuse) || now_tick.saturating_sub(conn.idle_since_tick) < POOL_IDLE_TTL_TICKS {
                 return Some(conn);
             }
             self.close_conn(conn);
@@ -1291,11 +1292,50 @@ impl KeepAlivePoolSim {
 
     fn put_pooled(&mut self, mut conn: SimConn, now_tick: u64) {
         conn.idle_since_tick = now_tick;
-        if self.idle_pool.len() < POOL_IDLE_CAP_MAX {
+        if armed(Canary::CasKeepAlivePoolOverflow) || self.idle_pool.len() < POOL_IDLE_CAP_MAX {
             self.idle_pool.push(conn);
         } else {
             self.close_conn(conn);
         }
+    }
+
+    fn exchange_concurrent_burst(&mut self, now_tick: u64, concurrency: usize, seed: u64, step: u64) -> Result<(), Violation> {
+        let mut active = Vec::with_capacity(concurrency);
+        for _ in 0..concurrency {
+            let conn = if let Some(pooled) = self.take_pooled(now_tick) {
+                if now_tick.saturating_sub(pooled.idle_since_tick) >= POOL_IDLE_TTL_TICKS {
+                    return Err(violation(
+                        "CasKeepAliveStaleReuse",
+                        seed,
+                        format!("step={step}: reused expired idle connection in concurrent burst"),
+                    ));
+                }
+                if pooled.server_gen == self.server_gen && self.reactor_open.contains(&pooled.id) {
+                    self.total_reuses += 1;
+                    pooled
+                } else {
+                    self.close_conn(pooled);
+                    self.total_reconnects += 1;
+                    match self.open_fresh(now_tick) {
+                        Ok(fresh) => fresh,
+                        Err(Refusal::Full) => break,
+                        Err(other) => return Err(violation("CasKeepAliveConnect", seed, format!("{other:?}"))),
+                    }
+                }
+            } else {
+                match self.open_fresh(now_tick) {
+                    Ok(fresh) => fresh,
+                    Err(Refusal::Full) => break,
+                    Err(other) => return Err(violation("CasKeepAliveConnect", seed, format!("{other:?}"))),
+                }
+            };
+            active.push(conn);
+        }
+        for mut conn in active {
+            conn.requests_served += 1;
+            self.put_pooled(conn, now_tick);
+        }
+        Ok(())
     }
 
     fn exchange_burst(
@@ -1610,7 +1650,6 @@ fn check_core_hot_cache_and_keepalive(
                 }
             }
         }
-        core.check();
         if core.hot_cache_bytes() > hot_max_bytes {
             return Err(violation(
                 "CasHotCacheBudgetExceeded",
@@ -1618,6 +1657,7 @@ fn check_core_hot_cache_and_keepalive(
                 format!("step={step}: hot_cache_bytes={} > {hot_max_bytes}", core.hot_cache_bytes()),
             ));
         }
+        core.check();
         pool_sim.verify(seed, step)?;
     }
 
@@ -1674,6 +1714,11 @@ fn check_core_hot_cache_and_keepalive(
     pool_sim.exchange_burst(now_tick + 1, 4, false, false, seed, steps + 1)?;
     pool_sim.exchange_burst(now_tick + 2, 2, false, false, seed, steps + 2)?;
     pool_sim.verify(seed, steps + 2)?;
+    pool_sim.exchange_concurrent_burst(now_tick + 3, POOL_IDLE_CAP_MAX + 4, seed, steps + 3)?;
+    pool_sim.verify(seed, steps + 3)?;
+    let stale_tick = now_tick + 3 + POOL_IDLE_TTL_TICKS + 2;
+    pool_sim.exchange_burst(stale_tick, 2, false, false, seed, steps + 4)?;
+    pool_sim.verify(seed, steps + 4)?;
     if pool_sim.total_reuses == 0 || pool_sim.total_pipelined == 0 {
         return Err(violation(
             "CasKeepAliveNotExercised",
@@ -1685,4 +1730,175 @@ fn check_core_hot_cache_and_keepalive(
         ));
     }
     Ok(steps)
+}
+
+fn check_lz4_codec(seed: u64, prng: &mut Prng) -> Result<u64, Violation> {
+    use nanorust::lz4;
+    let mut checks = 0u64;
+
+    let mut samples: Vec<Vec<u8>> = vec![
+        Vec::new(),
+        vec![0x42],
+        b"NRLZ".to_vec(),
+        b"NRLZshort-payload".to_vec(),
+        vec![0u8; 4096],
+        (0..2048).map(|i| (i % 7) as u8).collect(),
+        (0..10000).map(|i| ((i / 13) % 19) as u8).collect(),
+    ];
+
+    let mut elf_like = Vec::with_capacity(8192);
+    elf_like.extend_from_slice(b"ELF ");
+    for block in 0..32u32 {
+        elf_like.extend_from_slice(&[0u8; 64]);
+        for j in 0..16u32 {
+            elf_like.extend_from_slice(&(block.wrapping_mul(17).wrapping_add(j)).to_le_bytes());
+        }
+        for _ in 0..16 {
+            elf_like.extend_from_slice(&prng.next_u64().to_le_bytes());
+        }
+    }
+    samples.push(elf_like);
+
+    let mut random_incompressible = Vec::with_capacity(2048);
+    for _ in 0..256 {
+        random_incompressible.extend_from_slice(&prng.next_u64().to_le_bytes());
+    }
+    samples.push(random_incompressible.clone());
+
+    for (idx, sample) in samples.iter().enumerate() {
+        let compressed = lz4::compress_block(sample);
+        let compressed_again = lz4::compress_block(sample);
+        if compressed != compressed_again {
+            return Err(violation(
+                "StoreLz4Nondeterministic",
+                seed,
+                format!("sample {idx}: compress_block was not deterministic"),
+            ));
+        }
+        let decoded = lz4::decompress_block(&compressed, sample.len())
+            .map_err(|err| violation("StoreLz4Roundtrip", seed, format!("sample {idx}: block decode failed: {err}")))?;
+        if decoded != *sample {
+            return Err(violation("StoreLz4Roundtrip", seed, format!("sample {idx}: block mismatch")));
+        }
+
+        let framed = lz4::maybe_compress_with_enabled(sample, true);
+        let restored = lz4::maybe_decompress(&framed)
+            .map_err(|err| violation("StoreLz4FrameRoundtrip", seed, format!("sample {idx}: frame decode failed: {err}")))?;
+        if restored.as_ref() != sample.as_slice() {
+            return Err(violation("StoreLz4FrameRoundtrip", seed, format!("sample {idx}: frame mismatch")));
+        }
+        checks += 1;
+    }
+
+    let bypassed = lz4::maybe_compress_with_enabled(&random_incompressible, true);
+    if !lz4::is_frame(&random_incompressible) && lz4::is_frame(&bypassed) {
+        let ratio = (bypassed.len() as u64).saturating_mul(100) / (random_incompressible.len() as u64);
+        if ratio >= 92 {
+            return Err(violation(
+                "StoreLz4BypassViolated",
+                seed,
+                format!("incompressible payload was framed at {ratio}%"),
+            ));
+        }
+    }
+
+    let structured = &samples[5];
+    let valid_frame = lz4::compress_frame(structured);
+
+    let mut inflated_len = valid_frame.clone();
+    let bad_hi = (structured.len() as u64 + 1).to_le_bytes();
+    inflated_len[4..12].copy_from_slice(&bad_hi);
+    if lz4::decompress_frame(&inflated_len).is_ok() {
+        return Err(violation(
+            "StoreLz4CorruptLength",
+            seed,
+            "accepted frame with inflated uncompressed_len".to_string(),
+        ));
+    }
+
+    let mut deflated_len = valid_frame.clone();
+    let bad_lo = (structured.len() as u64 - 1).to_le_bytes();
+    deflated_len[4..12].copy_from_slice(&bad_lo);
+    if lz4::decompress_frame(&deflated_len).is_ok() {
+        return Err(violation(
+            "StoreLz4CorruptLength",
+            seed,
+            "accepted frame with deflated uncompressed_len".to_string(),
+        ));
+    }
+
+    let mut huge_len = valid_frame.clone();
+    huge_len[4..12].copy_from_slice(&u64::MAX.to_le_bytes());
+    if lz4::decompress_frame(&huge_len).is_ok() {
+        return Err(violation(
+            "StoreLz4CorruptLength",
+            seed,
+            "accepted frame with u64::MAX uncompressed_len".to_string(),
+        ));
+    }
+
+    let mut bomb = valid_frame.clone();
+    bomb[4..12].copy_from_slice(&(256u64 * 1024 * 1024).to_le_bytes());
+    if lz4::decompress_frame(&bomb).is_ok() {
+        return Err(violation(
+            "StoreLz4CorruptLength",
+            seed,
+            "accepted frame with decompression-bomb length".to_string(),
+        ));
+    }
+
+    if valid_frame.len() > lz4::FRAME_HEADER_BYTES + 2 {
+        let trunc = &valid_frame[..valid_frame.len() - 2];
+        if lz4::decompress_frame(trunc).is_ok() {
+            return Err(violation(
+                "StoreLz4TruncatedAccepted",
+                seed,
+                "accepted truncated LZ4 frame".to_string(),
+            ));
+        }
+    }
+
+    let zero_offset_frame = {
+        let mut f = Vec::new();
+        f.extend_from_slice(&lz4::FRAME_MAGIC);
+        f.extend_from_slice(&8u64.to_le_bytes());
+        f.extend_from_slice(&[0x40, b'a', b'b', b'c', b'd', 0x00, 0x00]);
+        f
+    };
+    if lz4::decompress_frame(&zero_offset_frame).is_ok() {
+        return Err(violation(
+            "StoreLz4ZeroOffsetAccepted",
+            seed,
+            "accepted LZ4 frame with zero match offset".to_string(),
+        ));
+    }
+
+    for _ in 0..16 {
+        let mut mutated = valid_frame.clone();
+        let cut = prng.index(mutated.len());
+        if prng.chance(500) {
+            mutated.truncate(cut);
+        } else {
+            mutated[cut] ^= (1 + prng.index(255)) as u8;
+        }
+        if let Ok(decoded) = lz4::decompress_frame(&mutated) {
+            let Ok(declared) = lz4::peek_uncompressed_len(&mutated) else {
+                return Err(violation(
+                    "StoreLz4CorruptHeaderAccepted",
+                    seed,
+                    "decoded frame whose header fails peek".to_string(),
+                ));
+            };
+            if decoded.len() as u64 != declared {
+                return Err(violation(
+                    "StoreLz4CorruptLength",
+                    seed,
+                    format!("decoded {} bytes != declared {declared}", decoded.len()),
+                ));
+            }
+        }
+        checks += 1;
+    }
+
+    Ok(checks)
 }
