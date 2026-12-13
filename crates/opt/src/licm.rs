@@ -557,7 +557,18 @@ fn rotate_one_loop(body: &mut Body) -> bool {
         if exit_used_count > 0 && (cfg.edges_in[exit_block.index()] != 1 || body.blocks[exit_block.index()].catch) {
             continue;
         }
-        if body_used_count > 16 || body.blocks[exit_block.index()].params.len() + exit_used_count > 16 {
+        let body_scalar_used = header_defs
+            .iter()
+            .enumerate()
+            .filter(|&(i, v)| used_in_body[i] && body.value_type(*v) != Type::V128)
+            .count();
+        let exit_scalar_used = header_defs
+            .iter()
+            .enumerate()
+            .filter(|&(i, v)| used_in_exit[i] && body.value_type(*v) != Type::V128)
+            .count();
+        let exit_total = body.blocks[exit_block.index()].params.len() + exit_used_count;
+        if body_used_count > 28 || body_scalar_used > 16 || exit_total > 28 || exit_scalar_used > 16 {
             continue;
         }
         let mut body_dom_blocks: Vec<Block> = Vec::new();
@@ -1282,7 +1293,8 @@ fn round(
                         noalias,
                         hoist.dom_nonnull,
                         hoist.dom_derefs,
-                    ) || strength_reduce_ivs(body, &cfg, lp, in_loop, pre))
+                    ) || countdown_iv(body, &cfg, lp, in_loop, pre)
+                        || strength_reduce_ivs(body, &cfg, lp, in_loop, pre))
                 {
                     for block in &lp.blocks {
                         in_loop[block.index()] = false;
@@ -1858,27 +1870,32 @@ fn forward_loop_loads(
         return false;
     }
     let mut stores: Vec<(Block, Inst, Loc, Type, Value)> = Vec::new();
+    let mut volatile_locs: Vec<Loc> = Vec::new();
     let mut has_calls = false;
     for &block in &lp.blocks {
         for &inst in &body.blocks[block.index()].insts {
             match body.insts[inst.index()] {
                 InstData::Store { flags, offset, args } => {
-                    if flags.volatile {
-                        return false;
-                    }
                     let ty = body.value_type(args[0]);
                     let (root, base) = root_of(body, args[1], i64::from(offset));
-                    stores.push((
-                        block,
-                        inst,
-                        Loc {
-                            root,
-                            offset: base,
-                            size: ty.bytes(),
-                        },
-                        ty,
-                        args[0],
-                    ));
+                    let loc = Loc {
+                        root,
+                        offset: base,
+                        size: ty.bytes(),
+                    };
+                    if flags.volatile {
+                        volatile_locs.push(loc);
+                        continue;
+                    }
+                    stores.push((block, inst, loc, ty, args[0]));
+                }
+                InstData::Load { ty, flags, offset, addr } if flags.volatile => {
+                    let (root, base) = root_of(body, addr, i64::from(offset));
+                    volatile_locs.push(Loc {
+                        root,
+                        offset: base,
+                        size: ty.bytes(),
+                    });
                 }
                 InstData::Call { .. } | InstData::TailCall { .. } | InstData::Invoke { .. } => {
                     if !is_readonly_call(module, readonly, body.insts[inst.index()]) {
@@ -1893,7 +1910,6 @@ fn forward_loop_loads(
                 | InstData::AtomicRmw { .. }
                 | InstData::AtomicCas { .. }
                 | InstData::Fence { .. } => return false,
-                InstData::Load { flags, .. } if flags.volatile => return false,
                 _ => {}
             }
         }
@@ -1979,6 +1995,9 @@ fn forward_loop_loads(
                 if has_calls && memory.call_clobbers(loc) {
                     continue;
                 }
+                if volatile_locs.iter().any(|&vl| memory.may_alias(loc, vl)) {
+                    continue;
+                }
                 let mut matched_store: Option<(Block, Inst, Value)> = None;
                 let mut ok = true;
                 for &(sblock, sinst, sloc, sty, sval) in &stores {
@@ -2049,6 +2068,198 @@ fn forward_loop_loads(
         repl.set(old_val, phi);
     }
     repl.apply(body);
+    true
+}
+
+fn countdown_iv(body: &mut Body, cfg: &Cfg, lp: &Loop, in_loop: &[bool], pre: Block) -> bool {
+    if body.blocks[lp.header.index()].catch || cfg.edges_in[lp.header.index()] != 2 {
+        return false;
+    }
+    let preds = cfg.preds(lp.header);
+    if preds.len() != 2 {
+        return false;
+    }
+    let latch = if preds[0] == pre {
+        preds[1]
+    } else if preds[1] == pre {
+        preds[0]
+    } else {
+        return false;
+    };
+    if !in_loop[latch.index()] {
+        return false;
+    }
+    let Some(pre_term) = body.terminator(pre) else {
+        return false;
+    };
+    if !matches!(body.insts[pre_term.index()], InstData::Jump { .. }) {
+        return false;
+    }
+    let Some(latch_term) = body.terminator(latch) else {
+        return false;
+    };
+    let InstData::Brif {
+        cond,
+        then_dest,
+        else_dest,
+    } = body.insts[latch_term.index()]
+    else {
+        return false;
+    };
+    let then_blk = body.block_calls[then_dest.index()].block;
+    let else_blk = body.block_calls[else_dest.index()].block;
+    let (continue_on_true, latch_call) = if then_blk == lp.header && !in_loop[else_blk.index()] {
+        (true, then_dest)
+    } else if else_blk == lp.header && !in_loop[then_blk.index()] {
+        (false, else_dest)
+    } else {
+        return false;
+    };
+    let mut pre_call = None;
+    crate::cfg::for_each_successor(body, pre_term, |call| {
+        if body.block_calls[call.index()].block == lp.header {
+            pre_call = Some(call);
+        }
+    });
+    let Some(pre_call) = pre_call else {
+        return false;
+    };
+    let nanorust_ir::ValueDef::Result(cmp_inst, 0) = body.values[cond.index()].def else {
+        return false;
+    };
+    let InstData::Icmp {
+        cond: raw_cc,
+        args: cmp_args,
+    } = body.insts[cmp_inst.index()]
+    else {
+        return false;
+    };
+    let header_params = body.blocks[lp.header.index()].params.clone();
+    let mut pre_args = body.block_call_args(pre_call).to_vec();
+    let latch_args = body.block_call_args(latch_call).to_vec();
+    if header_params.len() != pre_args.len() || header_params.len() != latch_args.len() {
+        return false;
+    }
+    let mut matched = None;
+    for (pi, &iv) in header_params.iter().enumerate() {
+        let ty = body.value_type(iv);
+        if !matches!(ty, Type::I32 | Type::I64) {
+            continue;
+        }
+        let Some(c0_raw) = iconst_of(body, pre_args[pi]) else {
+            continue;
+        };
+        let mask = ty.mask();
+        let c0 = c0_raw & mask;
+        let next = latch_args[pi];
+        let nanorust_ir::ValueDef::Result(next_inst, 0) = body.values[next.index()].def else {
+            continue;
+        };
+        let InstData::Binary {
+            op: nanorust_ir::BinaryOp::Iadd,
+            args: add_args,
+        } = body.insts[next_inst.index()]
+        else {
+            continue;
+        };
+        let one_val = if add_args[0] == iv && iconst_of(body, add_args[1]).is_some_and(|k| (k & mask) == 1) {
+            add_args[1]
+        } else if add_args[1] == iv && iconst_of(body, add_args[0]).is_some_and(|k| (k & mask) == 1) {
+            add_args[0]
+        } else {
+            continue;
+        };
+        let (cc, limit_val) = if cmp_args[0] == next {
+            (raw_cc, cmp_args[1])
+        } else if cmp_args[1] == next {
+            let swapped = match raw_cc {
+                nanorust_ir::IntCC::Eq => nanorust_ir::IntCC::Eq,
+                nanorust_ir::IntCC::Ne => nanorust_ir::IntCC::Ne,
+                nanorust_ir::IntCC::Ult => nanorust_ir::IntCC::Ugt,
+                nanorust_ir::IntCC::Ule => nanorust_ir::IntCC::Uge,
+                nanorust_ir::IntCC::Ugt => nanorust_ir::IntCC::Ult,
+                nanorust_ir::IntCC::Uge => nanorust_ir::IntCC::Ule,
+                nanorust_ir::IntCC::Slt => nanorust_ir::IntCC::Sgt,
+                nanorust_ir::IntCC::Sle => nanorust_ir::IntCC::Sge,
+                nanorust_ir::IntCC::Sgt => nanorust_ir::IntCC::Slt,
+                nanorust_ir::IntCC::Sge => nanorust_ir::IntCC::Sle,
+            };
+            (swapped, cmp_args[0])
+        } else {
+            continue;
+        };
+        let Some(limit_raw) = iconst_of(body, limit_val) else {
+            continue;
+        };
+        let limit = limit_raw & mask;
+        if c0 >= limit {
+            continue;
+        }
+        let trips = limit - c0;
+        let cond_ok = if continue_on_true {
+            matches!(cc, nanorust_ir::IntCC::Ult | nanorust_ir::IntCC::Ne)
+                || (cc == nanorust_ir::IntCC::Slt && limit < (1u128 << (ty.bits() - 1)))
+        } else {
+            matches!(cc, nanorust_ir::IntCC::Uge | nanorust_ir::IntCC::Eq)
+                || (cc == nanorust_ir::IntCC::Sge && limit < (1u128 << (ty.bits() - 1)))
+        };
+        if !cond_ok || trips == 0 {
+            continue;
+        }
+        matched = Some((pi, iv, ty, next, next_inst, one_val, trips));
+        break;
+    }
+    let Some((pi, iv, ty, next, next_inst, one_val, trips)) = matched else {
+        return false;
+    };
+    let mut iv_uses = 0u32;
+    let mut next_uses = 0u32;
+    let mut cond_uses = 0u32;
+    for &b in &body.layout {
+        for &inst in &body.blocks[b.index()].insts {
+            body.for_each_arg(inst, |v| {
+                if v == iv {
+                    iv_uses += 1;
+                }
+                if v == next {
+                    next_uses += 1;
+                }
+                if v == cond {
+                    cond_uses += 1;
+                }
+            });
+        }
+    }
+    if iv_uses != 1 || next_uses != 2 || cond_uses != 1 {
+        return false;
+    }
+    let term = body.blocks[pre.index()].insts.pop().expect("preheader terminator");
+    let init_inst = body.append_inst(pre, InstData::Iconst { ty, imm: trips }, &[ty]);
+    let new_init = body.inst_results(init_inst)[0];
+    let zero_inst = body.append_inst(pre, InstData::Iconst { ty, imm: 0 }, &[ty]);
+    let zero_val = body.inst_results(zero_inst)[0];
+    body.blocks[pre.index()].insts.push(term);
+    pre_args[pi] = new_init;
+    set_call(body, pre_call, lp.header, &pre_args);
+    body.insts[next_inst.index()] = InstData::Binary {
+        op: nanorust_ir::BinaryOp::Isub,
+        args: [iv, one_val],
+    };
+    body.insts[cmp_inst.index()] = InstData::Icmp {
+        cond: if continue_on_true {
+            nanorust_ir::IntCC::Ne
+        } else {
+            nanorust_ir::IntCC::Eq
+        },
+        args: [next, zero_val],
+    };
+    if let Some(cmp_pos) = body.blocks[latch.index()].insts.iter().position(|&i| i == cmp_inst)
+        && let Some(next_pos) = body.blocks[latch.index()].insts.iter().position(|&i| i == next_inst)
+        && next_pos + 1 < cmp_pos
+    {
+        body.blocks[latch.index()].insts.remove(next_pos);
+        body.blocks[latch.index()].insts.insert(cmp_pos - 1, next_inst);
+    }
     true
 }
 

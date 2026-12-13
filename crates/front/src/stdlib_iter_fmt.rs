@@ -9110,7 +9110,7 @@ impl<'a> Lower<'a> {
             return Ok(None);
         }
         let tsig = Signature::new(&[Type::Ptr, Type::Ptr], &ret_ir);
-        let name = format!("__front_fmt_str_ref_{trait_def}");
+        let name = format!("__front_fmt_str_ref_{:016x}", self.stable_def_hash(trait_def));
         let thunk_id = self
             .ctx
             .get_or_declare_func(self.module, &name, tsig.clone(), Linkage::Local, Visibility::Default);
@@ -9138,7 +9138,7 @@ impl<'a> Lower<'a> {
             return Ok(None);
         }
         let tsig = Signature::new(&[Type::Ptr, Type::Ptr], &ret_ir);
-        let name = format!("__front_fmt_string_{trait_def}");
+        let name = format!("__front_fmt_string_{:016x}", self.stable_def_hash(trait_def));
         let thunk_id = self
             .ctx
             .get_or_declare_func(self.module, &name, tsig.clone(), Linkage::Local, Visibility::Default);
@@ -9175,7 +9175,7 @@ impl<'a> Lower<'a> {
             return Ok(None);
         }
         let tsig = Signature::new(&[Type::Ptr, Type::Ptr], &ret_ir);
-        let name = format!("__front_fmt_cow_str_{trait_def}");
+        let name = format!("__front_fmt_cow_str_{:016x}", self.stable_def_hash(trait_def));
         let thunk_id = self
             .ctx
             .get_or_declare_func(self.module, &name, tsig.clone(), Linkage::Local, Visibility::Default);

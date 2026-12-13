@@ -168,13 +168,40 @@ fn ieee_fminmax_nan_prop(fx: &mut FunctionCx<'_, '_>, is_max: bool, a: Value, b:
     fx.b.select(uno, nan, base)
 }
 
-fn lane_float_binary(fx: &mut FunctionCx<'_, '_>, op: &str, _ty: Type, a: Value, b: Value) -> Option<Value> {
+fn lane_float_binary(fx: &mut FunctionCx<'_, '_>, op: &str, ty: Type, a: Value, b: Value) -> Option<Value> {
     Some(match op {
         "fmaxnm" | "fmaxnmp" => fx.b.binary(BinaryOp::Fmax, a, b),
         "fminnm" | "fminnmp" => fx.b.binary(BinaryOp::Fmin, a, b),
         "fmax" | "fmaxp" => ieee_fminmax_nan_prop(fx, true, a, b),
         "fmin" | "fminp" => ieee_fminmax_nan_prop(fx, false, a, b),
         "fadd" | "faddp" => fx.b.binary(BinaryOp::Fadd, a, b),
+        "fabd" => {
+            let diff = fx.b.binary(BinaryOp::Fsub, a, b);
+            fx.b.unary(nanorust_ir::UnaryOp::Fabs, diff)
+        }
+        "fmulx" => fx.b.binary(BinaryOp::Fmul, a, b),
+        "frecps" => {
+            let two_bits = if ty == Type::F32 {
+                u64::from(2.0f32.to_bits())
+            } else {
+                2.0f64.to_bits()
+            };
+            let two = fx.b.fconst(ty, two_bits);
+            let prod = fx.b.binary(BinaryOp::Fmul, a, b);
+            fx.b.binary(BinaryOp::Fsub, two, prod)
+        }
+        "frsqrts" => {
+            let (three_bits, half_bits) = if ty == Type::F32 {
+                (u64::from(3.0f32.to_bits()), u64::from(0.5f32.to_bits()))
+            } else {
+                (3.0f64.to_bits(), 0.5f64.to_bits())
+            };
+            let three = fx.b.fconst(ty, three_bits);
+            let half = fx.b.fconst(ty, half_bits);
+            let prod = fx.b.binary(BinaryOp::Fmul, a, b);
+            let diff = fx.b.binary(BinaryOp::Fsub, three, prod);
+            fx.b.binary(BinaryOp::Fmul, diff, half)
+        }
         _ => return None,
     })
 }
@@ -262,6 +289,92 @@ fn lane_binary(fx: &mut FunctionCx<'_, '_>, op: &str, ty: Type, a: Value, b: Val
             };
             fx.b.select(left, shifted_left, shifted_right)
         }
+        "shsub" | "uhsub" => {
+            let (x, y) = (widen(fx, a)?, widen(fx, b)?);
+            let diff = fx.b.binary(BinaryOp::Isub, x, y);
+            let one = imm(fx, wide_ty, 1);
+            let half = fx.b.binary(BinaryOp::Sshr, diff, one);
+            fx.convert_int(half, ty, false)?
+        }
+        "suqadd" | "usqadd" => {
+            let dst_signed = op == "suqadd";
+            let x = fx.convert_int(a, wide_ty, dst_signed)?;
+            let y = fx.convert_int(b, wide_ty, !dst_signed)?;
+            let sum = fx.b.binary(BinaryOp::Iadd, x, y);
+            clamp(fx, sum, ty, dst_signed)?
+        }
+        "sqshl" | "uqshl" | "sqshlu" | "srshl" | "urshl" | "sqrshl" | "uqrshl" => {
+            let is_sqshlu = op == "sqshlu";
+            let src_signed = op.starts_with('s');
+            let dst_signed = src_signed && !is_sqshlu;
+            let sat = matches!(op, "sqshl" | "uqshl" | "sqshlu" | "sqrshl" | "uqrshl");
+            let round = matches!(op, "srshl" | "urshl" | "sqrshl" | "uqrshl");
+            let byte = fx.convert_int(b, Type::I8, false)?;
+            let count = fx.convert_int(byte, Type::I128, true)?;
+            let zero128 = imm(fx, Type::I128, 0);
+            let one128 = imm(fx, Type::I128, 1);
+            let bits_val = imm(fx, Type::I128, i128::from(ty.bits()));
+            let max_shift = imm(fx, Type::I128, i128::from(ty.bits() - 1));
+            let left = fx.b.icmp(IntCC::Sge, count, zero128);
+            let a128 = fx.convert_int(a, Type::I128, src_signed)?;
+
+            let left_oob = fx.b.icmp(IntCC::Sge, count, bits_val);
+            let left_clamped = fx.b.select(left_oob, zero128, count);
+            let shl = fx.b.binary(BinaryOp::Ishl, a128, left_clamped);
+            let left_res = if !sat {
+                let raw = fx.b.select(left_oob, zero128, shl);
+                fx.convert_int(raw, ty, false)?
+            } else if dst_signed {
+                let (smin, smax) = bounds(ty, true);
+                let smin_v = imm(fx, Type::I128, smin);
+                let smax_v = imm(fx, Type::I128, smax);
+                let a_zero = fx.b.icmp(IntCC::Eq, a128, zero128);
+                let a_pos = fx.b.icmp(IntCC::Sgt, a128, zero128);
+                let oob_nz = fx.b.select(a_pos, smax_v, smin_v);
+                let oob_v = fx.b.select(a_zero, zero128, oob_nz);
+                let raw = fx.b.select(left_oob, oob_v, shl);
+                clamp(fx, raw, ty, true)?
+            } else {
+                let (_, umax) = bounds(ty, false);
+                let umax_v = imm(fx, Type::I128, umax);
+                let a_pos = fx.b.icmp(IntCC::Sgt, a128, zero128);
+                let oob_v = fx.b.select(a_pos, umax_v, zero128);
+                let raw = fx.b.select(left_oob, oob_v, shl);
+                clamp(fx, raw, ty, false)?
+            };
+
+            let r = fx.b.binary(BinaryOp::Isub, zero128, count);
+            let right_res = if round {
+                let r_oob = if src_signed {
+                    fx.b.icmp(IntCC::Sge, r, bits_val)
+                } else {
+                    fx.b.icmp(IntCC::Sgt, r, bits_val)
+                };
+                let r_safe = fx.b.select(r_oob, one128, r);
+                let rm1 = fx.b.binary(BinaryOp::Isub, r_safe, one128);
+                let half = fx.b.binary(BinaryOp::Ishl, one128, rm1);
+                let sum = fx.b.binary(BinaryOp::Iadd, a128, half);
+                let shifted = fx.b.binary(if src_signed { BinaryOp::Sshr } else { BinaryOp::Ushr }, sum, r_safe);
+                let raw = fx.b.select(r_oob, zero128, shifted);
+                fx.convert_int(raw, ty, false)?
+            } else if src_signed {
+                let r_oob = fx.b.icmp(IntCC::Sge, r, bits_val);
+                let r_clamped = fx.b.select(r_oob, max_shift, r);
+                let shifted = fx.b.binary(BinaryOp::Sshr, a128, r_clamped);
+                if is_sqshlu {
+                    clamp(fx, shifted, ty, false)?
+                } else {
+                    fx.convert_int(shifted, ty, false)?
+                }
+            } else {
+                let r_oob = fx.b.icmp(IntCC::Sge, r, bits_val);
+                let r_clamped = fx.b.select(r_oob, zero128, r);
+                let shifted = fx.b.binary(BinaryOp::Ushr, a128, r_clamped);
+                let raw = fx.b.select(r_oob, zero128, shifted);
+                fx.convert_int(raw, ty, false)?
+            };
+            fx.b.select(left, left_res, right_res)
+        }
         _ => return Ok(None),
     }))
 }
@@ -277,7 +390,7 @@ fn finish<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, dest: CPlace<'tcx>, temp: Option<
 fn load_v64<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, value: CValue<'tcx>) -> R<Value> {
     let low = if value.layout.size.bytes() == 8 && matches!(value.layout.backend_repr, rustc_abi::BackendRepr::Scalar(_)) {
         let raw = value.load_scalar(fx)?;
-        fx.convert(raw, Type::I64)?
+        fx.convert_int_or_bits(raw, Type::I64)?
     } else {
         let ptr = ptr_of(fx, value)?;
         ld(fx, ptr, Type::I64, 0)
@@ -290,7 +403,7 @@ fn load_v64<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, value: CValue<'tcx>) -> R<Value
 fn write_v64<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, dest: CPlace<'tcx>, vec: Value) -> R<()> {
     let low = fx.b.extract_lane(Lanes::I64x2, vec, 0);
     if dest.layout.size.bytes() == 8 && matches!(dest.layout.backend_repr, rustc_abi::BackendRepr::Scalar(_)) {
-        dest.write_cvalue(fx, CValue::by_val(low, dest.layout))
+        crate::simd::write_scalar(fx, dest, low)
     } else {
         let (out, temp) = out_ptr(fx, dest)?;
         fx.b.store(MemFlags::aligned(1), low, out, 0);
@@ -427,6 +540,48 @@ pub fn lower_arm_intrinsic<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, valu
         write_v64(fx, dest, r)?;
         return Ok(true);
     }
+    if let Some(suffix) = name.strip_prefix("llvm.nearbyint.")
+        && values.len() == 1
+    {
+        if let Some(ty) = scalar_float_type(suffix) {
+            let arg = values[0].load_scalar(fx)?;
+            let res = if fx.tcx.sess.target.arch == rustc_target::spec::Arch::AArch64 {
+                let arm = if ty == Type::F32 { ArmOp::FrintiS32 } else { ArmOp::FrintiD64 };
+                fx.b.arm(arm, &[arg])
+            } else {
+                fx.b.unary(nanorust_ir::UnaryOp::Nearest, arg)
+            };
+            crate::simd::write_scalar(fx, dest, res)?;
+            return Ok(true);
+        }
+        if let Some((count, ty)) = float_shape(suffix) {
+            let bytes = count * u64::from(ty.bytes());
+            if fx.tcx.sess.target.arch == rustc_target::spec::Arch::AArch64 {
+                let arm = if ty == Type::F32 { ArmOp::Frinti32 } else { ArmOp::Frinti64 };
+                if bytes == 16 && is_simd128(fx.tcx, values[0].layout) && is_simd128(fx.tcx, dest.layout) {
+                    let v = crate::simd::v128(fx, values[0])?;
+                    let r = fx.b.arm(arm, &[v]);
+                    dest.write_cvalue(fx, CValue::by_val(r, dest.layout))?;
+                    return Ok(true);
+                }
+                if bytes == 8 && dest.layout.size.bytes() == 8 {
+                    let v = load_v64(fx, values[0])?;
+                    let r = fx.b.arm(arm, &[v]);
+                    write_v64(fx, dest, r)?;
+                    return Ok(true);
+                }
+            }
+            let ptr = ptr_of(fx, values[0])?;
+            let (out, temp) = out_ptr(fx, dest)?;
+            for index in 0..count {
+                let lane = ld(fx, ptr, ty, index);
+                let rounded = fx.b.unary(nanorust_ir::UnaryOp::Nearest, lane);
+                st(fx, out, index, rounded);
+            }
+            finish(fx, dest, temp)?;
+            return Ok(true);
+        }
+    }
     let Some(op) = arm_op(name) else {
         return Ok(false);
     };
@@ -459,10 +614,42 @@ pub fn lower_arm_intrinsic<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, valu
 }
 
 fn neon_binary_arm_op(op: &str, shape: Shape) -> Option<ArmOp> {
-    if shape.count * u64::from(shape.ty.bytes()) != 16 {
+    let bytes = shape.count * u64::from(shape.ty.bytes());
+    let is_pairwise = op.ends_with('p');
+    if bytes != 16 && !(bytes == 8 && !is_pairwise) {
         return None;
     }
     Some(match (op, shape.ty) {
+        ("sqshl", Type::I8) => ArmOp::Sqshl8,
+        ("sqshl", Type::I16) => ArmOp::Sqshl16,
+        ("sqshl", Type::I32) => ArmOp::Sqshl32,
+        ("sqshl", Type::I64) => ArmOp::Sqshl64,
+        ("uqshl", Type::I8) => ArmOp::Uqshl8,
+        ("uqshl", Type::I16) => ArmOp::Uqshl16,
+        ("uqshl", Type::I32) => ArmOp::Uqshl32,
+        ("uqshl", Type::I64) => ArmOp::Uqshl64,
+        ("srshl", Type::I8) => ArmOp::Srshl8,
+        ("srshl", Type::I16) => ArmOp::Srshl16,
+        ("srshl", Type::I32) => ArmOp::Srshl32,
+        ("srshl", Type::I64) => ArmOp::Srshl64,
+        ("urshl", Type::I8) => ArmOp::Urshl8,
+        ("urshl", Type::I16) => ArmOp::Urshl16,
+        ("urshl", Type::I32) => ArmOp::Urshl32,
+        ("urshl", Type::I64) => ArmOp::Urshl64,
+        ("sqrshl", Type::I8) => ArmOp::Sqrshl8,
+        ("sqrshl", Type::I16) => ArmOp::Sqrshl16,
+        ("sqrshl", Type::I32) => ArmOp::Sqrshl32,
+        ("sqrshl", Type::I64) => ArmOp::Sqrshl64,
+        ("uqrshl", Type::I8) => ArmOp::Uqrshl8,
+        ("uqrshl", Type::I16) => ArmOp::Uqrshl16,
+        ("uqrshl", Type::I32) => ArmOp::Uqrshl32,
+        ("uqrshl", Type::I64) => ArmOp::Uqrshl64,
+        ("shsub", Type::I8) => ArmOp::Shsub8,
+        ("shsub", Type::I16) => ArmOp::Shsub16,
+        ("shsub", Type::I32) => ArmOp::Shsub32,
+        ("uhsub", Type::I8) => ArmOp::Uhsub8,
+        ("uhsub", Type::I16) => ArmOp::Uhsub16,
+        ("uhsub", Type::I32) => ArmOp::Uhsub32,
         ("umaxp", Type::I8) => ArmOp::Umaxp8,
         ("umaxp", Type::I16) => ArmOp::Umaxp16,
         ("umaxp", Type::I32) => ArmOp::Umaxp32,
@@ -1082,6 +1269,26 @@ pub fn lower_neon<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, values: &[CVa
             if values.len() != 1 || !shape.ty.is_float() || shape.ty != result_ty {
                 return Ok(false);
             }
+            if op == "faddv" && fx.tcx.sess.target.arch == rustc_target::spec::Arch::AArch64 {
+                if shape.ty == Type::F32 && shape.count == 4 && is_simd128(fx.tcx, values[0].layout) {
+                    let src = crate::simd::v128(fx, values[0])?;
+                    let r = fx.b.arm(ArmOp::Faddv32, &[src]);
+                    crate::simd::write_scalar(fx, dest, r)?;
+                    return Ok(true);
+                }
+                if shape.ty == Type::F32 && shape.count == 2 && values[0].layout.size.bytes() == 8 {
+                    let src = load_v64(fx, values[0])?;
+                    let r = fx.b.arm(ArmOp::Faddv32x2, &[src]);
+                    crate::simd::write_scalar(fx, dest, r)?;
+                    return Ok(true);
+                }
+                if shape.ty == Type::F64 && shape.count == 2 && is_simd128(fx.tcx, values[0].layout) {
+                    let src = crate::simd::v128(fx, values[0])?;
+                    let r = fx.b.arm(ArmOp::Faddv64, &[src]);
+                    crate::simd::write_scalar(fx, dest, r)?;
+                    return Ok(true);
+                }
+            }
             if shape.ty == Type::F32 && shape.count == 4 && is_simd128(fx.tcx, values[0].layout) && op != "faddv" {
                 let arm = match op {
                     "fmaxnmv" => ArmOp::Fmaxnmv32,
@@ -1095,17 +1302,28 @@ pub fn lower_neon<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, values: &[CVa
                 return Ok(true);
             }
             let ptr = ptr_of(fx, values[0])?;
-            let mut acc = ld(fx, ptr, shape.ty, 0);
-            for index in 1..shape.count {
-                let lane = ld(fx, ptr, shape.ty, index);
-                acc = match op {
-                    "faddv" => fx.b.binary(BinaryOp::Fadd, acc, lane),
-                    "fmaxnmv" => fx.b.binary(BinaryOp::Fmax, acc, lane),
-                    "fminnmv" => fx.b.binary(BinaryOp::Fmin, acc, lane),
-                    "fmaxv" => ieee_fminmax_nan_prop(fx, true, acc, lane),
-                    _ => ieee_fminmax_nan_prop(fx, false, acc, lane),
-                };
-            }
+            let acc = if op == "faddv" && shape.count == 4 {
+                let a0 = ld(fx, ptr, shape.ty, 0);
+                let a1 = ld(fx, ptr, shape.ty, 1);
+                let a2 = ld(fx, ptr, shape.ty, 2);
+                let a3 = ld(fx, ptr, shape.ty, 3);
+                let p0 = fx.b.binary(BinaryOp::Fadd, a0, a1);
+                let p1 = fx.b.binary(BinaryOp::Fadd, a2, a3);
+                fx.b.binary(BinaryOp::Fadd, p0, p1)
+            } else {
+                let mut acc = ld(fx, ptr, shape.ty, 0);
+                for index in 1..shape.count {
+                    let lane = ld(fx, ptr, shape.ty, index);
+                    acc = match op {
+                        "faddv" => fx.b.binary(BinaryOp::Fadd, acc, lane),
+                        "fmaxnmv" => fx.b.binary(BinaryOp::Fmax, acc, lane),
+                        "fminnmv" => fx.b.binary(BinaryOp::Fmin, acc, lane),
+                        "fmaxv" => ieee_fminmax_nan_prop(fx, true, acc, lane),
+                        _ => ieee_fminmax_nan_prop(fx, false, acc, lane),
+                    };
+                }
+                acc
+            };
             crate::simd::write_scalar(fx, dest, acc)?;
             Ok(true)
         }
@@ -1434,14 +1652,605 @@ pub fn lower_neon<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, values: &[CVa
             }
             Ok(false)
         }
-        (_, [vector]) => {
-            let Some(shape) = shape(vector) else {
+        ("cls", [vector]) => {
+            let Some(shape) = int_shape(vector) else {
                 return Ok(false);
             };
+            if values.len() != 1 || shape.ty == Type::I64 {
+                return Ok(false);
+            }
+            let bytes = shape.count * u64::from(shape.ty.bytes());
+            if fx.tcx.sess.target.arch == rustc_target::spec::Arch::AArch64 {
+                let arm = match shape.ty {
+                    Type::I8 => ArmOp::Cls8,
+                    Type::I16 => ArmOp::Cls16,
+                    _ => ArmOp::Cls32,
+                };
+                if bytes == 16 && is_simd128(fx.tcx, values[0].layout) && is_simd128(fx.tcx, dest.layout) {
+                    let v = crate::simd::v128(fx, values[0])?;
+                    let r = fx.b.arm(arm, &[v]);
+                    dest.write_cvalue(fx, CValue::by_val(r, dest.layout))?;
+                    return Ok(true);
+                }
+                if bytes == 8 && dest.layout.size.bytes() == 8 {
+                    let v = load_v64(fx, values[0])?;
+                    let r = fx.b.arm(arm, &[v]);
+                    write_v64(fx, dest, r)?;
+                    return Ok(true);
+                }
+            }
+            let ptr = ptr_of(fx, values[0])?;
+            let (out, temp) = out_ptr(fx, dest)?;
+            let shift_amt = imm(fx, shape.ty, i128::from(shape.ty.bits() - 1));
+            let one = imm(fx, shape.ty, 1);
+            for index in 0..shape.count {
+                let x = ld(fx, ptr, shape.ty, index);
+                let sign = fx.b.binary(BinaryOp::Sshr, x, shift_amt);
+                let diff = fx.b.binary(BinaryOp::Bxor, x, sign);
+                let lz = fx.b.unary(nanorust_ir::UnaryOp::Clz, diff);
+                let res = fx.b.binary(BinaryOp::Isub, lz, one);
+                st(fx, out, index, res);
+            }
+            finish(fx, dest, temp)?;
+            Ok(true)
+        }
+        ("sqabs" | "sqneg", [arg_str]) => {
+            if values.len() != 1 {
+                return Ok(false);
+            }
+            let is_abs = op == "sqabs";
+            if let Some(ty) = scalar_type(arg_str) {
+                let x = values[0].load_scalar(fx)?;
+                let wty = wide_type(ty);
+                let w = fx.convert_int(x, wty, true)?;
+                let zero = imm(fx, wty, 0);
+                let neg = fx.b.binary(BinaryOp::Isub, zero, w);
+                let raw = if is_abs {
+                    let is_neg = fx.b.icmp(IntCC::Slt, w, zero);
+                    fx.b.select(is_neg, neg, w)
+                } else {
+                    neg
+                };
+                let res = clamp(fx, raw, ty, true)?;
+                crate::simd::write_scalar(fx, dest, res)?;
+                return Ok(true);
+            }
+            let Some(shape) = int_shape(arg_str) else {
+                return Ok(false);
+            };
+            let bytes = shape.count * u64::from(shape.ty.bytes());
+            if fx.tcx.sess.target.arch == rustc_target::spec::Arch::AArch64 {
+                let arm = match (is_abs, shape.ty) {
+                    (true, Type::I8) => ArmOp::Sqabs8,
+                    (true, Type::I16) => ArmOp::Sqabs16,
+                    (true, Type::I32) => ArmOp::Sqabs32,
+                    (true, _) => ArmOp::Sqabs64,
+                    (false, Type::I8) => ArmOp::Sqneg8,
+                    (false, Type::I16) => ArmOp::Sqneg16,
+                    (false, Type::I32) => ArmOp::Sqneg32,
+                    (false, _) => ArmOp::Sqneg64,
+                };
+                if bytes == 16 && is_simd128(fx.tcx, values[0].layout) && is_simd128(fx.tcx, dest.layout) {
+                    let v = crate::simd::v128(fx, values[0])?;
+                    let r = fx.b.arm(arm, &[v]);
+                    dest.write_cvalue(fx, CValue::by_val(r, dest.layout))?;
+                    return Ok(true);
+                }
+                if bytes == 8 && dest.layout.size.bytes() == 8 {
+                    let v = load_v64(fx, values[0])?;
+                    let r = fx.b.arm(arm, &[v]);
+                    write_v64(fx, dest, r)?;
+                    return Ok(true);
+                }
+            }
+            let ptr = ptr_of(fx, values[0])?;
+            let (out, temp) = out_ptr(fx, dest)?;
+            let wty = wide_type(shape.ty);
+            let zero = imm(fx, wty, 0);
+            for index in 0..shape.count {
+                let lane = ld(fx, ptr, shape.ty, index);
+                let w = fx.convert_int(lane, wty, true)?;
+                let neg = fx.b.binary(BinaryOp::Isub, zero, w);
+                let raw = if is_abs {
+                    let is_neg = fx.b.icmp(IntCC::Slt, w, zero);
+                    fx.b.select(is_neg, neg, w)
+                } else {
+                    neg
+                };
+                let res = clamp(fx, raw, shape.ty, true)?;
+                st(fx, out, index, res);
+            }
+            finish(fx, dest, temp)?;
+            Ok(true)
+        }
+        ("sqdmulls", ["scalar"]) => {
             if values.len() != 2 {
                 return Ok(false);
             }
-            if shape.ty.is_float() {
+            let a = values[0].load_scalar(fx)?;
+            let b = values[1].load_scalar(fx)?;
+            let x = fx.convert_int(a, Type::I128, true)?;
+            let y = fx.convert_int(b, Type::I128, true)?;
+            let prod = fx.b.binary(BinaryOp::Imul, x, y);
+            let two = imm(fx, Type::I128, 2);
+            let doubled = fx.b.binary(BinaryOp::Imul, prod, two);
+            let res = clamp(fx, doubled, Type::I64, true)?;
+            crate::simd::write_scalar(fx, dest, res)?;
+            Ok(true)
+        }
+        ("sqdmull", [wide]) => {
+            let Some(shape) = int_shape(wide) else {
+                return Ok(false);
+            };
+            if values.len() != 2 || !matches!(shape.ty, Type::I32 | Type::I64) {
+                return Ok(false);
+            }
+            if fx.tcx.sess.target.arch == rustc_target::spec::Arch::AArch64
+                && shape.count * u64::from(shape.ty.bytes()) == 16
+                && values[0].layout.size.bytes() == 8
+                && values[1].layout.size.bytes() == 8
+                && is_simd128(fx.tcx, dest.layout)
+            {
+                let arm = if shape.ty == Type::I32 {
+                    ArmOp::Sqdmull16
+                } else {
+                    ArmOp::Sqdmull32
+                };
+                let a = load_v64(fx, values[0])?;
+                let b = load_v64(fx, values[1])?;
+                let r = fx.b.arm(arm, &[a, b]);
+                dest.write_cvalue(fx, CValue::by_val(r, dest.layout))?;
+                return Ok(true);
+            }
+            let narrow_ty = if shape.ty == Type::I32 { Type::I16 } else { Type::I32 };
+            let a = ptr_of(fx, values[0])?;
+            let b = ptr_of(fx, values[1])?;
+            let (out, temp) = out_ptr(fx, dest)?;
+            let two = imm(fx, Type::I128, 2);
+            for index in 0..shape.count {
+                let rx = ld(fx, a, narrow_ty, index);
+                let ry = ld(fx, b, narrow_ty, index);
+                let x = fx.convert_int(rx, Type::I128, true)?;
+                let y = fx.convert_int(ry, Type::I128, true)?;
+                let prod = fx.b.binary(BinaryOp::Imul, x, y);
+                let doubled = fx.b.binary(BinaryOp::Imul, prod, two);
+                let clamped = clamp(fx, doubled, shape.ty, true)?;
+                st(fx, out, index, clamped);
+            }
+            finish(fx, dest, temp)?;
+            Ok(true)
+        }
+        ("rshrn", [narrow]) => {
+            let Some(shape) = int_shape(narrow) else {
+                return Ok(false);
+            };
+            if values.len() != 2 || shape.ty == Type::I64 {
+                return Ok(false);
+            }
+            let amount_raw = values[1].load_scalar(fx)?;
+            if fx.tcx.sess.target.arch == rustc_target::spec::Arch::AArch64
+                && shape.count * u64::from(shape.ty.bytes()) == 8
+                && is_simd128(fx.tcx, values[0].layout)
+                && dest.layout.size.bytes() == 8
+                && let Some(c) = fx.const_u64(amount_raw)
+                && c >= 1
+                && c <= u64::from(shape.ty.bits())
+            {
+                let arm = match shape.ty {
+                    Type::I8 => ArmOp::Rshrn16,
+                    Type::I16 => ArmOp::Rshrn32,
+                    _ => ArmOp::Rshrn64,
+                };
+                let src = crate::simd::v128(fx, values[0])?;
+                let amt32 = fx.b.iconst(Type::I32, u128::from(c));
+                let r = fx.b.arm(arm, &[src, amt32]);
+                write_v64(fx, dest, r)?;
+                return Ok(true);
+            }
+            let source_ty = match shape.ty {
+                Type::I8 => Type::I16,
+                Type::I16 => Type::I32,
+                _ => Type::I64,
+            };
+            let amount = fx.convert_int(amount_raw, Type::I128, false)?;
+            let one = imm(fx, Type::I128, 1);
+            let less = fx.b.binary(BinaryOp::Isub, amount, one);
+            let half = fx.b.binary(BinaryOp::Ishl, one, less);
+            let ptr = ptr_of(fx, values[0])?;
+            let (out, temp) = out_ptr(fx, dest)?;
+            for index in 0..shape.count {
+                let lane = ld(fx, ptr, source_ty, index);
+                let wide = fx.convert_int(lane, Type::I128, false)?;
+                let sum = fx.b.binary(BinaryOp::Iadd, wide, half);
+                let shifted = fx.b.binary(BinaryOp::Ushr, sum, amount);
+                let narrowed = fx.convert_int(shifted, shape.ty, false)?;
+                st(fx, out, index, narrowed);
+            }
+            finish(fx, dest, temp)?;
+            Ok(true)
+        }
+        ("raddhn" | "rsubhn", [narrow]) => {
+            let Some(shape) = int_shape(narrow) else {
+                return Ok(false);
+            };
+            if values.len() != 2 || shape.ty == Type::I64 {
+                return Ok(false);
+            }
+            let is_add = op == "raddhn";
+            if fx.tcx.sess.target.arch == rustc_target::spec::Arch::AArch64
+                && shape.count * u64::from(shape.ty.bytes()) == 8
+                && is_simd128(fx.tcx, values[0].layout)
+                && is_simd128(fx.tcx, values[1].layout)
+                && dest.layout.size.bytes() == 8
+            {
+                let arm = match (is_add, shape.ty) {
+                    (true, Type::I8) => ArmOp::Raddhn16,
+                    (true, Type::I16) => ArmOp::Raddhn32,
+                    (true, _) => ArmOp::Raddhn64,
+                    (false, Type::I8) => ArmOp::Rsubhn16,
+                    (false, Type::I16) => ArmOp::Rsubhn32,
+                    (false, _) => ArmOp::Rsubhn64,
+                };
+                let a = crate::simd::v128(fx, values[0])?;
+                let b = crate::simd::v128(fx, values[1])?;
+                let r = fx.b.arm(arm, &[a, b]);
+                write_v64(fx, dest, r)?;
+                return Ok(true);
+            }
+            let source_ty = match shape.ty {
+                Type::I8 => Type::I16,
+                Type::I16 => Type::I32,
+                _ => Type::I64,
+            };
+            let w = i128::from(shape.ty.bits());
+            let half = imm(fx, Type::I128, 1i128 << (w - 1));
+            let shift = imm(fx, Type::I128, w);
+            let a = ptr_of(fx, values[0])?;
+            let b = ptr_of(fx, values[1])?;
+            let (out, temp) = out_ptr(fx, dest)?;
+            for index in 0..shape.count {
+                let rx = ld(fx, a, source_ty, index);
+                let ry = ld(fx, b, source_ty, index);
+                let x = fx.convert_int(rx, Type::I128, false)?;
+                let y = fx.convert_int(ry, Type::I128, false)?;
+                let base = fx.b.binary(if is_add { BinaryOp::Iadd } else { BinaryOp::Isub }, x, y);
+                let rounded = fx.b.binary(BinaryOp::Iadd, base, half);
+                let shifted = fx.b.binary(BinaryOp::Ushr, rounded, shift);
+                let narrowed = fx.convert_int(shifted, shape.ty, false)?;
+                st(fx, out, index, narrowed);
+            }
+            finish(fx, dest, temp)?;
+            Ok(true)
+        }
+        ("fcvtxn", ["v2f32", "v2f64"]) => {
+            if values.len() != 1 {
+                return Ok(false);
+            }
+            if fx.tcx.sess.target.arch == rustc_target::spec::Arch::AArch64
+                && is_simd128(fx.tcx, values[0].layout)
+                && dest.layout.size.bytes() == 8
+            {
+                let v = crate::simd::v128(fx, values[0])?;
+                let r = fx.b.arm(ArmOp::Fcvtxn64, &[v]);
+                write_v64(fx, dest, r)?;
+                return Ok(true);
+            }
+            let ptr = ptr_of(fx, values[0])?;
+            let (out, temp) = out_ptr(fx, dest)?;
+            for index in 0..2u64 {
+                let lane = ld(fx, ptr, Type::F64, index);
+                let narrowed = fx.b.cast(CastOp::Fdemote, Type::F32, lane);
+                st(fx, out, index, narrowed);
+            }
+            finish(fx, dest, temp)?;
+            Ok(true)
+        }
+        ("facge" | "facgt", [result_str, source_str]) => {
+            if values.len() != 2 {
+                return Ok(false);
+            }
+            let cc = if op == "facge" {
+                nanorust_ir::FloatCC::Oge
+            } else {
+                nanorust_ir::FloatCC::Ogt
+            };
+            if let (Some(result_ty), Some(_source_ty)) = (scalar_type(result_str), scalar_float_type(source_str)) {
+                let ra = values[0].load_scalar(fx)?;
+                let rb = values[1].load_scalar(fx)?;
+                let a = fx.b.unary(nanorust_ir::UnaryOp::Fabs, ra);
+                let b = fx.b.unary(nanorust_ir::UnaryOp::Fabs, rb);
+                let cmp = fx.b.fcmp(cc, a, b);
+                let wide = fx.convert_int(cmp, result_ty, false)?;
+                let mask = fx.b.unary(nanorust_ir::UnaryOp::Ineg, wide);
+                crate::simd::write_scalar(fx, dest, mask)?;
+                return Ok(true);
+            }
+            let (Some(result_shape), Some(source_shape)) = (int_shape(result_str), shape(source_str)) else {
+                return Ok(false);
+            };
+            if !source_shape.ty.is_float() || result_shape.count != source_shape.count || result_shape.ty.bytes() != source_shape.ty.bytes()
+            {
+                return Ok(false);
+            }
+            let bytes = source_shape.count * u64::from(source_shape.ty.bytes());
+            if fx.tcx.sess.target.arch == rustc_target::spec::Arch::AArch64 {
+                let arm = match (op, source_shape.ty) {
+                    ("facge", Type::F32) => ArmOp::Facge32,
+                    ("facge", _) => ArmOp::Facge64,
+                    (_, Type::F32) => ArmOp::Facgt32,
+                    _ => ArmOp::Facgt64,
+                };
+                if bytes == 16 && values.iter().all(|v| is_simd128(fx.tcx, v.layout)) && is_simd128(fx.tcx, dest.layout) {
+                    let a = crate::simd::v128(fx, values[0])?;
+                    let b = crate::simd::v128(fx, values[1])?;
+                    let r = fx.b.arm(arm, &[a, b]);
+                    dest.write_cvalue(fx, CValue::by_val(r, dest.layout))?;
+                    return Ok(true);
+                }
+                if bytes == 8 && dest.layout.size.bytes() == 8 {
+                    let a = load_v64(fx, values[0])?;
+                    let b = load_v64(fx, values[1])?;
+                    let r = fx.b.arm(arm, &[a, b]);
+                    write_v64(fx, dest, r)?;
+                    return Ok(true);
+                }
+            }
+            let a = ptr_of(fx, values[0])?;
+            let b = ptr_of(fx, values[1])?;
+            let (out, temp) = out_ptr(fx, dest)?;
+            for index in 0..source_shape.count {
+                let rx = ld(fx, a, source_shape.ty, index);
+                let ry = ld(fx, b, source_shape.ty, index);
+                let x = fx.b.unary(nanorust_ir::UnaryOp::Fabs, rx);
+                let y = fx.b.unary(nanorust_ir::UnaryOp::Fabs, ry);
+                let cmp = fx.b.fcmp(cc, x, y);
+                let wide = fx.convert_int(cmp, result_shape.ty, false)?;
+                let mask = fx.b.unary(nanorust_ir::UnaryOp::Ineg, wide);
+                st(fx, out, index, mask);
+            }
+            finish(fx, dest, temp)?;
+            Ok(true)
+        }
+        ("vcvtfp2fxs" | "vcvtfp2fxu" | "vcvtfxs2fp" | "vcvtfxu2fp", [result_str, source_str]) => {
+            if values.len() != 2 {
+                return Ok(false);
+            }
+            let fp_to_int = matches!(op, "vcvtfp2fxs" | "vcvtfp2fxu");
+            let signed = matches!(op, "vcvtfp2fxs" | "vcvtfxs2fp");
+            let fbits_raw = values[1].load_scalar(fx)?;
+            let const_fbits = fx.const_u64(fbits_raw);
+            if fp_to_int {
+                if let (Some(result_ty), Some(source_ty)) = (scalar_type(result_str), scalar_float_type(source_str)) {
+                    let arg = values[0].load_scalar(fx)?;
+                    if fx.tcx.sess.target.arch == rustc_target::spec::Arch::AArch64
+                        && result_ty.bytes() == source_ty.bytes()
+                        && let Some(c) = const_fbits
+                        && c >= 1
+                        && c <= u64::from(result_ty.bits())
+                    {
+                        let arm = match (signed, source_ty) {
+                            (true, Type::F32) => ArmOp::FcvtzsFixedS32,
+                            (true, _) => ArmOp::FcvtzsFixedD64,
+                            (false, Type::F32) => ArmOp::FcvtzuFixedS32,
+                            (false, _) => ArmOp::FcvtzuFixedD64,
+                        };
+                        let amt32 = fx.b.iconst(Type::I32, u128::from(c));
+                        let r = fx.b.arm(arm, &[arg, amt32]);
+                        crate::simd::write_scalar(fx, dest, r)?;
+                        return Ok(true);
+                    }
+                    let fbits64 = fx.convert_int(fbits_raw, Type::I64, false)?;
+                    let bias = imm(fx, Type::I64, 1023);
+                    let exp = fx.b.binary(BinaryOp::Iadd, bias, fbits64);
+                    let sh52 = imm(fx, Type::I64, 52);
+                    let scale_bits = fx.b.binary(BinaryOp::Ishl, exp, sh52);
+                    let scale = fx.b.cast(CastOp::Bitcast, Type::F64, scale_bits);
+                    let x64 = if source_ty == Type::F32 {
+                        fx.b.cast(CastOp::Fpromote, Type::F64, arg)
+                    } else {
+                        arg
+                    };
+                    let scaled = fx.b.binary(BinaryOp::Fmul, x64, scale);
+                    let cast_op = if signed { CastOp::FtoSSat } else { CastOp::FtoUSat };
+                    let res = fx.b.cast(cast_op, result_ty, scaled);
+                    crate::simd::write_scalar(fx, dest, res)?;
+                    return Ok(true);
+                }
+                let (Some(result_shape), Some(source_shape)) = (int_shape(result_str), shape(source_str)) else {
+                    return Ok(false);
+                };
+                if !source_shape.ty.is_float()
+                    || result_shape.count != source_shape.count
+                    || result_shape.ty.bytes() != source_shape.ty.bytes()
+                {
+                    return Ok(false);
+                }
+                let bytes = source_shape.count * u64::from(source_shape.ty.bytes());
+                if fx.tcx.sess.target.arch == rustc_target::spec::Arch::AArch64
+                    && let Some(c) = const_fbits
+                    && c >= 1
+                    && c <= u64::from(result_shape.ty.bits())
+                {
+                    let arm = match (signed, source_shape.ty) {
+                        (true, Type::F32) => ArmOp::FcvtzsFixed32,
+                        (true, _) => ArmOp::FcvtzsFixed64,
+                        (false, Type::F32) => ArmOp::FcvtzuFixed32,
+                        (false, _) => ArmOp::FcvtzuFixed64,
+                    };
+                    let amt32 = fx.b.iconst(Type::I32, u128::from(c));
+                    if bytes == 16 && is_simd128(fx.tcx, values[0].layout) && is_simd128(fx.tcx, dest.layout) {
+                        let v = crate::simd::v128(fx, values[0])?;
+                        let r = fx.b.arm(arm, &[v, amt32]);
+                        dest.write_cvalue(fx, CValue::by_val(r, dest.layout))?;
+                        return Ok(true);
+                    }
+                    if bytes == 8 && dest.layout.size.bytes() == 8 {
+                        let v = load_v64(fx, values[0])?;
+                        let r = fx.b.arm(arm, &[v, amt32]);
+                        write_v64(fx, dest, r)?;
+                        return Ok(true);
+                    }
+                }
+                let fbits64 = fx.convert_int(fbits_raw, Type::I64, false)?;
+                let bias = imm(fx, Type::I64, 1023);
+                let exp = fx.b.binary(BinaryOp::Iadd, bias, fbits64);
+                let sh52 = imm(fx, Type::I64, 52);
+                let scale_bits = fx.b.binary(BinaryOp::Ishl, exp, sh52);
+                let scale = fx.b.cast(CastOp::Bitcast, Type::F64, scale_bits);
+                let cast_op = if signed { CastOp::FtoSSat } else { CastOp::FtoUSat };
+                let ptr = ptr_of(fx, values[0])?;
+                let (out, temp) = out_ptr(fx, dest)?;
+                for index in 0..source_shape.count {
+                    let lane = ld(fx, ptr, source_shape.ty, index);
+                    let x64 = if source_shape.ty == Type::F32 {
+                        fx.b.cast(CastOp::Fpromote, Type::F64, lane)
+                    } else {
+                        lane
+                    };
+                    let scaled = fx.b.binary(BinaryOp::Fmul, x64, scale);
+                    let res = fx.b.cast(cast_op, result_shape.ty, scaled);
+                    st(fx, out, index, res);
+                }
+                finish(fx, dest, temp)?;
+                Ok(true)
+            } else {
+                if let (Some(result_ty), Some(source_ty)) = (scalar_float_type(result_str), scalar_type(source_str)) {
+                    let arg = values[0].load_scalar(fx)?;
+                    if fx.tcx.sess.target.arch == rustc_target::spec::Arch::AArch64
+                        && result_ty.bytes() == source_ty.bytes()
+                        && let Some(c) = const_fbits
+                        && c >= 1
+                        && c <= u64::from(source_ty.bits())
+                    {
+                        let arm = match (signed, result_ty) {
+                            (true, Type::F32) => ArmOp::ScvtfFixedS32,
+                            (true, _) => ArmOp::ScvtfFixedD64,
+                            (false, Type::F32) => ArmOp::UcvtfFixedS32,
+                            (false, _) => ArmOp::UcvtfFixedD64,
+                        };
+                        let amt32 = fx.b.iconst(Type::I32, u128::from(c));
+                        let r = fx.b.arm(arm, &[arg, amt32]);
+                        crate::simd::write_scalar(fx, dest, r)?;
+                        return Ok(true);
+                    }
+                    let fbits64 = fx.convert_int(fbits_raw, Type::I64, false)?;
+                    let bias = imm(fx, Type::I64, 1023);
+                    let exp = fx.b.binary(BinaryOp::Isub, bias, fbits64);
+                    let sh52 = imm(fx, Type::I64, 52);
+                    let scale_bits = fx.b.binary(BinaryOp::Ishl, exp, sh52);
+                    let scale = fx.b.cast(CastOp::Bitcast, Type::F64, scale_bits);
+                    let cast_op = if signed { CastOp::StoF } else { CastOp::UtoF };
+                    let f64_val = fx.b.cast(cast_op, Type::F64, arg);
+                    let scaled = fx.b.binary(BinaryOp::Fmul, f64_val, scale);
+                    let res = if result_ty == Type::F32 {
+                        fx.b.cast(CastOp::Fdemote, Type::F32, scaled)
+                    } else {
+                        scaled
+                    };
+                    crate::simd::write_scalar(fx, dest, res)?;
+                    return Ok(true);
+                }
+                let (Some(result_shape), Some(source_shape)) = (shape(result_str), int_shape(source_str)) else {
+                    return Ok(false);
+                };
+                if !result_shape.ty.is_float()
+                    || result_shape.count != source_shape.count
+                    || result_shape.ty.bytes() != source_shape.ty.bytes()
+                {
+                    return Ok(false);
+                }
+                let bytes = result_shape.count * u64::from(result_shape.ty.bytes());
+                if fx.tcx.sess.target.arch == rustc_target::spec::Arch::AArch64
+                    && let Some(c) = const_fbits
+                    && c >= 1
+                    && c <= u64::from(source_shape.ty.bits())
+                {
+                    let arm = match (signed, result_shape.ty) {
+                        (true, Type::F32) => ArmOp::ScvtfFixed32,
+                        (true, _) => ArmOp::ScvtfFixed64,
+                        (false, Type::F32) => ArmOp::UcvtfFixed32,
+                        (false, _) => ArmOp::UcvtfFixed64,
+                    };
+                    let amt32 = fx.b.iconst(Type::I32, u128::from(c));
+                    if bytes == 16 && is_simd128(fx.tcx, values[0].layout) && is_simd128(fx.tcx, dest.layout) {
+                        let v = crate::simd::v128(fx, values[0])?;
+                        let r = fx.b.arm(arm, &[v, amt32]);
+                        dest.write_cvalue(fx, CValue::by_val(r, dest.layout))?;
+                        return Ok(true);
+                    }
+                    if bytes == 8 && dest.layout.size.bytes() == 8 {
+                        let v = load_v64(fx, values[0])?;
+                        let r = fx.b.arm(arm, &[v, amt32]);
+                        write_v64(fx, dest, r)?;
+                        return Ok(true);
+                    }
+                }
+                let fbits64 = fx.convert_int(fbits_raw, Type::I64, false)?;
+                let bias = imm(fx, Type::I64, 1023);
+                let exp = fx.b.binary(BinaryOp::Isub, bias, fbits64);
+                let sh52 = imm(fx, Type::I64, 52);
+                let scale_bits = fx.b.binary(BinaryOp::Ishl, exp, sh52);
+                let scale = fx.b.cast(CastOp::Bitcast, Type::F64, scale_bits);
+                let cast_op = if signed { CastOp::StoF } else { CastOp::UtoF };
+                let ptr = ptr_of(fx, values[0])?;
+                let (out, temp) = out_ptr(fx, dest)?;
+                for index in 0..source_shape.count {
+                    let lane = ld(fx, ptr, source_shape.ty, index);
+                    let f64_val = fx.b.cast(cast_op, Type::F64, lane);
+                    let scaled = fx.b.binary(BinaryOp::Fmul, f64_val, scale);
+                    let res = if result_shape.ty == Type::F32 {
+                        fx.b.cast(CastOp::Fdemote, Type::F32, scaled)
+                    } else {
+                        scaled
+                    };
+                    st(fx, out, index, res);
+                }
+                finish(fx, dest, temp)?;
+                Ok(true)
+            }
+        }
+        (_, [vector]) => {
+            if values.len() != 2 {
+                return Ok(false);
+            }
+            if let Some(ty) = scalar_type(vector) {
+                let a = values[0].load_scalar(fx)?;
+                let b = values[1].load_scalar(fx)?;
+                let Some(value) = lane_binary(fx, op, ty, a, b)? else {
+                    return Ok(false);
+                };
+                crate::simd::write_scalar(fx, dest, value)?;
+                return Ok(true);
+            }
+            if let Some(ty) = scalar_float_type(vector) {
+                let a = values[0].load_scalar(fx)?;
+                let b = values[1].load_scalar(fx)?;
+                if fx.tcx.sess.target.arch == rustc_target::spec::Arch::AArch64 {
+                    let arm = match (op, ty) {
+                        ("fmulx", Type::F32) => Some(ArmOp::FmulxS32),
+                        ("fmulx", Type::F64) => Some(ArmOp::FmulxD64),
+                        ("frecps", Type::F32) => Some(ArmOp::FrecpsS32),
+                        ("frecps", Type::F64) => Some(ArmOp::FrecpsD64),
+                        ("frsqrts", Type::F32) => Some(ArmOp::FrsqrtsS32),
+                        ("frsqrts", Type::F64) => Some(ArmOp::FrsqrtsD64),
+                        _ => None,
+                    };
+                    if let Some(arm) = arm {
+                        let r = fx.b.arm(arm, &[a, b]);
+                        crate::simd::write_scalar(fx, dest, r)?;
+                        return Ok(true);
+                    }
+                }
+                let Some(value) = lane_float_binary(fx, op, ty, a, b) else {
+                    return Ok(false);
+                };
+                crate::simd::write_scalar(fx, dest, value)?;
+                return Ok(true);
+            }
+            let Some(shape) = shape(vector) else {
+                return Ok(false);
+            };
+            if shape.ty.is_float() && fx.tcx.sess.target.arch == rustc_target::spec::Arch::AArch64 {
                 let arm = match (op, shape.ty) {
                     ("fmaxnm", Type::F32) => Some(ArmOp::Fmaxnm32),
                     ("fmaxnm", Type::F64) => Some(ArmOp::Fmaxnm64),
@@ -1459,6 +2268,16 @@ pub fn lower_neon<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, values: &[CVa
                     ("fmaxnmp", Type::F64) => Some(ArmOp::Fmaxnmp64),
                     ("fminnmp", Type::F32) => Some(ArmOp::Fminnmp32),
                     ("fminnmp", Type::F64) => Some(ArmOp::Fminnmp64),
+                    ("faddp", Type::F32) => Some(ArmOp::Faddp32),
+                    ("faddp", Type::F64) => Some(ArmOp::Faddp64),
+                    ("fabd", Type::F32) => Some(ArmOp::Fabd32),
+                    ("fabd", Type::F64) => Some(ArmOp::Fabd64),
+                    ("fmulx", Type::F32) => Some(ArmOp::Fmulx32),
+                    ("fmulx", Type::F64) => Some(ArmOp::Fmulx64),
+                    ("frecps", Type::F32) => Some(ArmOp::Frecps32),
+                    ("frecps", Type::F64) => Some(ArmOp::Frecps64),
+                    ("frsqrts", Type::F32) => Some(ArmOp::Frsqrts32),
+                    ("frsqrts", Type::F64) => Some(ArmOp::Frsqrts64),
                     _ => None,
                 };
                 if let Some(arm) = arm {
@@ -1476,7 +2295,8 @@ pub fn lower_neon<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, values: &[CVa
                             ArmOp::Fminp32 => Some(ArmOp::Fminp32x2),
                             ArmOp::Fmaxnmp32 => Some(ArmOp::Fmaxnmp32x2),
                             ArmOp::Fminnmp32 => Some(ArmOp::Fminnmp32x2),
-                            ArmOp::Fmaxp64 | ArmOp::Fminp64 | ArmOp::Fmaxnmp64 | ArmOp::Fminnmp64 => None,
+                            ArmOp::Faddp32 => Some(ArmOp::Faddp32x2),
+                            ArmOp::Fmaxp64 | ArmOp::Fminp64 | ArmOp::Fmaxnmp64 | ArmOp::Fminnmp64 | ArmOp::Faddp64 => None,
                             other => Some(other),
                         };
                         if let Some(arm8) = arm8 {
@@ -1492,15 +2312,24 @@ pub fn lower_neon<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, values: &[CVa
             if vector_fast(fx, op, shape, values, dest)? {
                 return Ok(true);
             }
-            if let Some(arm) = neon_binary_arm_op(op, shape)
-                && is_simd128(fx.tcx, dest.layout)
-                && values.iter().all(|v| is_simd128(fx.tcx, v.layout))
+            if fx.tcx.sess.target.arch == rustc_target::spec::Arch::AArch64
+                && let Some(arm) = neon_binary_arm_op(op, shape)
             {
-                let a = crate::simd::v128(fx, values[0])?;
-                let b = crate::simd::v128(fx, values[1])?;
-                let r = fx.b.arm(arm, &[a, b]);
-                dest.write_cvalue(fx, CValue::by_val(r, dest.layout))?;
-                return Ok(true);
+                let bytes = shape.count * u64::from(shape.ty.bytes());
+                if bytes == 16 && is_simd128(fx.tcx, dest.layout) && values.iter().all(|v| is_simd128(fx.tcx, v.layout)) {
+                    let a = crate::simd::v128(fx, values[0])?;
+                    let b = crate::simd::v128(fx, values[1])?;
+                    let r = fx.b.arm(arm, &[a, b]);
+                    dest.write_cvalue(fx, CValue::by_val(r, dest.layout))?;
+                    return Ok(true);
+                }
+                if bytes == 8 && dest.layout.size.bytes() == 8 {
+                    let a = load_v64(fx, values[0])?;
+                    let b = load_v64(fx, values[1])?;
+                    let r = fx.b.arm(arm, &[a, b]);
+                    write_v64(fx, dest, r)?;
+                    return Ok(true);
+                }
             }
             let pairwise = op.ends_with('p');
             let a = ptr_of(fx, values[0])?;

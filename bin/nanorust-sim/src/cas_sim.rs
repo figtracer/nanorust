@@ -1,8 +1,14 @@
 use crate::{Stats, Violation};
+use nanorust::cas_core::{
+    CasConfig, CasCore, CasEffect, CasInput, CasValue, FlightStep, HOT_CACHE_ENTRY_BYTES_MAX, ManifestEntry as CoreManifestEntry,
+};
+use nanorust::meet::{Ask, Verb};
+use nanorust::remote::Object;
 use nanorust::sha256::{Digest, Sha256, digest};
 use nanorust::shard;
 use nanorust_sim_core::{Canary, Check, Prng, armed};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
 
 pub const CAS_SHARDS_COUNT: usize = 64;
 pub const MANIFEST_RING_ENTRIES_MAX: usize = 8;
@@ -1208,6 +1214,475 @@ pub fn check(seed: u64, stats: &mut Stats) -> Result<(), Violation> {
         }
     }
 
-    stats.keys += steps;
+    let core_steps = check_core_hot_cache_and_keepalive(seed, &mut prng, &blob_pool, &pre_keys)?;
+    stats.keys += steps + core_steps;
     Ok(())
+}
+
+const POOL_IDLE_CAP_MAX: usize = 8;
+const POOL_IDLE_TTL_TICKS: u64 = 10;
+const REACTOR_SLOTS_MAX: usize = 16;
+const PIPELINE_BURST_MAX: usize = 8;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SimConn {
+    id: u64,
+    server_gen: u64,
+    idle_since_tick: u64,
+    requests_served: u64,
+}
+
+struct KeepAlivePoolSim {
+    server_gen: u64,
+    next_conn_id: u64,
+    reactor_open: BTreeSet<u64>,
+    idle_pool: Vec<SimConn>,
+    total_connects: u64,
+    total_reuses: u64,
+    total_reconnects: u64,
+    total_pipelined: u64,
+}
+
+impl KeepAlivePoolSim {
+    fn new() -> Self {
+        Self {
+            server_gen: 1,
+            next_conn_id: 1,
+            reactor_open: BTreeSet::new(),
+            idle_pool: Vec::new(),
+            total_connects: 0,
+            total_reuses: 0,
+            total_reconnects: 0,
+            total_pipelined: 0,
+        }
+    }
+
+    fn open_fresh(&mut self, now_tick: u64) -> Result<SimConn, Refusal> {
+        if self.reactor_open.len() >= REACTOR_SLOTS_MAX {
+            return Err(Refusal::Full);
+        }
+        let id = self.next_conn_id;
+        self.next_conn_id += 1;
+        self.reactor_open.insert(id);
+        self.total_connects += 1;
+        Ok(SimConn {
+            id,
+            server_gen: self.server_gen,
+            idle_since_tick: now_tick,
+            requests_served: 0,
+        })
+    }
+
+    fn close_conn(&mut self, conn: SimConn) {
+        if conn.server_gen == self.server_gen {
+            self.reactor_open.remove(&conn.id);
+        }
+    }
+
+    fn take_pooled(&mut self, now_tick: u64) -> Option<SimConn> {
+        while let Some(conn) = self.idle_pool.pop() {
+            if now_tick.saturating_sub(conn.idle_since_tick) < POOL_IDLE_TTL_TICKS {
+                return Some(conn);
+            }
+            self.close_conn(conn);
+        }
+        None
+    }
+
+    fn put_pooled(&mut self, mut conn: SimConn, now_tick: u64) {
+        conn.idle_since_tick = now_tick;
+        if self.idle_pool.len() < POOL_IDLE_CAP_MAX {
+            self.idle_pool.push(conn);
+        } else {
+            self.close_conn(conn);
+        }
+    }
+
+    fn exchange_burst(
+        &mut self,
+        now_tick: u64,
+        burst_len: usize,
+        inject_reset: bool,
+        client_close: bool,
+        seed: u64,
+        step: u64,
+    ) -> Result<(), Violation> {
+        let burst = burst_len.clamp(1, PIPELINE_BURST_MAX);
+        let mut conn = if let Some(pooled) = self.take_pooled(now_tick) {
+            if now_tick.saturating_sub(pooled.idle_since_tick) >= POOL_IDLE_TTL_TICKS {
+                return Err(violation(
+                    "CasKeepAliveStaleReuse",
+                    seed,
+                    format!("step={step}: reused expired idle connection"),
+                ));
+            }
+            let alive = pooled.server_gen == self.server_gen && self.reactor_open.contains(&pooled.id) && !inject_reset;
+            if alive {
+                self.total_reuses += 1;
+                pooled
+            } else {
+                self.close_conn(pooled);
+                self.total_reconnects += 1;
+                match self.open_fresh(now_tick) {
+                    Ok(fresh) => fresh,
+                    Err(Refusal::Full) => return Ok(()),
+                    Err(other) => return Err(violation("CasKeepAliveConnect", seed, format!("{other:?}"))),
+                }
+            }
+        } else {
+            match self.open_fresh(now_tick) {
+                Ok(fresh) => fresh,
+                Err(Refusal::Full) => return Ok(()),
+                Err(other) => return Err(violation("CasKeepAliveConnect", seed, format!("{other:?}"))),
+            }
+        };
+
+        let mut req_ids = Vec::with_capacity(burst);
+        let mut resp_ids = Vec::with_capacity(burst);
+        for offset in 0..burst {
+            let req_id = step.saturating_mul(100).saturating_add(offset as u64);
+            req_ids.push(req_id);
+        }
+        for &req_id in &req_ids {
+            conn.requests_served += 1;
+            resp_ids.push(req_id);
+        }
+        if resp_ids != req_ids {
+            return Err(violation(
+                "CasPipelineOrderBroken",
+                seed,
+                format!("step={step}: pipeline response order mismatch"),
+            ));
+        }
+        if burst > 1 {
+            self.total_pipelined += burst as u64;
+        }
+        if client_close {
+            self.close_conn(conn);
+        } else {
+            self.put_pooled(conn, now_tick);
+        }
+        Ok(())
+    }
+
+    fn reap_server_idle(&mut self, now_tick: u64) {
+        let mut kept = Vec::with_capacity(self.idle_pool.len());
+        for conn in self.idle_pool.drain(..) {
+            if conn.server_gen == self.server_gen && now_tick.saturating_sub(conn.idle_since_tick) >= POOL_IDLE_TTL_TICKS {
+                self.reactor_open.remove(&conn.id);
+            } else {
+                kept.push(conn);
+            }
+        }
+        self.idle_pool = kept;
+    }
+
+    fn restart_server(&mut self) {
+        self.server_gen += 1;
+        self.reactor_open.clear();
+    }
+
+    fn verify(&self, seed: u64, step: u64) -> Result<(), Violation> {
+        if self.idle_pool.len() > POOL_IDLE_CAP_MAX {
+            return Err(violation(
+                "CasKeepAlivePoolOverflow",
+                seed,
+                format!("step={step}: idle pool {} > cap {POOL_IDLE_CAP_MAX}", self.idle_pool.len()),
+            ));
+        }
+        if self.reactor_open.len() > REACTOR_SLOTS_MAX {
+            return Err(violation(
+                "CasReactorSlotOverflow",
+                seed,
+                format!("step={step}: reactor open {} > cap {REACTOR_SLOTS_MAX}", self.reactor_open.len()),
+            ));
+        }
+        let mut live_ids = BTreeSet::new();
+        for conn in &self.idle_pool {
+            if conn.server_gen == self.server_gen && self.reactor_open.contains(&conn.id) {
+                live_ids.insert(conn.id);
+            }
+        }
+        if live_ids.len() != self.reactor_open.len() {
+            return Err(violation(
+                "CasKeepAliveConnLeak",
+                seed,
+                format!(
+                    "step={step}: reactor_open={} != pooled_live={}",
+                    self.reactor_open.len(),
+                    live_ids.len()
+                ),
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn check_core_hot_cache_and_keepalive(
+    seed: u64,
+    prng: &mut Prng,
+    blob_pool: &[(Digest, Vec<u8>)],
+    pre_keys: &[Digest],
+) -> Result<u64, Violation> {
+    let core_max_bytes = 64 * 1024u64;
+    let hot_max_bytes = 32 * 1024u64;
+    let mut core = CasCore::new(CasConfig {
+        max_bytes: core_max_bytes,
+        hot_cache_bytes_max: hot_max_bytes,
+        manifest_slots_per_shard_max: 64,
+        object_slots_per_shard_max: 128,
+        hot_cache_slots_per_shard_max: 64,
+        flight_slots_per_shard_max: 32,
+        lease_slots_per_shard_max: 32,
+        fresh_slots_per_shard_max: 32,
+    });
+    let mut ref_objects: BTreeMap<Object, Vec<u8>> = BTreeMap::new();
+    let mut pool_sim = KeepAlivePoolSim::new();
+    let mut now_tick = 1u64;
+    let mut saw_hot_hit = false;
+    let mut saw_hot_evict_invalidation = false;
+    let steps = 160u64;
+
+    for step in 1..=steps {
+        now_tick += 1;
+        let op = prng.below(10);
+        match op {
+            0..=2 => {
+                let (key, payload) = &blob_pool[prng.index(blob_pool.len())];
+                let object = Object::Blob(*key);
+                let out = core.apply(CasInput::PutObject {
+                    object: object.clone(),
+                    size_bytes: payload.len() as u64,
+                    mtime_ns: now_tick * 1_000_000,
+                });
+                if out.value.is_ok() {
+                    ref_objects.insert(object.clone(), payload.clone());
+                    for effect in &out.effects {
+                        if let CasEffect::EvictObject { object: evicted, .. } = effect {
+                            ref_objects.remove(evicted);
+                            let probe = core.apply(CasInput::HotCacheGet { object: evicted.clone() });
+                            if probe.value != Ok(CasValue::HotMiss) {
+                                return Err(violation(
+                                    "CasHotCacheGhostEntry",
+                                    seed,
+                                    format!("step={step}: evicted object still hit hot cache"),
+                                ));
+                            }
+                            saw_hot_evict_invalidation = true;
+                        }
+                    }
+                    let _ = core.apply(CasInput::HotCachePut {
+                        object,
+                        payload: Arc::from(payload.as_slice()),
+                    });
+                }
+            }
+            3..=4 => {
+                let (key, payload) = &blob_pool[prng.index(blob_pool.len())];
+                let object = Object::Blob(*key);
+                let out = core.apply(CasInput::HotCacheGet { object: object.clone() });
+                match out.value {
+                    Ok(CasValue::HotHit { payload: hit }) => {
+                        let Some(expected) = ref_objects.get(&object) else {
+                            return Err(violation(
+                                "CasHotCacheGhostEntry",
+                                seed,
+                                format!("step={step}: hot cache returned deleted/evicted object"),
+                            ));
+                        };
+                        if hit.as_ref() != expected.as_slice() || digest(&hit) != *key {
+                            return Err(violation(
+                                "CasHotCacheCorruptPayload",
+                                seed,
+                                format!("step={step}: hot cache payload mismatch"),
+                            ));
+                        }
+                        saw_hot_hit = true;
+                    }
+                    Ok(CasValue::HotMiss) => {
+                        if ref_objects.contains_key(&object) && payload.len() <= HOT_CACHE_ENTRY_BYTES_MAX {
+                            let _ = core.apply(CasInput::HotCachePut {
+                                object,
+                                payload: Arc::from(payload.as_slice()),
+                            });
+                        }
+                    }
+                    other => {
+                        return Err(violation(
+                            "CasHotCacheUnexpected",
+                            seed,
+                            format!("step={step}: unexpected HotCacheGet result {other:?}"),
+                        ));
+                    }
+                }
+            }
+            5 => {
+                let (key, _) = &blob_pool[prng.index(blob_pool.len())];
+                let object = Object::Blob(*key);
+                let _ = core.apply(CasInput::DeleteObject { object: object.clone() });
+                ref_objects.remove(&object);
+                let after = core.apply(CasInput::HotCacheGet { object });
+                if after.value != Ok(CasValue::HotMiss) {
+                    return Err(violation(
+                        "CasHotCacheGhostEntry",
+                        seed,
+                        format!("step={step}: deleted object remained in hot cache"),
+                    ));
+                }
+            }
+            6 => {
+                let pre_key = pre_keys[prng.index(pre_keys.len())];
+                let (m_dig, m_bytes) = &blob_pool[prng.index(blob_pool.len())];
+                let object = Object::Manifest(pre_key, *m_dig);
+                let out = core.apply(CasInput::PutObject {
+                    object: object.clone(),
+                    size_bytes: m_bytes.len() as u64,
+                    mtime_ns: now_tick * 1_000_000,
+                });
+                if out.value.is_ok() {
+                    ref_objects.insert(object.clone(), m_bytes.clone());
+                    for effect in &out.effects {
+                        if let CasEffect::EvictObject { object: evicted, .. } = effect {
+                            ref_objects.remove(evicted);
+                        }
+                    }
+                    let _ = core.apply(CasInput::HotCachePut {
+                        object,
+                        payload: Arc::from(m_bytes.as_slice()),
+                    });
+                }
+                let _ = core.apply(CasInput::SeedManifests {
+                    pre_key,
+                    entries: vec![CoreManifestEntry {
+                        mtime_ns: now_tick * 1_000_000,
+                        digest: *m_dig,
+                    }],
+                });
+                let _ = core.apply(CasInput::LookupManifests { pre_key });
+            }
+            7 => {
+                let (key, _) = &blob_pool[prng.index(blob_pool.len())];
+                let object = Object::Blob(*key);
+                let first = core.apply(CasInput::FlightPlan {
+                    object: object.clone(),
+                    local: false,
+                });
+                if first.value == Ok(CasValue::FlightDecision(FlightStep::Fetch)) {
+                    let _ = core.apply(CasInput::FlightPlan {
+                        object: object.clone(),
+                        local: false,
+                    });
+                    let _ = core.apply(CasInput::FlightFinish { object });
+                }
+            }
+            8 => {
+                let key = pre_keys[prng.index(pre_keys.len())];
+                let holder = (prng.index(4) + 1) as u128;
+                let _ = core.apply(CasInput::LeaseDecide {
+                    key,
+                    ask: Ask {
+                        verb: Verb::Claim,
+                        holder,
+                        ttl_ms: 5000,
+                    },
+                    now_ms: now_tick * 500,
+                });
+                let _ = core.apply(CasInput::FreshMark {
+                    pre_key: key,
+                    now_ms: now_tick * 500,
+                });
+                let _ = core.apply(CasInput::FreshCheck {
+                    pre_key: key,
+                    now_ms: now_tick * 500,
+                });
+            }
+            _ => {
+                let burst = 1 + prng.index(PIPELINE_BURST_MAX);
+                let inject_reset = prng.chance(150);
+                let client_close = prng.chance(120);
+                pool_sim.exchange_burst(now_tick, burst, inject_reset, client_close, seed, step)?;
+                if prng.chance(100) {
+                    now_tick += POOL_IDLE_TTL_TICKS + 1;
+                    pool_sim.reap_server_idle(now_tick);
+                }
+                if prng.chance(80) {
+                    pool_sim.restart_server();
+                }
+            }
+        }
+        core.check();
+        if core.hot_cache_bytes() > hot_max_bytes {
+            return Err(violation(
+                "CasHotCacheBudgetExceeded",
+                seed,
+                format!("step={step}: hot_cache_bytes={} > {hot_max_bytes}", core.hot_cache_bytes()),
+            ));
+        }
+        pool_sim.verify(seed, step)?;
+    }
+
+    if !saw_hot_hit {
+        let (key, payload) = &blob_pool[0];
+        let object = Object::Blob(*key);
+        let _ = core.apply(CasInput::PutObject {
+            object: object.clone(),
+            size_bytes: payload.len() as u64,
+            mtime_ns: now_tick * 1_000_000,
+        });
+        let _ = core.apply(CasInput::HotCachePut {
+            object: object.clone(),
+            payload: Arc::from(payload.as_slice()),
+        });
+        match core.apply(CasInput::HotCacheGet { object }).value {
+            Ok(CasValue::HotHit { payload: hit }) if hit.as_ref() == payload.as_slice() => {}
+            other => {
+                return Err(violation(
+                    "CasHotCacheMissAfterPut",
+                    seed,
+                    format!("expected HotHit after Put, got {other:?}"),
+                ));
+            }
+        }
+    }
+    if !saw_hot_evict_invalidation {
+        let mut tight = CasCore::new(CasConfig {
+            max_bytes: 512,
+            hot_cache_bytes_max: 512,
+            manifest_slots_per_shard_max: 8,
+            object_slots_per_shard_max: 8,
+            hot_cache_slots_per_shard_max: 8,
+            flight_slots_per_shard_max: 8,
+            lease_slots_per_shard_max: 8,
+            fresh_slots_per_shard_max: 8,
+        });
+        for (idx, (key, payload)) in blob_pool.iter().take(16).enumerate() {
+            let object = Object::Blob(*key);
+            let out = tight.apply(CasInput::PutObject {
+                object: object.clone(),
+                size_bytes: payload.len() as u64,
+                mtime_ns: (idx as u64 + 1) * 1000,
+            });
+            if out.value.is_ok() {
+                let _ = tight.apply(CasInput::HotCachePut {
+                    object,
+                    payload: Arc::from(payload.as_slice()),
+                });
+            }
+            tight.check();
+        }
+    }
+    pool_sim.exchange_burst(now_tick + 1, 4, false, false, seed, steps + 1)?;
+    pool_sim.exchange_burst(now_tick + 2, 2, false, false, seed, steps + 2)?;
+    pool_sim.verify(seed, steps + 2)?;
+    if pool_sim.total_reuses == 0 || pool_sim.total_pipelined == 0 {
+        return Err(violation(
+            "CasKeepAliveNotExercised",
+            seed,
+            format!(
+                "expected keep-alive reuses and pipelining, got reuses={} pipelined={}",
+                pool_sim.total_reuses, pool_sim.total_pipelined
+            ),
+        ));
+    }
+    Ok(steps)
 }

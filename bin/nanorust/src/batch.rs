@@ -33,6 +33,25 @@ pub struct Record {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BorrowedStatus<'a> {
+    Present(&'a [u8]),
+    Missing,
+    Deferred,
+    Large,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BorrowedRecord<'a> {
+    pub object: Object,
+    pub status: BorrowedStatus<'a>,
+}
+
+pub const STATUS_TAG_PRESENT: u8 = 0;
+pub const STATUS_TAG_MISSING: u8 = 1;
+pub const STATUS_TAG_DEFERRED: u8 = 2;
+pub const STATUS_TAG_LARGE: u8 = 3;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BatchError {
     Magic,
     Truncated,
@@ -88,12 +107,15 @@ pub fn route_path(route: Route, key: &Digest) -> String {
 pub fn parse_route(path: &str) -> Option<(Route, Digest)> {
     let rest = path.strip_prefix(BATCH_PREFIX)?;
     let mut parts = rest.split('/');
-    let (Some(name), Some(_), Some(hex), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
+    let (Some(name), Some(fan), Some(hex), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
         return None;
     };
+    if fan.len() != 2 || !crate::remote::is_canonical_hex(hex) || !hex.starts_with(fan) {
+        return None;
+    }
     let route = Route::ALL.into_iter().find(|route| route.name() == name)?;
     let key = Digest::from_hex(hex)?;
-    (route_path(route, &key) == path).then_some((route, key))
+    Some((route, key))
 }
 
 fn kind_tag(object: &Object) -> u8 {
@@ -274,21 +296,86 @@ impl<'a> Reader<'a> {
     }
 }
 
-pub fn decode_wants(bytes: &[u8]) -> Result<Vec<Object>, BatchError> {
+pub fn write_records_head(out: &mut Vec<u8>, count: usize) {
+    out.clear();
+    put_count(out, RECORDS_MAGIC, count);
+}
+
+pub fn write_record_empty(out: &mut Vec<u8>, object: &Object, slot: Slot) {
+    put_object(out, object);
+    let tag = match slot {
+        Slot::Inline => STATUS_TAG_PRESENT,
+        Slot::Missing => STATUS_TAG_MISSING,
+        Slot::Deferred if armed(Canary::RemoteBatchDropsStatus) => STATUS_TAG_MISSING,
+        Slot::Deferred => STATUS_TAG_DEFERRED,
+        Slot::Large => STATUS_TAG_LARGE,
+    };
+    out.push(tag);
+}
+
+pub fn write_record_present(out: &mut Vec<u8>, object: &Object, bytes: &[u8]) {
+    let length = bytes.len() as u64;
+    assert!(
+        length <= BATCH_INLINE_BYTES_MAX,
+        "an inline record is at most {BATCH_INLINE_BYTES_MAX} bytes"
+    );
+    put_object(out, object);
+    out.push(STATUS_TAG_PRESENT);
+    out.extend_from_slice(&length.to_le_bytes());
+    out.extend_from_slice(bytes);
+}
+
+pub fn begin_record_present(out: &mut Vec<u8>, object: &Object) -> (usize, usize) {
+    put_object(out, object);
+    let status_pos = out.len();
+    out.push(STATUS_TAG_PRESENT);
+    let len_pos = out.len();
+    out.extend_from_slice(&0u64.to_le_bytes());
+    (status_pos, len_pos)
+}
+
+pub fn finish_record_present(out: &mut [u8], len_pos: usize, payload_bytes: u64) {
+    assert!(
+        payload_bytes <= BATCH_INLINE_BYTES_MAX,
+        "an inline record is at most {BATCH_INLINE_BYTES_MAX} bytes"
+    );
+    out[len_pos..len_pos + 8].copy_from_slice(&payload_bytes.to_le_bytes());
+}
+
+pub fn abort_record_as_missing(out: &mut Vec<u8>, status_pos: usize) {
+    out.truncate(status_pos + 1);
+    out[status_pos] = STATUS_TAG_MISSING;
+}
+
+pub fn decode_wants_into(bytes: &[u8], out: &mut Vec<Object>) -> Result<(), BatchError> {
+    out.clear();
     let mut reader = Reader { bytes, at: 0 };
     let count = reader.head(WANTS_MAGIC)?;
-    let mut out = Vec::with_capacity(count.min(BATCH_RECORDS_MAX));
+    let cap = count.min(BATCH_RECORDS_MAX);
+    if out.capacity() < cap {
+        out.reserve(cap - out.capacity());
+    }
     for _ in 0..count {
         out.push(reader.object()?);
     }
     reader.end()?;
+    Ok(())
+}
+
+pub fn decode_wants(bytes: &[u8]) -> Result<Vec<Object>, BatchError> {
+    let mut out = Vec::new();
+    decode_wants_into(bytes, &mut out)?;
     Ok(out)
 }
 
-pub fn decode_records(bytes: &[u8]) -> Result<Vec<Record>, BatchError> {
+pub fn decode_records_borrowed<'a>(bytes: &'a [u8], out: &mut Vec<BorrowedRecord<'a>>) -> Result<(), BatchError> {
+    out.clear();
     let mut reader = Reader { bytes, at: 0 };
     let count = reader.head(RECORDS_MAGIC)?;
-    let mut out = Vec::with_capacity(count.min(BATCH_RECORDS_MAX));
+    let cap = count.min(BATCH_RECORDS_MAX);
+    if out.capacity() < cap {
+        out.reserve(cap - out.capacity());
+    }
     let mut payload = 0u64;
     for _ in 0..count {
         let object = reader.object()?;
@@ -302,17 +389,34 @@ pub fn decode_records(bytes: &[u8]) -> Result<Vec<Record>, BatchError> {
                 if payload > BATCH_BYTES_MAX && !armed(Canary::RemoteBatchIgnoresBounds) {
                     return Err(BatchError::FrameBytes(payload));
                 }
-                Status::Present(reader.take(length)?.to_vec())
+                BorrowedStatus::Present(reader.take(length)?)
             }
-            1 => Status::Missing,
-            2 => Status::Deferred,
-            3 => Status::Large,
+            1 => BorrowedStatus::Missing,
+            2 => BorrowedStatus::Deferred,
+            3 => BorrowedStatus::Large,
             tag => return Err(BatchError::Status(tag)),
         };
-        out.push(Record { object, status });
+        out.push(BorrowedRecord { object, status });
     }
     reader.end()?;
-    Ok(out)
+    Ok(())
+}
+
+pub fn decode_records(bytes: &[u8]) -> Result<Vec<Record>, BatchError> {
+    let mut borrowed = Vec::new();
+    decode_records_borrowed(bytes, &mut borrowed)?;
+    Ok(borrowed
+        .into_iter()
+        .map(|record| Record {
+            object: record.object,
+            status: match record.status {
+                BorrowedStatus::Present(slice) => Status::Present(slice.to_vec()),
+                BorrowedStatus::Missing => Status::Missing,
+                BorrowedStatus::Deferred => Status::Deferred,
+                BorrowedStatus::Large => Status::Large,
+            },
+        })
+        .collect())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -323,12 +427,15 @@ pub enum Slot {
     Large,
 }
 
-pub fn plan(sizes: &[Option<u64>]) -> Vec<Slot> {
+pub fn plan_into(sizes: &[Option<u64>], out: &mut Vec<Slot>) {
     assert!(sizes.len() <= BATCH_RECORDS_MAX);
+    out.clear();
+    if out.capacity() < sizes.len() {
+        out.reserve(sizes.len() - out.capacity());
+    }
     let mut total = 0u64;
-    sizes
-        .iter()
-        .map(|size| match *size {
+    for size in sizes {
+        let slot = match *size {
             None => Slot::Missing,
             Some(bytes) if bytes > BATCH_INLINE_BYTES_MAX => Slot::Large,
             Some(bytes) if total + bytes > BATCH_BYTES_MAX && !armed(Canary::RemoteBatchPacksOverBudget) => Slot::Deferred,
@@ -336,10 +443,21 @@ pub fn plan(sizes: &[Option<u64>]) -> Vec<Slot> {
                 total += bytes;
                 Slot::Inline
             }
-        })
-        .collect()
+        };
+        out.push(slot);
+    }
+}
+
+pub fn plan(sizes: &[Option<u64>]) -> Vec<Slot> {
+    let mut out = Vec::with_capacity(sizes.len());
+    plan_into(sizes, &mut out);
+    out
 }
 
 pub fn answers(wants: &[Object], records: &[Record]) -> bool {
+    wants.len() == records.len() && wants.iter().zip(records).all(|(want, record)| *want == record.object)
+}
+
+pub fn answers_borrowed(wants: &[Object], records: &[BorrowedRecord<'_>]) -> bool {
     wants.len() == records.len() && wants.iter().zip(records).all(|(want, record)| *want == record.object)
 }

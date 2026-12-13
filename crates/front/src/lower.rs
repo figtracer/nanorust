@@ -114,37 +114,38 @@ impl Ctx {
 }
 
 pub fn cold_fn_symbol(crate_name: &str, world: &World, def: u32, args: &[Ty]) -> String {
+    use std::fmt::Write as _;
     let path = world.path(def);
-    let mut base = if let Some(rest) = path.strip_prefix("crate::") {
-        if crate_name.is_empty() {
-            rest.to_string()
-        } else {
-            format!("{crate_name}::{rest}")
+    let mut out = String::with_capacity(path.len() + crate_name.len() + args.len() * 16 + 24);
+    if let Some(rest) = path.strip_prefix("crate::") {
+        if !crate_name.is_empty() {
+            out.push_str(crate_name);
+            out.push_str("::");
         }
+        out.push_str(rest);
     } else if !crate_name.is_empty() && !world.ext.def_src.contains_key(&def) && world.crate_root_of(def) == 0 {
-        format!("{crate_name}::{path}")
+        out.push_str(crate_name);
+        out.push_str("::");
+        out.push_str(&path);
     } else {
-        path
-    };
+        out.push_str(&path);
+    }
     if world.ext.def_src.contains_key(&def)
         && let Some(&hash) = world.def_hash.get(&def)
     {
-        base.push_str(&format!("#{:016x}", hash as u64));
+        let _ = write!(out, "#{:016x}", hash as u64);
     }
-    if args.is_empty() {
-        base
-    } else {
-        let mut out = base;
+    if !args.is_empty() {
         out.push('<');
-        for (idx, arg) in args.iter().enumerate() {
+        for (idx, &arg) in args.iter().enumerate() {
             if idx > 0 {
                 out.push_str(", ");
             }
-            out.push_str(&world.ty_name(*arg));
+            world.write_ty_name(arg, &mut out);
         }
         out.push('>');
-        out
     }
+    out
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -833,6 +834,9 @@ impl<'a> Lower<'a> {
                     self.hash_ty_into(a, hash, depth + 1);
                 }
             }
+            K::Dyn => {
+                mix(hash, &self.stable_dyn_hash(self.world.tys.a(ty)).to_le_bytes());
+            }
             _ => {
                 mix(hash, &self.world.tys.a(ty).to_le_bytes());
                 mix(hash, &self.world.tys.b(ty).to_le_bytes());
@@ -840,9 +844,71 @@ impl<'a> Lower<'a> {
         }
     }
 
-    fn try_call_local_drop_glue(&mut self, addr: Value, ty: Ty, kind: K, pad: Option<Block>) -> R<bool> {
+    pub(super) fn stable_ty_hash(&self, ty: Ty) -> u64 {
         let mut h: u64 = 0xcbf29ce484222325;
         self.hash_ty_into(ty, &mut h, 0);
+        h
+    }
+
+    pub(super) fn stable_def_hash(&self, def: u32) -> u64 {
+        if let Some(&hash) = self.world.def_hash.get(&def) {
+            return (hash as u64) ^ ((hash >> 64) as u64);
+        }
+        Self::stable_str_hash(&self.world.path(def))
+    }
+
+    pub(super) fn stable_dyn_hash(&self, dyn_id: u32) -> u64 {
+        let Some(preds) = self.world.ext.dyn_preds.get(dyn_id as usize) else {
+            return dyn_id as u64;
+        };
+        let mut pred_hashes: Vec<u64> = Vec::with_capacity(preds.len());
+        for (pk, th, pargs, pty) in preds {
+            let mut ph: u64 = 0xcbf29ce484222325;
+            ph ^= *pk as u64;
+            ph = ph.wrapping_mul(0x100000001b3);
+            if *th < (1u128 << 32) && (*th as usize) < self.world.syms.text.len() {
+                for &b in self.world.syms.str(*th as u32).as_bytes() {
+                    ph ^= b as u64;
+                    ph = ph.wrapping_mul(0x100000001b3);
+                }
+            } else {
+                for b in th.to_le_bytes() {
+                    ph ^= b as u64;
+                    ph = ph.wrapping_mul(0x100000001b3);
+                }
+            }
+            ph ^= pargs.len() as u64;
+            ph = ph.wrapping_mul(0x100000001b3);
+            for &arg in pargs {
+                self.hash_ty_into(arg, &mut ph, 0);
+            }
+            if let Some(pt) = pty {
+                ph ^= 1;
+                ph = ph.wrapping_mul(0x100000001b3);
+                self.hash_ty_into(*pt, &mut ph, 0);
+            }
+            pred_hashes.push(ph);
+        }
+        pred_hashes.sort_unstable();
+        let mut h: u64 = 0xcbf29ce484222325;
+        for ph in pred_hashes {
+            h ^= ph;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h
+    }
+
+    pub(super) fn stable_str_hash(text: &str) -> u64 {
+        let mut h: u64 = 0xcbf29ce484222325;
+        for &b in text.as_bytes() {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h
+    }
+
+    fn try_call_local_drop_glue(&mut self, addr: Value, ty: Ty, kind: K, pad: Option<Block>) -> R<bool> {
+        let h = self.stable_ty_hash(ty);
         let sym = format!("__front_drop_glue_{h:016x}");
         if self.ctx.drop_glue_failed.contains(&sym) {
             return Ok(false);
@@ -6896,7 +6962,11 @@ impl<'a> Lower<'a> {
                 thunk_parts.push(output);
                 let thunk_fn = self.world.tys.fn_ptr(&thunk_parts, 0);
                 let (tsig, _, _) = fn_abi(self.world, thunk_fn)?;
-                let thunk_name = format!("__front_dyn_fn_thunk_{}_{}", concrete_ty.0, dyn_id);
+                let thunk_name = format!(
+                    "__front_dyn_fn_thunk_{:016x}_{:016x}",
+                    self.stable_ty_hash(concrete_ty),
+                    self.stable_dyn_hash(dyn_id)
+                );
                 let thunk_id = self
                     .ctx
                     .get_or_declare_func(self.module, &thunk_name, tsig.clone(), Linkage::Local, Visibility::Default);
@@ -6966,7 +7036,7 @@ impl<'a> Lower<'a> {
                     let mname = self.world.name(*method_def).to_string();
                     if mname == "by_ref" {
                         let by_ref_sig = Signature::new(&[Type::Ptr], &[Type::Ptr]);
-                        let by_ref_name = format!("__front_bw_by_ref_{}", concrete_ty.0);
+                        let by_ref_name = format!("__front_bw_by_ref_{:016x}", self.stable_ty_hash(concrete_ty));
                         let by_ref_id = self.ctx.get_or_declare_func(
                             self.module,
                             &by_ref_name,
@@ -6993,7 +7063,8 @@ impl<'a> Lower<'a> {
                         let rargs = self.world.tys.tuple(&rlist);
                         if self.world.ext_mono(impl_fn, rargs).is_some() {
                             let inner_abi = self.abi_for(impl_fn, rargs, node)?;
-                            let thunk_name = format!("__front_bw_{}_{}_{}", mname, concrete_ty.0, inner_abi.func.index());
+                            let inner_h = Self::stable_str_hash(&self.module.funcs[inner_abi.func.index()].name);
+                            let thunk_name = format!("__front_bw_{}_{:016x}_{:016x}", mname, self.stable_ty_hash(concrete_ty), inner_h);
                             let thunk_id = self.ctx.get_or_declare_func(
                                 self.module,
                                 &thunk_name,
@@ -7034,7 +7105,7 @@ impl<'a> Lower<'a> {
                                 "flush" | "is_write_vectored" | "write_all" | "write_all_vectored" | "write_fmt"
                             )
                         {
-                            let thunk_name = format!("__front_bw_synth_{}_{}", mname, concrete_ty.0);
+                            let thunk_name = format!("__front_bw_synth_{}_{:016x}", mname, self.stable_ty_hash(concrete_ty));
                             let thunk_id =
                                 self.ctx
                                     .get_or_declare_func(self.module, &thunk_name, msig.clone(), Linkage::Local, Visibility::Default);
@@ -7165,7 +7236,7 @@ impl<'a> Lower<'a> {
         };
         if self.needs_drop(concrete_ty)? {
             let drop_sig = Signature::new(&[Type::Ptr], &[]);
-            let drop_name = format!("__front_vtable_drop_{}", concrete_ty.0);
+            let drop_name = format!("__front_vtable_drop_{:016x}", self.stable_ty_hash(concrete_ty));
             let drop_id = self
                 .ctx
                 .get_or_declare_func(self.module, &drop_name, drop_sig.clone(), Linkage::Local, Visibility::Default);
@@ -7197,7 +7268,11 @@ impl<'a> Lower<'a> {
         let mut bytes = vec![0u8; total_bytes];
         bytes[8..16].copy_from_slice(&lay.size.to_le_bytes());
         bytes[16..24].copy_from_slice(&(lay.align as u64).to_le_bytes());
-        let name = format!("__front_vtable_{}_{}", concrete_ty.0, dyn_id);
+        let name = format!(
+            "__front_vtable_{:016x}_{:016x}",
+            self.stable_ty_hash(concrete_ty),
+            self.stable_dyn_hash(dyn_id)
+        );
         let data_id = self.module.declare_data(Data {
             name,
             linkage: Linkage::Local,
@@ -12142,6 +12217,9 @@ impl<'a> Lower<'a> {
             let rlist: Vec<Ty> = rlist.into_iter().map(|t| self.world.normalize_deep(t)).collect();
             let rargs = self.world.tys.tuple(&rlist);
             (rdef, rlist, rargs)
+        } else if !self.world.tys.has_alias_or_opaque(orig_args) {
+            let list = self.world.tys.args_of(orig_args).to_vec();
+            (orig_def, list, orig_args)
         } else {
             let raw_list = self.world.tys.args_small(orig_args);
             let list: Vec<Ty> = raw_list.iter().map(|&t| self.world.normalize_deep(t)).collect();

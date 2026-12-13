@@ -1,4 +1,4 @@
-use crate::inst::{CselOp, FpToIntOp, Inst, MulOp};
+use crate::inst::{CselOp, FpToIntOp, FpUnOp, Inst, MulOp};
 use crate::lower::{Lower, Lowered, Vals, unsupported};
 use crate::minst::{def, mod_, use_, v, x};
 use crate::neon::{AesOp, Arr, Elem, Neon, Op2, Op3, ShaOp, ShaTwoOp, ShiftOp};
@@ -1721,6 +1721,323 @@ impl Lower<'_> {
                         rn: v(1),
                     },
                     &[def(result), use_(first)],
+                );
+            }
+            ArmOp::Faddv32 => {
+                let paired = self.v3(Op3::Faddp, Arr::S4, first, first);
+                self.neon(
+                    Neon::Op2 {
+                        op: Op2::FaddpScalar,
+                        arr: Arr::S2,
+                        rd: v(0),
+                        rn: v(1),
+                    },
+                    &[def(result), use_(paired)],
+                );
+            }
+            ArmOp::Faddv32x2 | ArmOp::Faddv64 => {
+                let arr = if op == ArmOp::Faddv32x2 { Arr::S2 } else { Arr::D2 };
+                self.neon(
+                    Neon::Op2 {
+                        op: Op2::FaddpScalar,
+                        arr,
+                        rd: v(0),
+                        rn: v(1),
+                    },
+                    &[def(result), use_(first)],
+                );
+            }
+            ArmOp::Faddp32
+            | ArmOp::Faddp32x2
+            | ArmOp::Faddp64
+            | ArmOp::Fabd32
+            | ArmOp::Fabd64
+            | ArmOp::Fmulx32
+            | ArmOp::Fmulx64
+            | ArmOp::FmulxS32
+            | ArmOp::FmulxD64
+            | ArmOp::Frecps32
+            | ArmOp::Frecps64
+            | ArmOp::FrecpsS32
+            | ArmOp::FrecpsD64
+            | ArmOp::Frsqrts32
+            | ArmOp::Frsqrts64
+            | ArmOp::FrsqrtsS32
+            | ArmOp::FrsqrtsD64
+            | ArmOp::Facge32
+            | ArmOp::Facge64
+            | ArmOp::Facgt32
+            | ArmOp::Facgt64
+            | ArmOp::Sqshl8
+            | ArmOp::Sqshl16
+            | ArmOp::Sqshl32
+            | ArmOp::Sqshl64
+            | ArmOp::Uqshl8
+            | ArmOp::Uqshl16
+            | ArmOp::Uqshl32
+            | ArmOp::Uqshl64
+            | ArmOp::Srshl8
+            | ArmOp::Srshl16
+            | ArmOp::Srshl32
+            | ArmOp::Srshl64
+            | ArmOp::Urshl8
+            | ArmOp::Urshl16
+            | ArmOp::Urshl32
+            | ArmOp::Urshl64
+            | ArmOp::Sqrshl8
+            | ArmOp::Sqrshl16
+            | ArmOp::Sqrshl32
+            | ArmOp::Sqrshl64
+            | ArmOp::Uqrshl8
+            | ArmOp::Uqrshl16
+            | ArmOp::Uqrshl32
+            | ArmOp::Uqrshl64
+            | ArmOp::Shsub8
+            | ArmOp::Shsub16
+            | ArmOp::Shsub32
+            | ArmOp::Uhsub8
+            | ArmOp::Uhsub16
+            | ArmOp::Uhsub32
+            | ArmOp::Sqdmull16
+            | ArmOp::Sqdmull32
+            | ArmOp::Raddhn16
+            | ArmOp::Raddhn32
+            | ArmOp::Raddhn64
+            | ArmOp::Rsubhn16
+            | ArmOp::Rsubhn32
+            | ArmOp::Rsubhn64 => {
+                let (neon_op, arr) = match op {
+                    ArmOp::Faddp32 => (Op3::Faddp, Arr::S4),
+                    ArmOp::Faddp32x2 => (Op3::Faddp, Arr::S2),
+                    ArmOp::Faddp64 => (Op3::Faddp, Arr::D2),
+                    ArmOp::Fabd32 => (Op3::Fabd, Arr::S4),
+                    ArmOp::Fabd64 => (Op3::Fabd, Arr::D2),
+                    ArmOp::Fmulx32 => (Op3::Fmulx, Arr::S4),
+                    ArmOp::Fmulx64 => (Op3::Fmulx, Arr::D2),
+                    ArmOp::FmulxS32 => (Op3::FmulxScalar, Arr::S2),
+                    ArmOp::FmulxD64 => (Op3::FmulxScalar, Arr::D2),
+                    ArmOp::Frecps32 => (Op3::Frecps, Arr::S4),
+                    ArmOp::Frecps64 => (Op3::Frecps, Arr::D2),
+                    ArmOp::FrecpsS32 => (Op3::FrecpsScalar, Arr::S2),
+                    ArmOp::FrecpsD64 => (Op3::FrecpsScalar, Arr::D2),
+                    ArmOp::Frsqrts32 => (Op3::Frsqrts, Arr::S4),
+                    ArmOp::Frsqrts64 => (Op3::Frsqrts, Arr::D2),
+                    ArmOp::FrsqrtsS32 => (Op3::FrsqrtsScalar, Arr::S2),
+                    ArmOp::FrsqrtsD64 => (Op3::FrsqrtsScalar, Arr::D2),
+                    ArmOp::Facge32 => (Op3::Facge, Arr::S4),
+                    ArmOp::Facge64 => (Op3::Facge, Arr::D2),
+                    ArmOp::Facgt32 => (Op3::Facgt, Arr::S4),
+                    ArmOp::Facgt64 => (Op3::Facgt, Arr::D2),
+                    ArmOp::Sqshl8 => (Op3::Sqshl, Arr::B16),
+                    ArmOp::Sqshl16 => (Op3::Sqshl, Arr::H8),
+                    ArmOp::Sqshl32 => (Op3::Sqshl, Arr::S4),
+                    ArmOp::Sqshl64 => (Op3::Sqshl, Arr::D2),
+                    ArmOp::Uqshl8 => (Op3::Uqshl, Arr::B16),
+                    ArmOp::Uqshl16 => (Op3::Uqshl, Arr::H8),
+                    ArmOp::Uqshl32 => (Op3::Uqshl, Arr::S4),
+                    ArmOp::Uqshl64 => (Op3::Uqshl, Arr::D2),
+                    ArmOp::Srshl8 => (Op3::Srshl, Arr::B16),
+                    ArmOp::Srshl16 => (Op3::Srshl, Arr::H8),
+                    ArmOp::Srshl32 => (Op3::Srshl, Arr::S4),
+                    ArmOp::Srshl64 => (Op3::Srshl, Arr::D2),
+                    ArmOp::Urshl8 => (Op3::Urshl, Arr::B16),
+                    ArmOp::Urshl16 => (Op3::Urshl, Arr::H8),
+                    ArmOp::Urshl32 => (Op3::Urshl, Arr::S4),
+                    ArmOp::Urshl64 => (Op3::Urshl, Arr::D2),
+                    ArmOp::Sqrshl8 => (Op3::Sqrshl, Arr::B16),
+                    ArmOp::Sqrshl16 => (Op3::Sqrshl, Arr::H8),
+                    ArmOp::Sqrshl32 => (Op3::Sqrshl, Arr::S4),
+                    ArmOp::Sqrshl64 => (Op3::Sqrshl, Arr::D2),
+                    ArmOp::Uqrshl8 => (Op3::Uqrshl, Arr::B16),
+                    ArmOp::Uqrshl16 => (Op3::Uqrshl, Arr::H8),
+                    ArmOp::Uqrshl32 => (Op3::Uqrshl, Arr::S4),
+                    ArmOp::Uqrshl64 => (Op3::Uqrshl, Arr::D2),
+                    ArmOp::Shsub8 => (Op3::Shsub, Arr::B16),
+                    ArmOp::Shsub16 => (Op3::Shsub, Arr::H8),
+                    ArmOp::Shsub32 => (Op3::Shsub, Arr::S4),
+                    ArmOp::Uhsub8 => (Op3::Uhsub, Arr::B16),
+                    ArmOp::Uhsub16 => (Op3::Uhsub, Arr::H8),
+                    ArmOp::Uhsub32 => (Op3::Uhsub, Arr::S4),
+                    ArmOp::Sqdmull16 => (Op3::Sqdmull, Arr::H4),
+                    ArmOp::Sqdmull32 => (Op3::Sqdmull, Arr::S2),
+                    ArmOp::Raddhn16 => (Op3::Raddhn, Arr::B8),
+                    ArmOp::Raddhn32 => (Op3::Raddhn, Arr::H4),
+                    ArmOp::Raddhn64 => (Op3::Raddhn, Arr::S2),
+                    ArmOp::Rsubhn16 => (Op3::Rsubhn, Arr::B8),
+                    ArmOp::Rsubhn32 => (Op3::Rsubhn, Arr::H4),
+                    _ => (Op3::Rsubhn, Arr::S2),
+                };
+                let second = self.get_one(args[1])?;
+                self.neon(
+                    Neon::Op3 {
+                        op: neon_op,
+                        arr,
+                        rd: v(0),
+                        rn: v(1),
+                        rm: v(2),
+                    },
+                    &[def(result), use_(first), use_(second)],
+                );
+            }
+            ArmOp::Frinti32
+            | ArmOp::Frinti64
+            | ArmOp::Sqabs8
+            | ArmOp::Sqabs16
+            | ArmOp::Sqabs32
+            | ArmOp::Sqabs64
+            | ArmOp::Sqneg8
+            | ArmOp::Sqneg16
+            | ArmOp::Sqneg32
+            | ArmOp::Sqneg64
+            | ArmOp::Cls8
+            | ArmOp::Cls16
+            | ArmOp::Cls32
+            | ArmOp::Fcvtxn64 => {
+                let (neon_op, arr) = match op {
+                    ArmOp::Frinti32 => (Op2::Frinti, Arr::S4),
+                    ArmOp::Frinti64 => (Op2::Frinti, Arr::D2),
+                    ArmOp::Sqabs8 => (Op2::Sqabs, Arr::B16),
+                    ArmOp::Sqabs16 => (Op2::Sqabs, Arr::H8),
+                    ArmOp::Sqabs32 => (Op2::Sqabs, Arr::S4),
+                    ArmOp::Sqabs64 => (Op2::Sqabs, Arr::D2),
+                    ArmOp::Sqneg8 => (Op2::Sqneg, Arr::B16),
+                    ArmOp::Sqneg16 => (Op2::Sqneg, Arr::H8),
+                    ArmOp::Sqneg32 => (Op2::Sqneg, Arr::S4),
+                    ArmOp::Sqneg64 => (Op2::Sqneg, Arr::D2),
+                    ArmOp::Cls8 => (Op2::Cls, Arr::B16),
+                    ArmOp::Cls16 => (Op2::Cls, Arr::H8),
+                    ArmOp::Cls32 => (Op2::Cls, Arr::S4),
+                    _ => (Op2::Fcvtxn, Arr::S2),
+                };
+                self.neon(
+                    Neon::Op2 {
+                        op: neon_op,
+                        arr,
+                        rd: v(0),
+                        rn: v(1),
+                    },
+                    &[def(result), use_(first)],
+                );
+            }
+            ArmOp::FrintiS32 | ArmOp::FrintiD64 => {
+                let ty = if op == ArmOp::FrintiS32 { Fp::S } else { Fp::D };
+                self.op(
+                    Inst::FpUnary {
+                        op: FpUnOp::Frinti,
+                        ty,
+                        rd: v(0),
+                        rn: v(1),
+                    },
+                    &[def(result), use_(first)],
+                );
+            }
+            ArmOp::Rshrn16
+            | ArmOp::Rshrn32
+            | ArmOp::Rshrn64
+            | ArmOp::FcvtzsFixed32
+            | ArmOp::FcvtzsFixed64
+            | ArmOp::FcvtzuFixed32
+            | ArmOp::FcvtzuFixed64
+            | ArmOp::ScvtfFixed32
+            | ArmOp::ScvtfFixed64
+            | ArmOp::UcvtfFixed32
+            | ArmOp::UcvtfFixed64 => {
+                let (shift_op, arr) = match op {
+                    ArmOp::Rshrn16 => (ShiftOp::Rshrn, Arr::B8),
+                    ArmOp::Rshrn32 => (ShiftOp::Rshrn, Arr::H4),
+                    ArmOp::Rshrn64 => (ShiftOp::Rshrn, Arr::S2),
+                    ArmOp::FcvtzsFixed32 => (ShiftOp::FcvtzsFixed, Arr::S4),
+                    ArmOp::FcvtzsFixed64 => (ShiftOp::FcvtzsFixed, Arr::D2),
+                    ArmOp::FcvtzuFixed32 => (ShiftOp::FcvtzuFixed, Arr::S4),
+                    ArmOp::FcvtzuFixed64 => (ShiftOp::FcvtzuFixed, Arr::D2),
+                    ArmOp::ScvtfFixed32 => (ShiftOp::ScvtfFixed, Arr::S4),
+                    ArmOp::ScvtfFixed64 => (ShiftOp::ScvtfFixed, Arr::D2),
+                    ArmOp::UcvtfFixed32 => (ShiftOp::UcvtfFixed, Arr::S4),
+                    _ => (ShiftOp::UcvtfFixed, Arr::D2),
+                };
+                let Some(shift_val) = self.const_of(args[1]) else {
+                    return unsupported("non-constant arm fixed/rshrn shift");
+                };
+                if shift_val == 0 || shift_val > u128::from(arr.elem.bits()) {
+                    return unsupported("arm fixed/rshrn shift out of range");
+                }
+                self.neon(
+                    Neon::Shift {
+                        op: shift_op,
+                        arr,
+                        rd: v(0),
+                        rn: v(1),
+                        amount: shift_val as u8,
+                    },
+                    &[def(result), use_(first)],
+                );
+            }
+            ArmOp::FcvtzsFixedS32 | ArmOp::FcvtzsFixedD64 | ArmOp::FcvtzuFixedS32 | ArmOp::FcvtzuFixedD64 => {
+                let (shift_op, arr, fp, size) = match op {
+                    ArmOp::FcvtzsFixedS32 => (ShiftOp::FcvtzsFixedScalar, Arr::S2, Fp::S, Size::W),
+                    ArmOp::FcvtzsFixedD64 => (ShiftOp::FcvtzsFixedScalar, Arr::D2, Fp::D, Size::X),
+                    ArmOp::FcvtzuFixedS32 => (ShiftOp::FcvtzuFixedScalar, Arr::S2, Fp::S, Size::W),
+                    _ => (ShiftOp::FcvtzuFixedScalar, Arr::D2, Fp::D, Size::X),
+                };
+                let Some(shift_val) = self.const_of(args[1]) else {
+                    return unsupported("non-constant arm fixed shift");
+                };
+                if shift_val == 0 || shift_val > u128::from(arr.elem.bits()) {
+                    return unsupported("arm fixed shift out of range");
+                }
+                self.neon(
+                    Neon::Shift {
+                        op: shift_op,
+                        arr,
+                        rd: v(0),
+                        rn: v(1),
+                        amount: shift_val as u8,
+                    },
+                    &[def(result), use_(first)],
+                );
+                self.op(
+                    Inst::FmovToGpr {
+                        ty: fp,
+                        size,
+                        rd: x(0),
+                        rn: v(1),
+                    },
+                    &[def(dst), use_(result)],
+                );
+                return Ok(());
+            }
+            ArmOp::ScvtfFixedS32 | ArmOp::ScvtfFixedD64 | ArmOp::UcvtfFixedS32 | ArmOp::UcvtfFixedD64 => {
+                let (shift_op, arr, fp, size) = match op {
+                    ArmOp::ScvtfFixedS32 => (ShiftOp::ScvtfFixedScalar, Arr::S2, Fp::S, Size::W),
+                    ArmOp::ScvtfFixedD64 => (ShiftOp::ScvtfFixedScalar, Arr::D2, Fp::D, Size::X),
+                    ArmOp::UcvtfFixedS32 => (ShiftOp::UcvtfFixedScalar, Arr::S2, Fp::S, Size::W),
+                    _ => (ShiftOp::UcvtfFixedScalar, Arr::D2, Fp::D, Size::X),
+                };
+                let Some(shift_val) = self.const_of(args[1]) else {
+                    return unsupported("non-constant arm fixed shift");
+                };
+                if shift_val == 0 || shift_val > u128::from(arr.elem.bits()) {
+                    return unsupported("arm fixed shift out of range");
+                }
+                let src_fp = self.float();
+                self.op(
+                    Inst::FmovFromGpr {
+                        ty: fp,
+                        size,
+                        rd: v(0),
+                        rn: x(1),
+                    },
+                    &[def(src_fp), use_(first)],
+                );
+                self.neon(
+                    Neon::Shift {
+                        op: shift_op,
+                        arr,
+                        rd: v(0),
+                        rn: v(1),
+                        amount: shift_val as u8,
+                    },
+                    &[def(result), use_(src_fp)],
                 );
             }
             _ => unreachable!("crc and pmull return above"),

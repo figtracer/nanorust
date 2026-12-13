@@ -34,26 +34,33 @@ pub fn path_of(object: &Object) -> String {
     }
 }
 
+pub fn is_canonical_hex(hex: &str) -> bool {
+    hex.len() == 64 && hex.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 fn digest_in(fan: &str, hex: &str) -> Option<Digest> {
-    let digest = Digest::from_hex(hex)?;
-    (digest.hex() == hex && fan.len() == 2 && hex.starts_with(fan)).then_some(digest)
+    if fan.len() != 2 || !is_canonical_hex(hex) || !hex.starts_with(fan) {
+        return None;
+    }
+    Digest::from_hex(hex)
 }
 
 pub fn parse_path(path: &str) -> Option<Object> {
     let rest = path.strip_prefix(PREFIX)?;
-    let parts: Vec<&str> = rest.split('/').collect();
-    let object = match parts.as_slice() {
-        ["blobs", fan, hex] => Object::Blob(digest_in(fan, hex)?),
-        ["actions", fan, hex] => Object::Action(digest_in(fan, hex)?),
-        ["incremental", fan, hex] => Object::Incremental(digest_in(fan, hex)?),
-        ["manifests", fan, hex, ""] => Object::Manifests(digest_in(fan, hex)?),
-        ["manifests", fan, hex, manifest] => Object::Manifest(
-            digest_in(fan, hex)?,
-            Digest::from_hex(manifest).filter(|digest| digest.hex() == *manifest)?,
-        ),
-        _ => return None,
-    };
-    (path_of(&object) == path).then_some(object)
+    let mut parts = rest.split('/');
+    let kind = parts.next()?;
+    let fan = parts.next()?;
+    let hex = parts.next()?;
+    match (kind, parts.next(), parts.next()) {
+        ("blobs", None, None) => Some(Object::Blob(digest_in(fan, hex)?)),
+        ("actions", None, None) => Some(Object::Action(digest_in(fan, hex)?)),
+        ("incremental", None, None) => Some(Object::Incremental(digest_in(fan, hex)?)),
+        ("manifests", Some(""), None) => Some(Object::Manifests(digest_in(fan, hex)?)),
+        ("manifests", Some(manifest), None) if is_canonical_hex(manifest) => {
+            Some(Object::Manifest(digest_in(fan, hex)?, Digest::from_hex(manifest)?))
+        }
+        _ => None,
+    }
 }
 
 pub fn check_upload(object: &Object, bytes: &[u8]) -> Result<(), String> {

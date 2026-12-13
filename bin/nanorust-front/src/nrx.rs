@@ -142,7 +142,7 @@ pub fn emit_nrx_into(crate_name: &str, built: &mut ColdProgram, out: &mut Vec<u8
             }
         }
     }
-    for (&(mod_def, _), &target_def) in &world.types_ns {
+    for (&(mod_def, _), &target_def) in world.types_ns.iter() {
         if (mod_def as usize) < total_defs
             && (target_def as usize) < total_defs
             && !world.ext.def_src.contains_key(&mod_def)
@@ -151,7 +151,7 @@ pub fn emit_nrx_into(crate_name: &str, built: &mut ColdProgram, out: &mut Vec<u8
             foreign_needed.insert(target_def);
         }
     }
-    for (&(mod_def, _), &target_def) in &world.values_ns {
+    for (&(mod_def, _), &target_def) in world.values_ns.iter() {
         if (mod_def as usize) < total_defs
             && (target_def as usize) < total_defs
             && !world.ext.def_src.contains_key(&mod_def)
@@ -430,7 +430,7 @@ pub fn emit_nrx_into(crate_name: &str, built: &mut ColdProgram, out: &mut Vec<u8
     }
 
     let mut combined_children: BTreeMap<(u32, String, u32), u8> = BTreeMap::new();
-    for (&(mod_def, name_sym), &target_def) in &world.types_ns {
+    for (&(mod_def, name_sym), &target_def) in world.types_ns.iter() {
         if (mod_def as usize) < total_defs
             && (target_def as usize) < total_defs
             && !world.ext.def_src.contains_key(&mod_def)
@@ -445,7 +445,7 @@ pub fn emit_nrx_into(crate_name: &str, built: &mut ColdProgram, out: &mut Vec<u8
             *combined_children.entry(key).or_insert(schema::CHILD_PUBLIC) |= schema::CHILD_NS_TYPE;
         }
     }
-    for (&(mod_def, name_sym), &target_def) in &world.values_ns {
+    for (&(mod_def, name_sym), &target_def) in world.values_ns.iter() {
         if (mod_def as usize) < total_defs
             && (target_def as usize) < total_defs
             && !world.ext.def_src.contains_key(&mod_def)

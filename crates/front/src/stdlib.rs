@@ -15459,6 +15459,89 @@ impl<'a> Lower<'a> {
             };
         }
 
+        if sk == K::Adt && self.world.tys.a(self_ty) == res_def && self.world.tys.args_of(self_ty).len() == 2 {
+            let ok_ty = self.world.tys.arg(self_ty, 0);
+            let err_payload_ty = self.world.tys.arg(self_ty, 1);
+            if matches!(self.world.tys.kind(ok_ty), K::Slice | K::Str | K::Dyn)
+                || matches!(self.world.tys.kind(err_payload_ty), K::Slice | K::Str | K::Dyn)
+            {
+                return Ok(None);
+            }
+            let Some(ok_v) = self.adt_variant_by_name(res_def, "Ok") else {
+                return Ok(None);
+            };
+            let write_str_abi = self.abi_for(write_str_def, write_str_args, expr)?;
+            let addr = self.scalar(recv_val, recv_ty)?;
+            let place = Place::Mem(addr, None);
+            let dest = self.dest(ret_ty)?;
+            let ok_bb = self.b.create_block();
+            let err_bb = self.b.create_block();
+            let join = self.b.create_block();
+            if let Some(cond) = self.variant_test(place, self_ty, ok_v)? {
+                self.b.brif(cond, ok_bb, &[], err_bb, &[]);
+            } else {
+                self.b.jump(ok_bb, &[]);
+            }
+            for (arm_bb, variant_idx, prefix, payload_ty) in [(ok_bb, ok_v, "Ok(", ok_ty), (err_bb, err_v, "Err(", err_payload_ty)] {
+                self.b.switch_to_block(arm_bb);
+                let r_open = self.emit_fmt_write_str(&write_str_abi, fmt_val, fmt_ty, prefix, ret_ty)?;
+                let open_p = self.spill(r_open, ret_ty)?;
+                let err_open = self.b.create_block();
+                let body_bb = self.b.create_block();
+                if let Some(cond) = self.variant_test(open_p, ret_ty, err_v)? {
+                    self.b.brif(cond, err_open, &[], body_bb, &[]);
+                } else {
+                    self.b.jump(body_bb, &[]);
+                }
+                self.b.switch_to_block(err_open);
+                if let Some(d) = dest {
+                    let ev = self.read(open_p, ret_ty)?;
+                    self.store(d, ev, ret_ty)?;
+                }
+                self.b.jump(join, &[]);
+                self.b.switch_to_block(body_bb);
+                let fp = self.project_field_any(place, self_ty, variant_idx, 0, expr)?;
+                let faddr = self.place_addr(fp, payload_ty, expr)?;
+                let payload_ref_ty = self.world.tys.reference(payload_ty, false);
+                let r_elem = if let Some(inlined) =
+                    self.try_lower_debug_fmt((V::Scalar(faddr), payload_ref_ty), (fmt_val, fmt_ty), ret_ty, depth + 1, expr)?
+                {
+                    inlined
+                } else {
+                    let dargs = self.world.tys.tuple(&[payload_ty]);
+                    let dabi = self.abi_for(debug_fmt_def, dargs, expr)?;
+                    self.call_args(&dabi, &[(V::Scalar(faddr), payload_ref_ty), (fmt_val, fmt_ty)], ret_ty)?
+                };
+                let elem_p = self.spill(r_elem, ret_ty)?;
+                let err_elem = self.b.create_block();
+                let close_bb = self.b.create_block();
+                if let Some(cond) = self.variant_test(elem_p, ret_ty, err_v)? {
+                    self.b.brif(cond, err_elem, &[], close_bb, &[]);
+                } else {
+                    self.b.jump(close_bb, &[]);
+                }
+                self.b.switch_to_block(err_elem);
+                if let Some(d) = dest {
+                    let ev = self.read(elem_p, ret_ty)?;
+                    self.store(d, ev, ret_ty)?;
+                }
+                self.b.jump(join, &[]);
+                self.b.switch_to_block(close_bb);
+                let r_close = self.emit_fmt_write_str(&write_str_abi, fmt_val, fmt_ty, ")", ret_ty)?;
+                if !self.dead() {
+                    if let Some(d) = dest {
+                        self.store(d, r_close, ret_ty)?;
+                    }
+                    self.b.jump(join, &[]);
+                }
+            }
+            self.b.switch_to_block(join);
+            return match dest {
+                Some(d) => self.read(d, ret_ty).map(Some),
+                None => Ok(Some(V::Zst)),
+            };
+        }
+
         if sk == K::Tuple {
             let (lay, ftys) = self.field_layout(self_ty, NONE)?;
             if ftys.iter().any(|&t| matches!(self.world.tys.kind(t), K::Slice | K::Str | K::Dyn)) {
@@ -16030,7 +16113,7 @@ impl<'a> Lower<'a> {
         let mut relocs: Vec<nanorust_ir::Reloc> = Vec::new();
         if self.needs_drop(concrete_ty)? {
             let drop_sig = Signature::new(&[Type::Ptr], &[]);
-            let drop_name = format!("__front_vtable_drop_{}", concrete_ty.0);
+            let drop_name = format!("__front_vtable_drop_{:016x}", self.stable_ty_hash(concrete_ty));
             let drop_id = self
                 .ctx
                 .get_or_declare_func(self.module, &drop_name, drop_sig.clone(), Linkage::Local, Visibility::Default);
@@ -16080,7 +16163,11 @@ impl<'a> Lower<'a> {
         let mut bytes = vec![0u8; 40];
         bytes[8..16].copy_from_slice(&lay.size.to_le_bytes());
         bytes[16..24].copy_from_slice(&(lay.align as u64).to_le_bytes());
-        let name = format!("__front_err_vtable_{}_{}", concrete_ty.0, dyn_id);
+        let name = format!(
+            "__front_err_vtable_{:016x}_{:016x}",
+            self.stable_ty_hash(concrete_ty),
+            self.stable_dyn_hash(dyn_id)
+        );
         let data_id = self.module.declare_data(nanorust_ir::Data {
             name,
             linkage: Linkage::Local,
@@ -16120,7 +16207,11 @@ impl<'a> Lower<'a> {
         let ret_lay = self.lay(ret_ty)?;
         let ret_ir = if ret_lay.size <= 1 { Type::I8 } else { Type::I64 };
         let sig = Signature::new(&[Type::Ptr, Type::Ptr], &[ret_ir]);
-        let name = format!("__front_err_{}_{}", if is_debug { "dbg" } else { "disp" }, concrete_ty.0);
+        let name = format!(
+            "__front_err_{}_{:016x}",
+            if is_debug { "dbg" } else { "disp" },
+            self.stable_ty_hash(concrete_ty)
+        );
         let fid = self
             .ctx
             .get_or_declare_func(self.module, &name, sig.clone(), Linkage::Local, Visibility::Default);

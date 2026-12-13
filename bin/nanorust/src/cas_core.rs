@@ -6,6 +6,7 @@ use crate::remote::Object;
 use crate::sha256::Digest;
 use crate::tier::LOOKUP_FRESH_MS;
 use nanorust_sim_core::{Canary, armed};
+use std::sync::Arc;
 
 pub const SHARD_COUNT: usize = 64;
 pub const SHARD_MASK: usize = SHARD_COUNT - 1;
@@ -20,6 +21,10 @@ pub const LEASE_SLOTS_PER_SHARD_MAX: usize = 1024;
 pub const LEASE_SLOTS_PER_SHARD_DEFAULT: usize = 1024;
 pub const FRESH_SLOTS_PER_SHARD_MAX: usize = 1024;
 pub const FRESH_SLOTS_PER_SHARD_DEFAULT: usize = 1024;
+pub const HOT_CACHE_SLOTS_PER_SHARD_MAX: usize = 4096;
+pub const HOT_CACHE_SLOTS_PER_SHARD_DEFAULT: usize = 512;
+pub const HOT_CACHE_ENTRY_BYTES_MAX: usize = 4 * 1024 * 1024;
+pub const HOT_CACHE_BYTES_DEFAULT: u64 = 256 * 1024 * 1024;
 pub const SLAB_BYTES_MAX: usize = 4 * 1024 * 1024;
 
 const NONE_IDX: u32 = u32::MAX;
@@ -32,6 +37,8 @@ const _: () = assert!(OBJECT_SLOTS_PER_SHARD_DEFAULT <= OBJECT_SLOTS_PER_SHARD_M
 const _: () = assert!(FLIGHT_SLOTS_PER_SHARD_DEFAULT <= FLIGHT_SLOTS_PER_SHARD_MAX);
 const _: () = assert!(LEASE_SLOTS_PER_SHARD_DEFAULT <= LEASE_SLOTS_PER_SHARD_MAX);
 const _: () = assert!(FRESH_SLOTS_PER_SHARD_DEFAULT <= FRESH_SLOTS_PER_SHARD_MAX);
+const _: () = assert!(HOT_CACHE_SLOTS_PER_SHARD_DEFAULT <= HOT_CACHE_SLOTS_PER_SHARD_MAX);
+const _: () = assert!(HOT_CACHE_ENTRY_BYTES_MAX as u64 <= HOT_CACHE_BYTES_DEFAULT);
 
 fn mix64(mut x: u64) -> u64 {
     x ^= x >> 30;
@@ -255,8 +262,10 @@ pub enum FlightStep {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CasConfig {
     pub max_bytes: u64,
+    pub hot_cache_bytes_max: u64,
     pub manifest_slots_per_shard_max: usize,
     pub object_slots_per_shard_max: usize,
+    pub hot_cache_slots_per_shard_max: usize,
     pub flight_slots_per_shard_max: usize,
     pub lease_slots_per_shard_max: usize,
     pub fresh_slots_per_shard_max: usize,
@@ -266,8 +275,10 @@ impl Default for CasConfig {
     fn default() -> Self {
         CasConfig {
             max_bytes: u64::MAX,
+            hot_cache_bytes_max: HOT_CACHE_BYTES_DEFAULT,
             manifest_slots_per_shard_max: INDEX_SLOTS_PER_SHARD_DEFAULT,
             object_slots_per_shard_max: OBJECT_SLOTS_PER_SHARD_DEFAULT,
+            hot_cache_slots_per_shard_max: HOT_CACHE_SLOTS_PER_SHARD_DEFAULT,
             flight_slots_per_shard_max: FLIGHT_SLOTS_PER_SHARD_DEFAULT,
             lease_slots_per_shard_max: LEASE_SLOTS_PER_SHARD_DEFAULT,
             fresh_slots_per_shard_max: FRESH_SLOTS_PER_SHARD_DEFAULT,
@@ -279,6 +290,7 @@ impl CasConfig {
     pub fn validate(&self) {
         assert!(self.manifest_slots_per_shard_max <= INDEX_SLOTS_PER_SHARD_MAX);
         assert!(self.object_slots_per_shard_max <= OBJECT_SLOTS_PER_SHARD_MAX);
+        assert!(self.hot_cache_slots_per_shard_max <= HOT_CACHE_SLOTS_PER_SHARD_MAX);
         assert!(self.flight_slots_per_shard_max <= FLIGHT_SLOTS_PER_SHARD_MAX);
         assert!(self.lease_slots_per_shard_max <= LEASE_SLOTS_PER_SHARD_MAX);
         assert!(self.fresh_slots_per_shard_max <= FRESH_SLOTS_PER_SHARD_MAX);
@@ -517,10 +529,31 @@ impl ManifestShard {
         Some((count, slot.seeded))
     }
 
+    pub fn lookup_is_head_into(&self, pre_key: &Digest, out: &mut [Digest]) -> Option<(usize, bool, bool)> {
+        let (_, idx) = self.find_table_pos(pre_key)?;
+        let slot = &self.slots[idx as usize];
+        let count = usize::from(slot.len).min(out.len());
+        for index in 0..count {
+            out[index] = slot.entries[index].digest;
+        }
+        Some((count, slot.seeded, idx == self.head))
+    }
+
+    pub fn touch_only(&mut self, pre_key: &Digest) {
+        if let Some((_, idx)) = self.find_table_pos(pre_key)
+            && idx != self.head
+        {
+            self.unlink_lru(idx);
+            self.push_front_lru(idx);
+        }
+    }
+
     pub fn lookup_touch_into(&mut self, pre_key: &Digest, out: &mut [Digest]) -> Option<(usize, bool)> {
         let (_, idx) = self.find_table_pos(pre_key)?;
-        self.unlink_lru(idx);
-        self.push_front_lru(idx);
+        if idx != self.head {
+            self.unlink_lru(idx);
+            self.push_front_lru(idx);
+        }
         let slot = &self.slots[idx as usize];
         let count = usize::from(slot.len).min(out.len());
         for index in 0..count {
@@ -770,10 +803,17 @@ impl ObjectShard {
         Some(self.nodes[idx as usize].bytes)
     }
 
+    pub fn contains_is_head(&self, key: &ObjectKey) -> Option<(u64, bool)> {
+        let (_, idx) = self.find_table_pos(key)?;
+        Some((self.nodes[idx as usize].bytes, idx == self.head))
+    }
+
     pub fn touch(&mut self, key: &ObjectKey) -> Option<u64> {
         let (_, idx) = self.find_table_pos(key)?;
-        self.unlink_lru(idx);
-        self.push_front_lru(idx);
+        if idx != self.head {
+            self.unlink_lru(idx);
+            self.push_front_lru(idx);
+        }
         Some(self.nodes[idx as usize].bytes)
     }
 
@@ -1507,6 +1547,323 @@ impl FreshnessShard {
     }
 }
 
+struct HotNode {
+    key: ObjectKey,
+    payload: Option<Arc<[u8]>>,
+    bytes: u64,
+    prev: u32,
+    next: u32,
+    occupied: bool,
+}
+
+impl HotNode {
+    fn empty() -> Self {
+        HotNode {
+            key: ObjectKey {
+                kind: ObjectKind::Blob,
+                primary: ZERO_DIGEST,
+                secondary: ZERO_DIGEST,
+            },
+            payload: None,
+            bytes: 0,
+            prev: NONE_IDX,
+            next: NONE_IDX,
+            occupied: false,
+        }
+    }
+}
+
+pub struct HotCacheShard {
+    table: Vec<u32>,
+    mask: usize,
+    nodes: Vec<HotNode>,
+    entries_max: usize,
+    max_bytes: u64,
+    entries: u64,
+    bytes: u64,
+    head: u32,
+    tail: u32,
+    free_head: u32,
+}
+
+impl HotCacheShard {
+    pub fn new(entries_max: usize, max_bytes: u64) -> Self {
+        assert!(entries_max <= HOT_CACHE_SLOTS_PER_SHARD_MAX);
+        let cap = table_cap_for(entries_max);
+        HotCacheShard {
+            table: vec![NONE_IDX; cap],
+            mask: cap - 1,
+            nodes: Vec::new(),
+            entries_max,
+            max_bytes,
+            entries: 0,
+            bytes: 0,
+            head: NONE_IDX,
+            tail: NONE_IDX,
+            free_head: NONE_IDX,
+        }
+    }
+
+    pub fn entries(&self) -> u64 {
+        self.entries
+    }
+
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    pub fn max_bytes(&self) -> u64 {
+        self.max_bytes
+    }
+
+    fn find_table_pos(&self, key: &ObjectKey) -> Option<(usize, u32)> {
+        let mut pos = key.table_hash() & self.mask;
+        for _ in 0..=self.mask {
+            let idx = self.table[pos];
+            if idx == NONE_IDX {
+                return None;
+            }
+            if self.nodes[idx as usize].key == *key {
+                return Some((pos, idx));
+            }
+            pos = (pos + 1) & self.mask;
+        }
+        None
+    }
+
+    fn table_insert(&mut self, key: ObjectKey, node_idx: u32) {
+        let mut pos = key.table_hash() & self.mask;
+        for _ in 0..=self.mask {
+            if self.table[pos] == NONE_IDX {
+                self.table[pos] = node_idx;
+                return;
+            }
+            pos = (pos + 1) & self.mask;
+        }
+        unreachable!("open-addressed hot cache table exceeded load factor");
+    }
+
+    fn table_remove_at(&mut self, pos: usize) {
+        let mut hole = pos;
+        let mut cur = (hole + 1) & self.mask;
+        while self.table[cur] != NONE_IDX {
+            let idx = self.table[cur] as usize;
+            let home = self.nodes[idx].key.table_hash() & self.mask;
+            let dist_cur = cur.wrapping_sub(home) & self.mask;
+            let dist_hole = cur.wrapping_sub(hole) & self.mask;
+            if dist_cur >= dist_hole {
+                self.table[hole] = self.table[cur];
+                hole = cur;
+            }
+            cur = (cur + 1) & self.mask;
+        }
+        self.table[hole] = NONE_IDX;
+    }
+
+    fn unlink_lru(&mut self, idx: u32) {
+        let prev = self.nodes[idx as usize].prev;
+        let next = self.nodes[idx as usize].next;
+        if prev == NONE_IDX {
+            self.head = next;
+        } else {
+            self.nodes[prev as usize].next = next;
+        }
+        if next == NONE_IDX {
+            self.tail = prev;
+        } else {
+            self.nodes[next as usize].prev = prev;
+        }
+        self.nodes[idx as usize].prev = NONE_IDX;
+        self.nodes[idx as usize].next = NONE_IDX;
+    }
+
+    fn push_front_lru(&mut self, idx: u32) {
+        let old_head = self.head;
+        self.nodes[idx as usize].prev = NONE_IDX;
+        self.nodes[idx as usize].next = old_head;
+        if old_head == NONE_IDX {
+            self.tail = idx;
+        } else {
+            self.nodes[old_head as usize].prev = idx;
+        }
+        self.head = idx;
+    }
+
+    fn recycle_node(&mut self, idx: u32) {
+        self.nodes[idx as usize] = HotNode::empty();
+        self.nodes[idx as usize].next = self.free_head;
+        self.free_head = idx;
+    }
+
+    fn evict_one(&mut self) -> Option<u64> {
+        let victim = self.tail;
+        if victim == NONE_IDX {
+            return None;
+        }
+        let key = self.nodes[victim as usize].key;
+        let bytes = self.nodes[victim as usize].bytes;
+        let (table_pos, found_idx) = self.find_table_pos(&key).expect("lru tail in hot cache table");
+        assert_eq!(found_idx, victim);
+        self.table_remove_at(table_pos);
+        self.unlink_lru(victim);
+        self.recycle_node(victim);
+        self.entries -= 1;
+        self.bytes -= bytes;
+        Some(bytes)
+    }
+
+    pub fn get_peek(&self, key: &ObjectKey) -> Option<(Arc<[u8]>, bool)> {
+        let (_, idx) = self.find_table_pos(key)?;
+        let node = &self.nodes[idx as usize];
+        Some((node.payload.as_ref()?.clone(), idx == self.head))
+    }
+
+    pub fn touch_only(&mut self, key: &ObjectKey) {
+        if let Some((_, idx)) = self.find_table_pos(key)
+            && idx != self.head
+        {
+            self.unlink_lru(idx);
+            self.push_front_lru(idx);
+        }
+    }
+
+    pub fn get_touch(&mut self, key: &ObjectKey) -> Option<Arc<[u8]>> {
+        let (_, idx) = self.find_table_pos(key)?;
+        if idx != self.head {
+            self.unlink_lru(idx);
+            self.push_front_lru(idx);
+        }
+        self.nodes[idx as usize].payload.clone()
+    }
+
+    pub fn put(&mut self, key: ObjectKey, payload: Arc<[u8]>) -> bool {
+        let size_bytes = payload.len() as u64;
+        if self.entries_max == 0 || self.max_bytes == 0 || payload.len() > HOT_CACHE_ENTRY_BYTES_MAX || size_bytes > self.max_bytes {
+            return false;
+        }
+        if let Some((_, idx)) = self.find_table_pos(&key) {
+            let previous_bytes = self.nodes[idx as usize].bytes;
+            self.nodes[idx as usize].payload = Some(payload);
+            self.nodes[idx as usize].bytes = size_bytes;
+            self.bytes = self.bytes - previous_bytes + size_bytes;
+            if idx != self.head {
+                self.unlink_lru(idx);
+                self.push_front_lru(idx);
+            }
+            while self.bytes > self.max_bytes && self.entries > 1 {
+                if self.tail == idx {
+                    break;
+                }
+                if self.evict_one().is_none() {
+                    break;
+                }
+            }
+            return true;
+        }
+        while self.entries >= self.entries_max as u64 || (self.bytes.saturating_add(size_bytes) > self.max_bytes && self.entries > 0) {
+            if self.evict_one().is_none() {
+                return false;
+            }
+        }
+        let idx = if self.free_head != NONE_IDX {
+            let recycled = self.free_head;
+            self.free_head = self.nodes[recycled as usize].next;
+            recycled
+        } else {
+            let next_idx = u32::try_from(self.nodes.len()).expect("hot cache index fits u32");
+            self.nodes.push(HotNode::empty());
+            next_idx
+        };
+        self.nodes[idx as usize] = HotNode {
+            key,
+            payload: Some(payload),
+            bytes: size_bytes,
+            prev: NONE_IDX,
+            next: NONE_IDX,
+            occupied: true,
+        };
+        self.table_insert(key, idx);
+        self.push_front_lru(idx);
+        self.entries += 1;
+        self.bytes = self.bytes.saturating_add(size_bytes);
+        true
+    }
+
+    pub fn remove(&mut self, key: &ObjectKey) -> Option<u64> {
+        let (table_pos, idx) = self.find_table_pos(key)?;
+        let bytes = self.nodes[idx as usize].bytes;
+        self.table_remove_at(table_pos);
+        self.unlink_lru(idx);
+        self.recycle_node(idx);
+        self.entries -= 1;
+        self.bytes -= bytes;
+        Some(bytes)
+    }
+
+    pub fn iter_keys(&self) -> impl Iterator<Item = ObjectKey> + '_ {
+        self.table.iter().filter_map(|&idx| {
+            if idx == NONE_IDX {
+                None
+            } else {
+                Some(self.nodes[idx as usize].key)
+            }
+        })
+    }
+
+    pub fn check(&self) {
+        assert!(self.entries <= self.entries_max as u64);
+        assert!(self.bytes <= self.max_bytes);
+        assert!(self.table.len().is_power_of_two());
+        assert_eq!(self.mask, self.table.len() - 1);
+        let mut table_count = 0u64;
+        let mut table_bytes = 0u64;
+        for (pos, &idx) in self.table.iter().enumerate() {
+            if idx == NONE_IDX {
+                continue;
+            }
+            let node = &self.nodes[idx as usize];
+            assert!(node.occupied);
+            let payload = node.payload.as_ref().expect("hot cache node has payload");
+            assert_eq!(payload.len() as u64, node.bytes);
+            assert!(payload.len() <= HOT_CACHE_ENTRY_BYTES_MAX);
+            let (found_pos, found_idx) = self.find_table_pos(&node.key).expect("hot cache entry reachable");
+            assert_eq!(found_pos, pos);
+            assert_eq!(found_idx, idx);
+            table_count += 1;
+            table_bytes = table_bytes.saturating_add(node.bytes);
+        }
+        assert_eq!(table_count, self.entries);
+        assert_eq!(table_bytes, self.bytes);
+        let mut lru_count = 0u64;
+        let mut lru_bytes = 0u64;
+        let mut cur = self.head;
+        let mut prev = NONE_IDX;
+        while cur != NONE_IDX {
+            let node = &self.nodes[cur as usize];
+            assert!(node.occupied);
+            assert_eq!(node.prev, prev);
+            lru_count += 1;
+            lru_bytes = lru_bytes.saturating_add(node.bytes);
+            assert!(lru_count <= self.entries);
+            prev = cur;
+            cur = node.next;
+        }
+        assert_eq!(prev, self.tail);
+        assert_eq!(lru_count, self.entries);
+        assert_eq!(lru_bytes, self.bytes);
+    }
+}
+
+pub fn hot_cache_shard_budget_bytes(total_max_bytes: u64) -> u64 {
+    if total_max_bytes == 0 {
+        0
+    } else if total_max_bytes == u64::MAX {
+        u64::MAX
+    } else {
+        total_max_bytes / SHARD_COUNT as u64
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CasInput {
     LookupManifests { pre_key: Digest },
@@ -1521,6 +1878,8 @@ pub enum CasInput {
     FreshCheck { pre_key: Digest, now_ms: u64 },
     FreshMark { pre_key: Digest, now_ms: u64 },
     FreshForget { pre_key: Digest },
+    HotCachePut { object: Object, payload: Arc<[u8]> },
+    HotCacheGet { object: Object },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1541,6 +1900,9 @@ pub enum CasValue {
     FlightLanded { waiters: u64 },
     LeaseDecision(Answer),
     Fresh(bool),
+    HotHit { payload: Arc<[u8]> },
+    HotMiss,
+    HotStored { cached: bool },
     Ack,
 }
 
@@ -1562,6 +1924,7 @@ pub struct CasCore {
     config: CasConfig,
     manifests: Box<[ManifestShard]>,
     objects: Box<[ObjectShard]>,
+    hot_cache: Box<[HotCacheShard]>,
     flights: Box<[FlightShard]>,
     leases: Box<[LeaseShard]>,
     fresh: Box<[FreshnessShard]>,
@@ -1573,12 +1936,18 @@ impl CasCore {
     pub fn new(config: CasConfig) -> Self {
         config.validate();
         let per_shard_bytes = shard_budget_bytes(config.max_bytes);
+        let effective_hot_bytes = config.hot_cache_bytes_max.min(config.max_bytes);
+        let per_hot_shard_bytes = hot_cache_shard_budget_bytes(effective_hot_bytes);
         let manifests = (0..SHARD_COUNT)
             .map(|_| ManifestShard::new(config.manifest_slots_per_shard_max))
             .collect::<Vec<_>>()
             .into_boxed_slice();
         let objects = (0..SHARD_COUNT)
             .map(|_| ObjectShard::new(config.object_slots_per_shard_max, per_shard_bytes))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        let hot_cache = (0..SHARD_COUNT)
+            .map(|_| HotCacheShard::new(config.hot_cache_slots_per_shard_max, per_hot_shard_bytes))
             .collect::<Vec<_>>()
             .into_boxed_slice();
         let flights = (0..SHARD_COUNT)
@@ -1597,6 +1966,7 @@ impl CasCore {
             config,
             manifests,
             objects,
+            hot_cache,
             flights,
             leases,
             fresh,
@@ -1611,6 +1981,14 @@ impl CasCore {
 
     pub fn total_bytes(&self) -> u64 {
         self.total_bytes
+    }
+
+    pub fn hot_cache_entries(&self) -> u64 {
+        self.hot_cache.iter().map(HotCacheShard::entries).sum()
+    }
+
+    pub fn hot_cache_bytes(&self) -> u64 {
+        self.hot_cache.iter().map(HotCacheShard::bytes).sum()
     }
 
     pub fn config(&self) -> CasConfig {
@@ -1679,6 +2057,7 @@ impl CasCore {
                 for item in &evicted {
                     self.total_entries -= 1;
                     self.total_bytes -= item.bytes;
+                    self.hot_cache[item.key.shard()].remove(&item.key);
                     if item.key.kind == ObjectKind::Manifest {
                         let m_shard = shard_of_digest(&item.key.primary);
                         self.manifests[m_shard].remove_manifest(&item.key.primary, &item.key.secondary);
@@ -1706,6 +2085,7 @@ impl CasCore {
                                     Some(item) => {
                                         self.total_entries -= 1;
                                         self.total_bytes -= item.bytes;
+                                        self.hot_cache[item.key.shard()].remove(&item.key);
                                         if item.key.kind == ObjectKind::Manifest {
                                             let m_shard = shard_of_digest(&item.key.primary);
                                             self.manifests[m_shard].remove_manifest(&item.key.primary, &item.key.secondary);
@@ -1776,6 +2156,7 @@ impl CasCore {
                     };
                 };
                 let removed = self.objects[key.shard()].remove(&key);
+                self.hot_cache[key.shard()].remove(&key);
                 if let Some(bytes) = removed {
                     self.total_entries -= 1;
                     self.total_bytes -= bytes;
@@ -1841,6 +2222,41 @@ impl CasCore {
                     effects: Vec::new(),
                 }
             }
+            CasInput::HotCachePut { object, payload } => {
+                let Some(key) = ObjectKey::from_object(&object) else {
+                    return CasOutcome {
+                        value: Err(Refusal::InvalidObject),
+                        effects: Vec::new(),
+                    };
+                };
+                let shard_idx = key.shard();
+                let cached = if self.objects[shard_idx].contains(&key).is_some() {
+                    self.hot_cache[shard_idx].put(key, payload)
+                } else {
+                    false
+                };
+                CasOutcome {
+                    value: Ok(CasValue::HotStored { cached }),
+                    effects: Vec::new(),
+                }
+            }
+            CasInput::HotCacheGet { object } => {
+                let Some(key) = ObjectKey::from_object(&object) else {
+                    return CasOutcome {
+                        value: Err(Refusal::InvalidObject),
+                        effects: Vec::new(),
+                    };
+                };
+                let shard_idx = key.shard();
+                let value = match self.hot_cache[shard_idx].get_touch(&key) {
+                    Some(payload) => CasValue::HotHit { payload },
+                    None => CasValue::HotMiss,
+                };
+                CasOutcome {
+                    value: Ok(value),
+                    effects: Vec::new(),
+                }
+            }
         }
     }
 
@@ -1848,22 +2264,33 @@ impl CasCore {
         self.config.validate();
         assert_eq!(self.manifests.len(), SHARD_COUNT);
         assert_eq!(self.objects.len(), SHARD_COUNT);
+        assert_eq!(self.hot_cache.len(), SHARD_COUNT);
         assert_eq!(self.flights.len(), SHARD_COUNT);
         assert_eq!(self.leases.len(), SHARD_COUNT);
         assert_eq!(self.fresh.len(), SHARD_COUNT);
         let mut entries_sum = 0u64;
         let mut bytes_sum = 0u64;
+        let mut hot_bytes_sum = 0u64;
         for shard in 0..SHARD_COUNT {
             self.manifests[shard].check();
             self.objects[shard].check();
+            self.hot_cache[shard].check();
             self.flights[shard].check();
             self.leases[shard].check();
             self.fresh[shard].check();
+            for key in self.hot_cache[shard].iter_keys() {
+                assert!(
+                    self.objects[shard].contains(&key).is_some(),
+                    "hot cache holds ghost entry absent from object shard"
+                );
+            }
             entries_sum += self.objects[shard].entries();
             bytes_sum = bytes_sum.saturating_add(self.objects[shard].bytes());
+            hot_bytes_sum = hot_bytes_sum.saturating_add(self.hot_cache[shard].bytes());
         }
         assert_eq!(self.total_entries, entries_sum);
         assert_eq!(self.total_bytes, bytes_sum);
         assert!(self.total_bytes <= self.config.max_bytes);
+        assert!(hot_bytes_sum <= self.config.hot_cache_bytes_max.min(self.config.max_bytes));
     }
 }

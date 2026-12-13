@@ -180,6 +180,11 @@ pub enum Fused {
         immr: u8,
         imms: u8,
     },
+    Extr {
+        hi: Value,
+        lo: Value,
+        lsb: u8,
+    },
     WideCopyLoad {
         addr: Value,
         offset: i32,
@@ -799,6 +804,38 @@ impl<'a> Lower<'a> {
                 }
             }
         }
+        let block_count = body.blocks.len();
+        let mut layout_pos = vec![u32::MAX; block_count];
+        let mut block_has_call = vec![false; block_count];
+        let mut single_pred = vec![u32::MAX; block_count];
+        let mut pred_multi = vec![false; block_count];
+        for (lpos, &b) in body.layout.iter().enumerate() {
+            layout_pos[b.index()] = lpos as u32;
+            if !lower.reachable[b.index()] {
+                continue;
+            }
+            for &inst in &body.blocks[b.index()].insts {
+                if matches!(
+                    body.insts[inst.index()],
+                    InstData::Call { .. } | InstData::TailCall { .. } | InstData::Invoke { .. }
+                ) {
+                    block_has_call[b.index()] = true;
+                }
+            }
+            body.for_each_successor_block(b, |succ| {
+                let si = succ.index();
+                if single_pred[si] == u32::MAX {
+                    single_pred[si] = b.index() as u32;
+                } else if single_pred[si] != b.index() as u32 {
+                    pred_multi[si] = true;
+                }
+            });
+        }
+        for i in 0..block_count {
+            if pred_multi[i] {
+                single_pred[i] = u32::MAX;
+            }
+        }
         for block in &body.layout {
             if !lower.reachable[block.index()] {
                 continue;
@@ -1263,7 +1300,12 @@ impl<'a> Lower<'a> {
                             let ValueDef::Result(load_inst, 0) = body.values[resolved.index()].def else {
                                 return None;
                             };
-                            if def_block[load_inst.index()] != bid
+                            let lbid = def_block[load_inst.index()];
+                            let block_ok = lbid == bid
+                                || (single_pred[bid as usize] == lbid
+                                    && layout_pos[lbid as usize] < layout_pos[bid as usize]
+                                    && !block_has_call[lbid as usize]);
+                            if !block_ok
                                 || pinned[load_inst.index()]
                                 || lower.absorbed[load_inst.index()]
                                 || lower.has_fused[load_inst.index()]
@@ -2243,6 +2285,45 @@ impl<'a> Lower<'a> {
                                     );
                                     fused_bf = true;
                                     break;
+                                }
+                            }
+                            if !fused_bf && matches!(ty, Type::I32 | Type::I64) {
+                                for (lhs, rhs) in [(args[0], args[1]), (args[1], args[0])] {
+                                    let Some(p_lo) = can_absorb(&lower, lhs) else {
+                                        continue;
+                                    };
+                                    let Some(p_hi) = can_absorb(&lower, rhs) else {
+                                        continue;
+                                    };
+                                    if p_lo == p_hi {
+                                        continue;
+                                    }
+                                    if let InstData::Binary {
+                                        op: nanorust_ir::BinaryOp::Ushr,
+                                        args: [lo, sh_lo],
+                                    } = body.insts[p_lo.index()]
+                                        && let InstData::Binary {
+                                            op: nanorust_ir::BinaryOp::Ishl,
+                                            args: [hi, sh_hi],
+                                        } = body.insts[p_hi.index()]
+                                        && let Some(lsb_raw) = lower.const_of(sh_lo)
+                                        && let Some(shl_raw) = lower.const_of(sh_hi)
+                                    {
+                                        let lsb = (lsb_raw % u128::from(bits)) as u8;
+                                        let shl = (shl_raw % u128::from(bits)) as u8;
+                                        if lsb > 0
+                                            && lsb < bits
+                                            && lsb + shl == bits
+                                            && !lower.is_absorbed_value(lo)
+                                            && !lower.is_absorbed_value(hi)
+                                        {
+                                            lower.absorbed[p_lo.index()] = true;
+                                            lower.absorbed[p_hi.index()] = true;
+                                            lower.set_fused(inst, Fused::Extr { hi, lo, lsb });
+                                            fused_bf = true;
+                                            break;
+                                        }
+                                    }
                                 }
                             }
                         }

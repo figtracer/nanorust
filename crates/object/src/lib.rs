@@ -900,7 +900,7 @@ impl Object {
             let mask = table.buckets.len().saturating_sub(1);
             for index in 0..total_syms {
                 let symbol = sym_at(index);
-                if symbol.name.is_empty() {
+                if symbol.name.is_empty() || symbol.name == "\u{1}" {
                     return Err(ObjectError::EmptySymbolName);
                 }
                 match symbol.definition {

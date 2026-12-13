@@ -217,7 +217,6 @@ impl DirFd {
     }
 
     pub fn open_file(&self, rel: &[u8], cbuf: &mut Vec<u8>) -> Option<fs::File> {
-        use std::os::unix::io::FromRawFd;
         if !Self::prep_cstr(rel, cbuf) {
             return None;
         }
@@ -225,7 +224,7 @@ impl DirFd {
         if fd < 0 {
             return None;
         }
-        Some(unsafe { fs::File::from_raw_fd(fd) })
+        Some(unsafe { <fs::File as std::os::unix::io::FromRawFd>::from_raw_fd(fd) })
     }
 
     pub fn exists(&self, rel: &[u8], cbuf: &mut Vec<u8>) -> bool {
@@ -1659,6 +1658,10 @@ pub struct Store {
     stat_rel_table: OnceLock<Option<MmapStatTable>>,
     #[cfg(target_os = "linux")]
     clean_table: OnceLock<Option<MmapStatTable>>,
+    #[cfg(target_os = "linux")]
+    blobs_dir: OnceLock<DirFd>,
+    #[cfg(target_os = "linux")]
+    actions_dir: OnceLock<DirFd>,
 }
 
 impl Store {
@@ -1686,6 +1689,10 @@ impl Store {
             stat_rel_table: OnceLock::new(),
             #[cfg(target_os = "linux")]
             clean_table: OnceLock::new(),
+            #[cfg(target_os = "linux")]
+            blobs_dir: OnceLock::new(),
+            #[cfg(target_os = "linux")]
+            actions_dir: OnceLock::new(),
         })
     }
 
@@ -1712,6 +1719,10 @@ impl Store {
             stat_rel_table: OnceLock::new(),
             #[cfg(target_os = "linux")]
             clean_table: OnceLock::new(),
+            #[cfg(target_os = "linux")]
+            blobs_dir: OnceLock::new(),
+            #[cfg(target_os = "linux")]
+            actions_dir: OnceLock::new(),
         })
     }
 
@@ -1921,19 +1932,68 @@ impl Store {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    fn blobs_dir_fd(&self) -> Option<&DirFd> {
+        if let Some(fd) = self.blobs_dir.get() {
+            return Some(fd);
+        }
+        let opened = DirFd::open(&self.layout.blobs())?;
+        let _ = self.blobs_dir.set(opened);
+        self.blobs_dir.get()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn actions_dir_fd(&self) -> Option<&DirFd> {
+        if let Some(fd) = self.actions_dir.get() {
+            return Some(fd);
+        }
+        let opened = DirFd::open(&self.layout.actions())?;
+        let _ = self.actions_dir.set(opened);
+        self.actions_dir.get()
+    }
+
     pub fn has_blob(&self, digest: &Digest) -> bool {
         #[cfg(target_os = "linux")]
         {
-            let blobs_dir = self.layout.root.join("blobs");
-            if let Some(bfd) = DirFd::open(&blobs_dir) {
+            if let Some(bfd) = self.blobs_dir_fd() {
                 let mut rel = [0u8; 68];
                 write_blob_rel_cstr(digest, &mut rel);
-                if let Some(st) = bfd.stat_cstr(&rel) {
-                    return st.is_file();
-                }
+                return bfd.stat_cstr(&rel).is_some_and(|st| st.is_file());
             }
         }
         self.layout.blob(digest).is_file()
+    }
+
+    pub fn open_blob_fast(&self, digest: &Digest) -> io::Result<fs::File> {
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(bfd) = self.blobs_dir_fd() {
+                let mut rel = [0u8; 68];
+                write_blob_rel_cstr(digest, &mut rel);
+                let fd = unsafe { openat(bfd.0, rel.as_ptr() as *const std::ffi::c_char, O_RDONLY | O_CLOEXEC) };
+                if fd >= 0 {
+                    return Ok(unsafe { <fs::File as std::os::unix::io::FromRawFd>::from_raw_fd(fd) });
+                }
+                return Err(io::Error::last_os_error());
+            }
+        }
+        fs::File::open(self.layout.blob(digest))
+    }
+
+    pub fn open_action_fast(&self, key: &Digest) -> io::Result<fs::File> {
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(afd) = self.actions_dir_fd() {
+                let mut rel = [0u8; 68];
+                write_blob_rel_cstr(key, &mut rel);
+                let fd = unsafe { openat(afd.0, rel.as_ptr() as *const std::ffi::c_char, O_RDONLY | O_CLOEXEC) };
+                if fd >= 0 {
+                    return Ok(unsafe { <fs::File as std::os::unix::io::FromRawFd>::from_raw_fd(fd) });
+                }
+                return Err(io::Error::last_os_error());
+            }
+        }
+        fs::File::open(self.layout.action(key))
     }
 
     pub fn put_blob(&self, bytes: &[u8]) -> Result<Digest, StoreError> {

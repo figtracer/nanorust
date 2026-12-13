@@ -524,7 +524,7 @@ fn collect_body_items(world: &mut World, items: &mut Items, file: u32, fn_node: 
                     };
                     let mdef = world.add_def(mk, msym, def, child);
                     items.def_file.insert(mdef, file);
-                    world.impl_items.insert((def, msym), mdef);
+                    std::sync::Arc::make_mut(&mut world.impl_items).insert((def, msym), mdef);
                     collected_defs.push(mdef);
                     items.pending.push((mdef, file));
                     if ck == N::ItemFn {
@@ -602,7 +602,11 @@ fn collect_body_items(world: &mut World, items: &mut Items, file: u32, fn_node: 
 }
 
 fn add_child(world: &mut World, parent: u32, name: u32, def: u32, types: bool) {
-    let table = if types { &mut world.types_ns } else { &mut world.values_ns };
+    let table = if types {
+        std::sync::Arc::make_mut(&mut world.types_ns)
+    } else {
+        std::sync::Arc::make_mut(&mut world.values_ns)
+    };
     table.entry((parent, name)).or_insert(def);
 }
 
@@ -920,7 +924,7 @@ pub fn collect(
                         };
                         let member_def = world.add_def(mk, sym, def, child);
                         items.def_file.insert(member_def, file);
-                        world.impl_items.insert((def, sym), member_def);
+                        std::sync::Arc::make_mut(&mut world.impl_items).insert((def, sym), member_def);
                         world.trait_items.insert((def, sym), member_def);
                         items.pending.push((member_def, file));
                     }
@@ -1033,7 +1037,7 @@ pub fn collect(
                     };
                     let member_def = world.add_def(member_kind, sym, def, child);
                     items.def_file.insert(member_def, file);
-                    world.impl_items.insert((def, sym), member_def);
+                    std::sync::Arc::make_mut(&mut world.impl_items).insert((def, sym), member_def);
                     items.pending.push((member_def, file));
                     if member_kind == DefKind::AssocFn {
                         items.bodies.push(member_def);
@@ -1474,7 +1478,7 @@ impl TyCx<'_> {
                             let assoc_sym = world.syms.intern(assoc_name);
                             let mut resolved_impl_ty: Option<Ty> = None;
                             let mut ambiguous = false;
-                            for (&imp, &imp_self) in &world.impl_self {
+                            for (&imp, &imp_self) in world.impl_self.iter() {
                                 if imp_self == self.self_ty
                                     && let Some(&assoc_def) = world.impl_items.get(&(imp, assoc_sym))
                                     && world.kind(assoc_def) == DefKind::AssocTy
@@ -1897,8 +1901,8 @@ pub fn lower_signatures(world: &mut World, items: &mut Items) -> R<()> {
         if pass == 0 {
             for (def, file) in &pending {
                 if matches!(world.kind(*def), DefKind::Fn | DefKind::AssocFn | DefKind::Impl | DefKind::Trait) {
-                    world.bounds.remove(def);
-                    world.proj_bounds.remove(def);
+                    std::sync::Arc::make_mut(&mut world.bounds).remove(def);
+                    std::sync::Arc::make_mut(&mut world.proj_bounds).remove(def);
                     let _ = collect_bounds(world, items, *def, *file);
                 }
             }
@@ -1915,27 +1919,26 @@ pub fn lower_signatures(world: &mut World, items: &mut Items) -> R<()> {
             break;
         }
     }
-    for (&trait_def, impls) in &world.trait_impls {
+    let by_adt = std::sync::Arc::make_mut(&mut world.trait_impls_by_adt);
+    let non_adt = std::sync::Arc::make_mut(&mut world.trait_impls_non_adt);
+    for (&trait_def, impls) in world.trait_impls.iter() {
         for &imp in impls {
             if let Some(&self_ty) = world.impl_self.get(&imp) {
                 if world.tys.kind(self_ty) == K::Adt {
-                    world
-                        .trait_impls_by_adt
-                        .entry((trait_def, world.tys.a(self_ty)))
-                        .or_default()
-                        .push(imp);
+                    by_adt.entry((trait_def, world.tys.a(self_ty))).or_default().push(imp);
                 } else {
-                    world.trait_impls_non_adt.entry(trait_def).or_default().push(imp);
+                    non_adt.entry(trait_def).or_default().push(imp);
                 }
             }
         }
     }
-    for (&(imp, msym), &mdef) in &world.impl_items {
-        if world.impl_trait.contains_key(&imp) && world.kind(mdef) == DefKind::AssocFn {
-            world.trait_impls_by_method.entry(msym).or_default().push(imp);
+    let by_method = std::sync::Arc::make_mut(&mut world.trait_impls_by_method);
+    for (&(imp, msym), &mdef) in world.impl_items.iter() {
+        if world.impl_trait.contains_key(&imp) && world.def_kind[mdef as usize] == DefKind::AssocFn {
+            by_method.entry(msym).or_default().push(imp);
         }
     }
-    for v in world.trait_impls_by_method.values_mut() {
+    for v in by_method.values_mut() {
         v.sort_unstable();
         v.dedup();
     }
@@ -2073,10 +2076,16 @@ fn lower_signature(world: &mut World, items: &Items, def: u32, file: u32) -> R<(
             let flags = if is_variadic { crate::ty::FN_PTR_VARIADIC } else { 0 };
             world.def_ty[def as usize] = world.tys.fn_ptr(&inputs, flags);
             if !extra_bounds.is_empty() {
-                world.bounds.entry(def).or_default().extend(extra_bounds);
+                std::sync::Arc::make_mut(&mut world.bounds)
+                    .entry(def)
+                    .or_default()
+                    .extend(extra_bounds);
             }
             if !extra_proj.is_empty() {
-                world.proj_bounds.entry(def).or_default().extend(extra_proj);
+                std::sync::Arc::make_mut(&mut world.proj_bounds)
+                    .entry(def)
+                    .or_default()
+                    .extend(extra_proj);
             }
         }
         DefKind::Struct | DefKind::Union => {
@@ -2155,7 +2164,7 @@ fn lower_signature(world: &mut World, items: &Items, def: u32, file: u32) -> R<(
                 return unsupported("impl without a self type", node);
             };
             let ty = cx.lower_ty(world, ty_node)?;
-            world.impl_self.insert(def, ty);
+            std::sync::Arc::make_mut(&mut world.impl_self).insert(def, ty);
             if let Some(trait_ref) = trait_ref {
                 let path = src.children(trait_ref)[0];
                 let Some((PathRes::Def(trait_def), segs)) = cx.resolve_path(world, path) else {
@@ -2176,13 +2185,16 @@ fn lower_signature(world: &mut World, items: &Items, def: u32, file: u32) -> R<(
                         args.push(cx.lower_ty(world, arg)?);
                     }
                 }
-                world.impl_trait.insert(def, (trait_def, args));
-                world.trait_impls.entry(trait_def).or_default().push(def);
+                std::sync::Arc::make_mut(&mut world.impl_trait).insert(def, (trait_def, args));
+                std::sync::Arc::make_mut(&mut world.trait_impls)
+                    .entry(trait_def)
+                    .or_default()
+                    .push(def);
                 return Ok(());
             }
             if world.tys.kind(ty) == K::Adt {
                 let adt = world.tys.a(ty);
-                world.inherent.entry(adt).or_default().push(def);
+                std::sync::Arc::make_mut(&mut world.inherent).entry(adt).or_default().push(def);
             } else {
                 return unsupported("inherent impl on a non-ADT type", node);
             }
@@ -3931,6 +3943,14 @@ fn lower_param_ty(
 fn collect_bounds(world: &mut World, items: &Items, def: u32, file: u32) -> R<()> {
     let node = world.def_node[def as usize];
     let src = items.files[file as usize].src();
+    if world.kind(def) != DefKind::Trait
+        && !src
+            .children(node)
+            .iter()
+            .any(|&child| matches!(src.kind(child), N::Generics | N::WhereClause))
+    {
+        return Ok(());
+    }
     let params = items.params.get(&def).cloned().unwrap_or_default();
     let self_ty = if world.kind(def) == DefKind::Trait {
         world.tys.param(0)
@@ -4012,9 +4032,14 @@ fn collect_bounds(world: &mut World, items: &Items, def: u32, file: u32) -> R<()
         let self_param = world.tys.param(0);
         found.push((self_param, def, Vec::new()));
     }
-    world.bounds.entry(def).or_default().extend(found);
+    if !found.is_empty() {
+        std::sync::Arc::make_mut(&mut world.bounds).entry(def).or_default().extend(found);
+    }
     if !found_proj.is_empty() {
-        world.proj_bounds.entry(def).or_default().extend(found_proj);
+        std::sync::Arc::make_mut(&mut world.proj_bounds)
+            .entry(def)
+            .or_default()
+            .extend(found_proj);
     }
     Ok(())
 }
@@ -4149,11 +4174,11 @@ fn bridge_ext_mod(
                 if let Some(ref name_str) = name_token {
                     let sym = world.syms.intern(name_str);
                     if let Some(ext_def) = world.ext_child(module, name_str, true) {
-                        world.types_ns.insert((module, sym), ext_def);
+                        std::sync::Arc::make_mut(&mut world.types_ns).insert((module, sym), ext_def);
                         if matches!(kind, N::ItemStruct)
                             && let Some(val_def) = world.ext_child(module, name_str, false)
                         {
-                            world.values_ns.insert((module, sym), val_def);
+                            std::sync::Arc::make_mut(&mut world.values_ns).insert((module, sym), val_def);
                         }
                     }
                 }
@@ -4162,7 +4187,7 @@ fn bridge_ext_mod(
                 if let Some(ref name_str) = name_token {
                     let sym = world.syms.intern(name_str);
                     if let Some(ext_def) = world.ext_child(module, name_str, false) {
-                        world.values_ns.insert((module, sym), ext_def);
+                        std::sync::Arc::make_mut(&mut world.values_ns).insert((module, sym), ext_def);
                     }
                 }
             }
@@ -4170,7 +4195,7 @@ fn bridge_ext_mod(
                 if let Some(ref name_str) = name_token {
                     let sym = world.syms.intern(name_str);
                     if let Some(ext_def) = world.ext_child(module, name_str, false) {
-                        world.values_ns.insert((module, sym), ext_def);
+                        std::sync::Arc::make_mut(&mut world.values_ns).insert((module, sym), ext_def);
                         if world.def_node[ext_def as usize] == NONE {
                             world.def_node[ext_def as usize] = node;
                             items.def_file.insert(ext_def, file);
@@ -4190,7 +4215,7 @@ fn bridge_ext_mod(
                 if let Some(name_str) = name_token {
                     let sym = world.syms.intern(&name_str);
                     if let Some(sub_mod) = world.ext_child(module, &name_str, true) {
-                        world.types_ns.insert((module, sym), sub_mod);
+                        std::sync::Arc::make_mut(&mut world.types_ns).insert((module, sym), sub_mod);
                         deferred_mods.push((node, sub_mod, name_str, src_path));
                     }
                 }
@@ -4376,9 +4401,9 @@ pub fn bridge_ext_crate(
         let ext_impl_def = ei.impl_def;
         world.def_node[ext_impl_def as usize] = impl_node;
         items.def_file.insert(ext_impl_def, file);
-        world.impl_self.insert(ext_impl_def, ei.self_ty);
+        std::sync::Arc::make_mut(&mut world.impl_self).insert(ext_impl_def, ei.self_ty);
         if let Some(tr) = ei.trait_def {
-            world.impl_trait.insert(ext_impl_def, (tr, ei.trait_args.clone()));
+            std::sync::Arc::make_mut(&mut world.impl_trait).insert(ext_impl_def, (tr, ei.trait_args.clone()));
         }
         let impl_params = world.ext_param_syms(ext_impl_def);
         items.params.insert(ext_impl_def, impl_params);

@@ -1,12 +1,12 @@
 use crate::http::{Remote, Response};
 use crate::store::{Store, write_atomic};
-use nanorust::batch::{self, Record, Route, Status};
+use nanorust::batch::{self, BorrowedRecord, BorrowedStatus, Record, Route, Status};
 use nanorust::key;
 use nanorust::meet::{self, Answer, Ask, Finish, Meet, Seen, Step, Verb};
 use nanorust::remote::{self, Object};
 use nanorust::sha256::{Digest, Sha256};
 use nanorust::{shard, tier};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -15,10 +15,36 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const DOWN_BACKOFF: Duration = Duration::from_secs(60);
 pub const ENV_REMOTE_LEASE: &str = "NANORUST_REMOTE_LEASE";
+pub const REMOTE_ENDPOINTS_MAX: usize = 256;
+
+static SHARED_REMOTES: Mutex<BTreeMap<(String, String), Arc<Remote>>> = Mutex::new(BTreeMap::new());
+
+fn shared_remote(url: &str, token: Option<crate::config::TokenSource>) -> Result<Arc<Remote>, String> {
+    let key = (
+        url.to_string(),
+        token.as_ref().map(crate::config::TokenSource::set_key).unwrap_or_default(),
+    );
+    {
+        let map = SHARED_REMOTES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(existing) = map.get(&key) {
+            return Ok(existing.clone());
+        }
+    }
+    let created = Arc::new(Remote::parse(url, token)?);
+    let mut map = SHARED_REMOTES.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(existing) = map.get(&key) {
+        return Ok(existing.clone());
+    }
+    if map.len() >= REMOTE_ENDPOINTS_MAX {
+        map.clear();
+    }
+    map.insert(key, created.clone());
+    Ok(created)
+}
 
 pub struct Shard {
     pub url: String,
-    pub remote: Remote,
+    pub remote: Arc<Remote>,
     meet: AtomicBool,
 }
 
@@ -82,14 +108,18 @@ fn blobs_of(bytes: &[u8]) -> Vec<Digest> {
     key::action_blobs(bytes).unwrap_or_default()
 }
 
-pub fn store_object(store: &Store, object: &Object, bytes: &[u8]) -> Result<bool, String> {
-    tier::admit(object, bytes).map_err(|error| format!("remote sent a bad object: {error}"))?;
+pub fn store_object_verified(store: &Store, object: &Object, bytes: &[u8]) -> Result<bool, String> {
     let path = object_path(store, object);
     if path.is_file() {
         return Ok(false);
     }
     write_atomic(&path, bytes, 0o444).map_err(|error| error.to_string())?;
     Ok(true)
+}
+
+pub fn store_object(store: &Store, object: &Object, bytes: &[u8]) -> Result<bool, String> {
+    tier::admit(object, bytes).map_err(|error| format!("remote sent a bad object: {error}"))?;
+    store_object_verified(store, object, bytes)
 }
 
 impl Mirror {
@@ -106,7 +136,7 @@ impl Mirror {
             .map(|url| {
                 Ok(Shard {
                     url: url.clone(),
-                    remote: Remote::parse(url, token.clone())?,
+                    remote: shared_remote(url, token.clone())?,
                     meet: AtomicBool::new(true),
                 })
             })
@@ -118,7 +148,7 @@ impl Mirror {
         Mirror {
             shards: vec![Shard {
                 url: url.clone(),
-                remote,
+                remote: Arc::new(remote),
                 meet: AtomicBool::new(true),
             }],
             urls: vec![url],
@@ -219,7 +249,8 @@ impl Mirror {
     pub fn pull_manifests(&self, store: &Store, pre_key: &Digest) -> Result<usize, String> {
         let shard = self.shard(pre_key);
         let body = self.batch_call(shard, Route::Lookup, pre_key, &[])?;
-        let records = batch::decode_records(&body).map_err(|error| format!("remote sent a bad lookup: {error}"))?;
+        let mut records: Vec<BorrowedRecord<'_>> = Vec::new();
+        batch::decode_records_borrowed(&body, &mut records).map_err(|error| format!("remote sent a bad lookup: {error}"))?;
         let mut manifests: BTreeSet<Digest> = BTreeSet::new();
         for record in &records {
             match &record.object {
@@ -237,12 +268,12 @@ impl Mirror {
             {
                 return Err(format!("remote answered a lookup with an unasked action {action}"));
             }
-            match &record.status {
-                Status::Present(bytes) => {
+            match record.status {
+                BorrowedStatus::Present(bytes) => {
                     store_object(store, &record.object, bytes)?;
                 }
-                Status::Missing => {}
-                Status::Deferred | Status::Large => {
+                BorrowedStatus::Missing => {}
+                BorrowedStatus::Deferred | BorrowedStatus::Large => {
                     self.fetch_into(shard, store, &record.object)?;
                 }
             }
@@ -262,25 +293,28 @@ impl Mirror {
             .filter(|object| !object_path(store, object).is_file())
             .cloned()
             .collect();
+        let mut wants_buf = Vec::new();
         while !queue.is_empty() {
             let take = queue.len().min(batch::BATCH_RECORDS_MAX);
             let chunk: Vec<Object> = queue.drain(..take).collect();
-            let body = self.batch_call(shard, Route::Fetch, family, &batch::encode_wants(&chunk))?;
-            let records = batch::decode_records(&body).map_err(|error| format!("remote sent a bad batch: {error}"))?;
-            if !batch::answers(&chunk, &records) {
+            batch::encode_wants_into(&chunk, &mut wants_buf);
+            let body = self.batch_call(shard, Route::Fetch, family, &wants_buf)?;
+            let mut records: Vec<BorrowedRecord<'_>> = Vec::new();
+            batch::decode_records_borrowed(&body, &mut records).map_err(|error| format!("remote sent a bad batch: {error}"))?;
+            if !batch::answers_borrowed(&chunk, &records) {
                 return Err("remote answered a batch with other objects".to_string());
             }
             let mut deferred: Vec<Object> = Vec::new();
             let mut progressed = false;
             for record in records {
                 match record.status {
-                    Status::Present(bytes) => {
-                        store_object(store, &record.object, &bytes)?;
+                    BorrowedStatus::Present(bytes) => {
+                        store_object(store, &record.object, bytes)?;
                         progressed = true;
                     }
-                    Status::Missing => {}
-                    Status::Deferred => deferred.push(record.object),
-                    Status::Large => {
+                    BorrowedStatus::Missing => {}
+                    BorrowedStatus::Deferred => deferred.push(record.object),
+                    BorrowedStatus::Large => {
                         self.fetch_into(shard, store, &record.object)?;
                         progressed = true;
                     }
@@ -323,40 +357,46 @@ impl Mirror {
 
     fn lacking(&self, shard: &Shard, family: &Digest, objects: &[Object]) -> Result<BTreeSet<Object>, String> {
         let mut out = BTreeSet::new();
+        let mut wants_buf = Vec::new();
+        let mut missing = Vec::new();
         for chunk in objects.chunks(batch::BATCH_RECORDS_MAX) {
-            let body = self.batch_call(shard, Route::Missing, family, &batch::encode_wants(chunk))?;
-            let missing = batch::decode_wants(&body).map_err(|error| format!("remote sent a bad batch: {error}"))?;
-            if missing.iter().any(|object| !chunk.contains(object)) {
+            batch::encode_wants_into(chunk, &mut wants_buf);
+            let body = self.batch_call(shard, Route::Missing, family, &wants_buf)?;
+            batch::decode_wants_into(&body, &mut missing).map_err(|error| format!("remote sent a bad batch: {error}"))?;
+            let asked: BTreeSet<&Object> = chunk.iter().collect();
+            if missing.iter().any(|object| !asked.contains(object)) {
                 return Err("remote lacks objects it was not asked about".to_string());
             }
-            out.extend(missing);
+            out.extend(missing.drain(..));
         }
         Ok(out)
     }
 
-    fn send_frame(&self, shard: &Shard, family: &Digest, frame: &mut Vec<Record>) -> Result<(), String> {
+    fn send_frame(&self, shard: &Shard, family: &Digest, frame: &mut Vec<Record>, encode_buf: &mut Vec<u8>) -> Result<(), String> {
         if frame.is_empty() {
             return Ok(());
         }
-        let records = std::mem::take(frame);
-        let _ = self.batch_call(shard, Route::Upload, family, &batch::encode_records(&records))?;
+        batch::encode_records_into(frame, encode_buf);
+        frame.clear();
+        let _ = self.batch_call(shard, Route::Upload, family, encode_buf)?;
         Ok(())
     }
 
     fn upload(&self, shard: &Shard, store: &Store, family: &Digest, objects: &[Object]) -> Result<usize, String> {
         let mut frame: Vec<Record> = Vec::new();
+        let mut encode_buf: Vec<u8> = Vec::new();
         let mut frame_bytes = 0u64;
         for object in objects {
             let bytes = fs::read(object_path(store, object)).map_err(|error| format!("{object:?}: {error}"))?;
             let length = bytes.len() as u64;
             if length > batch::BATCH_INLINE_BYTES_MAX {
-                self.send_frame(shard, family, &mut frame)?;
+                self.send_frame(shard, family, &mut frame, &mut encode_buf)?;
                 frame_bytes = 0;
                 self.put_file(shard, object, &bytes)?;
                 continue;
             }
             if frame.len() == batch::BATCH_RECORDS_MAX || frame_bytes + length > batch::BATCH_BYTES_MAX {
-                self.send_frame(shard, family, &mut frame)?;
+                self.send_frame(shard, family, &mut frame, &mut encode_buf)?;
                 frame_bytes = 0;
             }
             frame_bytes += length;
@@ -365,7 +405,7 @@ impl Mirror {
                 status: Status::Present(bytes),
             });
         }
-        self.send_frame(shard, family, &mut frame)?;
+        self.send_frame(shard, family, &mut frame, &mut encode_buf)?;
         Ok(objects.len())
     }
 
@@ -519,7 +559,7 @@ fn holder_id() -> u128 {
 }
 
 fn send(url: &str, token: Option<crate::config::TokenSource>, pre_key: &Digest, key: &Digest, ask: &Ask) -> Option<Answer> {
-    let remote = Remote::parse(url, token).ok()?;
+    let remote = shared_remote(url, token).ok()?;
     let response = remote.request("POST", &meet::path(pre_key, key), ask.encode().as_bytes()).ok()?;
     Answer::decode(response.status, &response.body)
 }

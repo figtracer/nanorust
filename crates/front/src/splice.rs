@@ -201,7 +201,7 @@ pub fn splice_crate_with_upstream(
     let mut phases = vec![("start", std::time::Instant::now(), 0.0)];
     let mut world = World::new();
     world.overflow_checks = target.overflow_checks;
-    world.panic_symbols = target.panic_symbols;
+    world.panic_symbols = std::sync::Arc::new(target.panic_symbols);
     world.ext.upstream_shard_dirs = upstream_shard_dirs;
     crate::import::load(&mut world, target.record, target.deps).map_err(|_| Error::Unsupported("export record", u32::MAX))?;
     lap(&mut phases, "load records");

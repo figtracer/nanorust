@@ -1,22 +1,32 @@
 use nanorust::remote::Object;
-use nanorust::sha256::{BLOCK_BYTES, Digest, Sha256, digest};
-use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream, ToSocketAddrs};
+use nanorust::sha256::{BLOCK_BYTES, Sha256, digest};
+use std::io::{self, BufRead, BufReader, IoSlice, Read, Write};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::os::unix::io::{AsRawFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const HEADER_BYTES_MAX: usize = 16 * 1024;
+pub const HTTP_READ_BUF_BYTES: usize = 64 * 1024;
+pub const HTTP_HEAD_BUF_BYTES_INITIAL: usize = 512;
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 pub const IO_TIMEOUT: Duration = Duration::from_secs(60);
-pub const REUSE_IDLE_MAX: Duration = Duration::from_secs(4);
+pub const REUSE_IDLE_MAX: Duration = Duration::from_secs(30);
 pub const RESPONSE_BYTES_MAX: u64 = 1 << 31;
 pub const UNIX_PREFIX: &str = "unix:";
 pub const UNIX_PATH_BYTES_MAX: usize = 104;
+pub const REMOTE_IDLE_CONNECTIONS_MAX: usize = 64;
 pub const S3_IDLE_CONNECTIONS_MAX: usize = 64;
 pub const S3_LIST_PAGES_MAX: usize = 64;
+pub const LISTEN_BACKLOG_MAX: i32 = 2048;
+
+#[cfg(target_os = "linux")]
+unsafe extern "C" {
+    fn listen(sockfd: i32, backlog: i32) -> i32;
+}
 
 pub enum Stream {
     Tcp(TcpStream),
@@ -38,10 +48,10 @@ impl Stream {
         }
     }
 
-    pub fn try_clone(&self) -> io::Result<Stream> {
+    pub fn raw_fd(&self) -> RawFd {
         match self {
-            Stream::Tcp(stream) => stream.try_clone().map(Stream::Tcp),
-            Stream::Unix(stream) => stream.try_clone().map(Stream::Unix),
+            Stream::Tcp(stream) => stream.as_raw_fd(),
+            Stream::Unix(stream) => stream.as_raw_fd(),
         }
     }
 }
@@ -63,12 +73,53 @@ impl Write for Stream {
         }
     }
 
+    fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
+        match self {
+            Stream::Tcp(stream) => stream.write_vectored(bufs),
+            Stream::Unix(stream) => stream.write_vectored(bufs),
+        }
+    }
+
     fn flush(&mut self) -> io::Result<()> {
         match self {
             Stream::Tcp(stream) => stream.flush(),
             Stream::Unix(stream) => stream.flush(),
         }
     }
+}
+
+pub fn write_all_vectored(stream: &mut impl Write, head: &[u8], body: &[u8]) -> io::Result<()> {
+    if body.is_empty() {
+        return stream.write_all(head);
+    }
+    if head.is_empty() {
+        return stream.write_all(body);
+    }
+    let mut head_off = 0usize;
+    let mut body_off = 0usize;
+    while head_off < head.len() || body_off < body.len() {
+        let written = if head_off < head.len() {
+            let bufs = [IoSlice::new(&head[head_off..]), IoSlice::new(&body[body_off..])];
+            stream.write_vectored(&bufs)
+        } else {
+            stream.write(&body[body_off..])
+        };
+        match written {
+            Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "failed to write whole buffer")),
+            Ok(n) => {
+                let head_left = head.len() - head_off;
+                if n <= head_left {
+                    head_off += n;
+                } else {
+                    head_off = head.len();
+                    body_off += n - head_left;
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
 }
 
 pub enum Listener {
@@ -79,7 +130,10 @@ pub enum Listener {
 impl Listener {
     pub fn accept(&self) -> io::Result<Stream> {
         match self {
-            Listener::Tcp(listener) => listener.accept().map(|(stream, _)| Stream::Tcp(stream)),
+            Listener::Tcp(listener) => listener.accept().map(|(stream, _)| {
+                let _ = stream.set_nodelay(true);
+                Stream::Tcp(stream)
+            }),
             Listener::Unix(listener) => listener.accept().map(|(stream, _)| Stream::Unix(stream)),
         }
     }
@@ -99,7 +153,20 @@ pub struct Response {
 
 struct Connection {
     reader: BufReader<Stream>,
+    head_buf: Vec<u8>,
+    line_scratch: Vec<u8>,
     idle_since: Instant,
+}
+
+impl Connection {
+    fn new(stream: Stream) -> Self {
+        Connection {
+            reader: BufReader::with_capacity(HTTP_READ_BUF_BYTES, stream),
+            head_buf: Vec::with_capacity(HTTP_HEAD_BUF_BYTES_INITIAL),
+            line_scratch: Vec::with_capacity(HTTP_HEAD_BUF_BYTES_INITIAL),
+            idle_since: Instant::now(),
+        }
+    }
 }
 
 pub struct Remote {
@@ -108,7 +175,8 @@ pub struct Remote {
     pub socket: Option<PathBuf>,
     pub token: Option<String>,
     token_source: Option<crate::config::TokenSource>,
-    connection: Mutex<Option<Connection>>,
+    resolved: OnceLock<Vec<SocketAddr>>,
+    pool: Mutex<Vec<Connection>>,
     pub requests: AtomicU64,
     pub connects: AtomicU64,
 }
@@ -128,7 +196,8 @@ impl Remote {
                 socket: Some(PathBuf::from(path)),
                 token,
                 token_source,
-                connection: Mutex::new(None),
+                resolved: OnceLock::new(),
+                pool: Mutex::new(Vec::new()),
                 requests: AtomicU64::new(0),
                 connects: AtomicU64::new(0),
             });
@@ -153,7 +222,8 @@ impl Remote {
             socket: None,
             token,
             token_source,
-            connection: Mutex::new(None),
+            resolved: OnceLock::new(),
+            pool: Mutex::new(Vec::new()),
             requests: AtomicU64::new(0),
             connects: AtomicU64::new(0),
         })
@@ -172,6 +242,21 @@ impl Remote {
         }
     }
 
+    fn resolve_addrs(&self) -> io::Result<Vec<SocketAddr>> {
+        if let Some(cached) = self.resolved.get() {
+            return Ok(cached.clone());
+        }
+        let addrs: Vec<SocketAddr> = if let Ok(ip) = self.host.parse::<IpAddr>() {
+            vec![SocketAddr::new(ip, self.port)]
+        } else {
+            (self.host.as_str(), self.port).to_socket_addrs()?.collect()
+        };
+        if !addrs.is_empty() {
+            let _ = self.resolved.set(addrs.clone());
+        }
+        Ok(addrs)
+    }
+
     fn connect(&self) -> io::Result<Stream> {
         if let Some(path) = &self.socket {
             let stream = Stream::Unix(UnixStream::connect(path)?);
@@ -180,7 +265,7 @@ impl Remote {
             return Ok(stream);
         }
         let mut last = io::Error::new(io::ErrorKind::NotFound, "no address");
-        for address in (self.host.as_str(), self.port).to_socket_addrs()? {
+        for address in self.resolve_addrs()? {
             match TcpStream::connect_timeout(&address, CONNECT_TIMEOUT) {
                 Ok(stream) => {
                     let stream = Stream::Tcp(stream);
@@ -194,67 +279,72 @@ impl Remote {
         Err(last)
     }
 
-    pub fn request(&self, method: &str, path: &str, body: &[u8]) -> io::Result<Response> {
-        self.requests.fetch_add(1, Ordering::Relaxed);
-        let mut slot = self.connection.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(connection) = slot.take()
-            && connection.idle_since.elapsed() < REUSE_IDLE_MAX
-        {
-            let mut reader = connection.reader;
-            if let Ok((response, keep)) = self.exchange(&mut reader, method, path, body) {
-                if keep {
-                    *slot = Some(Connection {
-                        reader,
-                        idle_since: Instant::now(),
-                    });
-                }
-                return Ok(response);
+    fn take_pooled(&self) -> Option<Connection> {
+        let mut pool = self.pool.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        while let Some(conn) = pool.pop() {
+            if conn.idle_since.elapsed() < REUSE_IDLE_MAX {
+                return Some(conn);
             }
         }
-        let mut reader = BufReader::new(self.connect()?);
-        let (response, keep) = self.exchange(&mut reader, method, path, body)?;
+        None
+    }
+
+    fn put_pooled(&self, mut conn: Connection) {
+        conn.idle_since = Instant::now();
+        let mut pool = self.pool.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if pool.len() < REMOTE_IDLE_CONNECTIONS_MAX {
+            pool.push(conn);
+        }
+    }
+
+    pub fn request(&self, method: &str, path: &str, body: &[u8]) -> io::Result<Response> {
+        self.requests.fetch_add(1, Ordering::Relaxed);
+        if let Some(mut conn) = self.take_pooled()
+            && let Ok((response, keep)) = self.exchange(&mut conn, method, path, body)
+        {
+            if keep {
+                self.put_pooled(conn);
+            }
+            return Ok(response);
+        }
+        let mut conn = Connection::new(self.connect()?);
+        let (response, keep) = self.exchange(&mut conn, method, path, body)?;
         if keep {
-            *slot = Some(Connection {
-                reader,
-                idle_since: Instant::now(),
-            });
+            self.put_pooled(conn);
         }
         Ok(response)
     }
 
     pub fn probe(&self, path: &str, timeout: Duration) -> io::Result<Response> {
         self.requests.fetch_add(1, Ordering::Relaxed);
-        let mut slot = self.connection.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let stream = self.connect()?;
         stream.set_timeouts(timeout, timeout)?;
-        let mut reader = BufReader::new(stream);
-        let (response, keep) = self.exchange(&mut reader, "GET", path, &[])?;
-        reader.get_ref().set_timeouts(IO_TIMEOUT, IO_TIMEOUT)?;
+        let mut conn = Connection::new(stream);
+        let (response, keep) = self.exchange(&mut conn, "GET", path, &[])?;
+        conn.reader.get_ref().set_timeouts(IO_TIMEOUT, IO_TIMEOUT)?;
         if keep {
-            *slot = Some(Connection {
-                reader,
-                idle_since: Instant::now(),
-            });
+            self.put_pooled(conn);
         }
         Ok(response)
     }
 
-    fn exchange(&self, reader: &mut BufReader<Stream>, method: &str, path: &str, body: &[u8]) -> io::Result<(Response, bool)> {
-        let mut head = format!(
+    fn exchange(&self, conn: &mut Connection, method: &str, path: &str, body: &[u8]) -> io::Result<(Response, bool)> {
+        conn.head_buf.clear();
+        let _ = write!(
+            conn.head_buf,
             "{method} {path} HTTP/1.1\r\nHost: {}:{}\r\nContent-Length: {}\r\n",
             self.host,
             self.port,
             body.len()
         );
         if let Some(token) = self.bearer_token() {
-            head.push_str(&format!("Authorization: Bearer {token}\r\n"));
+            let _ = write!(conn.head_buf, "Authorization: Bearer {token}\r\n");
         }
-        head.push_str("\r\n");
-        let stream = reader.get_mut();
-        stream.write_all(head.as_bytes())?;
-        stream.write_all(body)?;
+        conn.head_buf.extend_from_slice(b"\r\n");
+        let stream = conn.reader.get_mut();
+        write_all_vectored(stream, &conn.head_buf, body)?;
         stream.flush()?;
-        read_response(reader, method)
+        read_response_with(&mut conn.reader, method, &mut conn.line_scratch)
     }
 }
 
@@ -281,12 +371,6 @@ fn read_line_into(reader: &mut impl BufRead, total: &mut usize, line: &mut Vec<u
     Ok(())
 }
 
-fn read_line(reader: &mut impl BufRead, total: &mut usize) -> io::Result<String> {
-    let mut line = Vec::new();
-    read_line_into(reader, total, &mut line)?;
-    String::from_utf8(line).map_err(|_| invalid("header"))
-}
-
 struct Head {
     status: u16,
     length: Option<u64>,
@@ -294,10 +378,11 @@ struct Head {
     close: bool,
 }
 
-fn read_head(reader: &mut impl BufRead, response: bool) -> io::Result<Head> {
+fn read_head_with(reader: &mut impl BufRead, response: bool, scratch: &mut Vec<u8>) -> io::Result<Head> {
     let mut total = 0usize;
-    let first = read_line(reader, &mut total)?;
+    read_line_into(reader, &mut total, scratch)?;
     let status = if response {
+        let first = std::str::from_utf8(scratch).map_err(|_| invalid("header"))?;
         first
             .split(' ')
             .nth(1)
@@ -310,15 +395,16 @@ fn read_head(reader: &mut impl BufRead, response: bool) -> io::Result<Head> {
     let mut chunked = false;
     let mut close = false;
     loop {
-        let line = read_line(reader, &mut total)?;
-        if line.is_empty() {
+        read_line_into(reader, &mut total, scratch)?;
+        if scratch.is_empty() {
             break;
         }
+        let line = std::str::from_utf8(scratch).map_err(|_| invalid("header"))?;
         if let Some((name, value)) = line.split_once(':') {
             if name.eq_ignore_ascii_case("content-length") {
                 length = Some(value.trim().parse::<u64>().map_err(|_| invalid("length"))?);
             } else if name.eq_ignore_ascii_case("transfer-encoding") {
-                chunked = value.to_ascii_lowercase().contains("chunked");
+                chunked = contains_ascii_case_insensitive(value.as_bytes(), b"chunked");
             } else if name.eq_ignore_ascii_case("connection") {
                 close = value.trim().eq_ignore_ascii_case("close");
             }
@@ -332,19 +418,25 @@ fn read_head(reader: &mut impl BufRead, response: bool) -> io::Result<Head> {
     })
 }
 
-fn read_chunked_body(reader: &mut impl BufRead, out: &mut Vec<u8>) -> io::Result<()> {
+fn contains_ascii_case_insensitive(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return needle.is_empty();
+    }
+    haystack.windows(needle.len()).any(|window| window.eq_ignore_ascii_case(needle))
+}
+
+fn read_chunked_body_with(reader: &mut impl BufRead, out: &mut Vec<u8>, scratch: &mut Vec<u8>) -> io::Result<()> {
     let mut total_bytes = 0u64;
-    let mut scratch = Vec::new();
     loop {
         let mut line_total = 0usize;
-        read_line_into(reader, &mut line_total, &mut scratch)?;
-        let line = std::str::from_utf8(&scratch).map_err(|_| invalid("chunk size"))?;
+        read_line_into(reader, &mut line_total, scratch)?;
+        let line = std::str::from_utf8(scratch).map_err(|_| invalid("chunk size"))?;
         let size_hex = line.split(';').next().unwrap_or("").trim();
         let chunk_len = u64::from_str_radix(size_hex, 16).map_err(|_| invalid("chunk size"))?;
         if chunk_len == 0 {
             loop {
                 let mut trailer_total = 0usize;
-                read_line_into(reader, &mut trailer_total, &mut scratch)?;
+                read_line_into(reader, &mut trailer_total, scratch)?;
                 if scratch.is_empty() {
                     break;
                 }
@@ -367,13 +459,13 @@ fn read_chunked_body(reader: &mut impl BufRead, out: &mut Vec<u8>) -> io::Result
     }
 }
 
-fn read_response(reader: &mut impl BufRead, method: &str) -> io::Result<(Response, bool)> {
-    let head = read_head(reader, true)?;
+fn read_response_with(reader: &mut impl BufRead, method: &str, scratch: &mut Vec<u8>) -> io::Result<(Response, bool)> {
+    let head = read_head_with(reader, true, scratch)?;
     let mut body = Vec::new();
     let mut keep = !head.close;
     if method != "HEAD" && head.status != 204 && head.status != 304 {
         if head.chunked {
-            read_chunked_body(reader, &mut body)?;
+            read_chunked_body_with(reader, &mut body, scratch)?;
         } else {
             match head.length {
                 Some(length) => {
@@ -396,7 +488,8 @@ fn read_response(reader: &mut impl BufRead, method: &str) -> io::Result<(Respons
 pub struct RequestBuffers {
     pub method: String,
     pub path: String,
-    pub token: Option<String>,
+    token_buf: String,
+    has_token: bool,
     pub close: bool,
     pub body: Vec<u8>,
     pub line_scratch: Vec<u8>,
@@ -407,11 +500,16 @@ impl RequestBuffers {
         RequestBuffers {
             method: String::with_capacity(8),
             path: String::with_capacity(256),
-            token: None,
+            token_buf: String::with_capacity(128),
+            has_token: false,
             close: false,
             body: Vec::with_capacity(body_bytes),
             line_scratch: Vec::with_capacity(512),
         }
+    }
+
+    pub fn token(&self) -> Option<&str> {
+        self.has_token.then_some(self.token_buf.as_str())
     }
 
     pub fn trim_to(&mut self, retain_bytes_max: usize) {
@@ -423,13 +521,16 @@ impl RequestBuffers {
         if self.line_scratch.capacity() > HEADER_BYTES_MAX {
             self.line_scratch.shrink_to(HEADER_BYTES_MAX);
         }
+        self.token_buf.clear();
+        self.has_token = false;
     }
 }
 
 pub fn read_request_into(reader: &mut impl BufRead, body_max: u64, req: &mut RequestBuffers) -> io::Result<()> {
     req.method.clear();
     req.path.clear();
-    req.token = None;
+    req.token_buf.clear();
+    req.has_token = false;
     req.body.clear();
     let mut total = 0usize;
     read_line_into(reader, &mut total, &mut req.line_scratch)?;
@@ -454,7 +555,13 @@ pub fn read_request_into(reader: &mut impl BufRead, body_max: u64, req: &mut Req
         if name.eq_ignore_ascii_case("content-length") {
             length = value.trim().parse::<u64>().map_err(|_| invalid("length"))?;
         } else if name.eq_ignore_ascii_case("authorization") {
-            req.token = value.trim().strip_prefix("Bearer ").map(str::to_string);
+            req.token_buf.clear();
+            if let Some(tok) = value.trim().strip_prefix("Bearer ") {
+                req.token_buf.push_str(tok);
+                req.has_token = true;
+            } else {
+                req.has_token = false;
+            }
         } else if name.eq_ignore_ascii_case("connection") {
             req.close = value.trim().eq_ignore_ascii_case("close");
         }
@@ -506,10 +613,7 @@ pub fn respond_into(
         let _ = write!(head_buf, "Content-Type: {content_type}\r\n");
     }
     head_buf.extend_from_slice(b"\r\n");
-    stream.write_all(head_buf)?;
-    if !body.is_empty() {
-        stream.write_all(body)?;
-    }
+    write_all_vectored(stream, head_buf, body)?;
     stream.flush()
 }
 
@@ -529,10 +633,21 @@ pub fn respond_with_content_type(
 }
 
 pub fn bind(address: &str) -> io::Result<Listener> {
-    match address.strip_prefix(UNIX_PREFIX) {
-        Some(path) => UnixListener::bind(path).map(Listener::Unix),
-        None => TcpListener::bind(address).map(Listener::Tcp),
+    let listener = match address.strip_prefix(UNIX_PREFIX) {
+        Some(path) => UnixListener::bind(path).map(Listener::Unix)?,
+        None => TcpListener::bind(address).map(Listener::Tcp)?,
+    };
+    #[cfg(target_os = "linux")]
+    {
+        let fd = match &listener {
+            Listener::Tcp(tcp) => tcp.as_raw_fd(),
+            Listener::Unix(unix) => unix.as_raw_fd(),
+        };
+        unsafe {
+            let _ = listen(fd, LISTEN_BACKLOG_MAX);
+        }
     }
+    Ok(listener)
 }
 
 pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
@@ -654,6 +769,7 @@ pub struct S3Client {
     region: String,
     access_key: Option<String>,
     secret_key: Option<String>,
+    resolved: OnceLock<Vec<SocketAddr>>,
     pool: Mutex<Vec<Connection>>,
     pub requests: AtomicU64,
     pub connects: AtomicU64,
@@ -681,7 +797,7 @@ pub fn s3_object_key(object: &Object) -> String {
     }
 }
 
-pub fn s3_manifest_prefix(pre_key: &Digest) -> String {
+pub fn s3_manifest_prefix(pre_key: &nanorust::sha256::Digest) -> String {
     let pk = pre_key.hex();
     format!("manifests/{}/{pk}/", &pk[..2])
 }
@@ -726,6 +842,7 @@ impl S3Client {
             region,
             access_key: config.access_key.filter(|value| !value.is_empty()),
             secret_key: config.secret_key.filter(|value| !value.is_empty()),
+            resolved: OnceLock::new(),
             pool: Mutex::new(Vec::new()),
             requests: AtomicU64::new(0),
             connects: AtomicU64::new(0),
@@ -736,9 +853,24 @@ impl S3Client {
         format!("http://{}{}/{}", self.host_header, self.base_path, self.bucket)
     }
 
+    fn resolve_addrs(&self) -> io::Result<Vec<SocketAddr>> {
+        if let Some(cached) = self.resolved.get() {
+            return Ok(cached.clone());
+        }
+        let addrs: Vec<SocketAddr> = if let Ok(ip) = self.host.parse::<IpAddr>() {
+            vec![SocketAddr::new(ip, self.port)]
+        } else {
+            (self.host.as_str(), self.port).to_socket_addrs()?.collect()
+        };
+        if !addrs.is_empty() {
+            let _ = self.resolved.set(addrs.clone());
+        }
+        Ok(addrs)
+    }
+
     fn connect(&self) -> io::Result<Stream> {
         let mut last = io::Error::new(io::ErrorKind::NotFound, "no address");
-        for address in (self.host.as_str(), self.port).to_socket_addrs()? {
+        for address in self.resolve_addrs()? {
             match TcpStream::connect_timeout(&address, CONNECT_TIMEOUT) {
                 Ok(stream) => {
                     let stream = Stream::Tcp(stream);
@@ -752,29 +884,27 @@ impl S3Client {
         Err(last)
     }
 
-    fn take_pooled(&self) -> Option<BufReader<Stream>> {
+    fn take_pooled(&self) -> Option<Connection> {
         let mut pool = self.pool.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         while let Some(conn) = pool.pop() {
             if conn.idle_since.elapsed() < REUSE_IDLE_MAX {
-                return Some(conn.reader);
+                return Some(conn);
             }
         }
         None
     }
 
-    fn put_pooled(&self, reader: BufReader<Stream>) {
+    fn put_pooled(&self, mut conn: Connection) {
+        conn.idle_since = Instant::now();
         let mut pool = self.pool.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if pool.len() < S3_IDLE_CONNECTIONS_MAX {
-            pool.push(Connection {
-                reader,
-                idle_since: Instant::now(),
-            });
+            pool.push(conn);
         }
     }
 
     fn exchange(
         &self,
-        reader: &mut BufReader<Stream>,
+        conn: &mut Connection,
         method: &str,
         canonical_uri: &str,
         canonical_query: &str,
@@ -783,16 +913,22 @@ impl S3Client {
         let unix_secs = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_secs());
         let (amz_date, date_stamp) = format_sigv4_timestamps(unix_secs);
         let payload_hex = digest(body).hex();
-        let target = if canonical_query.is_empty() {
-            canonical_uri.to_string()
+        conn.head_buf.clear();
+        if canonical_query.is_empty() {
+            let _ = write!(
+                conn.head_buf,
+                "{method} {canonical_uri} HTTP/1.1\r\nHost: {}\r\nContent-Length: {}\r\nx-amz-content-sha256: {payload_hex}\r\nx-amz-date: {amz_date}\r\n",
+                self.host_header,
+                body.len()
+            );
         } else {
-            format!("{canonical_uri}?{canonical_query}")
-        };
-        let mut head = format!(
-            "{method} {target} HTTP/1.1\r\nHost: {}\r\nContent-Length: {}\r\nx-amz-content-sha256: {payload_hex}\r\nx-amz-date: {amz_date}\r\n",
-            self.host_header,
-            body.len()
-        );
+            let _ = write!(
+                conn.head_buf,
+                "{method} {canonical_uri}?{canonical_query} HTTP/1.1\r\nHost: {}\r\nContent-Length: {}\r\nx-amz-content-sha256: {payload_hex}\r\nx-amz-date: {amz_date}\r\n",
+                self.host_header,
+                body.len()
+            );
+        }
         if let (Some(access_key), Some(secret_key)) = (&self.access_key, &self.secret_key) {
             let auth = sigv4_authorization(
                 method,
@@ -806,35 +942,32 @@ impl S3Client {
                 access_key,
                 secret_key,
             );
-            head.push_str(&format!("Authorization: {auth}\r\n"));
+            let _ = write!(conn.head_buf, "Authorization: {auth}\r\n");
         }
-        head.push_str("\r\n");
-        let stream = reader.get_mut();
-        stream.write_all(head.as_bytes())?;
-        if !body.is_empty() {
-            stream.write_all(body)?;
-        }
+        conn.head_buf.extend_from_slice(b"\r\n");
+        let stream = conn.reader.get_mut();
+        write_all_vectored(stream, &conn.head_buf, body)?;
         stream.flush()?;
-        read_response(reader, method)
+        read_response_with(&mut conn.reader, method, &mut conn.line_scratch)
     }
 
     fn request(&self, method: &str, canonical_uri: &str, canonical_query: &str, body: &[u8]) -> Result<Response, String> {
         self.requests.fetch_add(1, Ordering::Relaxed);
-        if let Some(mut reader) = self.take_pooled()
-            && let Ok((response, keep)) = self.exchange(&mut reader, method, canonical_uri, canonical_query, body)
+        if let Some(mut conn) = self.take_pooled()
+            && let Ok((response, keep)) = self.exchange(&mut conn, method, canonical_uri, canonical_query, body)
         {
             if keep {
-                self.put_pooled(reader);
+                self.put_pooled(conn);
             }
             return Ok(response);
         }
         let stream = self.connect().map_err(|error| format!("s3 connect: {error}"))?;
-        let mut reader = BufReader::new(stream);
+        let mut conn = Connection::new(stream);
         let (response, keep) = self
-            .exchange(&mut reader, method, canonical_uri, canonical_query, body)
+            .exchange(&mut conn, method, canonical_uri, canonical_query, body)
             .map_err(|error| format!("s3 {method} {canonical_uri}: {error}"))?;
         if keep {
-            self.put_pooled(reader);
+            self.put_pooled(conn);
         }
         Ok(response)
     }

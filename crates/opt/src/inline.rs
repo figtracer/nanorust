@@ -1861,26 +1861,39 @@ fn inline_into(
                 .any(|&a| matches!(crate::alias::root_of(body, a, 0).0, crate::alias::Root::Slot(_)));
             let callee_hint = module.func(callee).inline;
             let callee_is_loop = has_loop(callee_body);
+            let callee_sites = graph.sites[callee.index()];
+            let callee_const_args = args.iter().filter(|a| caller_const_of(body, **a).is_some()).count();
+            let callee_noalias_agg = module
+                .func(callee)
+                .sig
+                .params
+                .iter()
+                .any(|p| matches!(p.kind, ParamKind::Sret) || matches!(p.kind, ParamKind::NoAlias { bytes } if bytes >= 16));
             let small_loop_callee = !profile.is_size()
-                && !callee_is_loop
                 && callee_hot_calls == 0
-                && ((block_loop_size > 0 || has_slot_arg_here || sret_slot_arg)
+                && ((!callee_is_loop
+                    && (block_loop_size > 0 || has_slot_arg_here || sret_slot_arg)
                     && callee_cost <= INLINE_BIG_CALLER_COST_MAX
-                    && added_hot <= INLINE_BIG_CALLER_HOT_MAX
-                    || block_loop_size > 0
+                    && added_hot <= INLINE_BIG_CALLER_HOT_MAX)
+                    || (block_loop_size > 0
                         && callee_hint == nanorust_ir::InlineHint::Hint
+                        && (!callee_is_loop || (block_loop_size <= 120 && (single_local || callee_sites <= 2)))
                         && callee_cost <= 128
                         && added_hot <= 96
-                        && slot_bytes(callee_body) <= 64);
+                        && slot_bytes(callee_body) <= 64));
+            let unattr_round_ok = callee_hint == nanorust_ir::InlineHint::Hint
+                || (callee_hint == nanorust_ir::InlineHint::None
+                    && callee_sites <= 96
+                    && (has_slot_arg_here || sret_slot_arg || (callee_noalias_agg && callee_const_args > 0)));
             let leaf_hint_round = !profile.is_size()
-                && callee_hint != nanorust_ir::InlineHint::Never
+                && unattr_round_ok
                 && callee_hot_calls == 0
                 && callee_cost <= 160
                 && added_hot <= 128
                 && slot_bytes(callee_body) <= 128
                 && (!callee_is_loop
                     || (callee_hint == nanorust_ir::InlineHint::Hint
-                        && block_loop_size == 0
+                        && (block_loop_size == 0 || (block_loop_size <= 120 && (single_local || callee_sites <= 2)))
                         && callee_cost <= 128
                         && added_hot <= 96
                         && slot_bytes(callee_body) <= 64));
@@ -2269,7 +2282,7 @@ fn should_inline(
             crate::OptProfile::Speed => {
                 if in_loop && callee_has_loop {
                     let leaf_loop_cap = if !callee_has_hot_call && caller_loop_size <= 120 {
-                        if callee_function.inline == nanorust_ir::InlineHint::Hint && sites <= 2 {
+                        if callee_function.inline == nanorust_ir::InlineHint::Hint && sites <= 2 && callee_slots <= 64 {
                             96
                         } else if sites <= 2 {
                             64
@@ -2311,14 +2324,23 @@ fn should_inline(
                     && !callee_has_loop
                     && callee_hot_calls <= 1
                     && eff_hot + 6 <= callee_hot;
-                let leaf_hint_small = callee_function.inline != nanorust_ir::InlineHint::Never
+                let callee_noalias_agg = callee_function
+                    .sig
+                    .params
+                    .iter()
+                    .any(|p| matches!(p.kind, ParamKind::Sret) || matches!(p.kind, ParamKind::NoAlias { bytes } if bytes >= 16));
+                let unattr_round_ok = callee_function.inline == nanorust_ir::InlineHint::Hint
+                    || (callee_function.inline == nanorust_ir::InlineHint::None
+                        && sites <= 96
+                        && (has_slot_arg || has_sret_slot_arg || (callee_noalias_agg && const_args > 0)));
+                let leaf_hint_small = unattr_round_ok
                     && !eff_has_hot_call
                     && cost <= 160
                     && eff_hot <= 128
                     && callee_slots <= 128
                     && (!callee_has_loop
                         || (callee_function.inline == nanorust_ir::InlineHint::Hint
-                            && !in_loop
+                            && (!in_loop || (caller_loop_size <= 120 && (single || sites <= 2)))
                             && cost <= 128
                             && eff_hot <= 96
                             && callee_slots <= 64))
@@ -2344,8 +2366,20 @@ fn should_inline(
         if !single && !in_loop {
             let inst_cap = match callee_function.inline {
                 nanorust_ir::InlineHint::None => Some(if sites >= 6 {
-                    if !callee_has_loop && !eff_has_hot_call && callee_slots <= 128 {
+                    let callee_noalias_agg = callee_function
+                        .sig
+                        .params
+                        .iter()
+                        .any(|p| matches!(p.kind, ParamKind::Sret) || matches!(p.kind, ParamKind::NoAlias { bytes } if bytes >= 16));
+                    if !callee_has_loop
+                        && !eff_has_hot_call
+                        && callee_slots <= 128
+                        && sites <= 96
+                        && (has_slot_arg || has_sret_slot_arg || (callee_noalias_agg && const_args > 0))
+                    {
                         128
+                    } else if sites >= 32 {
+                        36
                     } else {
                         80
                     }
@@ -2508,14 +2542,23 @@ fn should_inline(
             && !callee_has_loop
             && callee_hot_calls <= 1
             && eff_hot + 6 <= callee_hot;
-        let leaf_hint_small2 = callee_function.inline != nanorust_ir::InlineHint::Never
+        let callee_noalias_agg2 = callee_function
+            .sig
+            .params
+            .iter()
+            .any(|p| matches!(p.kind, ParamKind::Sret) || matches!(p.kind, ParamKind::NoAlias { bytes } if bytes >= 16));
+        let unattr_round_ok2 = callee_function.inline == nanorust_ir::InlineHint::Hint
+            || (callee_function.inline == nanorust_ir::InlineHint::None
+                && sites <= 96
+                && (has_slot_arg || has_sret_slot_arg || (callee_noalias_agg2 && const_args > 0)));
+        let leaf_hint_small2 = unattr_round_ok2
             && !eff_has_hot_call
             && cost <= 160
             && eff_hot <= 128
             && callee_slots <= 128
             && (!callee_has_loop
                 || (callee_function.inline == nanorust_ir::InlineHint::Hint
-                    && !in_loop
+                    && (!in_loop || (caller_loop_size <= 120 && (single || sites <= 2)))
                     && cost <= 128
                     && eff_hot <= 96
                     && callee_slots <= 64))

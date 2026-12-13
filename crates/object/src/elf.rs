@@ -38,6 +38,10 @@ const GRP_COMDAT: u32 = 1;
 const EM_X86_64: u16 = 62;
 const EM_AARCH64: u16 = 183;
 
+pub(crate) fn mangle(name: &str) -> &str {
+    name.strip_prefix('\u{1}').unwrap_or(name)
+}
+
 pub(crate) fn x86_64_type(kind: RelocKind) -> Option<u32> {
     Some(match kind {
         RelocKind::Abs64 => 1,
@@ -324,7 +328,7 @@ fn write_with_scratch(
         }
     }
     for index in 0..sym_len {
-        name_bytes += sym_at(index).name.len() + 1;
+        name_bytes += mangle(&sym_at(index).name).len() + 1;
     }
     let stack_note_index = next;
     if !has_stack_note {
@@ -483,17 +487,17 @@ fn write_with_scratch(
     for pos in 0..s.symbol_order.len() {
         let index = s.symbol_order[pos];
         let symbol = sym_at(index);
+        let sym_name = mangle(&symbol.name).as_bytes();
         let name = match symbol.definition {
             Definition::Defined { section, .. } => {
                 let own = sec_at(section.index()).name.as_bytes();
-                let name = symbol.name.as_bytes();
-                if own.len() > name.len() && own.ends_with(name) && own[own.len() - name.len() - 1] == b'.' {
-                    s.section_names[section.index()] + (own.len() - name.len()) as u32
+                if own.len() > sym_name.len() && own.ends_with(sym_name) && own[own.len() - sym_name.len() - 1] == b'.' {
+                    s.section_names[section.index()] + (own.len() - sym_name.len()) as u32
                 } else {
-                    s.strings.add(name)
+                    s.strings.add(sym_name)
                 }
             }
-            _ => s.strings.add(symbol.name.as_bytes()),
+            _ => s.strings.add(sym_name),
         };
         s.symbol_names.push(name);
     }

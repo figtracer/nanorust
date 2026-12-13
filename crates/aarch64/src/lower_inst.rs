@@ -1881,8 +1881,6 @@ impl Lower<'_> {
         Ok(())
     }
 
-    /// `stack_addr + c` and `stack_addr - c` as a single slot address, so the
-    /// frame offset and the constant fold into one `add xd, sp, #total`.
     fn stack_addr_plus_const(&self, op: BinaryOp, ty: Type, args: [Value; 2]) -> Option<(u32, i64)> {
         if !matches!(ty, Type::I64 | Type::Ptr) {
             return None;
@@ -2115,6 +2113,21 @@ impl Lower<'_> {
                             imms,
                         },
                         &[crate::minst::mod_(dst), use_(src)],
+                    );
+                    return Ok(());
+                }
+                Fused::Extr { hi, lo, lsb } => {
+                    let hi = self.get_one(hi)?;
+                    let lo = self.get_one(lo)?;
+                    self.op(
+                        Inst::Extr {
+                            size,
+                            rd: x(0),
+                            rn: x(1),
+                            rm: x(2),
+                            lsb,
+                        },
+                        &[def(dst), use_(hi), use_(lo)],
                     );
                     return Ok(());
                 }
@@ -3693,8 +3706,6 @@ impl Lower<'_> {
                         || self.known_zext_x(arg)
                         || match self.defining(arg) {
                             Some(InstData::Load { ty, .. } | InstData::AtomicLoad { ty, .. }) => *ty == from,
-                            // A zext whose source was only known clean in W was lowered as a plain copy,
-                            // so its upper 32 bits are whatever the source register held.
                             Some(InstData::Cast {
                                 op: CastOp::Zext,
                                 to: prev_to,

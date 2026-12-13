@@ -3267,6 +3267,9 @@ impl<'a> Lower<'a> {
                 let adt = self.world.tys.a(inner_ty);
                 if self.world.prelude_def("Option", true) == Some(adt) && self.world.tys.args_of(inner_ty).len() == 1 {
                     !matches!(self.world.tys.kind(self.world.tys.arg(inner_ty, 0)), K::Slice | K::Str | K::Dyn)
+                } else if self.world.prelude_def("Result", true) == Some(adt) && self.world.tys.args_of(inner_ty).len() == 2 {
+                    !matches!(self.world.tys.kind(self.world.tys.arg(inner_ty, 0)), K::Slice | K::Str | K::Dyn)
+                        && !matches!(self.world.tys.kind(self.world.tys.arg(inner_ty, 1)), K::Slice | K::Str | K::Dyn)
                 } else if self.world.prelude_def("String", true) != Some(adt)
                     && let Some((_, _, _, elem_ty)) = self.vec_field_offsets(inner_ty)?
                 {
@@ -3308,7 +3311,7 @@ impl<'a> Lower<'a> {
             _ => return Ok(None),
         };
         let tsig = Signature::new(&[Type::Ptr, Type::Ptr], &ret_ir);
-        let name = format!("__front_fmt_debug_{}", inner_ty.0);
+        let name = format!("__front_fmt_debug_{:016x}", self.stable_ty_hash(inner_ty));
         let thunk_id = self
             .ctx
             .get_or_declare_func(self.module, &name, tsig.clone(), Linkage::Local, Visibility::Default);
@@ -3391,7 +3394,7 @@ impl<'a> Lower<'a> {
         };
         let tsig = Signature::new(&[Type::Ptr, Type::Ptr], &[ret_ir]);
         let kind_tag = if is_debug { "dbg" } else { "disp" };
-        let name = format!("__front_fmt_box_err_{kind_tag}_{}", inner_ty.0);
+        let name = format!("__front_fmt_box_err_{kind_tag}_{:016x}", self.stable_ty_hash(inner_ty));
         let thunk_id = self
             .ctx
             .get_or_declare_func(self.module, &name, tsig.clone(), Linkage::Local, Visibility::Default);

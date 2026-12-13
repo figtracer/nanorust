@@ -1313,29 +1313,76 @@ pub fn module_of(relative: &str) -> String {
     }
 }
 
-pub const HOST_CFG: [(&str, Option<&str>); 21] = [
+const HOST_CFG_SLICE: &[(&str, Option<&str>)] = &[
     ("debug_assertions", None),
+    #[cfg(unix)]
     ("unix", None),
+    #[cfg(windows)]
+    ("windows", None),
+    #[cfg(target_os = "linux")]
     ("target_os", Some("linux")),
+    #[cfg(target_os = "macos")]
+    ("target_os", Some("macos")),
+    #[cfg(target_os = "windows")]
+    ("target_os", Some("windows")),
+    #[cfg(unix)]
     ("target_family", Some("unix")),
+    #[cfg(windows)]
+    ("target_family", Some("windows")),
+    #[cfg(target_arch = "x86_64")]
     ("target_arch", Some("x86_64")),
+    #[cfg(target_arch = "aarch64")]
+    ("target_arch", Some("aarch64")),
+    #[cfg(target_pointer_width = "64")]
     ("target_pointer_width", Some("64")),
+    #[cfg(target_pointer_width = "32")]
+    ("target_pointer_width", Some("32")),
+    #[cfg(target_endian = "little")]
     ("target_endian", Some("little")),
+    #[cfg(target_endian = "big")]
+    ("target_endian", Some("big")),
+    #[cfg(target_env = "gnu")]
     ("target_env", Some("gnu")),
+    #[cfg(target_env = "musl")]
+    ("target_env", Some("musl")),
+    #[cfg(target_env = "msvc")]
+    ("target_env", Some("msvc")),
+    #[cfg(target_env = "")]
+    ("target_env", Some("")),
+    #[cfg(target_vendor = "apple")]
+    ("target_vendor", Some("apple")),
+    #[cfg(not(target_vendor = "apple"))]
     ("target_vendor", Some("unknown")),
     ("panic", Some("unwind")),
     ("target_has_atomic", Some("8")),
     ("target_has_atomic", Some("16")),
     ("target_has_atomic", Some("32")),
     ("target_has_atomic", Some("64")),
+    #[cfg(target_arch = "aarch64")]
+    ("target_has_atomic", Some("128")),
     ("target_has_atomic", Some("ptr")),
+    #[cfg(target_arch = "x86_64")]
     ("target_feature", Some("fxsr")),
+    #[cfg(target_arch = "x86_64")]
     ("target_feature", Some("sse")),
+    #[cfg(target_arch = "x86_64")]
     ("target_feature", Some("sse2")),
+    #[cfg(target_arch = "aarch64")]
+    ("target_feature", Some("neon")),
     ("overflow_checks", None),
     ("ub_checks", None),
     ("fmt_debug", Some("full")),
 ];
+
+pub const HOST_CFG: [(&str, Option<&str>); HOST_CFG_SLICE.len()] = {
+    let mut out = [("", None); HOST_CFG_SLICE.len()];
+    let mut i = 0;
+    while i < HOST_CFG_SLICE.len() {
+        out[i] = HOST_CFG_SLICE[i];
+        i += 1;
+    }
+    out
+};
 
 pub fn expand(source: &str, edition: Edition) -> Result<Expansion, ExpandError> {
     let options = Options {

@@ -3557,7 +3557,7 @@ impl Allocator {
                     }
                     let w = if edge.block <= block { base.saturating_mul(4) } else { base };
                     let args = func.edge_args_of(edge);
-                    if edge.block <= block && params.len() >= 2 && params.len() <= 16 {
+                    if edge.block <= block && params.len() >= 2 && params.len() <= 32 {
                         for i in 0..params.len() {
                             let param = params[i];
                             let arg = args[i];

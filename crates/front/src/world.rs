@@ -253,6 +253,9 @@ pub struct ClosureInfo {
     pub param_nodes: Vec<u32>,
 }
 
+pub type BoundsMap = std::sync::Arc<FastMap<u32, Vec<(Ty, u32, Vec<Ty>)>>>;
+pub type ProjBoundsMap = std::sync::Arc<FastMap<u32, Vec<(Ty, u32, u32, Ty)>>>;
+
 #[derive(Default)]
 pub struct World {
     pub tys: Tys,
@@ -269,17 +272,17 @@ pub struct World {
     pub def_fields: Vec<Vec<Field>>,
     pub def_discr: Vec<u128>,
     pub def_ctor_fn: Vec<bool>,
-    pub types_ns: FastMap<(u32, u32), u32>,
-    pub values_ns: FastMap<(u32, u32), u32>,
-    pub impl_trait: FastMap<u32, (u32, Vec<Ty>)>,
-    pub impl_self: FastMap<u32, Ty>,
-    pub impl_items: FastMap<(u32, u32), u32>,
-    pub inherent: FastMap<u32, Vec<u32>>,
-    pub prim_inherent: FastMap<K, Vec<u32>>,
-    pub trait_impls: FastMap<u32, Vec<u32>>,
-    pub trait_impls_by_adt: FastMap<(u32, u32), Vec<u32>>,
-    pub trait_impls_non_adt: FastMap<u32, Vec<u32>>,
-    pub trait_impls_by_method: FastMap<u32, Vec<u32>>,
+    pub types_ns: std::sync::Arc<FastMap<(u32, u32), u32>>,
+    pub values_ns: std::sync::Arc<FastMap<(u32, u32), u32>>,
+    pub impl_trait: std::sync::Arc<FastMap<u32, (u32, Vec<Ty>)>>,
+    pub impl_self: std::sync::Arc<FastMap<u32, Ty>>,
+    pub impl_items: std::sync::Arc<FastMap<(u32, u32), u32>>,
+    pub inherent: std::sync::Arc<FastMap<u32, Vec<u32>>>,
+    pub prim_inherent: std::sync::Arc<FastMap<K, Vec<u32>>>,
+    pub trait_impls: std::sync::Arc<FastMap<u32, Vec<u32>>>,
+    pub trait_impls_by_adt: std::sync::Arc<FastMap<(u32, u32), Vec<u32>>>,
+    pub trait_impls_non_adt: std::sync::Arc<FastMap<u32, Vec<u32>>>,
+    pub trait_impls_by_method: std::sync::Arc<FastMap<u32, Vec<u32>>>,
     pub trait_items: FastMap<(u32, u32), u32>,
     pub tls_statics: FastMap<u32, u32>,
     pub lang: FastMap<u32, u32>,
@@ -292,10 +295,10 @@ pub struct World {
     pub unwind: bool,
     pub exported: bool,
     pub def_hash: FastMap<u32, u128>,
-    pub panic_symbols: std::collections::BTreeMap<String, (String, Signature)>,
+    pub panic_symbols: std::sync::Arc<std::collections::BTreeMap<String, (String, Signature)>>,
     pub ext: crate::deps::Ext,
-    pub bounds: FastMap<u32, Vec<(Ty, u32, Vec<Ty>)>>,
-    pub proj_bounds: FastMap<u32, Vec<(Ty, u32, u32, Ty)>>,
+    pub bounds: BoundsMap,
+    pub proj_bounds: ProjBoundsMap,
     pub const_values: FastMap<u32, ConstVal>,
     pub closures: Vec<ClosureInfo>,
     pub closures_by_parent: FastMap<u32, Vec<u32>>,
@@ -355,15 +358,62 @@ impl World {
         self.syms.str(self.def_name[def as usize])
     }
 
-    pub fn path(&self, def: u32) -> String {
-        let mut parts = Vec::new();
+    pub fn write_path(&self, def: u32, out: &mut String) {
+        let mut stack = [""; 16];
+        let mut depth = 0usize;
+        let mut overflow = Vec::new();
         let mut cursor = def;
         while cursor != NONE {
-            parts.push(self.name(cursor).to_string());
+            let seg = self.name(cursor);
+            if depth < stack.len() {
+                stack[depth] = seg;
+                depth += 1;
+            } else {
+                if overflow.is_empty() {
+                    overflow.extend_from_slice(&stack);
+                }
+                overflow.push(seg);
+            }
             cursor = self.def_parent[cursor as usize];
         }
-        parts.reverse();
-        parts.join("::")
+        let segs: &[&str] = if overflow.is_empty() { &stack[..depth] } else { &overflow };
+        let extra_bytes: usize = segs.iter().map(|s| s.len()).sum::<usize>() + segs.len().saturating_sub(1) * 2;
+        out.reserve(extra_bytes);
+        for (i, seg) in segs.iter().rev().enumerate() {
+            if i > 0 {
+                out.push_str("::");
+            }
+            out.push_str(seg);
+        }
+    }
+
+    pub fn path(&self, def: u32) -> String {
+        let mut out = String::new();
+        self.write_path(def, &mut out);
+        out
+    }
+
+    #[inline]
+    pub fn path_eq(&self, def: u32, expected: &str) -> bool {
+        let mut rem = expected;
+        let mut cursor = def;
+        let mut first = true;
+        while cursor != NONE {
+            if !first {
+                let Some(stripped) = rem.strip_suffix("::") else {
+                    return false;
+                };
+                rem = stripped;
+            }
+            first = false;
+            let seg = self.name(cursor);
+            let Some(stripped) = rem.strip_suffix(seg) else {
+                return false;
+            };
+            rem = stripped;
+            cursor = self.def_parent[cursor as usize];
+        }
+        rem.is_empty() && !first
     }
 
     pub fn has_drop_impl(&self, def: u32) -> bool {
@@ -423,64 +473,133 @@ impl World {
         id
     }
 
-    pub fn ty_name(&self, ty: Ty) -> String {
+    pub fn write_ty_name(&self, ty: Ty, out: &mut String) {
+        use std::fmt::Write as _;
         let tys = &self.tys;
         let kind = tys.kind(ty);
-        let list = |world: &World, args: &[Ty]| args.iter().map(|arg| world.ty_name(*arg)).collect::<Vec<_>>().join(", ");
         match kind {
-            _ if kind <= K::Str => kind.prim_name().to_string(),
-            K::Never => "!".to_string(),
+            _ if kind <= K::Str => out.push_str(kind.prim_name()),
+            K::Never => out.push('!'),
             K::Tuple => {
                 let args = tys.args_of(ty);
-                if args.len() == 1 {
-                    format!("({},)", self.ty_name(args[0]))
-                } else {
-                    format!("({})", list(self, args))
+                out.push('(');
+                for (i, &arg) in args.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    self.write_ty_name(arg, out);
                 }
+                if args.len() == 1 {
+                    out.push(',');
+                }
+                out.push(')');
             }
-            K::Ref => format!("&{}", self.ty_name(tys.inner(ty))),
-            K::RefMut => format!("&mut {}", self.ty_name(tys.inner(ty))),
-            K::Ptr => format!("*const {}", self.ty_name(tys.inner(ty))),
-            K::PtrMut => format!("*mut {}", self.ty_name(tys.inner(ty))),
-            K::Array => format!("[{}; {}]", self.ty_name(tys.inner(ty)), tys.b(ty)),
-            K::ConstInt => format!("{}", tys.a(ty)),
-            K::ArrayConst => format!("[{}; {}]", self.ty_name(tys.inner(ty)), self.ty_name(Ty(tys.b(ty)))),
-            K::Slice => format!("[{}]", self.ty_name(tys.inner(ty))),
+            K::Ref => {
+                out.push('&');
+                self.write_ty_name(tys.inner(ty), out);
+            }
+            K::RefMut => {
+                out.push_str("&mut ");
+                self.write_ty_name(tys.inner(ty), out);
+            }
+            K::Ptr => {
+                out.push_str("*const ");
+                self.write_ty_name(tys.inner(ty), out);
+            }
+            K::PtrMut => {
+                out.push_str("*mut ");
+                self.write_ty_name(tys.inner(ty), out);
+            }
+            K::Array => {
+                out.push('[');
+                self.write_ty_name(tys.inner(ty), out);
+                let _ = write!(out, "; {}]", tys.b(ty));
+            }
+            K::ConstInt => {
+                let _ = write!(out, "{}", tys.a(ty));
+            }
+            K::ArrayConst => {
+                out.push('[');
+                self.write_ty_name(tys.inner(ty), out);
+                out.push_str("; ");
+                self.write_ty_name(Ty(tys.b(ty)), out);
+                out.push(']');
+            }
+            K::Slice => {
+                out.push('[');
+                self.write_ty_name(tys.inner(ty), out);
+                out.push(']');
+            }
             K::Adt | K::FnDef => {
                 let args = tys.args_of(ty);
-                let head = self.path(tys.a(ty));
-                if args.is_empty() {
-                    head
-                } else {
-                    format!("{head}<{}>", list(self, args))
+                self.write_path(tys.a(ty), out);
+                if !args.is_empty() {
+                    out.push('<');
+                    for (i, &arg) in args.iter().enumerate() {
+                        if i > 0 {
+                            out.push_str(", ");
+                        }
+                        self.write_ty_name(arg, out);
+                    }
+                    out.push('>');
                 }
             }
             K::FnPtr => {
                 let args = tys.args_of(ty);
                 let (output, inputs) = args.split_last().expect("fn pointer output");
-                format!("fn({}) -> {}", list(self, inputs), self.ty_name(*output))
+                out.push_str("fn(");
+                for (i, &arg) in inputs.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    self.write_ty_name(arg, out);
+                }
+                out.push_str(") -> ");
+                self.write_ty_name(*output, out);
             }
             K::Closure => {
                 let args = tys.args_of(ty);
-                let head = format!("closure#{}", tys.a(ty));
-                if args.is_empty() {
-                    head
-                } else {
-                    format!("{head}<{}>", list(self, args))
+                let _ = write!(out, "closure#{}", tys.a(ty));
+                if !args.is_empty() {
+                    out.push('<');
+                    for (i, &arg) in args.iter().enumerate() {
+                        if i > 0 {
+                            out.push_str(", ");
+                        }
+                        self.write_ty_name(arg, out);
+                    }
+                    out.push('>');
                 }
             }
-            K::Param => format!("P{}", tys.a(ty)),
-            K::Region => "'_".to_string(),
-            K::Alias => format!(
-                "<{} as _>::{}",
-                self.ty_name(tys.args_of(ty).first().copied().unwrap_or(Ty::NONE)),
-                self.name(tys.a(ty))
-            ),
-            K::Var => format!("?{}", tys.a(ty)),
-            K::IntVar => format!("{{integer{}}}", tys.a(ty)),
-            K::FloatVar => format!("{{float{}}}", tys.a(ty)),
-            other => format!("{other:?}"),
+            K::Param => {
+                let _ = write!(out, "P{}", tys.a(ty));
+            }
+            K::Region => out.push_str("'_"),
+            K::Alias => {
+                out.push('<');
+                self.write_ty_name(tys.args_of(ty).first().copied().unwrap_or(Ty::NONE), out);
+                out.push_str(" as _>::");
+                out.push_str(self.name(tys.a(ty)));
+            }
+            K::Var => {
+                let _ = write!(out, "?{}", tys.a(ty));
+            }
+            K::IntVar => {
+                let _ = write!(out, "{{integer{}}}", tys.a(ty));
+            }
+            K::FloatVar => {
+                let _ = write!(out, "{{float{}}}", tys.a(ty));
+            }
+            other => {
+                let _ = write!(out, "{other:?}");
+            }
         }
+    }
+
+    pub fn ty_name(&self, ty: Ty) -> String {
+        let mut out = String::with_capacity(32);
+        self.write_ty_name(ty, &mut out);
+        out
     }
 
     pub fn extract_delta(&self, base_tys: u32, base_defs: u32, base_dyns: u32) -> WorkerWorldDelta {
@@ -527,6 +646,7 @@ impl World {
         }
     }
 
+    #[inline]
     pub fn translate_sym_from_delta(&mut self, delta: &WorkerWorldDelta, sym: u32) -> u32 {
         if sym >= delta.base_syms {
             let rel = (sym - delta.base_syms) as usize;
@@ -537,6 +657,7 @@ impl World {
         sym
     }
 
+    #[inline]
     pub fn translate_def_from_delta(&mut self, delta: &WorkerWorldDelta, def: u32) -> u32 {
         if def >= delta.base_defs
             && let Some(&hash) = delta.new_def_hashes.get(&def)
@@ -547,24 +668,37 @@ impl World {
         }
     }
 
-    pub fn translate_ty_from_delta(&mut self, delta: &WorkerWorldDelta, ty: Ty, memo: &mut FastMap<Ty, Ty>) -> Ty {
+    #[inline]
+    pub fn translate_ty_from_delta(&mut self, delta: &WorkerWorldDelta, ty: Ty, memo: &mut [Ty]) -> Ty {
         self.translate_ty_from_delta_with_closures(delta, None, ty, memo)
     }
 
+    #[inline]
     pub fn translate_ty_from_delta_with_closures(
         &mut self,
         delta: &WorkerWorldDelta,
         closures: Option<(u32, &[u32])>,
         ty: Ty,
-        memo: &mut FastMap<Ty, Ty>,
+        memo: &mut [Ty],
     ) -> Ty {
         if ty.is_none() || ty.0 < delta.base_tys {
             return ty;
         }
-        if let Some(&mapped) = memo.get(&ty) {
-            return mapped;
-        }
         let rel = (ty.0 - delta.base_tys) as usize;
+        let cached = memo[rel];
+        if !cached.is_none() {
+            return cached;
+        }
+        self.translate_ty_from_delta_slow(delta, closures, rel, memo)
+    }
+
+    fn translate_ty_from_delta_slow(
+        &mut self,
+        delta: &WorkerWorldDelta,
+        closures: Option<(u32, &[u32])>,
+        rel: usize,
+        memo: &mut [Ty],
+    ) -> Ty {
         let kind = delta.kind[rel];
         let raw_a = delta.a[rel];
         let raw_b = delta.b[rel];
@@ -619,12 +753,21 @@ impl World {
         };
         let s0 = delta.args_start[rel] as usize;
         let s1 = delta.args_start[rel + 1] as usize;
-        let mut new_args = Vec::with_capacity(s1 - s0);
-        for &arg in &delta.args[s0..s1] {
-            new_args.push(self.translate_ty_from_delta_with_closures(delta, closures, arg, memo));
-        }
-        let interned = self.tys.intern(kind, new_a, new_b, &new_args);
-        memo.insert(ty, interned);
+        let argc = s1 - s0;
+        let interned = if argc <= 8 {
+            let mut stack_args = [Ty::NONE; 8];
+            for i in 0..argc {
+                stack_args[i] = self.translate_ty_from_delta_with_closures(delta, closures, delta.args[s0 + i], memo);
+            }
+            self.tys.intern(kind, new_a, new_b, &stack_args[..argc])
+        } else {
+            let mut new_args = Vec::with_capacity(argc);
+            for &arg in &delta.args[s0..s1] {
+                new_args.push(self.translate_ty_from_delta_with_closures(delta, closures, arg, memo));
+            }
+            self.tys.intern(kind, new_a, new_b, &new_args)
+        };
+        memo[rel] = interned;
         interned
     }
 }
@@ -666,17 +809,17 @@ pub struct WorldSnapshot {
     def_fields: Vec<Vec<Field>>,
     def_discr: Vec<u128>,
     def_ctor_fn: Vec<bool>,
-    types_ns: FastMap<(u32, u32), u32>,
-    values_ns: FastMap<(u32, u32), u32>,
-    impl_trait: FastMap<u32, (u32, Vec<Ty>)>,
-    impl_self: FastMap<u32, Ty>,
-    impl_items: FastMap<(u32, u32), u32>,
-    inherent: FastMap<u32, Vec<u32>>,
-    prim_inherent: FastMap<K, Vec<u32>>,
-    trait_impls: FastMap<u32, Vec<u32>>,
-    trait_impls_by_adt: FastMap<(u32, u32), Vec<u32>>,
-    trait_impls_non_adt: FastMap<u32, Vec<u32>>,
-    trait_impls_by_method: FastMap<u32, Vec<u32>>,
+    types_ns: std::sync::Arc<FastMap<(u32, u32), u32>>,
+    values_ns: std::sync::Arc<FastMap<(u32, u32), u32>>,
+    impl_trait: std::sync::Arc<FastMap<u32, (u32, Vec<Ty>)>>,
+    impl_self: std::sync::Arc<FastMap<u32, Ty>>,
+    impl_items: std::sync::Arc<FastMap<(u32, u32), u32>>,
+    inherent: std::sync::Arc<FastMap<u32, Vec<u32>>>,
+    prim_inherent: std::sync::Arc<FastMap<K, Vec<u32>>>,
+    trait_impls: std::sync::Arc<FastMap<u32, Vec<u32>>>,
+    trait_impls_by_adt: std::sync::Arc<FastMap<(u32, u32), Vec<u32>>>,
+    trait_impls_non_adt: std::sync::Arc<FastMap<u32, Vec<u32>>>,
+    trait_impls_by_method: std::sync::Arc<FastMap<u32, Vec<u32>>>,
     trait_items: FastMap<(u32, u32), u32>,
     tls_statics: FastMap<u32, u32>,
     lang: FastMap<u32, u32>,
@@ -689,9 +832,9 @@ pub struct WorldSnapshot {
     unwind: bool,
     exported: bool,
     def_hash: FastMap<u32, u128>,
-    panic_symbols: std::collections::BTreeMap<String, (String, Signature)>,
-    bounds: FastMap<u32, Vec<(Ty, u32, Vec<Ty>)>>,
-    proj_bounds: FastMap<u32, Vec<(Ty, u32, u32, Ty)>>,
+    panic_symbols: std::sync::Arc<std::collections::BTreeMap<String, (String, Signature)>>,
+    bounds: BoundsMap,
+    proj_bounds: ProjBoundsMap,
     const_values: FastMap<u32, ConstVal>,
     closures: Vec<ClosureInfo>,
     closures_by_parent: FastMap<u32, Vec<u32>>,

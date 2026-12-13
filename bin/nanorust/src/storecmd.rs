@@ -107,7 +107,7 @@ pub fn run(args: &[String]) -> i32 {
         Some("warm") => warm(&store, &args[1..]),
         _ => {
             eprintln!(
-                "usage: nanorust store stats | gc [--max-size SIZE] | verify [--repair] | serve [--listen ADDR] [--read-only] [--max-size SIZE] [--workers N] [--upstream URL[,URL...]] [--s3-endpoint URL] [--s3-bucket BUCKET] [--s3-region REGION] [--token TOK] [--write-token TOK] [--write-tokens-file PATH] [--read-token TOK] [--read-tokens-file PATH] [--quarantine-dir DIR] | push | warm [--push] [--release] [--all-targets] [--locked] [--json] [--manifest-path PATH]..."
+                "usage: nanorust store stats | gc [--max-size SIZE] | verify [--repair] | serve [--listen ADDR] [--read-only] [--max-size SIZE] [--hot-cache-size SIZE] [--workers N] [--upstream URL[,URL...]] [--s3-endpoint URL] [--s3-bucket BUCKET] [--s3-region REGION] [--token TOK] [--write-token TOK] [--write-tokens-file PATH] [--read-token TOK] [--read-tokens-file PATH] [--quarantine-dir DIR] | push | warm [--push] [--release] [--all-targets] [--locked] [--json] [--manifest-path PATH]..."
             );
             2
         }
@@ -135,9 +135,40 @@ fn push_entries(store: &Store, mirror: &crate::mirror::Mirror, label: &str) -> P
         }
     }
     entries.sort();
+    let worker_count = std::thread::available_parallelism()
+        .map_or(4, usize::from)
+        .clamp(1, 8)
+        .min(entries.len().max(1));
+    let mut outcomes: Vec<Result<usize, String>> = vec![Ok(0); entries.len()];
+    if worker_count <= 1 || entries.len() < 4 {
+        for (slot, (pre_key, manifest)) in outcomes.iter_mut().zip(&entries) {
+            *slot = mirror.push(store, pre_key, manifest);
+        }
+    } else {
+        let next_idx = std::sync::atomic::AtomicUsize::new(0);
+        let results = std::sync::Mutex::new(Vec::<(usize, Result<usize, String>)>::with_capacity(entries.len()));
+        std::thread::scope(|scope| {
+            for _ in 0..worker_count {
+                let (entries, next_idx, results) = (&entries, &next_idx, &results);
+                scope.spawn(move || {
+                    loop {
+                        let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some((pre_key, manifest)) = entries.get(idx) else {
+                            return;
+                        };
+                        let outcome = mirror.push(store, pre_key, manifest);
+                        results.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push((idx, outcome));
+                    }
+                });
+            }
+        });
+        for (idx, outcome) in results.into_inner().unwrap_or_else(|poisoned| poisoned.into_inner()) {
+            outcomes[idx] = outcome;
+        }
+    }
     let (mut sent, mut skipped, mut failed) = (0usize, 0usize, 0usize);
-    for (pre_key, manifest) in &entries {
-        match mirror.push(store, pre_key, manifest) {
+    for ((pre_key, _), outcome) in entries.iter().zip(outcomes) {
+        match outcome {
             Ok(0) => skipped += 1,
             Ok(_) => sent += 1,
             Err(error) => {

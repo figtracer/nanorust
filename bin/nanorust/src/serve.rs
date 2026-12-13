@@ -1,12 +1,13 @@
 use crate::config::{FileStamp, TokenSource, file_stamp};
 use crate::http::{self, RequestBuffers, S3Client, S3Config, s3_manifest_prefix, s3_object_key};
-use crate::mirror::{Mirror, object_path, store_object};
+use crate::mirror::{Mirror, object_path, store_object, store_object_verified};
 use crate::store::Store;
-use nanorust::batch::{self, Record, Route, Slot, Status};
+use nanorust::batch::{self, BorrowedRecord, BorrowedStatus, Route, Slot};
 use nanorust::cas_core::{
     EvictedObject, FLIGHT_SLOTS_PER_SHARD_DEFAULT, FRESH_SLOTS_PER_SHARD_DEFAULT, FlightKey, FlightShard, FlightStep, FreshnessShard,
-    INDEX_SLOTS_PER_SHARD_DEFAULT, LEASE_SLOTS_PER_SHARD_DEFAULT, LeaseShard, MANIFEST_RING_PER_KEY_MAX, ManifestEntry, ManifestShard,
-    OBJECT_SLOTS_PER_SHARD_DEFAULT, ObjectKey, ObjectKind, ObjectShard, PutOutcome, Refusal, SHARD_COUNT, SHARD_MASK, SLAB_BYTES_MAX,
+    HOT_CACHE_BYTES_DEFAULT, HOT_CACHE_ENTRY_BYTES_MAX, HOT_CACHE_SLOTS_PER_SHARD_DEFAULT, HotCacheShard, INDEX_SLOTS_PER_SHARD_DEFAULT,
+    LEASE_SLOTS_PER_SHARD_DEFAULT, LeaseShard, MANIFEST_RING_PER_KEY_MAX, ManifestEntry, ManifestShard, OBJECT_SLOTS_PER_SHARD_DEFAULT,
+    ObjectKey, ObjectKind, ObjectShard, PutOutcome, Refusal, SHARD_COUNT, SHARD_MASK, SLAB_BYTES_MAX, hot_cache_shard_budget_bytes,
     shard_budget_bytes, shard_of_digest,
 };
 use nanorust::meet::{self, Answer, Ask, Verb};
@@ -15,7 +16,7 @@ use nanorust::sha256::Digest;
 use nanorust::shard;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
-use std::io::BufReader;
+use std::io::{self, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
@@ -31,19 +32,120 @@ macro_rules! say {
 }
 
 pub const SERVE_CONNECTIONS_MAX: usize = 2048;
-pub const SERVE_WORKERS_MIN: usize = 8;
+pub const SERVE_WORKERS_MIN: usize = 16;
+pub const SERVE_WORKERS_DEFAULT_MAX: usize = 64;
 pub const SERVE_WORKERS_MAX: usize = 128;
+pub const SERVE_PIPELINE_BURST_MAX: usize = 16;
 pub const SERVE_SLAB_BYTES_INITIAL: usize = 256 * 1024;
 pub const SERVE_SLAB_BYTES_RETAIN_MAX: usize = SLAB_BYTES_MAX;
-pub const SERVE_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+pub const SERVE_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+pub const SERVE_REAP_INTERVAL: Duration = Duration::from_secs(1);
 pub const SERVE_LISTEN_DEFAULT: &str = "127.0.0.1:7878";
 pub const FORWARD_QUEUE_MAX: usize = 4096;
 pub const FORWARD_WORKERS_MAX: usize = 16;
 pub const FLIGHT_WAIT_MAX: Duration = http::IO_TIMEOUT;
-pub const UPSTREAM_IDLE_MAX: usize = 128;
 pub const WATCH_INTERVAL: Duration = Duration::from_millis(500);
 
 const ZERO_DIGEST: Digest = Digest([0u8; 32]);
+
+#[cfg(target_os = "linux")]
+const EPOLL_CLOEXEC: i32 = 0x80000;
+#[cfg(target_os = "linux")]
+const EPOLL_CTL_ADD: i32 = 1;
+#[cfg(target_os = "linux")]
+const EPOLL_CTL_DEL: i32 = 2;
+#[cfg(target_os = "linux")]
+const EPOLL_CTL_MOD: i32 = 3;
+#[cfg(target_os = "linux")]
+const EPOLLIN: u32 = 0x001;
+#[cfg(target_os = "linux")]
+const EPOLLRDHUP: u32 = 0x2000;
+#[cfg(target_os = "linux")]
+const EPOLLONESHOT: u32 = 1 << 30;
+#[cfg(target_os = "linux")]
+const EPOLL_EVENTS_MAX: usize = 256;
+#[cfg(target_os = "linux")]
+const EPOLL_WAIT_MILLISECONDS: i32 = 250;
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+#[cfg_attr(target_arch = "x86_64", repr(C, packed))]
+#[cfg_attr(not(target_arch = "x86_64"), repr(C))]
+struct EpollEvent {
+    events: u32,
+    data: u64,
+}
+
+#[cfg(target_os = "linux")]
+unsafe extern "C" {
+    fn epoll_create1(flags: i32) -> i32;
+    fn epoll_ctl(epfd: i32, op: i32, fd: i32, event: *mut EpollEvent) -> i32;
+    fn epoll_wait(epfd: i32, events: *mut EpollEvent, maxevents: i32, timeout: i32) -> i32;
+    fn close(fd: i32) -> i32;
+}
+
+#[cfg(target_os = "linux")]
+struct EpollFd(i32);
+
+#[cfg(target_os = "linux")]
+impl EpollFd {
+    fn open() -> io::Result<Self> {
+        let fd = unsafe { epoll_create1(EPOLL_CLOEXEC) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(EpollFd(fd))
+    }
+
+    fn add_oneshot(&self, fd: i32, slot_id: usize) -> io::Result<()> {
+        let mut ev = EpollEvent {
+            events: EPOLLIN | EPOLLRDHUP | EPOLLONESHOT,
+            data: slot_id as u64,
+        };
+        if unsafe { epoll_ctl(self.0, EPOLL_CTL_ADD, fd, &mut ev) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    fn mod_oneshot(&self, fd: i32, slot_id: usize) -> io::Result<()> {
+        let mut ev = EpollEvent {
+            events: EPOLLIN | EPOLLRDHUP | EPOLLONESHOT,
+            data: slot_id as u64,
+        };
+        if unsafe { epoll_ctl(self.0, EPOLL_CTL_MOD, fd, &mut ev) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    fn del(&self, fd: i32) {
+        unsafe {
+            let _ = epoll_ctl(self.0, EPOLL_CTL_DEL, fd, std::ptr::null_mut());
+        }
+    }
+
+    fn wait(&self, events: &mut [EpollEvent; EPOLL_EVENTS_MAX], timeout_ms: i32) -> io::Result<usize> {
+        let count = unsafe { epoll_wait(self.0, events.as_mut_ptr(), events.len() as i32, timeout_ms) };
+        if count < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                return Ok(0);
+            }
+            return Err(err);
+        }
+        Ok(count as usize)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for EpollFd {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = close(self.0);
+        }
+    }
+}
 
 pub struct Idle {
     pub bound_ms: u64,
@@ -259,48 +361,179 @@ impl PendingShard {
 
 struct Tier {
     urls: String,
-    token: Option<TokenSource>,
+    mirror: Mirror,
     queue: Mutex<VecDeque<Forward>>,
     queued: Condvar,
     pending: Box<[PendingShard]>,
     pending_total: AtomicUsize,
-    idle: Mutex<Vec<Mirror>>,
-    down: Option<PathBuf>,
 }
 
-struct ConnQueue {
-    ring: Mutex<VecDeque<http::Stream>>,
+struct ConnState {
+    reader: BufReader<http::Stream>,
+    last_active: Instant,
+}
+
+impl ConnState {
+    fn new(stream: http::Stream) -> Self {
+        ConnState {
+            reader: BufReader::with_capacity(http::HTTP_READ_BUF_BYTES, stream),
+            last_active: Instant::now(),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn raw_fd(&self) -> i32 {
+        self.reader.get_ref().raw_fd()
+    }
+}
+
+#[cfg(target_os = "linux")]
+enum SlotState {
+    Empty,
+    Idle(ConnState),
+    Busy,
+}
+
+#[cfg(target_os = "linux")]
+struct Reactor {
+    epfd: EpollFd,
+    slots: Box<[Mutex<SlotState>]>,
+    free_ids: Mutex<Vec<usize>>,
+}
+
+#[cfg(target_os = "linux")]
+impl Reactor {
+    fn new() -> io::Result<Self> {
+        let epfd = EpollFd::open()?;
+        let slots = (0..SERVE_CONNECTIONS_MAX)
+            .map(|_| Mutex::new(SlotState::Empty))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        let free_ids: Vec<usize> = (0..SERVE_CONNECTIONS_MAX).rev().collect();
+        Ok(Reactor {
+            epfd,
+            slots,
+            free_ids: Mutex::new(free_ids),
+        })
+    }
+
+    fn alloc_id(&self) -> Option<usize> {
+        self.free_ids.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).pop()
+    }
+
+    fn release_id(&self, slot_id: usize) {
+        self.free_ids.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(slot_id);
+    }
+
+    fn register(&self, stream: http::Stream) -> Result<usize, http::Stream> {
+        let Some(slot_id) = self.alloc_id() else {
+            return Err(stream);
+        };
+        let conn = ConnState::new(stream);
+        let fd = conn.raw_fd();
+        let mut guard = self.slots[slot_id].lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = SlotState::Idle(conn);
+        if self.epfd.add_oneshot(fd, slot_id).is_err() {
+            let taken = std::mem::replace(&mut *guard, SlotState::Empty);
+            drop(guard);
+            self.release_id(slot_id);
+            let SlotState::Idle(conn) = taken else {
+                unreachable!("slot was just set to Idle");
+            };
+            return Err(conn.reader.into_inner());
+        }
+        Ok(slot_id)
+    }
+
+    fn park(&self, slot_id: usize, mut conn: ConnState) -> bool {
+        conn.last_active = Instant::now();
+        let fd = conn.raw_fd();
+        let mut guard = self.slots[slot_id].lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = SlotState::Idle(conn);
+        if self.epfd.mod_oneshot(fd, slot_id).is_err() {
+            self.epfd.del(fd);
+            let dead = std::mem::replace(&mut *guard, SlotState::Empty);
+            drop(guard);
+            drop(dead);
+            self.release_id(slot_id);
+            return false;
+        }
+        true
+    }
+
+    fn close_busy(&self, slot_id: usize, conn: ConnState) {
+        let fd = conn.raw_fd();
+        self.epfd.del(fd);
+        {
+            let mut guard = self.slots[slot_id].lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            *guard = SlotState::Empty;
+        }
+        drop(conn);
+        self.release_id(slot_id);
+    }
+
+    fn take_ready(&self, slot_id: usize) -> Option<ConnState> {
+        let mut guard = self.slots[slot_id].lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if matches!(*guard, SlotState::Idle(_)) {
+            let SlotState::Idle(conn) = std::mem::replace(&mut *guard, SlotState::Busy) else {
+                unreachable!();
+            };
+            Some(conn)
+        } else {
+            None
+        }
+    }
+
+    fn reap_idle(&self) -> usize {
+        let mut reaped = 0usize;
+        for slot_id in 0..SERVE_CONNECTIONS_MAX {
+            let expired = {
+                let mut guard = self.slots[slot_id].lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let SlotState::Idle(ref conn) = *guard
+                    && conn.last_active.elapsed() >= SERVE_IDLE_TIMEOUT
+                {
+                    let fd = conn.raw_fd();
+                    self.epfd.del(fd);
+                    Some(std::mem::replace(&mut *guard, SlotState::Empty))
+                } else {
+                    None
+                }
+            };
+            if let Some(dead) = expired {
+                drop(dead);
+                self.release_id(slot_id);
+                reaped += 1;
+            }
+        }
+        reaped
+    }
+}
+
+struct WorkQueue {
+    ring: Mutex<VecDeque<(usize, ConnState)>>,
     ready: Condvar,
-    waiting: AtomicUsize,
 }
 
-impl ConnQueue {
+impl WorkQueue {
     fn new() -> Self {
-        ConnQueue {
+        WorkQueue {
             ring: Mutex::new(VecDeque::with_capacity(SERVE_CONNECTIONS_MAX)),
             ready: Condvar::new(),
-            waiting: AtomicUsize::new(0),
         }
     }
 
-    fn push(&self, stream: http::Stream) -> Result<(), http::Stream> {
+    fn push(&self, slot_id: usize, conn: ConnState) {
         let mut ring = self.ring.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if ring.len() >= SERVE_CONNECTIONS_MAX {
-            return Err(stream);
-        }
-        ring.push_back(stream);
-        self.waiting.fetch_add(1, Ordering::Release);
+        ring.push_back((slot_id, conn));
         drop(ring);
         self.ready.notify_one();
-        Ok(())
     }
 
-    fn pop(&self) -> http::Stream {
+    fn pop(&self) -> (usize, ConnState) {
         let mut ring = self.ring.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         loop {
-            if let Some(stream) = ring.pop_front() {
-                self.waiting.fetch_sub(1, Ordering::Release);
-                return stream;
+            if let Some(item) = ring.pop_front() {
+                return item;
             }
             ring = self.ready.wait(ring).unwrap_or_else(|poisoned| poisoned.into_inner());
         }
@@ -313,6 +546,11 @@ struct WorkerSlabs {
     resp_head: Vec<u8>,
     manifest_scratch: [Digest; MANIFEST_RING_PER_KEY_MAX],
     manifest_list: Vec<Digest>,
+    objects_scratch: Vec<Object>,
+    wants_scratch: Vec<Object>,
+    absent_scratch: Vec<Object>,
+    sizes_scratch: Vec<Option<u64>>,
+    slots_scratch: Vec<Slot>,
     evict_scratch: Vec<EvictedObject>,
 }
 
@@ -324,6 +562,11 @@ impl WorkerSlabs {
             resp_head: Vec::with_capacity(512),
             manifest_scratch: [ZERO_DIGEST; MANIFEST_RING_PER_KEY_MAX],
             manifest_list: Vec::with_capacity(MANIFEST_RING_PER_KEY_MAX),
+            objects_scratch: Vec::with_capacity(MANIFEST_RING_PER_KEY_MAX * 2),
+            wants_scratch: Vec::with_capacity(64),
+            absent_scratch: Vec::with_capacity(64),
+            sizes_scratch: Vec::with_capacity(64),
+            slots_scratch: Vec::with_capacity(64),
             evict_scratch: Vec::with_capacity(16),
         }
     }
@@ -336,6 +579,11 @@ impl WorkerSlabs {
         }
         self.resp_head.clear();
         self.manifest_list.clear();
+        self.objects_scratch.clear();
+        self.wants_scratch.clear();
+        self.absent_scratch.clear();
+        self.sizes_scratch.clear();
+        self.slots_scratch.clear();
         self.evict_scratch.clear();
     }
 }
@@ -345,41 +593,53 @@ struct Server {
     quarantine: Option<Arc<Store>>,
     read_only: bool,
     max_bytes: Option<u64>,
+    hot_cache_enabled: bool,
     auth: Auth,
     stats: Stats,
     tier: Option<Tier>,
     s3: Option<Arc<S3Client>>,
-    manifest_shards: Box<[Mutex<ManifestShard>]>,
-    object_shards: Box<[Mutex<ObjectShard>]>,
+    manifest_shards: Box<[RwLock<ManifestShard>]>,
+    object_shards: Box<[RwLock<ObjectShard>]>,
+    hot_cache_shards: Box<[RwLock<HotCacheShard>]>,
     flight_shards: Box<[FlightWaitShard]>,
     fresh_shards: Box<[Mutex<FreshnessShard>]>,
     lease_shards: Box<[Mutex<LeaseShard>]>,
     disk_indexed: AtomicBool,
-    conn_queue: ConnQueue,
+    #[cfg(target_os = "linux")]
+    reactor: Option<Reactor>,
+    work_queue: WorkQueue,
     clock: Instant,
+}
+
+enum ReplyBody {
+    Slab,
+    Hot(Arc<[u8]>),
 }
 
 struct ReplyHead {
     status: u16,
     content_type: Option<&'static str>,
+    body: ReplyBody,
+}
+
+fn reply_slab(status: u16, content_type: Option<&'static str>) -> ReplyHead {
+    ReplyHead {
+        status,
+        content_type,
+        body: ReplyBody::Slab,
+    }
 }
 
 fn reply_text(out: &mut Vec<u8>, status: u16, text: &str) -> ReplyHead {
     out.clear();
     out.extend_from_slice(text.as_bytes());
-    ReplyHead {
-        status,
-        content_type: None,
-    }
+    reply_slab(status, None)
 }
 
 fn reply_typed(out: &mut Vec<u8>, status: u16, content_type: &'static str, body: &[u8]) -> ReplyHead {
     out.clear();
     out.extend_from_slice(body);
-    ReplyHead {
-        status,
-        content_type: Some(content_type),
-    }
+    reply_slab(status, Some(content_type))
 }
 
 fn now_ms() -> u64 {
@@ -414,12 +674,6 @@ fn store_has_existing_files(store: &Store) -> bool {
 }
 
 fn verify_upload_object(object: &Object, bytes: &[u8]) -> Result<(), String> {
-    if let Object::Blob(expected) = object {
-        let actual = nanorust::sha256::digest(bytes);
-        if actual != *expected {
-            return Err(format!("blob sha256 mismatch: got {actual}, expected {expected}"));
-        }
-    }
     nanorust::tier::admit(object, bytes)
 }
 
@@ -445,17 +699,82 @@ impl Server {
         self.max_bytes.unwrap_or(u64::MAX)
     }
 
+    fn hot_cache_get(&self, object: &Object) -> Option<Arc<[u8]>> {
+        if !self.hot_cache_enabled {
+            return None;
+        }
+        let key = ObjectKey::from_object(object)?;
+        let shard_idx = key.shard();
+        let (payload, is_head) = {
+            let guard = self.hot_cache_shards[shard_idx]
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.get_peek(&key)?
+        };
+        if !is_head && let Ok(mut guard) = self.hot_cache_shards[shard_idx].try_write() {
+            guard.touch_only(&key);
+        }
+        Some(payload)
+    }
+
+    fn hot_cache_put(&self, object: &Object, bytes: &[u8]) {
+        if !self.hot_cache_enabled || bytes.len() > HOT_CACHE_ENTRY_BYTES_MAX {
+            return;
+        }
+        let Some(key) = ObjectKey::from_object(object) else {
+            return;
+        };
+        let payload: Arc<[u8]> = Arc::from(bytes);
+        let mut guard = self.hot_cache_shards[key.shard()]
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _ = guard.put(key, payload);
+    }
+
+    fn hot_cache_remove(&self, key: &ObjectKey) {
+        if !self.hot_cache_enabled {
+            return;
+        }
+        let mut guard = self.hot_cache_shards[key.shard()]
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _ = guard.remove(key);
+    }
+
+    fn open_object_file(&self, object: &Object) -> io::Result<fs::File> {
+        match object {
+            Object::Blob(digest) => self.store.open_blob_fast(digest),
+            Object::Action(key) => self.store.open_action_fast(key),
+            _ => fs::File::open(object_path(&self.store, object)),
+        }
+    }
+
+    fn read_object_append(&self, object: &Object, out: &mut Vec<u8>) -> io::Result<usize> {
+        let mut file = self.open_object_file(object)?;
+        let start = out.len();
+        if let Ok(meta) = file.metadata() {
+            let size = usize::try_from(meta.len()).unwrap_or(0);
+            if size > 0 {
+                out.reserve(size);
+            }
+        }
+        let read_bytes = file.read_to_end(out)?;
+        debug_assert_eq!(out.len() - start, read_bytes);
+        Ok(read_bytes)
+    }
+
     fn apply_evictions(&self, evicted: &[EvictedObject]) {
         if self.max_bytes.is_none() {
             return;
         }
         for item in evicted {
+            self.hot_cache_remove(&item.key);
             let obj = item.key.to_object();
             let _ = fs::remove_file(object_path(&self.store, &obj));
             if item.key.kind == ObjectKind::Manifest {
                 let m_shard = shard_of_digest(&item.key.primary);
                 let mut guard = self.manifest_shards[m_shard]
-                    .lock()
+                    .write()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 guard.remove_manifest(&item.key.primary, &item.key.secondary);
             }
@@ -474,7 +793,7 @@ impl Server {
                 break;
             }
             if cursor != origin_shard {
-                let mut shard = self.object_shards[cursor].lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                let mut shard = self.object_shards[cursor].write().unwrap_or_else(|poisoned| poisoned.into_inner());
                 while self.stats.bytes.load(Ordering::Relaxed) > limit {
                     match shard.evict_one() {
                         Some(item) => {
@@ -503,7 +822,7 @@ impl Server {
         let total_limit = self.total_max_bytes();
         let created = {
             let mut shard = self.object_shards[shard_idx]
-                .lock()
+                .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let outcome = shard.put(key, size_bytes, total_limit, evicted)?;
             for item in evicted.iter() {
@@ -535,7 +854,7 @@ impl Server {
             let m_shard = shard_of_digest(pre_key);
             let indexed = self.disk_indexed.load(Ordering::Acquire);
             let mut guard = self.manifest_shards[m_shard]
-                .lock()
+                .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let _ = guard.record_manifest(*pre_key, mtime_ns, *manifest, indexed);
         }
@@ -547,7 +866,7 @@ impl Server {
         let shard_idx = key.shard();
         let (tracked, shard_entries) = {
             let shard = self.object_shards[shard_idx]
-                .lock()
+                .read()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             (shard.contains(&key), shard.entries())
         };
@@ -570,9 +889,10 @@ impl Server {
 
     fn forget_missing_object(&self, object: &Object) {
         let Some(key) = ObjectKey::from_object(object) else { return };
+        self.hot_cache_remove(&key);
         {
             let mut shard = self.object_shards[key.shard()]
-                .lock()
+                .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if let Some(bytes) = shard.remove(&key) {
                 self.stats.entries.fetch_sub(1, Ordering::Relaxed);
@@ -581,18 +901,38 @@ impl Server {
         }
         if let Object::Manifest(pre_key, manifest) = object {
             let mut guard = self.manifest_shards[shard_of_digest(pre_key)]
-                .lock()
+                .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard.remove_manifest(pre_key, manifest);
         }
     }
 
     fn touch_object_lru(&self, object: &Object) {
+        if self.max_bytes.is_none() {
+            return;
+        }
         let Some(key) = ObjectKey::from_object(object) else { return };
-        let mut shard = self.object_shards[key.shard()]
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let _ = shard.touch(&key);
+        let shard_idx = key.shard();
+        let is_head = {
+            let shard = self.object_shards[shard_idx]
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match shard.contains_is_head(&key) {
+                Some((_, head)) => head,
+                None => return,
+            }
+        };
+        if is_head {
+            return;
+        }
+        if self.max_bytes.is_some() {
+            let mut shard = self.object_shards[shard_idx]
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let _ = shard.touch(&key);
+        } else if let Ok(mut shard) = self.object_shards[shard_idx].try_write() {
+            let _ = shard.touch(&key);
+        }
     }
 
     fn seed_store_background(self: Arc<Server>) {
@@ -653,7 +993,7 @@ impl Server {
                     }
                     let m_shard = shard_of_digest(&pre_key);
                     let mut guard = self.manifest_shards[m_shard]
-                        .lock()
+                        .write()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
                     let _ = guard.seed(pre_key, &entries);
                 }
@@ -663,25 +1003,14 @@ impl Server {
     }
 
     fn upstream<T>(&self, tier: &Tier, work: impl FnOnce(&Mirror) -> Result<T, String>) -> Result<T, String> {
-        let pooled = tier.idle.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).pop();
-        let mirror = match pooled {
-            Some(mirror) => mirror,
-            None => Mirror::new(&tier.urls, tier.token.clone(), tier.down.clone())?,
-        };
-        if mirror.recently_down() {
-            tier.idle.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(mirror);
+        if tier.mirror.recently_down() {
             return Err("upstream recently down".to_string());
         }
-        let before = mirror.connects();
-        let out = work(&mirror);
-        self.stats
-            .upstream_connects
-            .fetch_add(mirror.connects() - before, Ordering::Relaxed);
-        if out.is_ok() {
-            let mut idle = tier.idle.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            if idle.len() < UPSTREAM_IDLE_MAX {
-                idle.push(mirror);
-            }
+        let before = tier.mirror.connects();
+        let out = work(&tier.mirror);
+        let after = tier.mirror.connects();
+        if after > before {
+            self.stats.upstream_connects.fetch_add(after - before, Ordering::Relaxed);
         }
         out
     }
@@ -690,23 +1019,27 @@ impl Server {
         out.clear();
         let shard_idx = shard_of_digest(pre_key);
         let indexed = self.disk_indexed.load(Ordering::Acquire);
-        {
-            let mut guard = self.manifest_shards[shard_idx]
-                .lock()
+        let hit = {
+            let guard = self.manifest_shards[shard_idx]
+                .read()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some((count, seeded)) = guard.lookup_touch_into(pre_key, scratch)
-                && (seeded || indexed)
-            {
-                out.extend_from_slice(&scratch[..count]);
-                return;
+            guard.lookup_is_head_into(pre_key, scratch)
+        };
+        if let Some((count, seeded, is_head)) = hit
+            && (seeded || indexed)
+        {
+            out.extend_from_slice(&scratch[..count]);
+            if !is_head && let Ok(mut guard) = self.manifest_shards[shard_idx].try_write() {
+                guard.touch_only(pre_key);
             }
+            return;
         }
         if indexed {
             return;
         }
         let disk_entries = read_manifest_dir_entries(&self.store.layout.manifest_dir(pre_key));
         let mut guard = self.manifest_shards[shard_idx]
-            .lock()
+            .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let _ = guard.seed(*pre_key, &disk_entries);
         if let Some((count, _)) = guard.lookup_into(pre_key, scratch) {
@@ -714,50 +1047,80 @@ impl Server {
         }
     }
 
-    fn records(&self, objects: &[Object]) -> Vec<Record> {
-        let sizes: Vec<Option<u64>> = objects
-            .iter()
-            .map(|object| match object {
+    fn write_records_into(&self, objects: &[Object], slabs: &mut WorkerSlabs) {
+        slabs.sizes_scratch.clear();
+        let mut estimated_bytes = batch::FRAME_HEAD_BYTES as usize;
+        for object in objects {
+            let size = match object {
                 Object::Manifests(_) => None,
                 _ => self.object_size_fast(object),
-            })
-            .collect();
-        objects
-            .iter()
-            .zip(batch::plan(&sizes))
-            .map(|(object, slot)| {
-                let status = match slot {
-                    Slot::Missing => Status::Missing,
-                    Slot::Deferred => Status::Deferred,
-                    Slot::Large => Status::Large,
-                    Slot::Inline => match fs::read(object_path(&self.store, object)) {
-                        Ok(bytes) => {
+            };
+            estimated_bytes += batch::RECORD_HEAD_BYTES_MAX as usize;
+            if let Some(bytes) = size
+                && bytes <= batch::BATCH_INLINE_BYTES_MAX
+            {
+                estimated_bytes = estimated_bytes.saturating_add(bytes as usize);
+            }
+            slabs.sizes_scratch.push(size);
+        }
+        batch::plan_into(&slabs.sizes_scratch, &mut slabs.slots_scratch);
+        let reserve_cap = estimated_bytes.min(batch::FRAME_BYTES_MAX as usize);
+        slabs.resp_body.clear();
+        if slabs.resp_body.capacity() < reserve_cap {
+            slabs.resp_body.reserve(reserve_cap - slabs.resp_body.capacity());
+        }
+        batch::write_records_head(&mut slabs.resp_body, objects.len());
+        let mut hits = 0u64;
+        let mut misses = 0u64;
+        for (index, object) in objects.iter().enumerate() {
+            let slot = slabs.slots_scratch[index];
+            match slot {
+                Slot::Missing => {
+                    batch::write_record_empty(&mut slabs.resp_body, object, Slot::Missing);
+                    misses += 1;
+                }
+                Slot::Deferred => {
+                    batch::write_record_empty(&mut slabs.resp_body, object, Slot::Deferred);
+                    hits += 1;
+                }
+                Slot::Large => {
+                    batch::write_record_empty(&mut slabs.resp_body, object, Slot::Large);
+                    hits += 1;
+                }
+                Slot::Inline => {
+                    if let Some(cached) = self.hot_cache_get(object) {
+                        batch::write_record_present(&mut slabs.resp_body, object, &cached);
+                        self.touch_object_lru(object);
+                        hits += 1;
+                        continue;
+                    }
+                    let (status_pos, len_pos) = batch::begin_record_present(&mut slabs.resp_body, object);
+                    let payload_start = slabs.resp_body.len();
+                    match self.read_object_append(object, &mut slabs.resp_body) {
+                        Ok(read_bytes) => {
+                            batch::finish_record_present(&mut slabs.resp_body, len_pos, read_bytes as u64);
+                            self.hot_cache_put(object, &slabs.resp_body[payload_start..payload_start + read_bytes]);
                             self.touch_object_lru(object);
                             if let Object::Action(key) = object {
                                 self.store.touch_action(key);
                             }
-                            Status::Present(bytes)
+                            hits += 1;
                         }
                         Err(_) => {
+                            batch::abort_record_as_missing(&mut slabs.resp_body, status_pos);
                             self.forget_missing_object(object);
-                            Status::Missing
+                            misses += 1;
                         }
-                    },
-                };
-                match status {
-                    Status::Missing => {
-                        self.stats.misses.fetch_add(1, Ordering::Relaxed);
-                    }
-                    _ => {
-                        self.stats.hits.fetch_add(1, Ordering::Relaxed);
                     }
                 }
-                Record {
-                    object: object.clone(),
-                    status,
-                }
-            })
-            .collect()
+            }
+        }
+        if hits > 0 {
+            self.stats.hits.fetch_add(hits, Ordering::Relaxed);
+        }
+        if misses > 0 {
+            self.stats.misses.fetch_add(misses, Ordering::Relaxed);
+        }
     }
 
     fn wait_flights(&self, objects: &[Object]) {
@@ -801,7 +1164,9 @@ impl Server {
             return Ok(false);
         };
         store_object(&self.store, object, &bytes)?;
-        let _ = self.record_object(object, bytes.len() as u64, now_ns(), evict_scratch);
+        if self.record_object(object, bytes.len() as u64, now_ns(), evict_scratch).is_ok() {
+            self.hot_cache_put(object, &bytes);
+        }
         Ok(true)
     }
 
@@ -915,7 +1280,7 @@ impl Server {
                                 }
                             }
                             let mut guard = self.manifest_shards[f_shard]
-                                .lock()
+                                .write()
                                 .unwrap_or_else(|poisoned| poisoned.into_inner());
                             let _ = guard.seed(*pre_key, &entries);
                         }
@@ -952,7 +1317,7 @@ impl Server {
                                 });
                             }
                             let mut guard = self.manifest_shards[f_shard]
-                                .lock()
+                                .write()
                                 .unwrap_or_else(|poisoned| poisoned.into_inner());
                             let _ = guard.seed(*pre_key, &pulled_entries);
                         }
@@ -992,7 +1357,6 @@ impl Server {
 
     fn forwarder(self: Arc<Server>) {
         let Some(tier) = &self.tier else { return };
-        let mut upstream: Option<Mirror> = None;
         loop {
             let next = {
                 let mut queue = tier.queue.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1003,20 +1367,13 @@ impl Server {
                     queue = tier.queued.wait(queue).unwrap_or_else(|poisoned| poisoned.into_inner());
                 }
             };
-            if upstream.is_none() {
-                upstream = Mirror::new(&tier.urls, tier.token.clone(), tier.down.clone()).ok();
-            }
-            let pushed = match &upstream {
-                Some(mirror) => mirror.push_objects(&self.store, &next.family, &next.objects, None),
-                None => Err("no upstream".to_string()),
-            };
+            let pushed = tier.mirror.push_objects(&self.store, &next.family, &next.objects, None);
             match pushed {
                 Ok(_) => {
                     self.stats.forward_sent.fetch_add(1, Ordering::Relaxed);
                 }
                 Err(_) => {
                     self.stats.upstream_errors.fetch_add(1, Ordering::Relaxed);
-                    upstream = None;
                 }
             }
             let p_shard = &tier.pending[shard_of_digest(&next.family)];
@@ -1073,46 +1430,47 @@ impl Server {
         self.stats.lookups.fetch_add(1, Ordering::Relaxed);
         self.refresh(pre_key, &mut slabs.evict_scratch);
         self.manifests_newest_into(pre_key, &mut slabs.manifest_scratch, &mut slabs.manifest_list);
-        let mut objects = Vec::with_capacity(slabs.manifest_list.len() * 2);
-        for manifest in &slabs.manifest_list {
-            objects.push(Object::Manifest(*pre_key, *manifest));
-            objects.push(Object::Action(nanorust::key::action_key(pre_key, manifest)));
+        slabs.objects_scratch.clear();
+        for index in 0..slabs.manifest_list.len() {
+            let manifest = slabs.manifest_list[index];
+            slabs.objects_scratch.push(Object::Manifest(*pre_key, manifest));
+            slabs
+                .objects_scratch
+                .push(Object::Action(nanorust::key::action_key(pre_key, &manifest)));
         }
         if !slabs.manifest_list.is_empty() {
             self.stats.lookup_hits.fetch_add(1, Ordering::Relaxed);
         }
-        let records = self.records(&objects);
-        batch::encode_records_into(&records, &mut slabs.resp_body);
-        ReplyHead {
-            status: 200,
-            content_type: None,
-        }
+        let objects = std::mem::take(&mut slabs.objects_scratch);
+        self.write_records_into(&objects, slabs);
+        slabs.objects_scratch = objects;
+        reply_slab(200, None)
     }
 
     fn batch(&self, role: Role, route: Route, family: &Digest, slabs: &mut WorkerSlabs) -> ReplyHead {
         match (slabs.req.method.as_str(), route) {
             ("GET", Route::Lookup) => self.lookup(family, slabs),
-            ("POST", Route::Fetch) => match batch::decode_wants(&slabs.req.body) {
+            ("POST", Route::Fetch) => match batch::decode_wants_into(&slabs.req.body, &mut slabs.wants_scratch) {
                 Err(error) => reply_text(&mut slabs.resp_body, 400, &format!("{error}\n")),
-                Ok(wants) => {
+                Ok(()) => {
+                    let wants = std::mem::take(&mut slabs.wants_scratch);
                     self.obtain(family, &wants, &mut slabs.evict_scratch);
-                    let records = self.records(&wants);
-                    batch::encode_records_into(&records, &mut slabs.resp_body);
-                    ReplyHead {
-                        status: 200,
-                        content_type: None,
-                    }
+                    self.write_records_into(&wants, slabs);
+                    slabs.wants_scratch = wants;
+                    reply_slab(200, None)
                 }
             },
-            ("POST", Route::Missing) => match batch::decode_wants(&slabs.req.body) {
+            ("POST", Route::Missing) => match batch::decode_wants_into(&slabs.req.body, &mut slabs.wants_scratch) {
                 Err(error) => reply_text(&mut slabs.resp_body, 400, &format!("{error}\n")),
-                Ok(wants) => {
-                    let absent: Vec<Object> = wants.into_iter().filter(|object| self.object_size_fast(object).is_none()).collect();
-                    batch::encode_wants_into(&absent, &mut slabs.resp_body);
-                    ReplyHead {
-                        status: 200,
-                        content_type: None,
+                Ok(()) => {
+                    slabs.absent_scratch.clear();
+                    for object in &slabs.wants_scratch {
+                        if self.object_size_fast(object).is_none() {
+                            slabs.absent_scratch.push(object.clone());
+                        }
                     }
+                    batch::encode_wants_into(&slabs.absent_scratch, &mut slabs.resp_body);
+                    reply_slab(200, None)
                 }
             },
             ("POST", Route::Upload) if self.read_only => {
@@ -1135,16 +1493,14 @@ impl Server {
                 }
             },
         };
-        let records = match batch::decode_records(&slabs.req.body) {
-            Ok(records) => records,
-            Err(error) => {
-                self.stats.uploads_rejected.fetch_add(1, Ordering::Relaxed);
-                return reply_text(&mut slabs.resp_body, 400, &format!("{error}\n"));
-            }
-        };
+        let mut records: Vec<BorrowedRecord<'_>> = Vec::new();
+        if let Err(error) = batch::decode_records_borrowed(&slabs.req.body, &mut records) {
+            self.stats.uploads_rejected.fetch_add(1, Ordering::Relaxed);
+            return reply_text(&mut slabs.resp_body, 400, &format!("{error}\n"));
+        }
         for record in &records {
-            let checked = match &record.status {
-                Status::Present(bytes) => verify_upload_object(&record.object, bytes),
+            let checked = match record.status {
+                BorrowedStatus::Present(bytes) => verify_upload_object(&record.object, bytes),
                 _ => Err("an upload record has no bytes".to_string()),
             };
             if let Err(error) = checked {
@@ -1155,15 +1511,14 @@ impl Server {
         let mut stored = 0u64;
         let ts = now_ns();
         for record in &records {
-            let Status::Present(bytes) = &record.status else { continue };
+            let BorrowedStatus::Present(bytes) = record.status else { continue };
             if role == Role::Write && (bytes.len() as u64) > self.total_max_bytes() {
                 self.stats.uploads_rejected.fetch_add(1, Ordering::Relaxed);
                 return reply_text(
                     &mut slabs.resp_body,
                     503,
                     &format!(
-                        "{}
-",
+                        "{}\n",
                         Refusal::ObjectTooLarge {
                             bytes: bytes.len() as u64,
                             max_bytes: self.total_max_bytes(),
@@ -1178,13 +1533,14 @@ impl Server {
                 self.stats.upstream_errors.fetch_add(1, Ordering::Relaxed);
                 return reply_text(&mut slabs.resp_body, 503, &format!("{error}\n"));
             }
-            match store_object(target_store, &record.object, bytes) {
+            match store_object_verified(target_store, &record.object, bytes) {
                 Ok(created) => {
                     if role == Role::Write {
                         if let Err(refusal) = self.record_object(&record.object, bytes.len() as u64, ts, &mut slabs.evict_scratch) {
                             self.stats.uploads_rejected.fetch_add(1, Ordering::Relaxed);
                             return reply_text(&mut slabs.resp_body, 503, &format!("{refusal}\n"));
                         }
+                        self.hot_cache_put(&record.object, bytes);
                         if created {
                             stored += 1;
                         }
@@ -1201,7 +1557,9 @@ impl Server {
         match role {
             Role::Write => {
                 self.stats.uploads_accepted.fetch_add(total_records, Ordering::Relaxed);
-                self.forward(*family, records.into_iter().map(|record| record.object).collect());
+                if self.tier.is_some() {
+                    self.forward(*family, records.into_iter().map(|record| record.object).collect());
+                }
             }
             Role::Read => {
                 self.stats.quarantine_uploads.fetch_add(total_records, Ordering::Relaxed);
@@ -1211,7 +1569,6 @@ impl Server {
     }
 
     fn object(&self, role: Role, object: &Object, slabs: &mut WorkerSlabs) -> ReplyHead {
-        let path = object_path(&self.store, object);
         match (slabs.req.method.as_str(), object) {
             ("GET", Object::Manifests(pre_key)) => {
                 self.refresh(pre_key, &mut slabs.evict_scratch);
@@ -1223,26 +1580,38 @@ impl Server {
                     slabs.resp_body.extend_from_slice(name.as_bytes());
                     slabs.resp_body.push(b'\n');
                 }
-                ReplyHead {
-                    status: if names.is_empty() { 404 } else { 200 },
-                    content_type: None,
-                }
+                reply_slab(if names.is_empty() { 404 } else { 200 }, None)
             }
             ("GET", _) => {
+                if let Some(cached) = self.hot_cache_get(object) {
+                    self.touch_object_lru(object);
+                    self.stats.hits.fetch_add(1, Ordering::Relaxed);
+                    return ReplyHead {
+                        status: 200,
+                        content_type: None,
+                        body: ReplyBody::Hot(cached),
+                    };
+                }
                 self.obtain(&shard::key_of(object), std::slice::from_ref(object), &mut slabs.evict_scratch);
-                match fs::read(&path) {
-                    Ok(bytes) => {
+                if let Some(cached) = self.hot_cache_get(object) {
+                    self.touch_object_lru(object);
+                    self.stats.hits.fetch_add(1, Ordering::Relaxed);
+                    return ReplyHead {
+                        status: 200,
+                        content_type: None,
+                        body: ReplyBody::Hot(cached),
+                    };
+                }
+                slabs.resp_body.clear();
+                match self.read_object_append(object, &mut slabs.resp_body) {
+                    Ok(_) => {
+                        self.hot_cache_put(object, &slabs.resp_body);
                         self.touch_object_lru(object);
                         if let Object::Action(key) = object {
                             self.store.touch_action(key);
                         }
                         self.stats.hits.fetch_add(1, Ordering::Relaxed);
-                        slabs.resp_body.clear();
-                        slabs.resp_body.extend_from_slice(&bytes);
-                        ReplyHead {
-                            status: 200,
-                            content_type: None,
-                        }
+                        reply_slab(200, None)
                     }
                     Err(_) => {
                         self.forget_missing_object(object);
@@ -1284,8 +1653,7 @@ impl Server {
                         &mut slabs.resp_body,
                         503,
                         &format!(
-                            "{}
-",
+                            "{}\n",
                             Refusal::ObjectTooLarge {
                                 bytes: slabs.req.body.len() as u64,
                                 max_bytes: self.total_max_bytes(),
@@ -1300,7 +1668,7 @@ impl Server {
                     self.stats.upstream_errors.fetch_add(1, Ordering::Relaxed);
                     return reply_text(&mut slabs.resp_body, 503, &format!("{error}\n"));
                 }
-                match store_object(target_store, object, &slabs.req.body) {
+                match store_object_verified(target_store, object, &slabs.req.body) {
                     Err(error) => {
                         self.stats.uploads_rejected.fetch_add(1, Ordering::Relaxed);
                         reply_text(&mut slabs.resp_body, 400, &format!("{error}\n"))
@@ -1314,7 +1682,8 @@ impl Server {
                                     self.stats.uploads_rejected.fetch_add(1, Ordering::Relaxed);
                                     return reply_text(&mut slabs.resp_body, 503, &format!("{refusal}\n"));
                                 }
-                                if created {
+                                self.hot_cache_put(object, &slabs.req.body);
+                                if created && self.tier.is_some() {
                                     self.forward(shard::key_of(object), vec![object.clone()]);
                                 }
                                 self.stats.uploads_accepted.fetch_add(1, Ordering::Relaxed);
@@ -1421,17 +1790,14 @@ impl Server {
                 _ => reply_text(&mut slabs.resp_body, 405, ""),
             };
         }
-        let Some(role) = self.auth.authenticate(slabs.req.token.as_deref()) else {
+        let Some(role) = self.auth.authenticate(slabs.req.token()) else {
             return reply_text(&mut slabs.resp_body, 401, "token required\n");
         };
         if slabs.req.path == batch::STATS_PATH {
             return match slabs.req.method.as_str() {
                 "GET" => {
                     self.stats.write_json_into(self.clock.elapsed().as_secs(), &mut slabs.resp_body);
-                    ReplyHead {
-                        status: 200,
-                        content_type: Some("application/json"),
-                    }
+                    reply_slab(200, Some("application/json"))
                 }
                 _ => reply_text(&mut slabs.resp_body, 405, ""),
             };
@@ -1448,40 +1814,72 @@ impl Server {
         }
     }
 
-    fn connection(&self, stream: http::Stream, slabs: &mut WorkerSlabs) -> std::io::Result<()> {
-        stream.set_timeouts(SERVE_IDLE_TIMEOUT, http::IO_TIMEOUT)?;
-        let mut writer = stream.try_clone()?;
-        let mut reader = BufReader::new(stream);
+    fn process_one_request(&self, reader: &mut BufReader<http::Stream>, slabs: &mut WorkerSlabs) -> io::Result<bool> {
         let body_max = remote::OBJECT_BYTES_MAX.max(batch::FRAME_BYTES_MAX);
+        match http::read_request_into(reader, body_max, &mut slabs.req) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                let message = format!("{error}\n");
+                let _ = http::respond_into(reader.get_mut(), &mut slabs.resp_head, 400, None, message.as_bytes(), false);
+                slabs.trim();
+                return Ok(false);
+            }
+            Err(_) => {
+                slabs.trim();
+                return Ok(false);
+            }
+        }
+        self.stats.requests.fetch_add(1, Ordering::Relaxed);
+        self.stats.bytes_in.fetch_add(slabs.req.body.len() as u64, Ordering::Relaxed);
+        self.stats.busy.fetch_add(1, Ordering::Relaxed);
+        let head = self.handle(slabs);
+        self.stats.busy.fetch_sub(1, Ordering::Relaxed);
+        self.stats.last_ms.store(now_ms(), Ordering::Relaxed);
+        let keep = !slabs.req.close;
+        let body_slice: &[u8] = if slabs.req.method == "HEAD" {
+            &[]
+        } else {
+            match &head.body {
+                ReplyBody::Slab => &slabs.resp_body,
+                ReplyBody::Hot(cached) => cached,
+            }
+        };
+        self.stats.bytes_out.fetch_add(body_slice.len() as u64, Ordering::Relaxed);
+        let result = http::respond_into(
+            reader.get_mut(),
+            &mut slabs.resp_head,
+            head.status,
+            head.content_type,
+            body_slice,
+            keep,
+        );
+        slabs.trim();
+        result?;
+        Ok(keep)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn reactor_loop(self: Arc<Server>) {
+        let Some(reactor) = &self.reactor else { return };
+        let mut events = [EpollEvent { events: 0, data: 0 }; EPOLL_EVENTS_MAX];
+        let mut last_reap = Instant::now();
         loop {
-            match http::read_request_into(&mut reader, body_max, &mut slabs.req) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
-                    let message = format!("{error}\n");
-                    let _ = http::respond_into(&mut writer, &mut slabs.resp_head, 400, None, message.as_bytes(), false);
-                    slabs.trim();
-                    return Ok(());
-                }
-                Err(_) => {
-                    slabs.trim();
-                    return Ok(());
+            if let Ok(count) = reactor.epfd.wait(&mut events, EPOLL_WAIT_MILLISECONDS) {
+                for event in &events[..count] {
+                    let slot_id = event.data as usize;
+                    if slot_id < SERVE_CONNECTIONS_MAX
+                        && let Some(conn) = reactor.take_ready(slot_id)
+                    {
+                        self.work_queue.push(slot_id, conn);
+                    }
                 }
             }
-            self.stats.requests.fetch_add(1, Ordering::Relaxed);
-            self.stats.last_ms.store(now_ms(), Ordering::SeqCst);
-            self.stats.bytes_in.fetch_add(slabs.req.body.len() as u64, Ordering::Relaxed);
-            self.stats.busy.fetch_add(1, Ordering::SeqCst);
-            let head = self.handle(slabs);
-            self.stats.busy.fetch_sub(1, Ordering::SeqCst);
-            self.stats.last_ms.store(now_ms(), Ordering::SeqCst);
-            self.stats.bytes_out.fetch_add(slabs.resp_body.len() as u64, Ordering::Relaxed);
-            let keep = !slabs.req.close && self.conn_queue.waiting.load(Ordering::Relaxed) == 0;
-            let body: &[u8] = if slabs.req.method == "HEAD" { &[] } else { &slabs.resp_body };
-            let result = http::respond_into(&mut writer, &mut slabs.resp_head, head.status, head.content_type, body, keep);
-            slabs.trim();
-            result?;
-            if !keep {
-                return Ok(());
+            if last_reap.elapsed() >= SERVE_REAP_INTERVAL {
+                last_reap = Instant::now();
+                let reaped = reactor.reap_idle();
+                if reaped > 0 {
+                    self.stats.open.fetch_sub(reaped, Ordering::SeqCst);
+                }
             }
         }
     }
@@ -1489,8 +1887,38 @@ impl Server {
     fn worker_loop(self: Arc<Server>) {
         let mut slabs = WorkerSlabs::new();
         loop {
-            let stream = self.conn_queue.pop();
-            let _ = self.connection(stream, &mut slabs);
+            let (slot_id, mut conn) = self.work_queue.pop();
+            #[cfg(target_os = "linux")]
+            if let Some(reactor) = &self.reactor {
+                let mut keep_open = true;
+                for _ in 0..SERVE_PIPELINE_BURST_MAX {
+                    match self.process_one_request(&mut conn.reader, &mut slabs) {
+                        Ok(true) => {
+                            if conn.reader.buffer().is_empty() {
+                                break;
+                            }
+                        }
+                        Ok(false) | Err(_) => {
+                            keep_open = false;
+                            break;
+                        }
+                    }
+                }
+                if keep_open {
+                    if !conn.reader.buffer().is_empty() {
+                        self.work_queue.push(slot_id, conn);
+                    } else if !reactor.park(slot_id, conn) {
+                        self.stats.open.fetch_sub(1, Ordering::SeqCst);
+                    }
+                } else {
+                    reactor.close_busy(slot_id, conn);
+                    self.stats.open.fetch_sub(1, Ordering::SeqCst);
+                }
+                continue;
+            }
+            let _ = slot_id;
+            let _ = conn.reader.get_ref().set_timeouts(SERVE_IDLE_TIMEOUT, http::IO_TIMEOUT);
+            while let Ok(true) = self.process_one_request(&mut conn.reader, &mut slabs) {}
             self.stats.open.fetch_sub(1, Ordering::SeqCst);
         }
     }
@@ -1500,6 +1928,7 @@ struct ServeArgs {
     listen: String,
     read_only: bool,
     limit: Option<u64>,
+    hot_cache_bytes: Option<u64>,
     workers: Option<usize>,
     upstream: Option<String>,
     s3_endpoint: Option<String>,
@@ -1532,6 +1961,7 @@ fn parse_serve_args(args: &[String]) -> Result<ServeArgs, String> {
         listen: SERVE_LISTEN_DEFAULT.to_string(),
         read_only: false,
         limit: None,
+        hot_cache_bytes: None,
         workers: None,
         upstream: None,
         s3_endpoint: None,
@@ -1556,6 +1986,13 @@ fn parse_serve_args(args: &[String]) -> Result<ServeArgs, String> {
                 .map_err(|_| "nanorust store serve: --max-size needs a size like 40G".to_string())?;
             out.limit = Some(
                 crate::storecmd::parse_size(text).ok_or_else(|| "nanorust store serve: --max-size needs a size like 40G".to_string())?,
+            );
+        } else if arg == "--hot-cache-size" || arg.starts_with("--hot-cache-size=") {
+            let text = take_value(args, &mut index, "--hot-cache-size")
+                .map_err(|_| "nanorust store serve: --hot-cache-size needs a size like 256M".to_string())?;
+            out.hot_cache_bytes = Some(
+                crate::storecmd::parse_size(text)
+                    .ok_or_else(|| "nanorust store serve: --hot-cache-size needs a size like 256M".to_string())?,
             );
         } else if arg == "--workers" || arg.starts_with("--workers=") {
             let text = take_value(args, &mut index, "--workers")?;
@@ -1708,20 +2145,21 @@ pub fn serve_with(store: Store, args: &[String], hooks: Hooks) -> i32 {
                 .map(TokenSource::Static)
                 .or_else(TokenSource::from_env)
                 .or(fallback_upstream_token);
-            if let Err(error) = Mirror::new(&urls, upstream_token.clone(), None) {
-                eprintln!("nanorust store serve: --upstream {urls}: {error}");
-                return 2;
-            }
+            let mirror = match Mirror::new(&urls, upstream_token, hooks.upstream_down.clone()) {
+                Ok(mirror) => mirror,
+                Err(error) => {
+                    eprintln!("nanorust store serve: --upstream {urls}: {error}");
+                    return 2;
+                }
+            };
             let pending = (0..SHARD_COUNT).map(|_| PendingShard::new()).collect::<Vec<_>>().into_boxed_slice();
             Some(Tier {
                 urls,
-                token: upstream_token,
+                mirror,
                 queue: Mutex::new(VecDeque::with_capacity(FORWARD_QUEUE_MAX)),
                 queued: Condvar::new(),
                 pending,
                 pending_total: AtomicUsize::new(0),
-                idle: Mutex::new(Vec::new()),
-                down: hooks.upstream_down.clone(),
             })
         }
     };
@@ -1738,12 +2176,22 @@ pub fn serve_with(store: Store, args: &[String], hooks: Hooks) -> i32 {
     let bound = listener.display_addr(&parsed.listen);
     let has_existing = store_has_existing_files(&store);
     let per_shard_bytes = shard_budget_bytes(parsed.limit.unwrap_or(u64::MAX));
+    let hot_total_bytes = parsed
+        .hot_cache_bytes
+        .unwrap_or(HOT_CACHE_BYTES_DEFAULT)
+        .min(parsed.limit.unwrap_or(u64::MAX));
+    let hot_shard_bytes = hot_cache_shard_budget_bytes(hot_total_bytes);
+    let hot_cache_enabled = hot_shard_bytes > 0;
     let manifest_shards = (0..SHARD_COUNT)
-        .map(|_| Mutex::new(ManifestShard::new(INDEX_SLOTS_PER_SHARD_DEFAULT)))
+        .map(|_| RwLock::new(ManifestShard::new(INDEX_SLOTS_PER_SHARD_DEFAULT)))
         .collect::<Vec<_>>()
         .into_boxed_slice();
     let object_shards = (0..SHARD_COUNT)
-        .map(|_| Mutex::new(ObjectShard::new(OBJECT_SLOTS_PER_SHARD_DEFAULT, per_shard_bytes)))
+        .map(|_| RwLock::new(ObjectShard::new(OBJECT_SLOTS_PER_SHARD_DEFAULT, per_shard_bytes)))
+        .collect::<Vec<_>>()
+        .into_boxed_slice();
+    let hot_cache_shards = (0..SHARD_COUNT)
+        .map(|_| RwLock::new(HotCacheShard::new(HOT_CACHE_SLOTS_PER_SHARD_DEFAULT, hot_shard_bytes)))
         .collect::<Vec<_>>()
         .into_boxed_slice();
     let flight_shards = (0..SHARD_COUNT)
@@ -1758,6 +2206,8 @@ pub fn serve_with(store: Store, args: &[String], hooks: Hooks) -> i32 {
         .map(|_| Mutex::new(LeaseShard::new(LEASE_SLOTS_PER_SHARD_DEFAULT)))
         .collect::<Vec<_>>()
         .into_boxed_slice();
+    #[cfg(target_os = "linux")]
+    let reactor = Reactor::new().ok();
     say!(
         "nanorust store serve: {} on http://{bound}{}{}{}{}{}",
         store.layout.root.display(),
@@ -1777,6 +2227,7 @@ pub fn serve_with(store: Store, args: &[String], hooks: Hooks) -> i32 {
         quarantine,
         read_only: parsed.read_only,
         max_bytes: parsed.limit,
+        hot_cache_enabled,
         auth,
         stats: Stats {
             last_ms: AtomicU64::new(now_ms()),
@@ -1787,11 +2238,14 @@ pub fn serve_with(store: Store, args: &[String], hooks: Hooks) -> i32 {
         s3,
         manifest_shards,
         object_shards,
+        hot_cache_shards,
         flight_shards,
         fresh_shards,
         lease_shards,
         disk_indexed: AtomicBool::new(!has_existing),
-        conn_queue: ConnQueue::new(),
+        #[cfg(target_os = "linux")]
+        reactor,
+        work_queue: WorkQueue::new(),
         clock: Instant::now(),
     });
     if has_existing {
@@ -1800,12 +2254,17 @@ pub fn serve_with(store: Store, args: &[String], hooks: Hooks) -> i32 {
     }
     let worker_count = parsed.workers.unwrap_or_else(|| {
         std::thread::available_parallelism()
-            .map_or(SERVE_WORKERS_MIN, usize::from)
-            .clamp(SERVE_WORKERS_MIN, SERVE_WORKERS_MAX)
+            .map_or(SERVE_WORKERS_MIN, |cpus| usize::from(cpus).saturating_mul(4))
+            .clamp(SERVE_WORKERS_MIN, SERVE_WORKERS_DEFAULT_MAX)
     });
     for _ in 0..worker_count {
         let worker = server.clone();
         std::thread::spawn(move || worker.worker_loop());
+    }
+    #[cfg(target_os = "linux")]
+    if server.reactor.is_some() {
+        let poller = server.clone();
+        std::thread::spawn(move || poller.reactor_loop());
     }
     if server.tier.is_some() {
         for _ in 0..FORWARD_WORKERS_MAX {
@@ -1825,12 +2284,22 @@ pub fn serve_with(store: Store, args: &[String], hooks: Hooks) -> i32 {
             let _ = http::respond(&mut stream, 503, b"busy\n", false);
             continue;
         }
+        if stream.set_timeouts(http::IO_TIMEOUT, http::IO_TIMEOUT).is_err() {
+            continue;
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(reactor) = &server.reactor {
+            let open = server.stats.open.fetch_add(1, Ordering::SeqCst) + 1;
+            server.stats.peak.fetch_max(open, Ordering::SeqCst);
+            if let Err(mut rejected) = reactor.register(stream) {
+                server.stats.open.fetch_sub(1, Ordering::SeqCst);
+                server.stats.connections_refused.fetch_add(1, Ordering::Relaxed);
+                let _ = http::respond(&mut rejected, 503, b"busy\n", false);
+            }
+            continue;
+        }
         let open = server.stats.open.fetch_add(1, Ordering::SeqCst) + 1;
         server.stats.peak.fetch_max(open, Ordering::SeqCst);
-        if let Err(mut rejected) = server.conn_queue.push(stream) {
-            server.stats.open.fetch_sub(1, Ordering::SeqCst);
-            server.stats.connections_refused.fetch_add(1, Ordering::Relaxed);
-            let _ = http::respond(&mut rejected, 503, b"busy\n", false);
-        }
+        server.work_queue.push(0, ConnState::new(stream));
     }
 }

@@ -88,7 +88,11 @@ pub struct Ext {
     pub(crate) local_trait_methods: FastMap<u32, Vec<(u32, u32)>>,
     pub(crate) param_kinds_pool: Vec<u8>,
     pub(crate) param_kinds_ranges: FastMap<u32, (u32, u16)>,
+    resolve_trait_call_cache: FastMap<TraitCallKey, TraitCallResult>,
 }
+
+type TraitCallKey = (u32, [Ty; 4], u8);
+type TraitCallResult = Option<(u32, Rc<Vec<Ty>>)>;
 
 pub type ExtImplMethod = (String, u32, bool, Option<(String, u32, u32)>);
 
@@ -472,11 +476,13 @@ impl World {
             self.ext.mono_miss.clear();
             self.ext.param_kinds_pool.clear();
             self.ext.param_kinds_ranges.clear();
+            self.ext.resolve_trait_call_cache.clear();
             self.refresh_marker_hashes();
         }
         let local_impls = self.impl_self.len();
         if self.ext.cache_local_impls != local_impls {
             self.ext.cache_local_impls = local_impls;
+            self.ext.resolve_trait_call_cache.clear();
             self.ext.deref_cache.clear();
             self.ext.assoc_cache.clear();
             self.ext.implemented_cache.clear();
@@ -2890,7 +2896,7 @@ impl World {
         if !self.ext.def_src.contains_key(&trait_def) {
             if !self.ext.local_trait_methods_built {
                 self.ext.local_trait_methods_built = true;
-                for (&(parent, sym), &item) in &self.impl_items {
+                for (&(parent, sym), &item) in self.impl_items.iter() {
                     if self.kind(parent) == DefKind::Trait && self.kind(item) == DefKind::AssocFn && self.def_has_self[item as usize] {
                         self.ext.local_trait_methods.entry(parent).or_default().push((sym, item));
                     }
@@ -3038,13 +3044,39 @@ impl World {
         if args.len() < trait_count {
             return None;
         }
-        let norm_args: Vec<Ty> = args.iter().map(|&a| self.normalize_deep(a)).collect();
-        let args = &norm_args;
+        self.sync_ext_caches();
+        let cache_key = if args.len() <= 4 && !args.iter().any(|&a| self.tys.has_infer(a)) {
+            let mut buf = [Ty::NONE; 4];
+            buf[..args.len()].copy_from_slice(args);
+            Some((method, buf, args.len() as u8))
+        } else {
+            None
+        };
+        if let Some(key) = cache_key
+            && let Some(cached) = self.ext.resolve_trait_call_cache.get(&key)
+        {
+            return cached.as_ref().map(|(d, v)| (*d, (**v).clone()));
+        }
+        let resolved = self.resolve_trait_call_uncached(method, trait_def, trait_count, args);
+        if let Some(key) = cache_key {
+            let entry = resolved.as_ref().map(|(d, v)| (*d, Rc::new(v.clone())));
+            self.ext.resolve_trait_call_cache.insert(key, entry);
+        }
+        resolved
+    }
+
+    fn resolve_trait_call_uncached(&mut self, method: u32, trait_def: u32, trait_count: usize, args: &[Ty]) -> Option<(u32, Vec<Ty>)> {
+        let norm_buf: Vec<Ty>;
+        let args: &[Ty] = if args.iter().any(|&a| self.tys.has_alias_or_opaque(a)) {
+            norm_buf = args.iter().map(|&a| self.normalize_deep(a)).collect();
+            &norm_buf
+        } else {
+            args
+        };
         let self_ty = args[0];
         let trait_args = &args[..trait_count];
         let own = &args[trait_count..];
-        let name = self.name(method).to_string();
-        let sym = self.syms.intern(&name);
+        let sym = self.def_name[method as usize];
         let mut found_specific: Vec<(u32, Vec<Ty>)> = Vec::new();
         let mut found_blanket: Vec<(u32, Vec<Ty>)> = Vec::new();
         for &imp in &*self.trait_impls_for_owned(trait_def, self_ty) {
@@ -3104,7 +3136,8 @@ impl World {
                 if blanket && !ext_found.is_empty() {
                     break;
                 }
-                let candidates = self.trait_candidates_keyed(self_ty, &name, Some(trait_hash), blanket);
+                let name_owned = self.syms.str(sym).to_string();
+                let candidates = self.trait_candidates_keyed(self_ty, &name_owned, Some(trait_hash), blanket);
                 for candidate in candidates.iter() {
                     binds.clear();
                     if !self.match_ty(candidate.self_ty, self_ty, &mut binds) {
@@ -3194,7 +3227,7 @@ impl World {
                 panic!(
                     "NANORUST_FRONT_STRICT deps resolve_trait_call failed: trait={} method={} candidates={}",
                     self.name(trait_def),
-                    name,
+                    self.syms.str(sym),
                     found.len()
                 );
             }

@@ -1639,22 +1639,29 @@ fn vectorize_fixed_zero_check(body: &mut Body) -> bool {
             if !deref_ok {
                 continue;
             }
+            let mut loop_defs: Vec<Value> = Vec::new();
+            for blk in [Some(hdr), Some(body_blk), extra_chk].into_iter().flatten() {
+                for &param in &body.blocks[blk.index()].params {
+                    loop_defs.push(body.resolve(param));
+                }
+                for &i in &body.blocks[blk.index()].insts {
+                    for &r in body.inst_results(i) {
+                        loop_defs.push(body.resolve(r));
+                    }
+                }
+            }
             let mut p_escaped = body
                 .block_call_args(all_zero_dest)
                 .iter()
                 .chain(body.block_call_args(non_zero_dest).iter())
-                .any(|&u| {
-                    let ur = body.resolve(u);
-                    ur == p || ur == lv || ur == np
-                });
+                .any(|&u| loop_defs.contains(&body.resolve(u)));
             for &b in &body.layout {
                 if b == hdr || b == body_blk || Some(b) == extra_chk {
                     continue;
                 }
                 for &i in &body.blocks[b.index()].insts {
                     body.for_each_arg(i, |u| {
-                        let ur = body.resolve(u);
-                        if ur == p || ur == lv || ur == np {
+                        if loop_defs.contains(&body.resolve(u)) {
                             p_escaped = true;
                         }
                     });
@@ -2802,6 +2809,293 @@ fn make_hdr_args(plan: &ByteScanPlan, guard_params: &[Value], iv_val: Value, dir
     out
 }
 
+const BYTE_SCAN_PAGE_BYTES: u64 = 4096;
+const BYTE_SCAN_VEC_BYTES: u64 = 16;
+
+fn emit_scalar_byte_pred(body: &mut Body, blk: Block, byte_val: Value, pred: &BytePred) -> Value {
+    use nanorust_ir::IntCC;
+    match pred {
+        BytePred::Eq(scalar) => {
+            let c = body.append_inst(
+                blk,
+                InstData::Icmp {
+                    cond: IntCC::Eq,
+                    args: [byte_val, *scalar],
+                },
+                &[Type::I8],
+            );
+            body.inst_results(c)[0]
+        }
+        BytePred::EqConst(k) => {
+            let vk = body.append_inst(
+                blk,
+                InstData::Iconst {
+                    ty: Type::I8,
+                    imm: u128::from(*k),
+                },
+                &[Type::I8],
+            );
+            let vk = body.inst_results(vk)[0];
+            let c = body.append_inst(
+                blk,
+                InstData::Icmp {
+                    cond: IntCC::Eq,
+                    args: [byte_val, vk],
+                },
+                &[Type::I8],
+            );
+            body.inst_results(c)[0]
+        }
+        BytePred::UleConst(k) => {
+            let vk = body.append_inst(
+                blk,
+                InstData::Iconst {
+                    ty: Type::I8,
+                    imm: u128::from(*k),
+                },
+                &[Type::I8],
+            );
+            let vk = body.inst_results(vk)[0];
+            let c = body.append_inst(
+                blk,
+                InstData::Icmp {
+                    cond: IntCC::Ule,
+                    args: [byte_val, vk],
+                },
+                &[Type::I8],
+            );
+            body.inst_results(c)[0]
+        }
+        BytePred::UgeConst(k) => {
+            let vk = body.append_inst(
+                blk,
+                InstData::Iconst {
+                    ty: Type::I8,
+                    imm: u128::from(*k),
+                },
+                &[Type::I8],
+            );
+            let vk = body.inst_results(vk)[0];
+            let c = body.append_inst(
+                blk,
+                InstData::Icmp {
+                    cond: IntCC::Uge,
+                    args: [byte_val, vk],
+                },
+                &[Type::I8],
+            );
+            body.inst_results(c)[0]
+        }
+        BytePred::SltConst(k) => {
+            let vk = body.append_inst(
+                blk,
+                InstData::Iconst {
+                    ty: Type::I8,
+                    imm: u128::from(*k as u8),
+                },
+                &[Type::I8],
+            );
+            let vk = body.inst_results(vk)[0];
+            let c = body.append_inst(
+                blk,
+                InstData::Icmp {
+                    cond: IntCC::Slt,
+                    args: [byte_val, vk],
+                },
+                &[Type::I8],
+            );
+            body.inst_results(c)[0]
+        }
+        BytePred::SgtConst(k) => {
+            let vk = body.append_inst(
+                blk,
+                InstData::Iconst {
+                    ty: Type::I8,
+                    imm: u128::from(*k as u8),
+                },
+                &[Type::I8],
+            );
+            let vk = body.inst_results(vk)[0];
+            let c = body.append_inst(
+                blk,
+                InstData::Icmp {
+                    cond: IntCC::Sgt,
+                    args: [byte_val, vk],
+                },
+                &[Type::I8],
+            );
+            body.inst_results(c)[0]
+        }
+        BytePred::HighBit => {
+            let vz = body.append_inst(blk, InstData::Iconst { ty: Type::I8, imm: 0 }, &[Type::I8]);
+            let vz = body.inst_results(vz)[0];
+            let c = body.append_inst(
+                blk,
+                InstData::Icmp {
+                    cond: IntCC::Slt,
+                    args: [byte_val, vz],
+                },
+                &[Type::I8],
+            );
+            body.inst_results(c)[0]
+        }
+        BytePred::AddUle { add, bound } => {
+            let va = body.append_inst(
+                blk,
+                InstData::Iconst {
+                    ty: Type::I8,
+                    imm: u128::from(*add),
+                },
+                &[Type::I8],
+            );
+            let va = body.inst_results(va)[0];
+            let vb = body.append_inst(
+                blk,
+                InstData::Iconst {
+                    ty: Type::I8,
+                    imm: u128::from(*bound),
+                },
+                &[Type::I8],
+            );
+            let vb = body.inst_results(vb)[0];
+            let s = body.append_inst(
+                blk,
+                InstData::Binary {
+                    op: BinaryOp::Iadd,
+                    args: [byte_val, va],
+                },
+                &[Type::I8],
+            );
+            let s = body.inst_results(s)[0];
+            let c = body.append_inst(
+                blk,
+                InstData::Icmp {
+                    cond: IntCC::Ule,
+                    args: [s, vb],
+                },
+                &[Type::I8],
+            );
+            body.inst_results(c)[0]
+        }
+        BytePred::AddUge { add, bound } => {
+            let va = body.append_inst(
+                blk,
+                InstData::Iconst {
+                    ty: Type::I8,
+                    imm: u128::from(*add),
+                },
+                &[Type::I8],
+            );
+            let va = body.inst_results(va)[0];
+            let vb = body.append_inst(
+                blk,
+                InstData::Iconst {
+                    ty: Type::I8,
+                    imm: u128::from(*bound),
+                },
+                &[Type::I8],
+            );
+            let vb = body.inst_results(vb)[0];
+            let s = body.append_inst(
+                blk,
+                InstData::Binary {
+                    op: BinaryOp::Iadd,
+                    args: [byte_val, va],
+                },
+                &[Type::I8],
+            );
+            let s = body.inst_results(s)[0];
+            let c = body.append_inst(
+                blk,
+                InstData::Icmp {
+                    cond: IntCC::Uge,
+                    args: [s, vb],
+                },
+                &[Type::I8],
+            );
+            body.inst_results(c)[0]
+        }
+        BytePred::AndEq { mask, eq } => {
+            let vm = body.append_inst(
+                blk,
+                InstData::Iconst {
+                    ty: Type::I8,
+                    imm: u128::from(*mask),
+                },
+                &[Type::I8],
+            );
+            let vm = body.inst_results(vm)[0];
+            let ve = body.append_inst(
+                blk,
+                InstData::Iconst {
+                    ty: Type::I8,
+                    imm: u128::from(*eq),
+                },
+                &[Type::I8],
+            );
+            let ve = body.inst_results(ve)[0];
+            let m = body.append_inst(
+                blk,
+                InstData::Binary {
+                    op: BinaryOp::Band,
+                    args: [byte_val, vm],
+                },
+                &[Type::I8],
+            );
+            let m = body.inst_results(m)[0];
+            let c = body.append_inst(
+                blk,
+                InstData::Icmp {
+                    cond: IntCC::Eq,
+                    args: [m, ve],
+                },
+                &[Type::I8],
+            );
+            body.inst_results(c)[0]
+        }
+        BytePred::Not(inner) => {
+            let a = emit_scalar_byte_pred(body, blk, byte_val, inner);
+            let vz = body.append_inst(blk, InstData::Iconst { ty: Type::I8, imm: 0 }, &[Type::I8]);
+            let vz = body.inst_results(vz)[0];
+            let c = body.append_inst(
+                blk,
+                InstData::Icmp {
+                    cond: IntCC::Eq,
+                    args: [a, vz],
+                },
+                &[Type::I8],
+            );
+            body.inst_results(c)[0]
+        }
+        BytePred::Or(a, b) => {
+            let va = emit_scalar_byte_pred(body, blk, byte_val, a);
+            let vb = emit_scalar_byte_pred(body, blk, byte_val, b);
+            let r = body.append_inst(
+                blk,
+                InstData::Binary {
+                    op: BinaryOp::Bor,
+                    args: [va, vb],
+                },
+                &[Type::I8],
+            );
+            body.inst_results(r)[0]
+        }
+        BytePred::And(a, b) => {
+            let va = emit_scalar_byte_pred(body, blk, byte_val, a);
+            let vb = emit_scalar_byte_pred(body, blk, byte_val, b);
+            let r = body.append_inst(
+                blk,
+                InstData::Binary {
+                    op: BinaryOp::Band,
+                    args: [va, vb],
+                },
+                &[Type::I8],
+            );
+            body.inst_results(r)[0]
+        }
+    }
+}
+
 fn apply_byte_scan(body: &mut Body, plan: &ByteScanPlan) {
     use nanorust_ir::{CastOp, IntCC, MemFlags, UnaryOp};
     let init_args = body.block_call_args(plan.entry_call).to_vec();
@@ -2812,8 +3106,11 @@ fn apply_byte_scan(body: &mut Body, plan: &ByteScanPlan) {
         .collect();
     let guard = body.make_block();
     let check_v = body.make_block();
+    let vpage = body.make_block();
     let vloop = body.make_block();
     let vstep = body.make_block();
+    let vscalar = body.make_block();
+    let vscalar_step = body.make_block();
     let vhit = body.make_block();
 
     let mut guard_params: Vec<Value> = Vec::with_capacity(hdr_param_tys.len());
@@ -2995,14 +3292,34 @@ fn apply_byte_scan(body: &mut Body, plan: &ByteScanPlan) {
         &[plan.iv_ty],
     );
     let limit_v = body.inst_results(limit_v)[0];
+    let page_mask = body.append_inst(
+        check_v,
+        InstData::Iconst {
+            ty: Type::I64,
+            imm: u128::from(BYTE_SCAN_PAGE_BYTES - 1),
+        },
+        &[Type::I64],
+    );
+    let page_mask = body.inst_results(page_mask)[0];
+    let page_limit = body.append_inst(
+        check_v,
+        InstData::Iconst {
+            ty: Type::I64,
+            imm: u128::from(BYTE_SCAN_PAGE_BYTES - BYTE_SCAN_VEC_BYTES),
+        },
+        &[Type::I64],
+    );
+    let page_limit = body.inst_results(page_limit)[0];
+    let one_val = body.append_inst(check_v, InstData::Iconst { ty: plan.iv_ty, imm: 1 }, &[plan.iv_ty]);
+    let one_val = body.inst_results(one_val)[0];
 
-    let v_iv = body.append_block_param(vloop, plan.iv_ty);
+    let v_iv = body.append_block_param(vpage, plan.iv_ty);
     let v_ptr = match plan.addr {
         VecAddr::PtrIv => v_iv,
         VecAddr::Indexed { base, .. } => {
             let idx64 = if plan.iv_ty == Type::I32 {
                 let z = body.append_inst(
-                    vloop,
+                    vpage,
                     InstData::Cast {
                         op: CastOp::Zext,
                         to: Type::I64,
@@ -3015,7 +3332,7 @@ fn apply_byte_scan(body: &mut Body, plan: &ByteScanPlan) {
                 v_iv
             };
             let idx_ptr = body.append_inst(
-                vloop,
+                vpage,
                 InstData::Cast {
                     op: CastOp::Bitcast,
                     to: Type::Ptr,
@@ -3025,7 +3342,7 @@ fn apply_byte_scan(body: &mut Body, plan: &ByteScanPlan) {
             );
             let idx_ptr = body.inst_results(idx_ptr)[0];
             let p = body.append_inst(
-                vloop,
+                vpage,
                 InstData::Binary {
                     op: BinaryOp::Iadd,
                     args: [base, idx_ptr],
@@ -3035,6 +3352,66 @@ fn apply_byte_scan(body: &mut Body, plan: &ByteScanPlan) {
             body.inst_results(p)[0]
         }
     };
+    let addr_i64 = body.append_inst(
+        vpage,
+        InstData::Cast {
+            op: CastOp::Bitcast,
+            to: Type::I64,
+            arg: v_ptr,
+        },
+        &[Type::I64],
+    );
+    let mut eff_i64 = body.inst_results(addr_i64)[0];
+    if plan.load_offset != 0 {
+        let loff = body.append_inst(
+            vpage,
+            InstData::Iconst {
+                ty: Type::I64,
+                imm: (plan.load_offset as i64) as u128,
+            },
+            &[Type::I64],
+        );
+        let loff = body.inst_results(loff)[0];
+        let e = body.append_inst(
+            vpage,
+            InstData::Binary {
+                op: BinaryOp::Iadd,
+                args: [eff_i64, loff],
+            },
+            &[Type::I64],
+        );
+        eff_i64 = body.inst_results(e)[0];
+    }
+    let page_off = body.append_inst(
+        vpage,
+        InstData::Binary {
+            op: BinaryOp::Band,
+            args: [eff_i64, page_mask],
+        },
+        &[Type::I64],
+    );
+    let page_off = body.inst_results(page_off)[0];
+    let page_safe = body.append_inst(
+        vpage,
+        InstData::Icmp {
+            cond: IntCC::Ule,
+            args: [page_off, page_limit],
+        },
+        &[Type::I8],
+    );
+    let page_safe = body.inst_results(page_safe)[0];
+    let to_vloop_body = body.make_block_call(vloop, &[]);
+    let to_vscalar = body.make_block_call(vscalar, &[]);
+    body.append_inst(
+        vpage,
+        InstData::Brif {
+            cond: page_safe,
+            then_dest: to_vloop_body,
+            else_dest: to_vscalar,
+        },
+        &[],
+    );
+
     let vec_ld = body.append_inst(
         vloop,
         InstData::Load {
@@ -3070,13 +3447,13 @@ fn apply_byte_scan(body: &mut Body, plan: &ByteScanPlan) {
         body.inst_results(mm)[0]
     };
 
-    let to_vloop = body.make_block_call(vloop, &[guard_iv]);
+    let to_vpage = body.make_block_call(vpage, &[guard_iv]);
     let check_to_hdr = body.make_block_call(plan.header, &guard_params);
     body.append_inst(
         check_v,
         InstData::Brif {
             cond: c_vec_val,
-            then_dest: to_vloop,
+            then_dest: to_vpage,
             else_dest: check_to_hdr,
         },
         &[],
@@ -3112,7 +3489,40 @@ fn apply_byte_scan(body: &mut Body, plan: &ByteScanPlan) {
         &[Type::I8],
     );
     let c_more = body.inst_results(c_more)[0];
-    let back = body.make_block_call(vloop, &[v_next]);
+    let back = body.make_block_call(vpage, &[v_next]);
+
+    let scalar_ld = body.append_inst(
+        vscalar,
+        InstData::Load {
+            ty: Type::I8,
+            addr: v_ptr,
+            offset: plan.load_offset,
+            flags: MemFlags::aligned(1),
+        },
+        &[Type::I8],
+    );
+    let scalar_byte = body.inst_results(scalar_ld)[0];
+    let scalar_hit = emit_scalar_byte_pred(body, vscalar, scalar_byte, &plan.stop_pred);
+    let v_next1 = body.append_inst(
+        vscalar_step,
+        InstData::Binary {
+            op: BinaryOp::Iadd,
+            args: [v_iv, one_val],
+        },
+        &[plan.iv_ty],
+    );
+    let v_next1 = body.inst_results(v_next1)[0];
+    let c_more1 = body.append_inst(
+        vscalar_step,
+        InstData::Icmp {
+            cond: IntCC::Ule,
+            args: [v_next1, limit_v],
+        },
+        &[Type::I8],
+    );
+    let c_more1 = body.inst_results(c_more1)[0];
+    let back1 = body.make_block_call(vpage, &[v_next1]);
+    let to_vscalar_step = body.make_block_call(vscalar_step, &[]);
 
     let tz = body.append_inst(
         vhit,
@@ -3187,6 +3597,26 @@ fn apply_byte_scan(body: &mut Body, plan: &ByteScanPlan) {
         );
         let hit_to_done = body.make_block_call(vdone, &[hit_iv]);
         body.append_inst(vhit, InstData::Jump { dest: hit_to_done }, &[]);
+        let scalar_hit_to_done = body.make_block_call(vdone, &[v_iv]);
+        body.append_inst(
+            vscalar,
+            InstData::Brif {
+                cond: scalar_hit,
+                then_dest: scalar_hit_to_done,
+                else_dest: to_vscalar_step,
+            },
+            &[],
+        );
+        let scalar_step_to_done = body.make_block_call(vdone, &[v_next1]);
+        body.append_inst(
+            vscalar_step,
+            InstData::Brif {
+                cond: c_more1,
+                then_dest: back1,
+                else_dest: scalar_step_to_done,
+            },
+            &[],
+        );
 
         let moved = body.append_inst(
             vdone,
@@ -3237,21 +3667,27 @@ fn apply_byte_scan(body: &mut Body, plan: &ByteScanPlan) {
             crate::util::set_call(body, plan.entry_call, guard, &init_args);
             body.layout.insert(at, vstore);
             body.layout.insert(at, vdone);
-            body.layout.insert(at, vhit);
             body.layout.insert(at, vstep);
             body.layout.insert(at, vloop);
+            body.layout.insert(at, vpage);
             body.layout.insert(at, check_v);
             body.layout.insert(at, guard);
+            body.layout.push(vhit);
+            body.layout.push(vscalar);
+            body.layout.push(vscalar_step);
         } else {
             let done_to_hdr = body.make_block_call(plan.header, &hdr_args);
             body.append_inst(vdone, InstData::Jump { dest: done_to_hdr }, &[]);
             crate::util::set_call(body, plan.entry_call, guard, &init_args);
             body.layout.insert(at, vdone);
-            body.layout.insert(at, vhit);
             body.layout.insert(at, vstep);
             body.layout.insert(at, vloop);
+            body.layout.insert(at, vpage);
             body.layout.insert(at, check_v);
             body.layout.insert(at, guard);
+            body.layout.push(vhit);
+            body.layout.push(vscalar);
+            body.layout.push(vscalar_step);
         }
     } else {
         let step_args = make_hdr_args(plan, &guard_params, v_next, None);
@@ -3268,13 +3704,38 @@ fn apply_byte_scan(body: &mut Body, plan: &ByteScanPlan) {
         let hit_args = make_hdr_args(plan, &guard_params, hit_iv, None);
         let hit_to_hdr = body.make_block_call(plan.header, &hit_args);
         body.append_inst(vhit, InstData::Jump { dest: hit_to_hdr }, &[]);
+        let scalar_hit_args = make_hdr_args(plan, &guard_params, v_iv, None);
+        let scalar_hit_to_hdr = body.make_block_call(plan.header, &scalar_hit_args);
+        body.append_inst(
+            vscalar,
+            InstData::Brif {
+                cond: scalar_hit,
+                then_dest: scalar_hit_to_hdr,
+                else_dest: to_vscalar_step,
+            },
+            &[],
+        );
+        let scalar_step_args = make_hdr_args(plan, &guard_params, v_next1, None);
+        let scalar_step_to_hdr = body.make_block_call(plan.header, &scalar_step_args);
+        body.append_inst(
+            vscalar_step,
+            InstData::Brif {
+                cond: c_more1,
+                then_dest: back1,
+                else_dest: scalar_step_to_hdr,
+            },
+            &[],
+        );
 
         crate::util::set_call(body, plan.entry_call, guard, &init_args);
-        body.layout.insert(at, vhit);
         body.layout.insert(at, vstep);
         body.layout.insert(at, vloop);
+        body.layout.insert(at, vpage);
         body.layout.insert(at, check_v);
         body.layout.insert(at, guard);
+        body.layout.push(vhit);
+        body.layout.push(vscalar);
+        body.layout.push(vscalar_step);
     }
 }
 

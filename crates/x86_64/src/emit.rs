@@ -6654,7 +6654,18 @@ impl Frame {
             align_max = align_max.max(align);
             items.push((index as u32, size, align.max(1), slot_weights[index], false));
         }
+        let has_overaligned = align_max > STACK_ALIGN_BYTES;
         items.sort_unstable_by(|a, b| {
+            if has_overaligned {
+                let a_over = a.2 > STACK_ALIGN_BYTES;
+                let b_over = b.2 > STACK_ALIGN_BYTES;
+                if a_over != b_over {
+                    return b_over.cmp(&a_over);
+                }
+                if a_over && a.2 != b.2 {
+                    return b.2.cmp(&a.2);
+                }
+            }
             let lhs = u64::from(b.3) * u64::from(a.1.max(1));
             let rhs = u64::from(a.3) * u64::from(b.1.max(1));
             lhs.cmp(&rhs)

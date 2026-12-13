@@ -100,6 +100,7 @@ pub struct IterChain {
     pub out_item_ty: Ty,
 }
 
+#[derive(Clone)]
 pub struct Typeck {
     pub def: u32,
     pub file: u32,
@@ -589,13 +590,13 @@ impl<'a> Cx<'a> {
         }
         let head_k = self.world.tys.kind(zonked[0]);
         let is_iter_item = self.world.name(assoc) == "Item"
-            && (self.world.lang_def("iterator") == Some(parent) || self.world.path(parent) == "core::iter::traits::iterator::Iterator");
+            && (self.world.lang_def("iterator") == Some(parent) || self.world.path_eq(parent, "core::iter::traits::iterator::Iterator"));
         if head_k == K::Alias && is_iter_item {
             let inner_assoc = self.world.tys.a(zonked[0]);
             let inner_parent = self.world.def_parent[inner_assoc as usize];
             if self.world.name(inner_assoc) == "IntoIter"
                 && (self.world.lang_def("into_iter") == Some(inner_parent)
-                    || self.world.path(inner_parent) == "core::iter::traits::collect::IntoIterator")
+                    || self.world.path_eq(inner_parent, "core::iter::traits::collect::IntoIterator"))
             {
                 let inner_args = self.world.tys.args_of(zonked[0]).to_vec();
                 if let Some(into_item) = self.world.trait_assoc_def(inner_parent, "Item") {
@@ -7793,7 +7794,7 @@ impl<'a> Cx<'a> {
                     if self.world.ext.def_src.contains_key(&target) {
                         out.extend(self.world.ext_module_traits(target));
                     } else {
-                        for (&(m, _), &d) in &self.world.types_ns {
+                        for (&(m, _), &d) in self.world.types_ns.iter() {
                             if m == target && self.world.kind(d) == DefKind::Trait {
                                 out.push(d);
                             }
@@ -7837,9 +7838,9 @@ impl<'a> Cx<'a> {
             let parent = self.world.def_parent[assoc as usize];
             if self.world.name(assoc) == "IntoIter"
                 && (self.world.lang_def("into_iter") == Some(parent)
-                    || self.world.path(parent) == "core::iter::traits::collect::IntoIterator")
+                    || self.world.path_eq(parent, "core::iter::traits::collect::IntoIterator"))
                 && (self.world.lang_def("iterator") == Some(trait_def)
-                    || self.world.path(trait_def) == "core::iter::traits::iterator::Iterator")
+                    || self.world.path_eq(trait_def, "core::iter::traits::iterator::Iterator"))
             {
                 return Ok(true);
             }
@@ -7882,7 +7883,7 @@ impl<'a> Cx<'a> {
                     if bounds.iter().any(|(td, _)| *td == trait_def) {
                         return Ok(true);
                     }
-                    let is_into_iter = self.world.path(trait_def) == "core::iter::traits::collect::IntoIterator"
+                    let is_into_iter = self.world.path_eq(trait_def, "core::iter::traits::collect::IntoIterator")
                         || self.world.path_def("core::iter::IntoIterator") == Some(trait_def);
                     if is_into_iter
                         && let Some(iter_def) = self.world.lang_def("iterator")
@@ -7895,7 +7896,7 @@ impl<'a> Cx<'a> {
             }
         }
         if kind == K::Tuple {
-            let is_clone = self.world.lang_def("clone") == Some(trait_def) || self.world.path(trait_def) == "core::clone::Clone";
+            let is_clone = self.world.lang_def("clone") == Some(trait_def) || self.world.path_eq(trait_def, "core::clone::Clone");
             if is_clone {
                 let elems = self.world.tys.args_of(self_ty).to_vec();
                 for elem in elems {
@@ -8586,7 +8587,7 @@ impl<'a> Cx<'a> {
         }
         if local_matches.len() == 1 && ext_matches.is_empty() {
             let imp = local_matches[0];
-            let impl_self = self.world.impl_self[&imp];
+            let impl_self = (*self.world.impl_self)[&imp];
             let generic = self.fresh_args(imp)?;
             let pat = self.world.tys.subst(impl_self, &generic);
             let _ = self.unify(pat, self_ty);

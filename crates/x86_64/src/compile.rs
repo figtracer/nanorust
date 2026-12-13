@@ -5,7 +5,7 @@ use crate::lower::{
     ArgLoc, Lower, LowerScratch, Lowered, LoweredFunction, RelocTarget, XMM_COUNT, callee_saved_for, classify_params, classify_returns,
     int_arg_regs_for, unsupported,
 };
-use crate::minst::{LANDING_PAD_NONE, MInst};
+use crate::minst::{Amode, LANDING_PAD_NONE, MInst};
 use crate::minst::{gpr_preg, xmm_preg};
 use crate::regs::Gpr;
 use crate::regs::{Cond, Width};
@@ -141,24 +141,45 @@ fn rewire_stencil(func: &mut MachFunction<MInst>, module: &Module, id: FuncId, r
         }
     }
     if !back.is_empty() {
-        for index in 0..func.insts.len() {
-            if let MInst::Ret { uses } = &mut func.insts[index] {
-                let mut renamed = PRegSet::EMPTY;
-                for preg in uses.iter() {
-                    let target = back.iter().find(|(from, _)| *from == preg).map_or(preg, |(_, pin)| *pin);
-                    renamed.insert(target);
-                }
-                *uses = renamed;
-                let mut at = index;
-                while at > 0 {
-                    at -= 1;
-                    let MInst::Copy { dst, .. } = &mut func.insts[at] else {
-                        break;
-                    };
-                    if let Reg::Physical(preg) = *dst
-                        && let Some(&(_, pin)) = back.iter().find(|(from, _)| *from == preg)
-                    {
-                        *dst = Reg::Physical(pin);
+        for block in &func.blocks {
+            let start = block.insts_start as usize;
+            let end = block.insts_end as usize;
+            for index in start..end {
+                if let MInst::Ret { uses } = &mut func.insts[index] {
+                    let orig_uses = *uses;
+                    let mut renamed = PRegSet::EMPTY;
+                    for preg in orig_uses.iter() {
+                        let target = back.iter().find(|(from, _)| *from == preg).map_or(preg, |(_, pin)| *pin);
+                        renamed.insert(target);
+                    }
+                    *uses = renamed;
+                    let mut at = index;
+                    while at > start {
+                        at -= 1;
+                        let dst = match &mut func.insts[at] {
+                            MInst::Copy { dst, .. }
+                            | MInst::MovImm { dst, .. }
+                            | MInst::Lea {
+                                dst,
+                                src: Amode::Slot { .. } | Amode::Symbol { .. },
+                            }
+                            | MInst::Load {
+                                dst,
+                                src: Amode::Symbol { .. },
+                                ..
+                            }
+                            | MInst::AluImm { op: AluOp::Add, dst, .. } => dst,
+                            _ => break,
+                        };
+                        let Reg::Physical(preg) = *dst else {
+                            break;
+                        };
+                        if !orig_uses.contains(preg) {
+                            break;
+                        }
+                        if let Some(&(_, pin)) = back.iter().find(|(from, _)| *from == preg) {
+                            *dst = Reg::Physical(pin);
+                        }
                     }
                 }
             }

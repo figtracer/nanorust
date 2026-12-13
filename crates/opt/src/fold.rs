@@ -768,6 +768,7 @@ struct Folder<'a> {
     module: &'a Module,
     repl: Repl,
     changed: bool,
+    cur_term: Option<Inst>,
 }
 
 thread_local! {
@@ -779,6 +780,7 @@ pub fn run(module: &Module, body: &mut Body) -> bool {
         module,
         repl: Repl::new(body),
         changed: false,
+        cur_term: None,
     };
     FOLD_SCRATCH.with(|cell| {
         let mut guard = cell.borrow_mut();
@@ -788,6 +790,7 @@ pub fn run(module: &Module, body: &mut Body) -> bool {
             let mut out = std::mem::take(&mut body.blocks[block.index()].insts);
             scratch.clear();
             scratch.extend_from_slice(&out);
+            folder.cur_term = scratch.last().copied();
             out.clear();
             for inst in scratch.iter().copied() {
                 folder.repl.rewrite_inst(body, inst);
@@ -808,6 +811,7 @@ pub fn run(module: &Module, body: &mut Body) -> bool {
             let mut out = std::mem::take(&mut body.blocks[block.index()].insts);
             scratch.clear();
             scratch.extend_from_slice(&out);
+            folder.cur_term = scratch.last().copied();
             out.clear();
             for inst in scratch.iter().copied() {
                 folder.repl.rewrite_inst(body, inst);
@@ -2957,8 +2961,18 @@ impl Folder<'_> {
                 && let Some(InstData::Binary { op, args: inner }) = def_data(body, args[0])
             {
                 let mask = ty.mask();
+                let keep_countdown = |val: Value| -> bool {
+                    k == 0
+                        && self.cur_term.is_some_and(|term| {
+                            if let InstData::Brif { then_dest, else_dest, .. } = body.insts[term.index()] {
+                                body.block_call_args(then_dest).contains(&val) || body.block_call_args(else_dest).contains(&val)
+                            } else {
+                                false
+                            }
+                        })
+                };
                 match (op, iconst_of(body, inner[0]), iconst_of(body, inner[1])) {
-                    (BinaryOp::Iadd, _, Some(k1)) => {
+                    (BinaryOp::Iadd, _, Some(k1)) if !((k1 & mask) == mask && keep_countdown(args[0])) => {
                         let rhs = iconst(body, out, ty, k.wrapping_sub(k1) & mask);
                         return self.mutate(
                             body,
@@ -2969,7 +2983,7 @@ impl Folder<'_> {
                             },
                         );
                     }
-                    (BinaryOp::Isub, _, Some(k1)) => {
+                    (BinaryOp::Isub, _, Some(k1)) if !((k1 & mask) == 1 && keep_countdown(args[0])) => {
                         let rhs = iconst(body, out, ty, k.wrapping_add(k1) & mask);
                         return self.mutate(
                             body,
