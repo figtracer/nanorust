@@ -5,31 +5,36 @@ pub const SHAPE_SEED_SALT: u64 = 0x7368_6170_6573_0001;
 pub const SHAPE_MODULE_PER_MILLE: u64 = 600;
 pub const SHAPE_PER_MILLE: u64 = 60;
 pub const SHAPE_STEP_COST: u64 = 12;
+pub const FLAT_PER_MILLE: u64 = 120;
+pub const FLAT_HUGE_PER_MILLE: u64 = 300;
+pub const FLAT_INSTS: u64 = 90;
+pub const FLAT_HUGE_INSTS: u64 = 500;
 
 type Emit<G> = dyn Fn(&mut G, &mut FunctionBuilder);
 
 impl FunctionGen<'_> {
     pub(super) fn shape(&mut self, builder: &mut FunctionBuilder, depth: u32) {
+        let loops = u64::from(!self.flat);
         let libc = u64::from(self.libc.is_some());
         let frame = u64::from(!self.big_frame);
         let table: &[(u64, &Emit<Self>)] = &[
-            (6, &Self::byte_scan),
-            (5, &Self::byte_compare),
-            (5, &Self::reduce_loop),
-            (3, &Self::zero_check),
+            (6 * loops, &Self::byte_scan),
+            (5 * loops, &Self::byte_compare),
+            (5 * loops, &Self::reduce_loop),
+            (3 * loops, &Self::zero_check),
             (3, &Self::select_slots),
-            (3, &move |this, builder| this.phased_loop(builder, depth)),
+            (3 * loops, &move |this, builder| this.phased_loop(builder, depth)),
             (4 * libc, &Self::libc_compare),
             (3 * libc, &Self::heap),
             (4, &Self::idiom),
-            (3, &Self::range_facts),
+            (3 * loops, &Self::range_facts),
             (2, &Self::unreachable_arm),
             (4, &Self::fused),
             (3, &Self::const_load),
             (3, &Self::record_call),
             (frame, &Self::big_frame),
-            (2, &Self::fill_single),
-            (2, &Self::promoted_cell),
+            (2 * loops, &Self::fill_single),
+            (2 * loops, &Self::promoted_cell),
         ];
         let weights: Vec<u64> = table.iter().map(|(weight, _)| *weight).collect();
         table[self.shape.weighted(&weights)].1(self, builder);

@@ -11,7 +11,7 @@ mod peepholes;
 mod shapes;
 
 use calls::{Helpers, LIBC_PER_MILLE, Libc, declare_helpers, declare_libc};
-use shapes::{SHAPE_MODULE_PER_MILLE, SHAPE_PER_MILLE, SHAPE_SEED_SALT};
+use shapes::{FLAT_HUGE_INSTS, FLAT_HUGE_PER_MILLE, FLAT_INSTS, FLAT_PER_MILLE, SHAPE_MODULE_PER_MILLE, SHAPE_PER_MILLE, SHAPE_SEED_SALT};
 
 pub const FUNCTIONS_MAX: u64 = 5;
 pub const ARM_SEED_SALT: u64 = 0x6172_6d6f_7073_0001;
@@ -131,6 +131,7 @@ struct FunctionGen<'a> {
     shapes: bool,
     libc: Option<Libc>,
     helpers: Option<Helpers>,
+    flat: bool,
     big_frame: bool,
 }
 
@@ -220,6 +221,7 @@ pub fn generate(seed: u64) -> Generated {
         let entry = builder.entry_block();
         let mut pool: Vec<Value> = builder.block_params(entry).to_vec();
         let noalias = if noalias { pool.pop() } else { None };
+        let flat = shapes && !tiny && shape.chance(FLAT_PER_MILLE);
         let mut function = FunctionGen {
             features,
             scalars: scalars.clone(),
@@ -242,6 +244,7 @@ pub fn generate(seed: u64) -> Generated {
             shapes,
             libc,
             helpers,
+            flat,
             big_frame: false,
         };
         let slots = function.prng.between(0, SLOTS_MAX);
@@ -258,14 +261,14 @@ pub fn generate(seed: u64) -> Generated {
             let length = builder.iconst(Type::I64, u128::from(SLOT_BYTES));
             builder.memset(addr, zero, length);
         }
-        let filled = if side.chance(FILL_PER_MILLE) {
+        let filled = if side.chance(FILL_PER_MILLE) && !flat {
             let variants = shapes.then_some(&mut *function.shape);
             fill_loop(&mut builder, &mut side, &function.pool, variants)
         } else {
             Vec::new()
         };
         function.region(&mut builder, 0);
-        let invoke_vals = if !declared.is_empty() && !tiny && invoke_prng.chance(INVOKE_PER_MILLE) {
+        let invoke_vals = if !declared.is_empty() && !tiny && invoke_prng.chance(INVOKE_PER_MILLE) && !flat {
             function.emit_invoke_patterns(&mut builder, &mut invoke_prng)
         } else {
             Vec::new()
@@ -1385,12 +1388,23 @@ impl FunctionGen<'_> {
 
     fn region(&mut self, builder: &mut FunctionBuilder, depth: u32) {
         let count = self.prng.between(1, if self.tiny { 4 } else { INSTS_PER_REGION_MAX });
+        let count = if self.flat && depth == 0 {
+            if self.shape.chance(FLAT_HUGE_PER_MILLE) {
+                FLAT_HUGE_INSTS
+            } else {
+                FLAT_INSTS
+            }
+        } else {
+            count
+        };
         for _ in 0..count {
             if self.shapes && !self.tiny && self.shape.chance(SHAPE_PER_MILLE) {
                 self.shape(builder, depth);
             }
             let nested = if depth < REGION_DEPTH_MAX && !self.tiny { 1 } else { 0 };
-            match self.prng.weighted(&[20, 2 * nested, 2 * nested, nested]) {
+            let nested = if self.flat && depth > 0 { 0 } else { nested };
+            let loops = if self.flat { 0 } else { 2 * nested };
+            match self.prng.weighted(&[20, 2 * nested, loops, nested]) {
                 0 => self.inst(builder),
                 1 => self.diamond(builder, depth),
                 2 => self.counted_loop(builder, depth),
