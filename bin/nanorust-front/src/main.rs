@@ -1010,14 +1010,11 @@ fn cmd_compile_crate(args: &[String]) -> ExitCode {
     let mut ws_maps: Vec<std::collections::BTreeMap<std::path::PathBuf, SourceFile>> =
         (0..ws_raw.len()).map(|_| std::collections::BTreeMap::new()).collect();
     if !ws_flat.is_empty() {
-        let workers = if ws_flat.len() < 4 {
+        let max_workers = nanorust_front::program::max_threads();
+        let workers = if ws_flat.len() < 2 || max_workers < 2 {
             1
         } else {
-            std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(1)
-                .min(ws_flat.len())
-                .min(4)
+            max_workers.min(ws_flat.len())
         };
         let dep_libs: Vec<&nanorust_syntax::expand::Library> = ws_raw.iter().map(|d| &d.lib).collect();
         if workers <= 1 {
@@ -1040,22 +1037,36 @@ fn cmd_compile_crate(args: &[String]) -> ExitCode {
                 }
             }
         } else {
-            let chunk_size = ws_flat.len().div_ceil(workers);
-            let mut results: Vec<Vec<(usize, bool, std::path::PathBuf, SourceFile)>> = Vec::new();
+            let mut order: Vec<(usize, usize)> = ws_flat.iter().enumerate().map(|(i, (_, _, _, t))| (i, t.len())).collect();
+            order.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let order_ref = &order;
+            let next_ref = &next;
+            let flat_ref = &ws_flat;
+            type WsSlot = (usize, bool, std::path::PathBuf, SourceFile);
+            type WsBatchItem = (usize, usize, bool, std::path::PathBuf, SourceFile);
+            let mut slots: Vec<Option<WsSlot>> = (0..ws_flat.len()).map(|_| None).collect();
+            let mut results: Vec<Vec<WsBatchItem>> = Vec::with_capacity(workers);
             std::thread::scope(|scope| {
-                let mut handles = Vec::new();
-                for chunk in ws_flat.chunks(chunk_size) {
+                let mut handles = Vec::with_capacity(workers);
+                for _ in 0..workers {
                     let cfg_ref = &cfg;
                     let env_ref = &env_vars;
                     let libs_ref = &dep_libs;
                     handles.push(scope.spawn(move || {
-                        let mut out = Vec::with_capacity(chunk.len());
+                        let mut out = Vec::new();
                         let mod_read = |p: &str| std::fs::read(p).ok();
                         let mod_env = MacroEnv {
                             env: Some(env_ref),
                             read_file: Some(&mod_read),
                         };
-                        for (idx, is_root, p, text) in chunk {
+                        loop {
+                            let pos = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if pos >= order_ref.len() {
+                                break;
+                            }
+                            let slot_idx = order_ref[pos].0;
+                            let (idx, is_root, p, text) = &flat_ref[slot_idx];
                             let path_str = p.to_string_lossy().into_owned();
                             let dl = (!libs_ref[*idx].is_empty()).then_some(libs_ref[*idx]);
                             let sf = if dl.is_none()
@@ -1077,7 +1088,7 @@ fn cmd_compile_crate(args: &[String]) -> ExitCode {
                             } else {
                                 expand_file_with_library(&path_str, text, edition, true, Some(cfg_ref), &mod_env, dl)
                             };
-                            out.push((*idx, *is_root, p.clone(), sf));
+                            out.push((slot_idx, *idx, *is_root, p.clone(), sf));
                         }
                         out
                     }));
@@ -1089,12 +1100,15 @@ fn cmd_compile_crate(args: &[String]) -> ExitCode {
                 }
             });
             for batch in results {
-                for (idx, is_root, p, sf) in batch {
-                    if is_root {
-                        ws_roots[idx] = Some(sf);
-                    } else {
-                        ws_maps[idx].insert(p, sf);
-                    }
+                for (slot_idx, idx, is_root, p, sf) in batch {
+                    slots[slot_idx] = Some((idx, is_root, p, sf));
+                }
+            }
+            for (idx, is_root, p, sf) in slots.into_iter().flatten() {
+                if is_root {
+                    ws_roots[idx] = Some(sf);
+                } else {
+                    ws_maps[idx].insert(p, sf);
                 }
             }
         }
@@ -1113,14 +1127,11 @@ fn cmd_compile_crate(args: &[String]) -> ExitCode {
         std::collections::HashMap::with_capacity(raw_sources.len());
     if !raw_sources.is_empty() {
         let total_bytes: usize = raw_sources.iter().map(|(_, t)| t.len()).sum();
-        let workers = if raw_sources.len() < 4 || total_bytes < 64 * 1024 {
+        let max_workers = nanorust_front::program::max_threads();
+        let workers = if raw_sources.len() < 2 || total_bytes < 16 * 1024 || max_workers < 2 {
             1
         } else {
-            std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(1)
-                .min(raw_sources.len())
-                .min(4)
+            max_workers.min(raw_sources.len())
         };
         if workers <= 1 {
             for (p, text) in raw_sources {
@@ -1129,24 +1140,36 @@ fn cmd_compile_crate(args: &[String]) -> ExitCode {
                 preloaded.insert(p, sf);
             }
         } else {
-            let chunk_size = raw_sources.len().div_ceil(workers);
-            let mut results: Vec<Vec<(std::path::PathBuf, SourceFile)>> = Vec::new();
+            let mut order: Vec<(usize, usize)> = raw_sources.iter().enumerate().map(|(i, (_, t))| (i, t.len())).collect();
+            order.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let order_ref = &order;
+            let next_ref = &next;
+            let raw_ref = &raw_sources;
+            let mut slots: Vec<Option<(std::path::PathBuf, SourceFile)>> = (0..raw_sources.len()).map(|_| None).collect();
+            let mut results: Vec<Vec<(usize, std::path::PathBuf, SourceFile)>> = Vec::with_capacity(workers);
             std::thread::scope(|scope| {
-                let mut handles = Vec::new();
-                for chunk in raw_sources.chunks(chunk_size) {
+                let mut handles = Vec::with_capacity(workers);
+                for _ in 0..workers {
                     let cfg_ref = &cfg;
                     let env_ref = &env_vars;
                     handles.push(scope.spawn(move || {
-                        let mut out = Vec::with_capacity(chunk.len());
+                        let mut out = Vec::new();
                         let mod_read = |p: &str| std::fs::read(p).ok();
                         let mod_env = MacroEnv {
                             env: Some(env_ref),
                             read_file: Some(&mod_read),
                         };
-                        for (p, text) in chunk {
+                        loop {
+                            let pos = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if pos >= order_ref.len() {
+                                break;
+                            }
+                            let slot_idx = order_ref[pos].0;
+                            let (p, text) = &raw_ref[slot_idx];
                             let path_str = p.to_string_lossy().into_owned();
                             let sf = expand_file_with_library(&path_str, text, edition, true, Some(cfg_ref), &mod_env, lib_ref);
-                            out.push((p.clone(), sf));
+                            out.push((slot_idx, p.clone(), sf));
                         }
                         out
                     }));
@@ -1158,9 +1181,12 @@ fn cmd_compile_crate(args: &[String]) -> ExitCode {
                 }
             });
             for batch in results {
-                for (p, sf) in batch {
-                    preloaded.insert(p, sf);
+                for (slot_idx, p, sf) in batch {
+                    slots[slot_idx] = Some((p, sf));
                 }
+            }
+            for (p, sf) in slots.into_iter().flatten() {
+                preloaded.insert(p, sf);
             }
         }
     }

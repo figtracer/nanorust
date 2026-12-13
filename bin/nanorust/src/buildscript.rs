@@ -20,7 +20,7 @@ pub const REAL_SUFFIX: &str = ".nanorust-real";
 pub const REAL_DIRECTORY: &str = ".nanorust-real";
 pub const DIGEST_SUFFIX: &str = ".nanorust-digest";
 pub const OUT_FILES_MAX: usize = 20000;
-pub const RECORD_THREADS_MAX: usize = 16;
+pub const RECORD_THREADS_MAX: usize = 256;
 pub const DETACHED_SCRIPT_BYTES_MIN: u64 = 256 * 1024;
 pub const DETACHED_SCRIPT_FILES_MIN: usize = 16;
 pub const DETACHED_WATCH_FILES_MIN: usize = 32;
@@ -347,11 +347,7 @@ fn restore(context: &Context, run: &ScriptRun) -> Result<(Vec<u8>, Vec<u8>), Str
         }
         Ok(())
     };
-    let workers = std::thread::available_parallelism()
-        .map(usize::from)
-        .unwrap_or(4)
-        .min(RECORD_THREADS_MAX)
-        .min(run.files.len());
+    let workers = crate::noop::max_workers().min(RECORD_THREADS_MAX).min(run.files.len());
     if workers <= 1 || run.files.len() < 8 {
         for file in &run.files {
             restore_one(file)?;
@@ -529,10 +525,7 @@ fn record(context: &Context, stdout: &[u8], stderr: &[u8], started: SystemTime) 
         .filter(|ws| context.store.ws_alias_allowed(ws, context.roots.get(Root::Target)))
         .map(|ws| (context.store.ws_alias_path(ws), ws.to_string()));
     let threads = if names.len() >= 16 {
-        std::thread::available_parallelism()
-            .map_or(1, |cores| cores.get())
-            .clamp(1, RECORD_THREADS_MAX)
-            .min(names.len())
+        crate::noop::max_workers().min(RECORD_THREADS_MAX).min(names.len())
     } else {
         1
     };

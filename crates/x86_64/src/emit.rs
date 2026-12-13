@@ -6455,34 +6455,69 @@ impl Frame {
             }
         }
         let mut cursor = u64::from(outgoing_bytes);
-        refill(&mut self.spill_offsets, spill_slots as usize, 0);
-        for (slot, &wide) in wide_slot.iter().enumerate() {
-            if wide {
-                cursor = cursor.next_multiple_of(u64::from(SPILL_SLOT_BYTES));
-                self.spill_offsets[slot] = cursor as u32;
-                cursor += u64::from(SPILL_SLOT_BYTES);
-            }
-        }
-        for (slot, &wide) in wide_slot.iter().enumerate() {
-            if !wide {
-                cursor = cursor.next_multiple_of(8);
-                self.spill_offsets[slot] = cursor as u32;
-                cursor += 8;
-            }
-        }
-        if cursor > u64::from(FRAME_BYTES_MAX) {
-            return false;
-        }
         let mut align_max = STACK_ALIGN_BYTES.max(outgoing_align);
+        let has_overaligned = slots.iter().any(|&(_, align)| align > STACK_ALIGN_BYTES);
+        refill(&mut self.spill_offsets, spill_slots as usize, 0);
         self.slot_offsets.clear();
-        for &(size, align) in slots {
-            assert!(align.is_power_of_two());
-            align_max = align_max.max(align);
-            cursor = cursor.next_multiple_of(u64::from(align.max(1)));
-            self.slot_offsets.push(cursor as u32);
-            cursor += u64::from(size);
+        if has_overaligned {
+            self.slot_offsets.resize(slots.len(), 0);
+            let mut order: Vec<usize> = (0..slots.len()).collect();
+            order.sort_by(|&a, &b| slots[b].1.cmp(&slots[a].1).then(a.cmp(&b)));
+            for idx in order {
+                let (size, align) = slots[idx];
+                assert!(align.is_power_of_two());
+                align_max = align_max.max(align);
+                cursor = cursor.next_multiple_of(u64::from(align.max(1)));
+                self.slot_offsets[idx] = cursor as u32;
+                cursor += u64::from(size);
+                if cursor > u64::from(FRAME_BYTES_MAX) {
+                    return false;
+                }
+            }
+            for (slot, &wide) in wide_slot.iter().enumerate() {
+                if wide {
+                    cursor = cursor.next_multiple_of(u64::from(SPILL_SLOT_BYTES));
+                    self.spill_offsets[slot] = cursor as u32;
+                    cursor += u64::from(SPILL_SLOT_BYTES);
+                }
+            }
+            for (slot, &wide) in wide_slot.iter().enumerate() {
+                if !wide {
+                    cursor = cursor.next_multiple_of(8);
+                    self.spill_offsets[slot] = cursor as u32;
+                    cursor += 8;
+                }
+            }
             if cursor > u64::from(FRAME_BYTES_MAX) {
                 return false;
+            }
+        } else {
+            for (slot, &wide) in wide_slot.iter().enumerate() {
+                if wide {
+                    cursor = cursor.next_multiple_of(u64::from(SPILL_SLOT_BYTES));
+                    self.spill_offsets[slot] = cursor as u32;
+                    cursor += u64::from(SPILL_SLOT_BYTES);
+                }
+            }
+            for (slot, &wide) in wide_slot.iter().enumerate() {
+                if !wide {
+                    cursor = cursor.next_multiple_of(8);
+                    self.spill_offsets[slot] = cursor as u32;
+                    cursor += 8;
+                }
+            }
+            if cursor > u64::from(FRAME_BYTES_MAX) {
+                return false;
+            }
+            for &(size, align) in slots {
+                assert!(align.is_power_of_two());
+                align_max = align_max.max(align);
+                cursor = cursor.next_multiple_of(u64::from(align.max(1)));
+                self.slot_offsets.push(cursor as u32);
+                cursor += u64::from(size);
+                if cursor > u64::from(FRAME_BYTES_MAX) {
+                    return false;
+                }
             }
         }
         let frame_pointer = align_max > STACK_ALIGN_BYTES;

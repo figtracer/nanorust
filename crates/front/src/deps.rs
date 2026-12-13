@@ -27,7 +27,7 @@ fn deps_strict() -> bool {
 #[derive(Default)]
 pub struct Ext {
     pub recs: Vec<Record<'static>>,
-    pub universe: Option<nanorust_export::Universe<'static>>,
+    pub universe: Option<Arc<nanorust_export::Universe<'static>>>,
     pub impls_by_self: FastMap<u128, Vec<(u16, u32)>>,
     pub monos_by_def: FastMap<u128, Vec<(u16, u32)>>,
     pub lang: FastMap<String, u128>,
@@ -88,6 +88,17 @@ pub struct Ext {
     pub(crate) local_trait_methods: FastMap<u32, Vec<(u32, u32)>>,
     pub(crate) param_kinds_pool: Vec<u8>,
     pub(crate) param_kinds_ranges: FastMap<u32, (u32, u16)>,
+}
+
+pub type ExtImplMethod = (String, u32, bool, Option<(String, u32, u32)>);
+
+#[derive(Clone)]
+pub struct ExtImplInfo {
+    pub impl_def: u32,
+    pub self_ty: Ty,
+    pub trait_def: Option<u32>,
+    pub trait_args: Vec<Ty>,
+    pub methods: Vec<ExtImplMethod>,
 }
 
 #[derive(Clone, Debug)]
@@ -390,7 +401,7 @@ impl World {
             }
             self.ext.recs.push(*rec);
         }
-        self.ext.universe = Some(universe);
+        self.ext.universe = Some(Arc::new(universe));
         self.refresh_marker_hashes();
         Ok(())
     }
@@ -770,6 +781,225 @@ impl World {
             rec.trait_impls(trait_hash)
                 .any(|order| rec.u128(S::ImplSimple, rec.u32(S::ImplOrder, order) as usize) == simple)
         })
+    }
+
+    pub fn ext_module_traits(&mut self, module_def: u32) -> Vec<u32> {
+        let mut out = Vec::new();
+        let Some(&(rec_id, row)) = self.ext.def_src.get(&module_def) else {
+            return out;
+        };
+        let Some(universe) = self.ext.universe.as_ref().map(Arc::clone) else {
+            return out;
+        };
+        let home = universe.home(nanorust_export::Def {
+            record: rec_id as u32,
+            def: row,
+        });
+        let rec = &universe.records[home.record as usize];
+        let mut hashes: Vec<u128> = Vec::new();
+        for crow in rec.children(home.def) {
+            if rec.u8(S::ChildFlags, crow) & schema::CHILD_NS_TYPE == 0 {
+                continue;
+            }
+            let res = rec.u32(S::ChildRes, crow);
+            if res == NONE {
+                continue;
+            }
+            let target = universe.home(nanorust_export::Def {
+                record: home.record,
+                def: res,
+            });
+            let trec = &universe.records[target.record as usize];
+            if map_kind(trec.def_kind(target.def)) == Some(DefKind::Trait) {
+                hashes.push(trec.def_hash(target.def));
+            }
+        }
+        for hash in hashes {
+            if let Some(def) = self.def_for_hash(hash) {
+                out.push(def);
+            }
+        }
+        out
+    }
+
+    pub fn ext_crate_source_root(&self, rec_id: u16) -> Option<std::path::PathBuf> {
+        let rec = self.ext.recs.get(rec_id as usize)?;
+        let krate = rec.krate();
+        if matches!(
+            krate,
+            "core"
+                | "alloc"
+                | "std"
+                | "proc_macro"
+                | "test"
+                | "panic_unwind"
+                | "panic_abort"
+                | "unwind"
+                | "libc"
+                | "compiler_builtins"
+                | "rustc_std_workspace_core"
+                | "rustc_std_workspace_alloc"
+                | "rustc_std_workspace_std"
+                | "hashbrown"
+                | "std_detect"
+                | "object"
+                | "gimli"
+                | "addr2line"
+                | "adler2"
+                | "miniz_oxide"
+                | "memchr"
+                | "rustc_demangle"
+                | "cfg_if"
+        ) {
+            return None;
+        }
+        if rec.rows(S::DefSpanFile) == 0 {
+            return None;
+        }
+        let mut best_lib: Option<(usize, std::path::PathBuf)> = None;
+        let mut first_existing: Option<std::path::PathBuf> = None;
+        let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for row in 0..rec.defs() {
+            let Some((file, _, _)) = rec.def_span(row as u32) else {
+                continue;
+            };
+            if file.is_empty() || file.starts_with('<') || file.starts_with("/rustc/") || !seen.insert(file.to_string()) {
+                continue;
+            }
+            let p = std::path::PathBuf::from(file);
+            if !p.is_file() {
+                continue;
+            }
+            if p.file_name().and_then(|n| n.to_str()) == Some("lib.rs") {
+                let flen = file.len();
+                if best_lib.as_ref().is_none_or(|(bl, _)| flen < *bl) {
+                    best_lib = Some((flen, p.clone()));
+                }
+            }
+            if first_existing.is_none() {
+                first_existing = Some(p);
+            }
+        }
+        if let Some((_, b)) = best_lib {
+            return Some(b);
+        }
+        if let Some(p) = first_existing {
+            let mut cur = p.parent();
+            while let Some(dir) = cur {
+                let candidate = dir.join("lib.rs");
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+                let src_candidate = dir.join("src").join("lib.rs");
+                if src_candidate.is_file() {
+                    return Some(src_candidate);
+                }
+                cur = dir.parent();
+            }
+            return Some(p);
+        }
+        None
+    }
+
+    pub fn ext_param_syms(&mut self, def: u32) -> Vec<u32> {
+        let Some(&(rec_id, row)) = self.ext.def_src.get(&def) else {
+            return Vec::new();
+        };
+        let rec = self.ext.recs[rec_id as usize];
+        let generics = rec.def_generics(row);
+        let total = generics_count(&rec, generics) as usize;
+        if total == 0 {
+            return Vec::new();
+        }
+        let mut collected: Vec<(usize, Option<String>)> = Vec::with_capacity(total);
+        fn gather(rec: &Record, g: u32, out: &mut Vec<(usize, Option<String>)>) {
+            if g == NONE {
+                return;
+            }
+            gather(rec, rec.u32(S::GenParent, g as usize), out);
+            for at in rec.csr(S::GenParamStart, g as usize) {
+                let idx = rec.u32(S::ParamIndex, at) as usize;
+                let kind = rec.u8(S::ParamKind, at);
+                if kind == schema::PARAM_LIFETIME {
+                    out.push((idx, None));
+                } else {
+                    out.push((idx, Some(rec.str(rec.u32(S::ParamName, at)).to_string())));
+                }
+            }
+        }
+        gather(&rec, generics, &mut collected);
+        let mut out = vec![NONE; total];
+        for (idx, name_opt) in collected {
+            if idx < out.len()
+                && let Some(name) = name_opt
+            {
+                out[idx] = self.syms.intern(&name);
+            }
+        }
+        out
+    }
+
+    pub fn ext_rec_impls(&mut self, rec_id: u16) -> Vec<ExtImplInfo> {
+        let mut out = Vec::new();
+        let Some(&rec) = self.ext.recs.get(rec_id as usize) else {
+            return out;
+        };
+        let rows = rec.rows(S::ImplDef);
+        for row in 0..rows {
+            let impl_row = rec.u32(S::ImplDef, row);
+            if rec.def_flags(impl_row) & schema::DEF_FOREIGN != 0 {
+                continue;
+            }
+            let Some(impl_def) = self.def_for_hash(rec.def_hash(impl_row)) else {
+                continue;
+            };
+            let Some(self_ty) = self.rec_ty(rec_id, rec.u32(S::ImplSelf, row)) else {
+                continue;
+            };
+            let tr_row = rec.u32(S::ImplTrait, row);
+            let trait_def = if tr_row == NONE {
+                None
+            } else {
+                self.def_for_hash(rec.def_hash(tr_row))
+            };
+            let trait_args = if trait_def.is_some() {
+                let list_id = rec.u32(S::ImplList, row);
+                if list_id == NONE {
+                    Vec::new()
+                } else {
+                    self.rec_args(rec_id, list_id)
+                        .map(|a| a.into_iter().skip(1).collect())
+                        .unwrap_or_default()
+                }
+            } else {
+                Vec::new()
+            };
+            let mut methods = Vec::new();
+            let assoc_list = rec.u32(S::ImplAssoc, row);
+            if assoc_list != NONE {
+                for item in rec.list(assoc_list) {
+                    let item = item as usize;
+                    if rec.u8(S::AssocKind, item) != schema::ASSOC_FN {
+                        continue;
+                    }
+                    let mname = rec.str(rec.u32(S::AssocName, item)).to_string();
+                    let fn_row = rec.u32(S::AssocDef, item);
+                    let has_self = rec.u8(S::AssocFlags, item) & schema::ASSOC_HAS_SELF != 0;
+                    let span = rec.def_span(fn_row).map(|(f, lo, hi)| (f.to_string(), lo, hi));
+                    if let Some(fn_def) = self.def_for_hash(rec.def_hash(fn_row)) {
+                        methods.push((mname, fn_def, has_self, span));
+                    }
+                }
+            }
+            out.push(ExtImplInfo {
+                impl_def,
+                self_ty,
+                trait_def,
+                trait_args,
+                methods,
+            });
+        }
+        out
     }
 
     pub fn ext_child(&mut self, module: u32, name: &str, types: bool) -> Option<u32> {
@@ -1353,7 +1583,8 @@ impl World {
         let sized_hash = self.ext.lang.get("sized").copied();
         if let Some(sh) = sized_hash {
             let preds: Vec<u32> = rec.list(rec.u32(S::GenPreds, generics as usize)).collect();
-            for pid in preds {
+            for item in preds {
+                let (_, pid) = untag(item);
                 let pid = pid as usize;
                 if rec.u8(S::PredKind, pid) != schema::Pred::Trait as u8 {
                     continue;

@@ -1056,8 +1056,7 @@ fn build_dir_bin_index(deps_dir: &Path, cache_path: &Path, mtime: i64, ctime: i6
         }
     }
     link_stems.sort_by(|a, b| a.0.cmp(&b.0));
-    let workers = crate::noop::parallelism().min(8).min(link_stems.len().max(1));
-    let chunk = link_stems.len().div_ceil(workers).max(1);
+    let workers = crate::noop::max_workers().min(link_stems.len().max(1));
     let mut entries: Vec<BinStateEntry> = if workers <= 1 || link_stems.len() <= 8 {
         link_stems
             .into_iter()
@@ -1077,13 +1076,20 @@ fn build_dir_bin_index(deps_dir: &Path, cache_path: &Path, mtime: i64, ctime: i6
             })
             .collect()
     } else {
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = link_stems
-                .chunks(chunk)
-                .map(|slice| {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let mut slots: Vec<Option<BinStateEntry>> = (0..link_stems.len()).map(|_| None).collect();
+        let parts: Vec<Vec<(usize, BinStateEntry)>> = std::thread::scope(|scope| {
+            let stems_ref = &link_stems;
+            let next_ref = &next;
+            let handles: Vec<_> = (0..workers)
+                .map(|_| {
                     scope.spawn(move || {
-                        let mut local = Vec::with_capacity(slice.len());
-                        for (stem, state_path, image_path) in slice {
+                        let mut local = Vec::new();
+                        loop {
+                            let pos = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some((stem, state_path, image_path)) = stems_ref.get(pos) else {
+                                return local;
+                            };
                             let Ok(meta) = fs::metadata(image_path) else {
                                 continue;
                             };
@@ -1091,26 +1097,28 @@ fn build_dir_bin_index(deps_dir: &Path, cache_path: &Path, mtime: i64, ctime: i6
                                 continue;
                             }
                             let mtime_ns = meta.mtime().wrapping_mul(1_000_000_000).wrapping_add(meta.mtime_nsec());
-                            local.push(BinStateEntry {
-                                stem: stem.clone(),
-                                state_path: state_path.to_string_lossy().into_owned(),
-                                image_path: image_path.to_string_lossy().into_owned(),
-                                ino: meta.ino(),
-                                mtime_ns,
-                            });
+                            local.push((
+                                pos,
+                                BinStateEntry {
+                                    stem: stem.clone(),
+                                    state_path: state_path.to_string_lossy().into_owned(),
+                                    image_path: image_path.to_string_lossy().into_owned(),
+                                    ino: meta.ino(),
+                                    mtime_ns,
+                                },
+                            ));
                         }
-                        local
                     })
                 })
                 .collect();
-            let mut out = Vec::with_capacity(link_stems.len());
-            for h in handles {
-                if let Ok(part) = h.join() {
-                    out.extend(part);
-                }
+            handles.into_iter().filter_map(|h| h.join().ok()).collect()
+        });
+        for part in parts {
+            for (pos, entry) in part {
+                slots[pos] = Some(entry);
             }
-            out
-        })
+        }
+        slots.into_iter().flatten().collect()
     };
     entries.sort_by(|a, b| a.stem.cmp(&b.stem));
     let mut buf = Vec::with_capacity(28 + entries.len() * 160);
@@ -2049,19 +2057,24 @@ fn build_shard_index_v9(session_dir: &Path, mtime: i64, ctime: i64, idx_path: &P
     }
     let paths: Vec<PathBuf> = names.iter().map(|n| session_dir.join(n)).collect();
     let workers = if allow_parallel {
-        crate::noop::parallelism().min(8).min(paths.len().max(1))
+        crate::noop::max_workers().min(paths.len().max(1))
     } else {
         1
     };
-    let chunk = paths.len().div_ceil(workers).max(1);
+    let next = std::sync::atomic::AtomicUsize::new(0);
     let parts: Vec<Vec<(u64, u16)>> = std::thread::scope(|scope| {
+        let paths_ref = &paths;
+        let next_ref = &next;
         let mut handles = Vec::with_capacity(workers);
-        for (ci, slice) in paths.chunks(chunk).enumerate() {
-            let base = ci * chunk;
+        for _ in 0..workers {
             handles.push(scope.spawn(move || {
                 let mut local: Vec<(u64, u16)> = Vec::new();
-                for (off, path) in slice.iter().enumerate() {
-                    let shard_idx = (base + off) as u16;
+                loop {
+                    let pos = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(path) = paths_ref.get(pos) else {
+                        break;
+                    };
+                    let shard_idx = pos as u16;
                     let Some(buf) = map_file(path) else {
                         continue;
                     };
@@ -2429,16 +2442,22 @@ fn resolve_upstream_shard_dirs(pending_lookups: &[(PathBuf, String)], inc_cache:
             resolved[pos] = found;
         }
     } else {
-        let threads = crate::noop::parallelism().min(16).min(to_resolve.len().div_ceil(4)).max(1);
-        let chunk = to_resolve.len().div_ceil(threads);
+        let threads = crate::noop::max_workers().min(to_resolve.len().div_ceil(4)).max(1);
+        let next = std::sync::atomic::AtomicUsize::new(0);
         let parts: Vec<Vec<(usize, Vec<PathBuf>)>> = std::thread::scope(|scope| {
+            let to_resolve_ref = &to_resolve;
+            let next_ref = &next;
             let mut handles = Vec::with_capacity(threads);
-            for slice in to_resolve.chunks(chunk) {
+            for _ in 0..threads {
                 handles.push(scope.spawn(move || {
-                    slice
-                        .iter()
-                        .map(|(pos, crate_dirs)| (*pos, find_latest_sessions_per_dir(crate_dirs)))
-                        .collect()
+                    let mut local = Vec::new();
+                    loop {
+                        let idx = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some((pos, crate_dirs)) = to_resolve_ref.get(idx) else {
+                            return local;
+                        };
+                        local.push((*pos, find_latest_sessions_per_dir(crate_dirs)));
+                    }
                 }));
             }
             handles.into_iter().map(|h| h.join().unwrap_or_default()).collect()
@@ -2683,21 +2702,25 @@ fn resolve_upstream_bounded(
     };
     let use_seeds: &[u64] = if !missing_hashes.is_empty() { &[] } else { seed_hashes };
     let use_only: &[u64] = if !missing_hashes.is_empty() { &[] } else { only_hashes };
-    let workers = crate::noop::parallelism().min(8).min(dirs.len()).max(1);
-    let chunk = dirs.len().div_ceil(workers).max(1);
+    let workers = crate::noop::max_workers().min(dirs.len()).max(1);
+    let next = std::sync::atomic::AtomicUsize::new(0);
     let per_dir: Vec<(usize, Vec<PathBuf>, usize)> = std::thread::scope(|scope| {
+        let dirs_ref = &dirs;
+        let next_ref = &next;
+        let tags_ref = combined_tags.as_slice();
         let mut handles = Vec::with_capacity(workers);
-        for (ci, slice) in dirs.chunks(chunk).enumerate() {
-            let base = ci * chunk;
-            let tags_ref = combined_tags.as_slice();
+        for _ in 0..workers {
             handles.push(scope.spawn(move || {
-                let mut local = Vec::with_capacity(slice.len());
-                for (off, dir) in slice.iter().enumerate() {
+                let mut local = Vec::new();
+                loop {
+                    let pos = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(dir) = dirs_ref.get(pos) else {
+                        return local;
+                    };
                     if let Some(res) = query_session_index_ex(dir, use_only, tags_ref, tag_cap, use_seeds, SHARD_SEED_FANOUT_MAX, false) {
-                        local.push((base + off, res.paths, res.total_shards));
+                        local.push((pos, res.paths, res.total_shards));
                     }
                 }
-                local
             }));
         }
         let mut out = Vec::with_capacity(dirs.len());
@@ -2839,11 +2862,7 @@ fn map_nrx_paths(nrx_paths: &[PathBuf]) -> Vec<Option<&'static [u8]>> {
     if nrx_paths.len() < 8 {
         return nrx_paths.iter().map(|path| map_file(path)).collect();
     }
-    let threads = std::thread::available_parallelism()
-        .map_or(1, |cores| cores.get())
-        .min(16)
-        .min(nrx_paths.len().div_ceil(4))
-        .max(1);
+    let threads = crate::noop::max_workers().min(nrx_paths.len().div_ceil(4)).max(1);
     let chunk = nrx_paths.len().div_ceil(threads);
     let parts: Vec<Vec<Option<&'static [u8]>>> = std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(threads);
@@ -3580,7 +3599,7 @@ fn build_rustc_delta_command(
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|n| *n >= 1)
-            .unwrap_or_else(|| crate::noop::parallelism().min(cap));
+            .unwrap_or_else(|| crate::noop::max_workers().min(cap));
         if threads > 1 {
             args.push(format!("-Zthreads={threads}"));
         }
@@ -3986,37 +4005,60 @@ fn try_rustc_delta_live_patch(
                     })
                     .collect()
             } else {
-                let workers = crate::noop::parallelism().min(8).min(bin_targets.len());
-                let chunk = bin_targets.len().div_ceil(workers);
-                let mut handles = Vec::with_capacity(workers);
-                for (ci, (bt_slice, prep_slice)) in bin_targets.chunks(chunk).zip(prepared_targets.chunks_mut(chunk)).enumerate() {
-                    let base = ci * chunk;
-                    handles.push(scope.spawn(move || {
-                        let mut part = Vec::with_capacity(bt_slice.len());
-                        for (off, (bt, prep)) in bt_slice.iter().zip(prep_slice.iter_mut()).enumerate() {
-                            let extra_refs: Vec<&Path> = bt.uplifts.iter().map(PathBuf::as_path).collect();
-                            let r = elf_patch::patch_binary_with_prepared(
-                                prep,
-                                reuse_state_map,
-                                delta_obj,
-                                &bt.bin_out,
-                                &extra_refs,
-                                require_all,
-                                (&bt.state_path, &bt.image_path),
-                                true,
-                                only_ref,
-                            )
-                            .map(|rep| (base + off, rep.patched_symbols, rep.bytes_written));
-                            part.push(r);
+                let workers = crate::noop::max_workers().min(bin_targets.len());
+                let next = std::sync::atomic::AtomicUsize::new(0);
+                let prep_slots: Vec<std::sync::Mutex<&mut _>> = prepared_targets.iter_mut().map(std::sync::Mutex::new).collect();
+                type PreparedPatchOutcome = Result<(usize, usize, usize), String>;
+                let mut ordered: Vec<Option<PreparedPatchOutcome>> = (0..bin_targets.len()).map(|_| None).collect();
+                let mut panicked = false;
+                std::thread::scope(|inner| {
+                    let mut handles = Vec::with_capacity(workers);
+                    for _ in 0..workers {
+                        let (next_ref, prep_ref) = (&next, &prep_slots);
+                        handles.push(inner.spawn(move || {
+                            let mut part = Vec::new();
+                            loop {
+                                let pos = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                let Some(bt) = bin_targets.get(pos) else {
+                                    return part;
+                                };
+                                let mut prep = prep_ref[pos].lock().expect("unique prepared target slot");
+                                let extra_refs: Vec<&Path> = bt.uplifts.iter().map(PathBuf::as_path).collect();
+                                let r = elf_patch::patch_binary_with_prepared(
+                                    *prep,
+                                    reuse_state_map,
+                                    delta_obj,
+                                    &bt.bin_out,
+                                    &extra_refs,
+                                    require_all,
+                                    (&bt.state_path, &bt.image_path),
+                                    true,
+                                    only_ref,
+                                )
+                                .map(|rep| (pos, rep.patched_symbols, rep.bytes_written));
+                                part.push((pos, r));
+                            }
+                        }));
+                    }
+                    for h in handles {
+                        match h.join() {
+                            Ok(part) => {
+                                for (pos, r) in part {
+                                    ordered[pos] = Some(r);
+                                }
+                            }
+                            Err(_) => {
+                                panicked = true;
+                            }
                         }
-                        part
-                    }));
-                }
+                    }
+                });
                 let mut merged = Vec::with_capacity(bin_targets.len());
-                for h in handles {
-                    match h.join() {
-                        Ok(part) => merged.extend(part),
-                        Err(_) => merged.push(Err("binary patch thread panicked".to_string())),
+                for slot in ordered {
+                    if let Some(r) = slot {
+                        merged.push(r);
+                    } else if panicked {
+                        merged.push(Err("binary patch thread panicked".to_string()));
                     }
                 }
                 merged
@@ -5187,10 +5229,7 @@ fn try_live_patch_root(
             if files_to_preparse.is_empty() {
                 return Vec::new();
             }
-            let threads = std::thread::available_parallelism()
-                .map_or(1, |c| c.get())
-                .min(8)
-                .min(files_to_preparse.len());
+            let threads = crate::noop::max_workers().min(files_to_preparse.len());
             if threads <= 1 {
                 files_to_preparse
                     .iter()
@@ -6240,20 +6279,25 @@ fn try_live_patch_root(
                 DeltaResult::Compiled(delta_obj, obj_us) => {
                     stages.obj_us += *obj_us;
                     let patch_t0 = Instant::now();
-                    let patch_workers = crate::noop::parallelism().min(8).min(bin_targets.len().max(1));
-                    let patch_chunk = bin_targets.len().div_ceil(patch_workers);
+                    let patch_workers = crate::noop::max_workers().min(bin_targets.len().max(1));
                     type ArchivePatchResult = Result<(usize, usize, Vec<PathBuf>), String>;
                     type BinPatchResult = Result<(usize, usize, usize), usize>;
+                    let next_bin = std::sync::atomic::AtomicUsize::new(0);
                     let (arch_res, results): (Option<ArchivePatchResult>, Vec<BinPatchResult>) = std::thread::scope(|scope| {
                         let arch_handle = (!archive_targets.is_empty())
                             .then(|| scope.spawn(|| patch_archive_targets(delta_obj, &archive_targets, Some(&root_inv.crate_name))));
+                        let bins_ref = &bin_targets;
+                        let mut ordered: Vec<Option<BinPatchResult>> = (0..bin_targets.len()).map(|_| None).collect();
                         let mut handles = Vec::with_capacity(patch_workers);
-                        for (ci, slice) in bin_targets.chunks(patch_chunk).enumerate() {
-                            let base_pos = ci * patch_chunk;
+                        for _ in 0..patch_workers {
+                            let next_ref = &next_bin;
                             handles.push(scope.spawn(move || {
-                                let mut local = Vec::with_capacity(slice.len());
-                                for (offset, bt) in slice.iter().enumerate() {
-                                    let pos = base_pos + offset;
+                                let mut local = Vec::new();
+                                loop {
+                                    let pos = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    let Some(bt) = bins_ref.get(pos) else {
+                                        return local;
+                                    };
                                     let extra_refs: Vec<&Path> = bt.uplifts.iter().map(PathBuf::as_path).collect();
                                     let item = match elf_patch::patch_binary_with(
                                         delta_obj,
@@ -6267,24 +6311,22 @@ fn try_live_patch_root(
                                         Ok(r) => Ok((pos, r.patched_symbols, r.bytes_written)),
                                         Err(_) => Err(pos),
                                     };
-                                    local.push(item);
+                                    local.push((pos, item));
                                 }
-                                local
                             }));
                         }
-                        let mut out = Vec::with_capacity(bin_targets.len());
-                        for (ci, h) in handles.into_iter().enumerate() {
-                            match h.join() {
-                                Ok(part) => out.extend(part),
-                                Err(_) => {
-                                    let start_pos = ci * patch_chunk;
-                                    let end_pos = (start_pos + patch_chunk).min(bin_targets.len());
-                                    for pos in start_pos..end_pos {
-                                        out.push(Err(pos));
-                                    }
+                        for h in handles {
+                            if let Ok(part) = h.join() {
+                                for (pos, item) in part {
+                                    ordered[pos] = Some(item);
                                 }
                             }
                         }
+                        let out: Vec<BinPatchResult> = ordered
+                            .into_iter()
+                            .enumerate()
+                            .map(|(pos, item)| item.unwrap_or(Err(pos)))
+                            .collect();
                         let arch = arch_handle.map(|h| h.join().unwrap_or_else(|_| Err("archive patch panic".to_string())));
                         (arch, out)
                     });
@@ -6421,15 +6463,20 @@ fn try_live_patch_root(
             let only_ref = &only_hashes;
             let tags_ref = &std_tags;
             let seed_ref = &seed_hashes;
-            let sess_workers = crate::noop::parallelism().min(8).min(unique_vec.len().max(1));
-            let sess_chunk = unique_vec.len().div_ceil(sess_workers).max(1);
+            let sess_workers = crate::noop::max_workers().min(unique_vec.len().max(1));
+            let sess_next = std::sync::atomic::AtomicUsize::new(0);
             let mapped_sessions: HashMap<PathBuf, MappedSession> = std::thread::scope(|scope| {
-                let handles: Vec<_> = unique_vec
-                    .chunks(sess_chunk)
-                    .map(|slice| {
+                let unique_ref = &unique_vec;
+                let next_ref = &sess_next;
+                let handles: Vec<_> = (0..sess_workers)
+                    .map(|_| {
                         scope.spawn(move || {
-                            let mut local = Vec::with_capacity(slice.len());
-                            for sess in slice {
+                            let mut local = Vec::new();
+                            loop {
+                                let pos = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                let Some(sess) = unique_ref.get(pos) else {
+                                    break;
+                                };
                                 let (mut shards, pruned, only_hit, _) =
                                     map_shards_pruned_inner(sess, only_ref, tags_ref, seed_ref, SHARD_SEED_FANOUT_MAX, false);
                                 let rec = map_file(&sess.join(SESSION_RECORD)).and_then(|buf| {
@@ -6643,18 +6690,20 @@ fn try_live_patch_root(
                         let retry_indices_ref = &retry_indices;
                         let bin_targets_ref = &bin_targets;
                         type UnionPatchResult = (usize, usize, Option<(usize, usize)>);
-                        let union_workers = std::thread::available_parallelism()
-                            .map_or(1, |c| c.get())
-                            .min(8)
-                            .min(all_slots.len().max(1));
-                        let union_chunk = all_slots.len().div_ceil(union_workers).max(1);
+                        let union_workers = crate::noop::max_workers().min(all_slots.len().max(1));
+                        let union_next = std::sync::atomic::AtomicUsize::new(0);
                         let results: Vec<UnionPatchResult> = std::thread::scope(|inner| {
-                            let handles: Vec<_> = all_slots
-                                .chunks(union_chunk)
-                                .map(|slice| {
+                            let slots_ref = &all_slots;
+                            let next_ref = &union_next;
+                            let handles: Vec<_> = (0..union_workers)
+                                .map(|_| {
                                     inner.spawn(move || {
-                                        let mut local = Vec::with_capacity(slice.len());
-                                        for &slot in slice {
+                                        let mut local = Vec::new();
+                                        loop {
+                                            let idx = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                            let Some(&slot) = slots_ref.get(idx) else {
+                                                return local;
+                                            };
                                             let pos = retry_indices_ref[slot];
                                             let bt = &bin_targets_ref[pos];
                                             let extra_refs: Vec<&Path> = bt.uplifts.iter().map(PathBuf::as_path).collect();
@@ -6669,19 +6718,20 @@ fn try_live_patch_root(
                                             )
                                             .ok()
                                             .map(|r| (r.patched_symbols, r.bytes_written));
-                                            local.push((slot, pos, res));
+                                            local.push((idx, (slot, pos, res)));
                                         }
-                                        local
                                     })
                                 })
                                 .collect();
-                            let mut out = Vec::with_capacity(all_slots.len());
+                            let mut ordered: Vec<Option<UnionPatchResult>> = (0..all_slots.len()).map(|_| None).collect();
                             for h in handles {
                                 if let Ok(part) = h.join() {
-                                    out.extend(part);
+                                    for (idx, entry) in part {
+                                        ordered[idx] = Some(entry);
+                                    }
                                 }
                             }
-                            out
+                            ordered.into_iter().flatten().collect()
                         });
                         stages.patch_us += u_patch_t0.elapsed().as_micros();
                         let mut succeeded: HashSet<usize> = HashSet::new();
@@ -9595,38 +9645,41 @@ fn patch_archive_targets_cgu(
         let (tmp, syms, bytes) = patch_archive_to_temp(delta_obj, path, crate_name_hint)?;
         Ok(PreparedArchive::Temp(tmp, syms, bytes))
     };
-    let workers = std::thread::available_parallelism()
-        .map_or(1, |c| c.get())
-        .min(8)
-        .min(targets.len());
+    let workers = crate::noop::max_workers().min(targets.len());
     let prepared: Vec<Result<PreparedArchive, String>> = if workers <= 1 || targets.len() <= 1 {
         targets.iter().enumerate().map(patch_one).collect()
     } else {
-        let chunk = targets.len().div_ceil(workers);
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let mut ordered: Vec<Option<Result<PreparedArchive, String>>> = (0..targets.len()).map(|_| None).collect();
         std::thread::scope(|scope| {
-            let handles: Vec<_> = targets
-                .chunks(chunk)
-                .enumerate()
-                .map(|(ci, slice)| {
-                    let base = ci * chunk;
+            let next_ref = &next;
+            let patch_ref = &patch_one;
+            let handles: Vec<_> = (0..workers)
+                .map(|_| {
                     scope.spawn(move || {
-                        slice
-                            .iter()
-                            .enumerate()
-                            .map(|(off, item)| patch_one((base + off, item)))
-                            .collect::<Vec<_>>()
+                        let mut local = Vec::new();
+                        loop {
+                            let pos = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(item) = targets.get(pos) else {
+                                return local;
+                            };
+                            local.push((pos, patch_ref((pos, item))));
+                        }
                     })
                 })
                 .collect();
-            let mut out = Vec::with_capacity(targets.len());
             for h in handles {
-                match h.join() {
-                    Ok(part) => out.extend(part),
-                    Err(_) => out.push(Err("archive patch thread panicked".to_string())),
+                if let Ok(part) = h.join() {
+                    for (pos, res) in part {
+                        ordered[pos] = Some(res);
+                    }
                 }
             }
-            out
-        })
+        });
+        ordered
+            .into_iter()
+            .map(|slot| slot.unwrap_or_else(|| Err("archive patch thread panicked".to_string())))
+            .collect()
     };
     let mut ready: Vec<PreparedArchive> = Vec::with_capacity(targets.len());
     let mut first_err: Option<String> = None;
@@ -10368,7 +10421,11 @@ mod elf_patch {
                 }
                 acc
             };
-            let workers = if count >= 8192 { crate::noop::parallelism().clamp(1, 8) } else { 1 };
+            let workers = if count >= 8192 {
+                crate::noop::max_workers().min(count.div_ceil(4096)).max(1)
+            } else {
+                1
+            };
             if workers <= 1 {
                 let part = scan_range(0, count, &queries);
                 for (q, (exact, hits, v0m)) in queries.iter_mut().zip(part) {

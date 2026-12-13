@@ -26,11 +26,10 @@ const OBJECT_RESERVE_SLACK: usize = 16;
 const EXTERN_LENGTH_WORDS: usize = 4;
 const EXTERN_LINEAR_MAX: usize = 8;
 const POOL_SHARDS: usize = 16;
-const POOL_LIMIT_PER_SHARD: usize = 12;
+const POOL_LIMIT_PER_SHARD: usize = 16;
 const PARALLEL_MIN_WEIGHT: u64 = 128;
-const HEAVY_FN_WEIGHT: u32 = 64;
+const HEAVY_FN_WEIGHT: u32 = 32;
 const LOCAL_BATCH_MAX: usize = 16;
-const STEAL_BATCH_MAX: usize = 8;
 const PARALLEL_TEXT_MIN_BYTES: usize = 262_144;
 const POOL_SPIN_ITERS: usize = 64;
 const MAX_POOL_WORKERS: usize = 256;
@@ -1010,12 +1009,6 @@ struct PaddedAtomic {
     value: AtomicUsize,
 }
 
-#[repr(align(128))]
-struct WorkShard {
-    next: AtomicUsize,
-    end: usize,
-}
-
 struct DisjointSlots<T> {
     cells: Vec<UnsafeCell<Option<T>>>,
 }
@@ -1075,30 +1068,16 @@ pub fn generate_functions_threads(
     defined.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     let workers = threads.min(defined.len());
     let heavy_end = defined.partition_point(|&(_, weight)| weight >= HEAVY_FN_WEIGHT);
-    let tail_len = defined.len() - heavy_end;
-    let mut shards: Vec<WorkShard> = Vec::with_capacity(workers);
-    let base_chunk = tail_len / workers;
-    let extra = tail_len % workers;
-    let mut cursor = heavy_end;
-    for worker_id in 0..workers {
-        let len = base_chunk + usize::from(worker_id < extra);
-        let start = cursor;
-        cursor += len;
-        shards.push(WorkShard {
-            next: AtomicUsize::new(start),
-            end: cursor,
-        });
-    }
-    assert!(cursor == defined.len(), "shards partition tail exactly");
-
     let heavy_next = PaddedAtomic {
         value: AtomicUsize::new(0),
+    };
+    let tail_next = PaddedAtomic {
+        value: AtomicUsize::new(heavy_end),
     };
     let slots = DisjointSlots::<CompiledFunction>::new(count);
     let first_err_idx = AtomicUsize::new(usize::MAX);
     let first_error: Mutex<Option<(usize, BackendError)>> = Mutex::new(None);
     let defined_slice = defined.as_slice();
-    let shards_slice = shards.as_slice();
 
     let run_worker = |worker_id: usize, keep_local: bool| {
         with_worker_generator(target, worker_id, keep_local, |generator| {
@@ -1133,45 +1112,18 @@ pub fn generate_functions_threads(
                 compile_range(generator, pos, pos + 1);
             }
 
-            let own = &shards_slice[worker_id];
             loop {
-                let cur = own.next.load(Ordering::Relaxed);
-                if cur >= own.end {
+                let cur = tail_next.value.load(Ordering::Relaxed);
+                if cur >= defined_slice.len() {
                     break;
                 }
-                let rem = own.end - cur;
-                let step = (rem / 4).clamp(1, LOCAL_BATCH_MAX);
-                let start = own.next.fetch_add(step, Ordering::Relaxed);
-                if start >= own.end {
+                let rem = defined_slice.len() - cur;
+                let step = (rem / (workers * 2)).clamp(1, LOCAL_BATCH_MAX);
+                let start = tail_next.value.fetch_add(step, Ordering::Relaxed);
+                if start >= defined_slice.len() {
                     break;
                 }
-                let stop = (start + step).min(own.end);
-                compile_range(generator, start, stop);
-            }
-
-            loop {
-                let mut best_victim = usize::MAX;
-                let mut best_rem = 0usize;
-                for offset in 1..workers {
-                    let victim = (worker_id + offset) % workers;
-                    let shard = &shards_slice[victim];
-                    let cur = shard.next.load(Ordering::Relaxed);
-                    let rem = shard.end.saturating_sub(cur);
-                    if rem > best_rem {
-                        best_rem = rem;
-                        best_victim = victim;
-                    }
-                }
-                if best_victim == usize::MAX {
-                    break;
-                }
-                let shard = &shards_slice[best_victim];
-                let step = (best_rem / 2).clamp(1, STEAL_BATCH_MAX);
-                let start = shard.next.fetch_add(step, Ordering::Relaxed);
-                if start >= shard.end {
-                    continue;
-                }
-                let stop = (start + step).min(shard.end);
+                let stop = (start + step).min(defined_slice.len());
                 compile_range(generator, start, stop);
             }
         });
@@ -2446,12 +2398,37 @@ fn write_object_with_scratch(
                 let compiled_slice = compiled.slice();
                 let pre_slice = precompiled_sections.as_slice();
                 let jobs = scratch.copy_jobs.as_slice();
-                let workers = threads.min(jobs.len().div_ceil(16)).max(1);
-                let run_copy = |worker_id: usize, _: bool| {
-                    let per = jobs.len().div_ceil(workers);
-                    let start = worker_id * per;
-                    let end = (start + per).min(jobs.len());
-                    for &(index, pre_idx, offset) in &jobs[start..end] {
+                let mut order: Vec<(usize, usize)> = jobs
+                    .iter()
+                    .enumerate()
+                    .map(|(pos, &(index, pre_idx, _))| {
+                        let len = if pre_idx == COPY_JOB_STUB {
+                            stub_bytes.len()
+                        } else if pre_idx != COPY_JOB_COMPILED {
+                            pre_slice[pre_idx as usize].2.code.len()
+                        } else {
+                            compiled_slice[index].as_ref().expect("compiled function").code.len()
+                        };
+                        (pos, len)
+                    })
+                    .collect();
+                order.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                let heavy_end = order.partition_point(|&(_, len)| len >= 4096);
+                let workers = threads.min(order.len()).max(1);
+                let heavy_next = PaddedAtomic {
+                    value: AtomicUsize::new(0),
+                };
+                let tail_next = PaddedAtomic {
+                    value: AtomicUsize::new(heavy_end),
+                };
+                let order_slice = order.as_slice();
+                let run_copy = |_worker_id: usize, _: bool| {
+                    loop {
+                        let pos = heavy_next.value.fetch_add(1, Ordering::Relaxed);
+                        if pos >= heavy_end {
+                            break;
+                        }
+                        let (index, pre_idx, offset) = jobs[order_slice[pos].0];
                         let src = if pre_idx == COPY_JOB_STUB {
                             stub_bytes
                         } else if pre_idx != COPY_JOB_COMPILED {
@@ -2462,6 +2439,34 @@ fn write_object_with_scratch(
                         if !src.is_empty() {
                             unsafe {
                                 std::ptr::copy_nonoverlapping(src.as_ptr(), dst.as_ptr().add(offset), src.len());
+                            }
+                        }
+                    }
+                    loop {
+                        let cur = tail_next.value.load(Ordering::Relaxed);
+                        if cur >= order_slice.len() {
+                            break;
+                        }
+                        let rem = order_slice.len() - cur;
+                        let step = (rem / (workers * 2)).clamp(1, 32);
+                        let start = tail_next.value.fetch_add(step, Ordering::Relaxed);
+                        if start >= order_slice.len() {
+                            break;
+                        }
+                        let stop = (start + step).min(order_slice.len());
+                        for &(job_idx, _) in &order_slice[start..stop] {
+                            let (index, pre_idx, offset) = jobs[job_idx];
+                            let src = if pre_idx == COPY_JOB_STUB {
+                                stub_bytes
+                            } else if pre_idx != COPY_JOB_COMPILED {
+                                pre_slice[pre_idx as usize].2.code.as_slice()
+                            } else {
+                                compiled_slice[index].as_ref().expect("compiled function").code.as_slice()
+                            };
+                            if !src.is_empty() {
+                                unsafe {
+                                    std::ptr::copy_nonoverlapping(src.as_ptr(), dst.as_ptr().add(offset), src.len());
+                                }
                             }
                         }
                     }

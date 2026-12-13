@@ -542,7 +542,7 @@ impl Lower<'_> {
                         IntCC::Eq
                     };
                     let band_width = int_width(self.value_type(band_val));
-                    if cmp_c == 0
+                    if (cmp_c == 0 || cmp_c == 1)
                         && let Some((x, bit)) = self.try_absorbed_var_bt(band_args)
                     {
                         self.emit_var_bt(x, bit)?;
@@ -750,7 +750,19 @@ impl Lower<'_> {
             }
         } else {
             let br = self.body.resolve(bit);
-            let unwrapped = if let nanorust_ir::ValueDef::Result(mask_inst, 0) = self.body.values[br.index()].def
+            let peeled = if let nanorust_ir::ValueDef::Result(cast_inst, 0) = self.body.values[br.index()].def
+                && self.is_absorbed(cast_inst)
+                && let InstData::Cast {
+                    op: nanorust_ir::CastOp::Zext | nanorust_ir::CastOp::Sext | nanorust_ir::CastOp::Trunc,
+                    arg,
+                    ..
+                } = self.body.insts[cast_inst.index()]
+            {
+                self.body.resolve(arg)
+            } else {
+                br
+            };
+            let unwrapped = if let nanorust_ir::ValueDef::Result(mask_inst, 0) = self.body.values[peeled.index()].def
                 && self.is_absorbed(mask_inst)
                 && let InstData::Binary {
                     op: nanorust_ir::BinaryOp::Band,

@@ -24,10 +24,10 @@ unsafe extern "C" {
     fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
 }
 
-pub const THREADS_MAX: usize = 64;
-pub const RECORD_OUTPUT_THREADS_MAX: usize = 16;
+pub const THREADS_MAX: usize = 256;
+pub const RECORD_OUTPUT_THREADS_MAX: usize = 256;
 const VALIDATE_CHUNK_ITEMS: usize = 256;
-const STAGE_FILES_CONCURRENT_MAX: usize = 64;
+const STAGE_FILES_CONCURRENT_MAX: usize = 256;
 const SNAPSHOT_HISTORY_MAX: usize = 64;
 const OUTPUT_STAMP_PLAIN: Stamp = Stamp {
     size: 0,
@@ -484,7 +484,7 @@ fn has_sibling_path_dep(manifest_dir: &Path, cargo_home: &str, manifest_bytes: O
         }
         let found = AtomicBool::new(false);
         let next = AtomicUsize::new(0);
-        let workers = crate::noop::parallelism().clamp(1, 16).min(members.len().div_ceil(8));
+        let workers = crate::noop::max_workers().min(members.len().div_ceil(8)).max(1);
         std::thread::scope(|scope| {
             for _ in 0..workers {
                 let (members, found, next) = (&members, &found, &next);
@@ -807,9 +807,7 @@ pub fn record(
         }
         failed.store(true, Ordering::Relaxed);
     };
-    let out_threads = crate::noop::parallelism()
-        .clamp(1, RECORD_OUTPUT_THREADS_MAX)
-        .min(output_items.len());
+    let out_threads = crate::noop::max_workers().min(RECORD_OUTPUT_THREADS_MAX).min(output_items.len());
     let out_next = AtomicUsize::new(0);
     let output_rows: Vec<(Row, Option<Vec<u64>>)> = std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(out_threads);
@@ -889,8 +887,8 @@ pub fn record(
             .unwrap_or_else(|| "worktree record failed".to_string()));
     }
 
-    let in_threads = crate::noop::parallelism()
-        .clamp(1, THREADS_MAX)
+    let in_threads = crate::noop::max_workers()
+        .min(THREADS_MAX)
         .min(input_items.len().div_ceil(VALIDATE_CHUNK_ITEMS).max(1));
     let in_next = AtomicUsize::new(0);
     let zero = Digest([0; 32]);
@@ -1127,7 +1125,7 @@ pub fn record_dep_bundle(
     if items.is_empty() {
         return None;
     }
-    let threads = crate::noop::parallelism().clamp(1, RECORD_OUTPUT_THREADS_MAX).min(items.len());
+    let threads = crate::noop::max_workers().min(RECORD_OUTPUT_THREADS_MAX).min(items.len());
     let next = AtomicUsize::new(0);
     let rows: Vec<DepBundleRow> = std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(threads);
@@ -1608,19 +1606,24 @@ fn restore_from_view(
         }
     } else {
         let classify_failed = AtomicBool::new(false);
-        let classify_threads = crate::noop::parallelism().clamp(1, 16).min(non_plain_indices.len());
-        let chunk = non_plain_indices.len().div_ceil(classify_threads);
+        let classify_next = AtomicUsize::new(0);
+        let classify_threads = crate::noop::max_workers().min(non_plain_indices.len());
         let classified = std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(classify_threads);
-            for slice in non_plain_indices.chunks(chunk) {
-                let (view, stage_root, classify_failed) = (view, &stage_root, &classify_failed);
+            for _ in 0..classify_threads {
+                let (view, stage_root, classify_failed, classify_next, indices_ref) =
+                    (view, &stage_root, &classify_failed, &classify_next, &non_plain_indices);
                 handles.push(scope.spawn(move || {
                     let mut plain = Vec::new();
                     let mut reloc = Vec::new();
-                    for &index in slice {
+                    loop {
                         if classify_failed.load(Ordering::Relaxed) {
                             return (plain, reloc);
                         }
+                        let pos = classify_next.fetch_add(1, Ordering::Relaxed);
+                        let Some(&index) = indices_ref.get(pos) else {
+                            return (plain, reloc);
+                        };
                         let digest = view.digest(index);
                         let executable = view.kind(index) == KIND_EXECUTABLE;
                         let blob = store.layout.blob(&digest);
@@ -1645,7 +1648,6 @@ fn restore_from_view(
                             plain.push((index, digest, executable));
                         }
                     }
-                    (plain, reloc)
                 }));
             }
             let mut plain_extra = Vec::new();
@@ -1656,6 +1658,8 @@ fn restore_from_view(
                     relocated_all.extend(r);
                 }
             }
+            plain_extra.sort_unstable_by_key(|(idx, _, _)| *idx);
+            relocated_all.sort_unstable_by_key(|spec| spec.index);
             (plain_extra, relocated_all)
         });
         if classify_failed.load(Ordering::Relaxed) {
@@ -1698,9 +1702,10 @@ fn restore_from_view(
                 stamps[index] = current;
             }
         } else {
-            let workers = crate::noop::parallelism()
-                .clamp(1, THREADS_MAX)
-                .min(ws_len.div_ceil(VALIDATE_CHUNK_ITEMS));
+            let workers = crate::noop::max_workers()
+                .min(THREADS_MAX)
+                .min(ws_len.div_ceil(VALIDATE_CHUNK_ITEMS))
+                .max(1);
             let ws_stale = AtomicBool::new(false);
             let ws_next = AtomicUsize::new(ws_range.start);
             let ws_end = ws_range.end;
@@ -1796,7 +1801,7 @@ fn restore_from_view(
     }
     let target_existed = target.exists();
     let ws_plain = nanorust::roots::plain(&ws.to_string_lossy());
-    let threads = crate::noop::parallelism().clamp(1, THREADS_MAX);
+    let threads = crate::noop::max_workers().min(THREADS_MAX);
     let stale = AtomicBool::new(false);
     let next = AtomicUsize::new(0);
     let batch = if !relocated_outputs.is_empty() {
@@ -1818,7 +1823,7 @@ fn restore_from_view(
     };
     let batch_jobs = batch.as_ref().map_or(0, |b| b.chunk_count());
     let valid_threads =
-        (if batch_jobs > 0 { (threads / 2).clamp(1, 32) } else { threads }).min(input_indices.len().div_ceil(VALIDATE_CHUNK_ITEMS).max(1));
+        (if batch_jobs > 0 { (threads / 2).max(1) } else { threads }).min(input_indices.len().div_ceil(VALIDATE_CHUNK_ITEMS).max(1));
     let stage_threads = if batch_jobs > 0 {
         threads
             .saturating_sub(valid_threads)
@@ -1937,7 +1942,7 @@ fn restore_from_view(
             } else {
                 let dir_failed = AtomicBool::new(false);
                 let dir_next = AtomicUsize::new(0);
-                let dir_workers = threads.min(16).min(leaf_parents.len());
+                let dir_workers = threads.min(leaf_parents.len());
                 std::thread::scope(|dir_scope| {
                     for _ in 0..dir_workers {
                         let (leaf_parents, target, dir_next, dir_failed) = (&leaf_parents, &target, &dir_next, &dir_failed);
@@ -2082,7 +2087,7 @@ fn restore_from_view(
                     }
                     plain_parts.push(local);
                 } else {
-                    let plain_threads = threads.min(32).min(plain_outputs.len().div_ceil(PLAIN_BATCH_ITEMS).max(1));
+                    let plain_threads = threads.min(plain_outputs.len().div_ceil(PLAIN_BATCH_ITEMS).max(1));
                     std::thread::scope(|plain_scope| {
                         let mut plain_handles = Vec::with_capacity(plain_threads);
                         for _ in 0..plain_threads {
@@ -2172,7 +2177,7 @@ fn restore_from_view(
         .map(|alias| nanorust::sha256::digest(alias.as_bytes()).hex()[..16].to_string());
     let store_intact = store.root_intact();
     if !relocated_outputs.is_empty() && !mat_failed.load(Ordering::Relaxed) {
-        let reloc_threads = threads.min(32).min(relocated_outputs.len());
+        let reloc_threads = threads.min(relocated_outputs.len());
         let reloc_next = AtomicUsize::new(0);
         let reloc_parts: Vec<Vec<(usize, Stamp)>> = std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(reloc_threads);

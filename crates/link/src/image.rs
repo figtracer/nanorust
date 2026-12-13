@@ -1051,7 +1051,8 @@ impl<'l, 'a> Image<'l, 'a> {
             fdes: u64,
         }
         let linker = self.linker;
-        let summaries: Vec<FrameSummary> = crate::par::map_unit(self.frames.len(), |frame_index| {
+        let summary_weights: Vec<u64> = self.frames.iter().map(|frame| frame.records.len() as u64).collect();
+        let summaries: Vec<FrameSummary> = crate::par::map_work_steal_lpt(&summary_weights, |frame_index| {
             let frame = &self.frames[frame_index];
             let file = &linker.objects[frame.object as usize];
             let data = file.data(frame.section);
@@ -1156,7 +1157,8 @@ impl<'l, 'a> Image<'l, 'a> {
             return Err(LinkError::Overflow(".eh_frame larger than 4 GiB".to_string()));
         }
         let mut work: Vec<(&mut EhFrame, FramePlan)> = self.frames.iter_mut().zip(frame_plans).collect();
-        crate::par::for_each_mut(&mut work, |_, (frame, plan)| {
+        let frame_weights: Vec<u64> = work.iter().map(|(frame, _)| frame.records.len() as u64).collect();
+        crate::par::for_each_mut_work_steal_lpt(&mut work, &frame_weights, |_, (frame, plan)| {
             let mut cursor = plan.base;
             let mut cie_pos = 0usize;
             for (record_index, record) in frame.records.iter_mut().enumerate() {
@@ -1208,7 +1210,8 @@ impl<'l, 'a> Image<'l, 'a> {
             frames_of[frame.object as usize].push(index as u32);
         }
         let shared: &Image = self;
-        let results = crate::par::map_unit(linker.objects.len(), |object_index| {
+        let scan_weights: Vec<u64> = linker.objects.iter().map(|object| object.bytes.len() as u64).collect();
+        let results = crate::par::map_work_steal_lpt(&scan_weights, |object_index| {
             shared.scan_object(object_index, &frames_of[object_index], &global_targets)
         });
         let mut seen_import = vec![false; symbol_count];
@@ -1440,7 +1443,8 @@ impl<'l, 'a> Image<'l, 'a> {
         self.sec_base = sec_base;
         self.addresses = vec![u64::MAX; total_sections];
         self.out_index = vec![u32::MAX; total_sections];
-        let rows = crate::par::map_unit(linker.objects.len(), |object_index| {
+        let row_weights: Vec<u64> = linker.objects.iter().map(|object| object.sections.len() as u64).collect();
+        let rows = crate::par::map_work_steal_lpt(&row_weights, |object_index| {
             let object = &linker.objects[object_index];
             let mut groups: Vec<SectionGroup<'a>> = Vec::new();
             let mut last = usize::MAX;
@@ -1879,7 +1883,8 @@ impl<'l, 'a> Image<'l, 'a> {
         }
         let outputs = &self.outputs;
         let track_slots = !self.section_slots.is_empty();
-        let planned: Vec<(u64, Vec<u64>, Vec<u64>)> = crate::par::map_unit(outputs.len(), |out_index| {
+        let plan_weights: Vec<u64> = outputs.iter().map(|out| out.members.len() as u64).collect();
+        let planned: Vec<(u64, Vec<u64>, Vec<u64>)> = crate::par::map_work_steal_lpt(&plan_weights, |out_index| {
             let out = &outputs[out_index];
             if out.synthetic != Synthetic::None {
                 return (out.size, Vec::new(), Vec::new());
@@ -2214,7 +2219,8 @@ impl<'l, 'a> Image<'l, 'a> {
         }
         let strip_anon = true;
         let discard_local_temp = self.linker.options.discard_locals || self.linker.options.strip_debug;
-        let mapped = crate::par::map_unit(units.len(), |index| {
+        let unit_weights: Vec<u64> = units.iter().map(|unit| (unit.end - unit.start) as u64).collect();
+        let mapped = crate::par::map_work_steal_lpt(&unit_weights, |index| {
             let unit = &units[index];
             let object = unit.object;
             let file = &self.linker.objects[object as usize];
@@ -2411,7 +2417,8 @@ impl<'l, 'a> Image<'l, 'a> {
                 jobs.push((index, mine));
             }
         }
-        crate::par::for_each_mut(&mut jobs, |_, (index, entries)| {
+        let job_weights: Vec<u64> = jobs.iter().map(|(_, entries)| entries.len() as u64).collect();
+        crate::par::for_each_mut_work_steal_lpt(&mut jobs, &job_weights, |_, (index, entries)| {
             let base = table.name_bases[*index];
             let syms = &table.listed[*index];
             let offsets = &table.name_offsets[base..base + syms.len()];
@@ -3668,7 +3675,8 @@ impl<'l, 'a> Image<'l, 'a> {
         }
         let mut results: Vec<Result<Dynamics, LinkError>> = (0..slices.len()).map(|_| Ok(Dynamics::default())).collect();
         let mut work: Vec<WriteWork> = slices.into_iter().zip(results.iter_mut()).collect();
-        crate::par::for_each_mut_unit(&mut work, |_, ((bytes, job), result)| {
+        let work_weights: Vec<u64> = work.iter().map(|((_, job), _)| job.end - job.start).collect();
+        crate::par::for_each_mut_work_steal_lpt(&mut work, &work_weights, |_, ((bytes, job), result)| {
             let mut local = Dynamics::default();
             match job.kind {
                 WriteJobKind::Range {
@@ -3748,7 +3756,8 @@ impl<'l, 'a> Image<'l, 'a> {
                 result: Ok((Vec::new(), Dynamics::default())),
             });
         }
-        crate::par::for_each_mut_unit(&mut jobs, |_, job| {
+        let eh_weights: Vec<u64> = jobs.iter().map(|job| job.bytes.len() as u64).collect();
+        crate::par::for_each_mut_work_steal_lpt(&mut jobs, &eh_weights, |_, job| {
             job.result = self.write_frame(job.frame, job.start, job.bytes, eh_address);
         });
         for job in jobs {
@@ -3826,7 +3835,7 @@ impl<'l, 'a> Image<'l, 'a> {
                     result: Ok(Dynamics::default()),
                 });
             }
-            crate::par::for_each_mut(&mut jobs, |_, job| {
+            crate::par::for_each_mut_work_steal(&mut jobs, |_, job| {
                 let mut local = Dynamics::default();
                 for key in job.keys {
                     let slot = slot_of(key);
@@ -4150,7 +4159,8 @@ impl<'l, 'a> Image<'l, 'a> {
                 sym_jobs.push((&chunk.symbolic, mine));
             }
             rel_jobs.extend(sym_jobs);
-            crate::par::for_each_mut(&mut rel_jobs, |_, (entries, bytes)| {
+            let rel_weights: Vec<u64> = rel_jobs.iter().map(|(entries, _)| entries.len() as u64).collect();
+            crate::par::for_each_mut_work_steal_lpt(&mut rel_jobs, &rel_weights, |_, (entries, bytes)| {
                 for (entry, slot) in entries.iter().zip(bytes.as_chunks_mut::<{ elf::RELA_BYTES }>().0.iter_mut()) {
                     put_u64(slot, 0, entry.offset);
                     put_u64(slot, 8, entry.info);
@@ -4507,7 +4517,11 @@ impl<'l, 'a> Image<'l, 'a> {
         let mut straddler_dynamics: Vec<(u64, Dynamics)> = Vec::with_capacity(straddlers.len());
         if !straddlers.is_empty() {
             type StraddlerBuilt = Result<(u64, Vec<u8>, Dynamics), LinkError>;
-            let built: Vec<StraddlerBuilt> = crate::par::map(straddlers.len(), |si| {
+            let straddler_weights: Vec<u64> = straddlers
+                .iter()
+                .map(|&(object, section, _)| linker.objects[object as usize].sections[section as usize].size)
+                .collect();
+            let built: Vec<StraddlerBuilt> = crate::par::map_work_steal_lpt(&straddler_weights, |si| {
                 let (object, section, _) = straddlers[si];
                 let header = linker.objects[object as usize].sections[section as usize];
                 let start = self.sec_addr(object, section);
@@ -4558,7 +4572,11 @@ impl<'l, 'a> Image<'l, 'a> {
         let mut pure_results: Vec<PureChunkResult> = (0..pure_chunks.len())
             .map(|_| Ok((0, Dynamics::default(), [0; BUILD_ID_BYTES])))
             .collect();
-        crate::par::for_each_mut_unit(&mut pure_results, |idx, slot| {
+        let pure_weights: Vec<u64> = pure_chunks
+            .iter()
+            .map(|&c| pure_ranges[c].iter().map(|r| (r.2 - r.1) as u64).sum::<u64>().max(1))
+            .collect();
+        crate::par::for_each_mut_work_steal_lpt(&mut pure_results, &pure_weights, |idx, slot| {
             let c = pure_chunks[idx];
             let chunk_start = c as u64 * DIGEST_CHUNK_BYTES as u64;
             let chunk_end = (chunk_start + DIGEST_CHUNK_BYTES as u64).min(self.file_bytes);
@@ -4663,7 +4681,8 @@ impl<'l, 'a> Image<'l, 'a> {
         type MixedJobResult = Result<(u64, Dynamics), LinkError>;
         let mut mixed_results: Vec<MixedJobResult> = (0..mixed_slices.len()).map(|_| Ok((0, Dynamics::default()))).collect();
         let mut work: Vec<_> = mixed_slices.into_iter().zip(mixed_results.iter_mut()).collect();
-        crate::par::for_each_mut_unit(&mut work, |_, ((bytes, job), result)| {
+        let mixed_weights: Vec<u64> = work.iter().map(|((_, job), _)| job.end - job.start).collect();
+        crate::par::for_each_mut_work_steal_lpt(&mut work, &mixed_weights, |_, ((bytes, job), result)| {
             let mut local = Dynamics::default();
             if let WriteJobKind::Members(members) = &job.kind {
                 for &(object, section) in members {
@@ -4731,7 +4750,7 @@ impl<'l, 'a> Image<'l, 'a> {
             }
             let note_lo = note + NOTE_HEADER_BYTES as u64;
             let note_hi = note_lo + BUILD_ID_BYTES as u64;
-            let mixed_results: Vec<Result<[u8; BUILD_ID_BYTES], LinkError>> = crate::par::map_unit(mixed_chunk_list.len(), |i| {
+            let mixed_results: Vec<Result<[u8; BUILD_ID_BYTES], LinkError>> = crate::par::map_work_steal(mixed_chunk_list.len(), |i| {
                 let (_, s_idx, pos, end) = mixed_chunk_list[i];
                 let span = &spans.0[s_idx];
                 let slice = &span.bytes[pos..end];
@@ -4794,7 +4813,7 @@ impl<'l, 'a> Image<'l, 'a> {
             out[at + 12..at + 16].copy_from_slice(b"GNU\0");
             let (is_mixed, has_data) = self.chunk_layout();
             let zero = zero_chunk_digest();
-            parts = crate::par::map(out.len().div_ceil(DIGEST_CHUNK_BYTES), |index| {
+            parts = crate::par::map_work_steal(out.len().div_ceil(DIGEST_CHUNK_BYTES), |index| {
                 if !is_mixed[index] && !has_data[index] {
                     zero
                 } else {
@@ -5210,7 +5229,7 @@ impl<'l, 'a> Image<'l, 'a> {
     }
 }
 
-const STRTAB_SHARDS: usize = 64;
+const STRTAB_SHARDS: usize = 256;
 const STRTAB_TAIL_BUCKETS: usize = 256;
 
 fn strtab_hash(bytes: &[u8]) -> u64 {
@@ -5435,10 +5454,10 @@ fn build_strtab_pool<'a>(
         return (pool_bytes, name_offsets, unit_bases);
     }
     let workers = crate::par::threads().max(1);
-    let target_chunks = (workers * 2).min(units.len()).max(1);
+    let target_chunks = (workers * 4).min(units.len()).max(1);
     let step = units.len().div_ceil(target_chunks).max(1);
     let chunks = units.len().div_ceil(step);
-    let chunk_data: Vec<([u32; STRTAB_SHARDS], Vec<ShardInput<'a>>)> = crate::par::map_unit(chunks, |chunk| {
+    let chunk_data: Vec<([u32; STRTAB_SHARDS], Vec<ShardInput<'a>>)> = crate::par::map_work_steal(chunks, |chunk| {
         let start = (chunk * step).min(units.len());
         let end = (start + step).min(units.len());
         let mut raw: Vec<ShardInput<'a>> = Vec::new();
@@ -5457,7 +5476,7 @@ fn build_strtab_pool<'a>(
                     continue;
                 }
                 let hash = strtab_hash(bytes);
-                counts[(hash >> 58) as usize] += 1;
+                counts[(hash >> 56) as usize] += 1;
                 raw.push(ShardInput {
                     flat_pos: (base + pos) as u32,
                     hash,
@@ -5478,7 +5497,7 @@ fn build_strtab_pool<'a>(
         };
         let mut flat = vec![dummy; raw.len()];
         for entry in raw {
-            let s = (entry.hash >> 58) as usize;
+            let s = (entry.hash >> 56) as usize;
             let at = offsets[s];
             offsets[s] = at + 1;
             flat[at] = entry;
@@ -5495,7 +5514,10 @@ fn build_strtab_pool<'a>(
         }
         chunk_starts.push(st);
     }
-    let sharded: Vec<ShardOut<'a>> = crate::par::map_unit(STRTAB_SHARDS, |shard_idx| {
+    let shard_weights: Vec<u64> = (0..STRTAB_SHARDS)
+        .map(|s| chunk_data.iter().map(|(c, _)| c[s] as u64).sum())
+        .collect();
+    let sharded: Vec<ShardOut<'a>> = crate::par::map_work_steal_lpt(&shard_weights, |shard_idx| {
         let count: usize = chunk_data.iter().map(|(c, _)| c[shard_idx] as usize).sum();
         let mut index = StrtabIndex::with_capacity(count / 2);
         let mut hashes: Vec<u64> = Vec::with_capacity(count / 2);
@@ -5517,7 +5539,7 @@ fn build_strtab_pool<'a>(
     drop(chunk_data);
     let mut shard_offsets: Vec<Vec<u32>> = sharded.iter().map(|s| vec![0u32; s.uniques.len()]).collect();
     let pool_bytes = if tail_compress {
-        let shard_hist: Vec<[u32; STRTAB_TAIL_BUCKETS]> = crate::par::map_unit(STRTAB_SHARDS, |shard_idx| {
+        let shard_hist: Vec<[u32; STRTAB_TAIL_BUCKETS]> = crate::par::map_work_steal(STRTAB_SHARDS, |shard_idx| {
             let mut counts = [0u32; STRTAB_TAIL_BUCKETS];
             for &bytes in &sharded[shard_idx].uniques {
                 counts[bytes[bytes.len() - 1] as usize] += 1;
@@ -5543,7 +5565,7 @@ fn build_strtab_pool<'a>(
         };
         let mut flat_tails = vec![dummy; cursor];
         let flat_ptr = flat_tails.as_mut_ptr() as usize;
-        crate::par::for_each(STRTAB_SHARDS, |shard_idx| {
+        crate::par::for_each_work_steal(STRTAB_SHARDS, |shard_idx| {
             let mut local_off = shard_bucket_off[shard_idx];
             let base_ptr = flat_ptr as *mut TailItem<'a>;
             for (local_id, &bytes) in sharded[shard_idx].uniques.iter().enumerate() {
@@ -5564,7 +5586,11 @@ fn build_strtab_pool<'a>(
             .filter(|&b| bucket_starts[b] < bucket_starts[b + 1])
             .collect();
         let flat_ptr_mut = flat_tails.as_mut_ptr() as usize;
-        let built: Vec<TailBucket> = crate::par::map_unit(non_empty.len(), |idx| {
+        let bucket_weights: Vec<u64> = non_empty
+            .iter()
+            .map(|&b| (bucket_starts[b + 1] - bucket_starts[b]) as u64)
+            .collect();
+        let built: Vec<TailBucket> = crate::par::map_work_steal_lpt(&bucket_weights, |idx| {
             let b = non_empty[idx];
             let s0 = bucket_starts[b];
             let s1 = bucket_starts[b + 1];
@@ -5625,12 +5651,14 @@ fn build_strtab_pool<'a>(
                     slabs.push((idx, mine));
                 }
             }
-            crate::par::for_each_mut(&mut slabs, |_, (idx, dst)| {
+            let slab_weights: Vec<u64> = slabs.iter().map(|(_, dst)| dst.len() as u64).collect();
+            crate::par::for_each_mut_work_steal_lpt(&mut slabs, &slab_weights, |_, (idx, dst)| {
                 dst.copy_from_slice(&built[*idx].bytes);
             });
         }
         let offsets_ptr = shard_offsets.as_mut_ptr() as usize;
-        crate::par::for_each(built.len(), |idx| {
+        let place_weights: Vec<u64> = built.iter().map(|bucket| bucket.placements.len() as u64).collect();
+        crate::par::for_each_work_steal_lpt(&place_weights, |idx| {
             let base = bucket_bases[idx];
             let rows = offsets_ptr as *const Vec<u32>;
             for &(shard, local_id, off) in &built[idx].placements {
@@ -5643,7 +5671,7 @@ fn build_strtab_pool<'a>(
         });
         pool
     } else {
-        let shard_sizes: Vec<usize> = crate::par::map_unit(STRTAB_SHARDS, |shard_idx| {
+        let shard_sizes: Vec<usize> = crate::par::map_work_steal(STRTAB_SHARDS, |shard_idx| {
             sharded[shard_idx].uniques.iter().map(|b| b.len() + 1).sum()
         });
         let mut bases = [0u32; STRTAB_SHARDS];
@@ -5665,7 +5693,8 @@ fn build_strtab_pool<'a>(
             slabs.push((shard_idx, head, table.as_mut_slice()));
             rest = tail;
         }
-        crate::par::for_each_mut(&mut slabs, |_, (shard_idx, out, table)| {
+        let slab_weights: Vec<u64> = slabs.iter().map(|(_, out, _)| out.len() as u64).collect();
+        crate::par::for_each_mut_work_steal_lpt(&mut slabs, &slab_weights, |_, (shard_idx, out, table)| {
             let base = bases[*shard_idx];
             let mut at = 0usize;
             for (local_id, &bytes) in sharded[*shard_idx].uniques.iter().enumerate() {
@@ -5689,7 +5718,8 @@ fn build_strtab_pool<'a>(
         let cap = raw.capacity();
         std::mem::forget(raw);
         let atomic_offsets: Vec<AtomicU32> = unsafe { Vec::from_raw_parts(ptr, total_listed, cap) };
-        crate::par::for_each(STRTAB_SHARDS, |shard_idx| {
+        let ref_weights: Vec<u64> = sharded.iter().map(|shard| shard.refs.len() as u64).collect();
+        crate::par::for_each_work_steal_lpt(&ref_weights, |shard_idx| {
             let table = &shard_offsets[shard_idx];
             for &(flat_pos, uid) in &sharded[shard_idx].refs {
                 atomic_offsets[flat_pos as usize].store(table[uid as usize], Ordering::Relaxed);
@@ -5743,7 +5773,8 @@ fn sort_fdes(fdes: &mut Vec<(u64, u64)>) {
         let b = (((entry.0 - min_pc) >> shift) as usize).min(255);
         buckets[b].push(entry);
     }
-    crate::par::for_each_mut_unit(&mut buckets, |_, bucket| {
+    let fde_weights: Vec<u64> = buckets.iter().map(|bucket| bucket.len() as u64).collect();
+    crate::par::for_each_mut_work_steal_lpt(&mut buckets, &fde_weights, |_, bucket| {
         bucket.sort_unstable();
     });
     for bucket in buckets {
@@ -5771,7 +5802,8 @@ fn write_spans_parallel(sink: &dyn crate::OutputSink, spans: &[MixedSpan]) -> Re
         }
         return Ok(());
     }
-    let results: Vec<Result<(), LinkError>> = crate::par::map_unit(slices.len(), |idx| {
+    let slice_weights: Vec<u64> = slices.iter().map(|(_, bytes)| bytes.len() as u64).collect();
+    let results: Vec<Result<(), LinkError>> = crate::par::map_work_steal_lpt(&slice_weights, |idx| {
         let (start, bytes) = slices[idx];
         sink.write_at(start, bytes).map_err(LinkError::Output)
     });

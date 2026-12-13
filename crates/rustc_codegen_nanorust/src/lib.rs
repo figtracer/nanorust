@@ -320,11 +320,7 @@ fn strip_staticlib_archive(sess: &Session, output: &std::path::Path, strip_debug
         strip_bitcode: true,
         strip_debug,
     };
-    let threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-        .min(members.len().max(1))
-        .min(8);
+    let threads = crate::driver::lto_threads().min(members.len().max(1));
     let mut stripped: Vec<Option<Vec<u8>>> = (0..members.len()).map(|_| None).collect();
     if threads <= 1 || members.len() < 4 {
         for (slot, (_, body)) in stripped.iter_mut().zip(members.iter()) {

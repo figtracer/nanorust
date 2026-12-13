@@ -96,7 +96,7 @@ pub fn run_compile_graph(args: &[String]) -> ExitCode {
     let mut strict = std::env::var("NANORUST_FRONT_STRICT").ok().as_deref() == Some("1");
     let mut plan_only = false;
     let mut verbose = false;
-    let mut jobs = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    let mut jobs = nanorust_front::program::max_threads();
 
     let mut i = 0usize;
     while i < args.len() {

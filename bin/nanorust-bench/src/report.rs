@@ -171,34 +171,108 @@ pub fn scenarios(results: &BTreeMap<Key, Cell>, bounds: &BTreeMap<(String, Profi
             })
             .is_some_and(|cell| !cell.samples.is_empty())
     };
+    let has_cold_front = results.keys().any(|key| key.compiler == Compiler::ColdFront);
+    let has_nanorust = results.keys().any(|key| key.compiler == Compiler::Nanorust);
     if markdown {
         println!();
-        println!("| repo | scenario | llvm | forge | nanorust | bound | nanorust / bound | llvm / nanorust | 10x |");
-        println!("|---|---|---:|---:|---:|---:|---:|---:|---|");
-        for (repo, profile, scenario) in &rows {
-            let bound = bounds[&(repo.clone(), *profile)].scenario_us(*scenario);
-            let llvm = wall(repo, *profile, *scenario, Compiler::Llvm);
-            let forge = wall(repo, *profile, *scenario, Compiler::Forge);
-            let nanorust = wall(repo, *profile, *scenario, Compiler::Nanorust);
-            let over = nanorust.map(|value| ratio(value, bound.max(1))).unwrap_or_else(|| "-".to_string());
-            let speedup = match (llvm, nanorust) {
-                (Some(llvm), Some(nanorust)) => ratio(llvm, nanorust.max(1)),
-                _ => "-".to_string(),
-            };
-            let met = match (llvm, nanorust) {
-                (Some(llvm), Some(nanorust)) if nanorust * TARGET_SPEEDUP <= llvm => "yes",
-                (Some(_), Some(_)) => "no",
-                _ => "-",
-            };
+        if !has_cold_front {
+            println!("| repo | scenario | llvm | forge | nanorust | bound | nanorust / bound | llvm / nanorust | 10x |");
+            println!("|---|---|---:|---:|---:|---:|---:|---:|---|");
+            for (repo, profile, scenario) in &rows {
+                let bound = bounds[&(repo.clone(), *profile)].scenario_us(*scenario);
+                let llvm = wall(repo, *profile, *scenario, Compiler::Llvm);
+                let forge = wall(repo, *profile, *scenario, Compiler::Forge);
+                let nanorust = wall(repo, *profile, *scenario, Compiler::Nanorust);
+                let over = nanorust.map(|value| ratio(value, bound.max(1))).unwrap_or_else(|| "-".to_string());
+                let speedup = match (llvm, nanorust) {
+                    (Some(llvm), Some(nanorust)) => ratio(llvm, nanorust.max(1)),
+                    _ => "-".to_string(),
+                };
+                let met = match (llvm, nanorust) {
+                    (Some(llvm), Some(nanorust)) if nanorust * TARGET_SPEEDUP <= llvm => "yes",
+                    (Some(_), Some(_)) => "no",
+                    _ => "-",
+                };
+                println!(
+                    "| {repo} | {} {} | {} | {} | {} | {} | {over} | {speedup} | {met} |",
+                    scenario.name(),
+                    profile.name(),
+                    shown(llvm, ran(repo, *profile, *scenario, Compiler::Llvm)),
+                    shown(forge, ran(repo, *profile, *scenario, Compiler::Forge)),
+                    shown(nanorust, ran(repo, *profile, *scenario, Compiler::Nanorust)),
+                    seconds(bound)
+                );
+            }
+        } else if !has_nanorust {
+            println!("| repo | scenario | llvm | cold-front | bound | cold-front / bound | llvm / cold-front | 10x |");
+            println!("|---|---|---:|---:|---:|---:|---:|---|");
+            for (repo, profile, scenario) in &rows {
+                let bound = bounds[&(repo.clone(), *profile)].scenario_us(*scenario);
+                let llvm = wall(repo, *profile, *scenario, Compiler::Llvm);
+                let cold_front = wall(repo, *profile, *scenario, Compiler::ColdFront);
+                let over = cold_front
+                    .map(|value| ratio(value, bound.max(1)))
+                    .unwrap_or_else(|| "-".to_string());
+                let speedup = match (llvm, cold_front) {
+                    (Some(llvm), Some(cold_front)) => ratio(llvm, cold_front.max(1)),
+                    _ => "-".to_string(),
+                };
+                let met = match (llvm, cold_front) {
+                    (Some(llvm), Some(cold_front)) if cold_front * TARGET_SPEEDUP <= llvm => "yes",
+                    (Some(_), Some(_)) => "no",
+                    _ => "-",
+                };
+                println!(
+                    "| {repo} | {} {} | {} | {} | {} | {over} | {speedup} | {met} |",
+                    scenario.name(),
+                    profile.name(),
+                    shown(llvm, ran(repo, *profile, *scenario, Compiler::Llvm)),
+                    shown(cold_front, ran(repo, *profile, *scenario, Compiler::ColdFront)),
+                    seconds(bound)
+                );
+            }
+        } else {
             println!(
-                "| {repo} | {} {} | {} | {} | {} | {} | {over} | {speedup} | {met} |",
-                scenario.name(),
-                profile.name(),
-                shown(llvm, ran(repo, *profile, *scenario, Compiler::Llvm)),
-                shown(forge, ran(repo, *profile, *scenario, Compiler::Forge)),
-                shown(nanorust, ran(repo, *profile, *scenario, Compiler::Nanorust)),
-                seconds(bound)
+                "| repo | scenario | llvm | forge | nanorust | cold-front | bound | nanorust / bound | llvm / nanorust | llvm / cold-front | 10x |"
             );
+            println!("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|");
+            for (repo, profile, scenario) in &rows {
+                let bound = bounds[&(repo.clone(), *profile)].scenario_us(*scenario);
+                let llvm = wall(repo, *profile, *scenario, Compiler::Llvm);
+                let forge = wall(repo, *profile, *scenario, Compiler::Forge);
+                let nanorust = wall(repo, *profile, *scenario, Compiler::Nanorust);
+                let cold_front = wall(repo, *profile, *scenario, Compiler::ColdFront);
+                let over = nanorust.map(|value| ratio(value, bound.max(1))).unwrap_or_else(|| "-".to_string());
+                let nr_speedup = match (llvm, nanorust) {
+                    (Some(llvm), Some(nanorust)) => ratio(llvm, nanorust.max(1)),
+                    _ => "-".to_string(),
+                };
+                let cf_speedup = match (llvm, cold_front) {
+                    (Some(llvm), Some(cold_front)) => ratio(llvm, cold_front.max(1)),
+                    _ => "-".to_string(),
+                };
+                let best = match (nanorust, cold_front) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
+                };
+                let met = match (llvm, best) {
+                    (Some(llvm), Some(best)) if best * TARGET_SPEEDUP <= llvm => "yes",
+                    (Some(_), Some(_)) => "no",
+                    _ => "-",
+                };
+                println!(
+                    "| {repo} | {} {} | {} | {} | {} | {} | {} | {over} | {nr_speedup} | {cf_speedup} | {met} |",
+                    scenario.name(),
+                    profile.name(),
+                    shown(llvm, ran(repo, *profile, *scenario, Compiler::Llvm)),
+                    shown(forge, ran(repo, *profile, *scenario, Compiler::Forge)),
+                    shown(nanorust, ran(repo, *profile, *scenario, Compiler::Nanorust)),
+                    shown(cold_front, ran(repo, *profile, *scenario, Compiler::ColdFront)),
+                    seconds(bound)
+                );
+            }
         }
         println!();
     }
@@ -367,6 +441,114 @@ fn runtime_ms(us: Option<u128>) -> String {
     match us {
         Some(us) => format!("{:.1} ms", us as f64 / 1000.0),
         None => "-".to_string(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn scaling(
+    scale_jobs: &[u64],
+    repos: &[String],
+    profiles: &[Profile],
+    scenarios: &[Scenario],
+    release_scenarios: &[Scenario],
+    compilers: &[Compiler],
+    results: &BTreeMap<(u64, Key), Cell>,
+    markdown: bool,
+) {
+    let Some(&base_jobs) = scale_jobs.first() else {
+        return;
+    };
+    let lookup_wall = |jobs: u64, repo: &str, profile: Profile, scenario: Scenario, compiler: Compiler| -> Option<u64> {
+        let key = Key {
+            repo: repo.to_string(),
+            compiler,
+            profile,
+            scenario,
+        };
+        let cell = results.get(&(jobs, key))?;
+        let walls: Vec<u64> = cell.samples.iter().filter(|s| s.exit.ok()).map(|s| s.wall_us).collect();
+        spread(&walls).map(|s| s.median)
+    };
+    if markdown {
+        println!("### core scaling");
+        println!();
+        println!("| repo | profile | scenario | compiler | jobs | wall | cpu | speedup | efficiency | llvm / compiler |");
+        println!("|---|---|---|---|---:|---:|---:|---:|---:|---:|");
+    }
+    let mut lines = Vec::new();
+    for repo in repos {
+        for &profile in profiles {
+            let active_scenarios = match profile {
+                Profile::Debug => scenarios,
+                Profile::Release => release_scenarios,
+            };
+            for &scenario in active_scenarios {
+                for &compiler in compilers {
+                    let base_wall = lookup_wall(base_jobs, repo, profile, scenario, compiler);
+                    for &jobs in scale_jobs {
+                        let key = Key {
+                            repo: repo.clone(),
+                            compiler,
+                            profile,
+                            scenario,
+                        };
+                        let Some(cell) = results.get(&(jobs, key)) else {
+                            continue;
+                        };
+                        let ok: Vec<&Sample> = cell.samples.iter().filter(|s| s.exit.ok()).collect();
+                        let walls: Vec<u64> = ok.iter().map(|s| s.wall_us).collect();
+                        let cpus: Vec<u64> = ok.iter().map(|s| s.cpu_us).collect();
+                        let wall_med = spread(&walls).map(|s| s.median);
+                        let cpu_med = spread(&cpus).map(|s| s.median);
+                        let llvm_wall = lookup_wall(jobs, repo, profile, scenario, Compiler::Llvm);
+                        let (speedup_num, eff_num) = match (base_wall, wall_med) {
+                            (Some(b), Some(w)) if w > 0 => {
+                                let sp = b as f64 / w as f64;
+                                let scale_factor = jobs as f64 / base_jobs.max(1) as f64;
+                                (Some(sp), Some((sp / scale_factor) * 100.0))
+                            }
+                            _ => (None, None),
+                        };
+                        let vs_llvm = match (llvm_wall, wall_med) {
+                            (Some(lv), Some(w)) if w > 0 => Some(lv as f64 / w as f64),
+                            _ => None,
+                        };
+                        if markdown {
+                            let wall_text = wall_med.map(seconds).unwrap_or_else(|| "fail".to_string());
+                            let cpu_text = cpu_med.map(seconds).unwrap_or_else(|| "-".to_string());
+                            let sp_text = speedup_num.map(|v| format!("{v:.2}x")).unwrap_or_else(|| "-".to_string());
+                            let eff_text = eff_num.map(|v| format!("{v:.1}%")).unwrap_or_else(|| "-".to_string());
+                            let llvm_text = vs_llvm.map(|v| format!("{v:.2}x")).unwrap_or_else(|| "-".to_string());
+                            println!(
+                                "| {repo} | {} | {} | {} | {jobs} | {wall_text} | {cpu_text} | {sp_text} | {eff_text} | {llvm_text} |",
+                                profile.name(),
+                                scenario.name(),
+                                compiler.name(),
+                            );
+                        }
+                        lines.push(format!(
+                            "scale repo={repo} compiler={} profile={} scenario={} jobs={jobs} runs={} ok={} wall_ms={} cpu_ms={} base_jobs={base_jobs} speedup={} efficiency_pct={} vs_llvm={}",
+                            compiler.name(),
+                            profile.name(),
+                            scenario.name(),
+                            cell.samples.len(),
+                            ok.len(),
+                            wall_med.map(|v| (v / 1000).to_string()).unwrap_or_else(|| "-".to_string()),
+                            cpu_med.map(|v| (v / 1000).to_string()).unwrap_or_else(|| "-".to_string()),
+                            speedup_num.map(|v| format!("{v:.2}")).unwrap_or_else(|| "-".to_string()),
+                            eff_num.map(|v| format!("{v:.1}")).unwrap_or_else(|| "-".to_string()),
+                            vs_llvm.map(|v| format!("{v:.2}")).unwrap_or_else(|| "-".to_string()),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    if markdown {
+        println!();
+    }
+    for line in lines {
+        println!("{line}");
     }
 }
 

@@ -531,7 +531,7 @@ pub fn run_runtime(options: &Options, repos: &[Repo]) -> Fallible<()> {
                             row.forge_us = Some(med_us);
                             row.forge_hash = Some(hash);
                         }
-                        Compiler::Nanorust => {
+                        Compiler::Nanorust | Compiler::ColdFront => {
                             row.nanorust_us = Some(med_us);
                             row.nanorust_hash = Some(hash);
                         }

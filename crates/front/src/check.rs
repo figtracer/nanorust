@@ -6792,11 +6792,39 @@ impl<'a> Cx<'a> {
         turbo: &[Ty],
         expect: Expect,
     ) -> R<Option<Ty>> {
+        if name == "count" && args.is_empty() && turbo.is_empty() && self.src.kind(receiver) == N::ExprMethod {
+            let rch = self.src.children(receiver);
+            if rch.len() == 1 && self.src.tok(self.src.hi(rch[0])) == T::Dot && self.src.ident(self.src.hi(rch[0]) + 1) == "encode_utf16" {
+                let base_ty = self.check_expr(rch[0], Expect::None)?;
+                let bs = self.shallow(base_ty);
+                let is_str_like = (self.world.tys.kind(bs).is_ref() && self.world.tys.inner(bs) == Tys::STR)
+                    || (self.world.tys.kind(bs) == K::Adt && self.world.name(self.world.tys.a(bs)) == "String")
+                    || (self.world.tys.kind(bs).is_ref()
+                        && self.world.tys.kind(self.world.tys.inner(bs)) == K::Adt
+                        && self.world.name(self.world.tys.a(self.world.tys.inner(bs))) == "String")
+                    || bs == Tys::STR;
+                if is_str_like {
+                    self.set_res(expr, Res::Combinator(70));
+                    return Ok(Some(Tys::USIZE));
+                }
+            }
+        }
         let is_terminal = matches!(
             (name, args.len()),
             ("count" | "collect" | "sum" | "product" | "max" | "min" | "last" | "next", 0)
                 | (
-                    "any" | "all" | "find" | "find_map" | "position" | "for_each" | "max_by" | "min_by" | "max_by_key" | "min_by_key",
+                    "any"
+                        | "all"
+                        | "find"
+                        | "find_map"
+                        | "position"
+                        | "for_each"
+                        | "partition"
+                        | "try_for_each"
+                        | "max_by"
+                        | "min_by"
+                        | "max_by_key"
+                        | "min_by_key",
                     1
                 )
                 | ("fold", 2)
@@ -6813,11 +6841,23 @@ impl<'a> Cx<'a> {
         });
         let terminal_is_closure = matches!(
             name,
-            "any" | "all" | "find" | "find_map" | "position" | "fold" | "for_each" | "max_by" | "min_by" | "max_by_key" | "min_by_key"
+            "any"
+                | "all"
+                | "find"
+                | "find_map"
+                | "position"
+                | "fold"
+                | "for_each"
+                | "partition"
+                | "try_for_each"
+                | "max_by"
+                | "min_by"
+                | "max_by_key"
+                | "min_by_key"
         );
-        let terminal_is_numeric = matches!(name, "sum" | "product");
+        let terminal_always_pipeline = matches!(name, "sum" | "product" | "partition" | "try_for_each");
         if !has_closure_stage
-            && !terminal_is_numeric
+            && !terminal_always_pipeline
             && !(terminal_is_closure && !raw_stages.is_empty())
             && !(name == "collect" && !raw_stages.is_empty())
         {
@@ -6913,6 +6953,57 @@ impl<'a> Cx<'a> {
             "for_each" => {
                 self.check_callable(args[0], &[item], Expect::Has(Tys::UNIT))?;
                 (52u8, Tys::UNIT)
+            }
+            "partition" => {
+                let Some(vd) = self.world.prelude_def("Vec", true) else {
+                    return Ok(None);
+                };
+                let mut vargs = vec![item];
+                if let Some(g) = self.world.path_def("alloc::alloc::Global") {
+                    vargs.push(self.world.tys.adt(g, &[]));
+                }
+                let vec_ty = self.world.tys.adt(vd, &vargs);
+                let out_ty = self.world.tys.tuple(&[vec_ty, vec_ty]);
+                if !expect.ty().is_none() {
+                    let es = self.shallow(expect.ty());
+                    if self.world.tys.kind(es) == K::Tuple {
+                        let ea = self.world.tys.args_small(es);
+                        if ea.len() == 2 {
+                            let e0 = self.shallow(ea[0]);
+                            let e1 = self.shallow(ea[1]);
+                            let ok0 = self.world.tys.kind(e0).is_infer()
+                                || (self.world.tys.kind(e0) == K::Adt && self.world.name(self.world.tys.a(e0)) == "Vec");
+                            let ok1 = self.world.tys.kind(e1).is_infer()
+                                || (self.world.tys.kind(e1) == K::Adt && self.world.name(self.world.tys.a(e1)) == "Vec");
+                            if !ok0 || !ok1 {
+                                return Ok(None);
+                            }
+                        } else {
+                            return Ok(None);
+                        }
+                    } else if !self.world.tys.kind(es).is_infer() {
+                        return Ok(None);
+                    }
+                    let _ = self.unify(expect.ty(), out_ty);
+                }
+                let iref = self.world.tys.reference(item, false);
+                self.check_callable(args[0], &[iref], Expect::Has(Tys::BOOL))?;
+                (68u8, out_ty)
+            }
+            "try_for_each" => {
+                let res_ty = self.check_callable(args[0], &[item], expect)?;
+                let rs = self.shallow(res_ty);
+                if self.world.tys.kind(rs) != K::Adt {
+                    return Ok(None);
+                }
+                let rname = self.world.name(self.world.tys.a(rs));
+                if !matches!(rname, "Result" | "Option") {
+                    return Ok(None);
+                }
+                if let Some(&ok_t) = self.world.tys.args_of(rs).first() {
+                    let _ = self.unify(ok_t, Tys::UNIT);
+                }
+                (69u8, res_ty)
             }
             "max_by" | "min_by" => {
                 let (Some(od), Some(ord)) = (opt_def, ord_def) else {
@@ -7687,6 +7778,28 @@ impl<'a> Cx<'a> {
                 && self.world.kind(def) == DefKind::Trait
             {
                 out.push(def);
+            }
+        }
+        if self.world.ext.def_src.contains_key(&self.tycx.module) {
+            out.extend(self.world.ext_module_traits(self.tycx.module));
+        }
+        if let Some(globs) = self.items.globs.get(&self.tycx.module) {
+            let glob_list: Vec<(u32, Vec<u32>)> = globs.clone();
+            for (file, segs) in glob_list {
+                let src = self.items.files[file as usize].src();
+                if let Some(crate::collect::PathRes::Def(target) | crate::collect::PathRes::Module(target)) =
+                    crate::collect::resolve_module_path(self.world, self.items, self.tycx.module, &src, &segs, 1)
+                {
+                    if self.world.ext.def_src.contains_key(&target) {
+                        out.extend(self.world.ext_module_traits(target));
+                    } else {
+                        for (&(m, _), &d) in &self.world.types_ns {
+                            if m == target && self.world.kind(d) == DefKind::Trait {
+                                out.push(d);
+                            }
+                        }
+                    }
+                }
             }
         }
         out.sort();

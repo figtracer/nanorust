@@ -12,7 +12,7 @@ pub const JOURNAL_SCHEMA: &str = "nanorust-neutral-journal-v2";
 pub const SOURCE_BYTES_MAX: u64 = 64 * 1024 * 1024;
 pub const ANALYZE_BYTES_MAX: u64 = 256 * 1024;
 pub const SOURCES_MAX: usize = 65536;
-pub const COLLECT_THREADS_MAX: usize = 16;
+pub const COLLECT_THREADS_MAX: usize = 256;
 
 pub fn enabled() -> bool {
     std::env::var("NANORUST_NEUTRAL_EDITS").map_or(true, |value| value != "0")
@@ -357,11 +357,7 @@ pub fn collect_workspace_digests(
     if unique.is_empty() {
         return None;
     }
-    let threads = std::thread::available_parallelism()
-        .map_or(1, |cores| cores.get())
-        .min(COLLECT_THREADS_MAX)
-        .min(unique.len())
-        .max(1);
+    let threads = crate::noop::max_workers().min(COLLECT_THREADS_MAX).min(unique.len()).max(1);
     let chunk = unique.len().div_ceil(threads);
     let parts: Vec<Option<WorkspaceDigests>> = std::thread::scope(|scope| {
         let handles: Vec<_> = unique

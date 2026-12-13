@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const DEAD: u32 = u32::MAX;
-const HASH_CHUNK_FUNCS: usize = 128;
+const HASH_BATCH_MAX: usize = 32;
 
 pub struct ReferenceInput<'a> {
     pub upstream: Module,
@@ -108,8 +108,7 @@ fn hash_live_bodies(module: &Module, live_funcs: &[bool], context: &KeyContext, 
     if targets.is_empty() {
         return out;
     }
-    let chunk_count = targets.len().div_ceil(HASH_CHUNK_FUNCS);
-    if threads <= 1 || chunk_count <= 1 {
+    if threads <= 1 || targets.len() < 16 {
         let mut keyer = Keyer::new();
         for &idx in &targets {
             let body_hash = keyer.body_hash(module, FuncId::new(idx), context);
@@ -121,42 +120,69 @@ fn hash_live_bodies(module: &Module, live_funcs: &[bool], context: &KeyContext, 
         }
         return out;
     }
-    let next = AtomicUsize::new(0);
-    let slots: Vec<std::sync::Mutex<Vec<(usize, HashedBody)>>> = (0..chunk_count).map(|_| std::sync::Mutex::new(Vec::new())).collect();
+    let mut work: Vec<(usize, u32)> = targets
+        .iter()
+        .map(|&idx| {
+            let weight = module.funcs[idx]
+                .body
+                .as_ref()
+                .map_or(1, |body| (body.insts.len() + body.blocks.len()).max(1) as u32);
+            (idx, weight)
+        })
+        .collect();
+    work.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let heavy_end = work.partition_point(|&(_, w)| w >= 64);
+    let workers = threads.min(work.len());
+    let next_heavy = AtomicUsize::new(0);
+    let next_light = AtomicUsize::new(heavy_end);
+    let work_slice = work.as_slice();
     std::thread::scope(|scope| {
-        let workers = threads.min(chunk_count);
-        for _ in 0..workers {
-            scope.spawn(|| {
-                let mut keyer = Keyer::new();
-                loop {
-                    let chunk_idx = next.fetch_add(1, Ordering::Relaxed);
-                    if chunk_idx >= chunk_count {
-                        break;
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut keyer = Keyer::new();
+                    let mut local: Vec<(usize, HashedBody)> = Vec::new();
+                    loop {
+                        let (start, stop) = {
+                            let h = next_heavy.fetch_add(1, Ordering::Relaxed);
+                            if h < heavy_end {
+                                (h, h + 1)
+                            } else {
+                                let cur = next_light.load(Ordering::Relaxed);
+                                if cur >= work_slice.len() {
+                                    break;
+                                }
+                                let rem = work_slice.len() - cur;
+                                let step = (rem / (workers * 2)).clamp(1, HASH_BATCH_MAX);
+                                let s = next_light.fetch_add(step, Ordering::Relaxed);
+                                if s >= work_slice.len() {
+                                    break;
+                                }
+                                (s, (s + step).min(work_slice.len()))
+                            }
+                        };
+                        for &(idx, _) in &work_slice[start..stop] {
+                            let body_hash = keyer.body_hash(module, FuncId::new(idx), context);
+                            local.push((
+                                idx,
+                                HashedBody {
+                                    body_hash,
+                                    refs: keyer.refs().to_vec(),
+                                    addr_taken: keyer.addr_taken().to_vec(),
+                                },
+                            ));
+                        }
                     }
-                    let start = chunk_idx * HASH_CHUNK_FUNCS;
-                    let end = (start + HASH_CHUNK_FUNCS).min(targets.len());
-                    let mut local = Vec::with_capacity(end - start);
-                    for &idx in &targets[start..end] {
-                        let body_hash = keyer.body_hash(module, FuncId::new(idx), context);
-                        local.push((
-                            idx,
-                            HashedBody {
-                                body_hash,
-                                refs: keyer.refs().to_vec(),
-                                addr_taken: keyer.addr_taken().to_vec(),
-                            },
-                        ));
-                    }
-                    *slots[chunk_idx].lock().expect("unique slot") = local;
-                }
-            });
+                    local
+                })
+            })
+            .collect();
+        for h in handles {
+            for (idx, hashed) in h.join().expect("reference hash worker panicked") {
+                out[idx] = Some(hashed);
+            }
         }
     });
-    for slot in slots {
-        for (idx, hashed) in slot.into_inner().expect("unique slot") {
-            out[idx] = Some(hashed);
-        }
-    }
     out
 }
 

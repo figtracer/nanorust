@@ -10,9 +10,122 @@ use nanorust_ir::{
     Body, Callee, DataId, DataInit, FastMap, FastSet, FuncId, InstData, Linkage, Module, SigId, Signature, SymbolRef, Visibility,
 };
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 static STRICT_NO_FALLBACK: AtomicBool = AtomicBool::new(false);
+
+pub fn max_threads() -> usize {
+    if let Ok(val) = std::env::var("NANORUST_MAX_THREADS")
+        && let Ok(n) = val.parse::<usize>()
+    {
+        return n.max(1);
+    }
+    std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(128)
+}
+
+fn ast_body_weight(world: &World, items: &Items, def: u32) -> usize {
+    let Some(&file) = items.def_file.get(&def) else {
+        return 0;
+    };
+    let node = world.def_node[def as usize];
+    if node == NONE {
+        return 0;
+    }
+    let src = items.files[file as usize].src();
+    src.hi(node).saturating_sub(src.lo(node)) as usize
+}
+
+fn parallel_ensure_dep_derives(workspace_deps: Vec<WorkspaceDep>) -> Vec<WorkspaceDep> {
+    let total_files: usize = workspace_deps.iter().map(|d| 1 + d.files.len()).sum();
+    let max_workers = max_threads();
+    if total_files < 4 || max_workers < 2 {
+        return workspace_deps
+            .into_iter()
+            .map(|dep| WorkspaceDep {
+                name: dep.name,
+                root: ensure_dep_derives(dep.root),
+                files: dep.files.into_iter().map(|(k, v)| (k, ensure_dep_derives(v))).collect(),
+            })
+            .collect();
+    }
+    let mut names: Vec<String> = Vec::with_capacity(workspace_deps.len());
+    let mut flat: Vec<(usize, Option<std::path::PathBuf>, SourceFile)> = Vec::with_capacity(total_files);
+    for (dep_idx, dep) in workspace_deps.into_iter().enumerate() {
+        names.push(dep.name);
+        flat.push((dep_idx, None, dep.root));
+        for (path, sf) in dep.files {
+            flat.push((dep_idx, Some(path), sf));
+        }
+    }
+    let mut order: Vec<(usize, usize)> = flat.iter().enumerate().map(|(i, (_, _, sf))| (i, sf.source.len())).collect();
+    order.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let workers = max_workers.min(flat.len());
+    let mut slots: Vec<Option<(usize, Option<std::path::PathBuf>, SourceFile)>> = flat.into_iter().map(Some).collect();
+    type DepDeriveJob = (usize, usize, Option<std::path::PathBuf>, SourceFile);
+    let mut indexed_inputs: Vec<DepDeriveJob> = Vec::with_capacity(order.len());
+    for (slot_idx, _) in order {
+        let (dep_idx, path, sf) = slots[slot_idx].take().expect("dep file");
+        indexed_inputs.push((slot_idx, dep_idx, path, sf));
+    }
+    let inputs_mutex: Vec<std::sync::Mutex<Option<DepDeriveJob>>> =
+        indexed_inputs.into_iter().map(|item| std::sync::Mutex::new(Some(item))).collect();
+    let next = AtomicUsize::new(0);
+    let inputs_ref = &inputs_mutex;
+    let next_ref = &next;
+    let mut out_slots: Vec<Option<(usize, Option<std::path::PathBuf>, SourceFile)>> = (0..inputs_ref.len()).map(|_| None).collect();
+    let mut batches: Vec<Vec<DepDeriveJob>> = Vec::with_capacity(workers);
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            handles.push(scope.spawn(move || {
+                let mut local = Vec::new();
+                loop {
+                    let pos = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if pos >= inputs_ref.len() {
+                        break;
+                    }
+                    let Some((slot_idx, dep_idx, path, sf)) = inputs_ref[pos].lock().expect("dep derive lock").take() else {
+                        continue;
+                    };
+                    let sf = ensure_dep_derives(sf);
+                    local.push((slot_idx, dep_idx, path, sf));
+                }
+                local
+            }));
+        }
+        for h in handles {
+            if let Ok(batch) = h.join() {
+                batches.push(batch);
+            }
+        }
+    });
+    for batch in batches {
+        for (slot_idx, dep_idx, path, sf) in batch {
+            out_slots[slot_idx] = Some((dep_idx, path, sf));
+        }
+    }
+    let mut dep_roots: Vec<Option<SourceFile>> = (0..names.len()).map(|_| None).collect();
+    let mut dep_maps: Vec<BTreeMap<std::path::PathBuf, SourceFile>> = (0..names.len()).map(|_| BTreeMap::new()).collect();
+    for item in out_slots.into_iter().flatten() {
+        let (dep_idx, path, sf) = item;
+        if let Some(p) = path {
+            dep_maps[dep_idx].insert(p, sf);
+        } else {
+            dep_roots[dep_idx] = Some(sf);
+        }
+    }
+    names
+        .into_iter()
+        .zip(dep_roots.into_iter().zip(dep_maps))
+        .filter_map(|(name, (root_opt, files))| {
+            Some(WorkspaceDep {
+                name,
+                root: root_opt?,
+                files,
+            })
+        })
+        .collect()
+}
 
 pub struct Outcome {
     pub def: u32,
@@ -361,6 +474,8 @@ fn build_crate_with_deps_impl(
 ) -> R<(ColdProgram, ColdTimings)> {
     let strict = ColdConfig::strict_no_fallback();
     let crate_name_for_diag = config.crate_name.clone();
+    let overflow_checks_cfg = config.overflow_checks;
+    let cfg_for_bridge = config.cfg.clone();
     let dep_records = deps.clone();
     let mut timings = ColdTimings::default();
     let t0 = std::time::Instant::now();
@@ -403,7 +518,7 @@ fn build_crate_with_deps_impl(
     let mut collect_err: Option<Error> = None;
     let mut sig_err: Option<Error> = None;
     let mut impls_index: Option<ImplsBySelfIndex> = None;
-    let workspace_deps = config.workspace_deps;
+    let workspace_deps = parallel_ensure_dep_derives(config.workspace_deps);
     std::thread::scope(|scope| {
         let h_impls = has_ext.then(|| {
             let recs_ref = &recs_snap;
@@ -432,7 +547,7 @@ fn build_crate_with_deps_impl(
             let dep_name = world.syms.intern(&dep.name);
             let dep_root = world.add_def(DefKind::Crate, dep_name, crate::world::NONE, crate::world::NONE);
             world.workspace_crates.insert(dep_name, dep_root);
-            let dep_root_sf = ensure_dep_derives(dep.root);
+            let dep_root_sf = dep.root;
             let dep_root_node = dep_root_sf.file.ast.root();
             let dep_file_idx = items.files.len() as u32;
             items.push_file(dep_root_sf, String::new());
@@ -447,7 +562,7 @@ fn build_crate_with_deps_impl(
                 };
                 for candidate in candidates {
                     if let Some(sf) = dep.files.remove(&candidate) {
-                        return Some(ensure_dep_derives(sf));
+                        return Some(sf);
                     }
                 }
                 None
@@ -476,6 +591,13 @@ fn build_crate_with_deps_impl(
         {
             world.install_layout_index_arc(std::sync::Arc::from(sorted), layout_recs_snap.len());
         }
+        bridge_external_rlib_crates(
+            &mut world,
+            &mut items,
+            &crate_name_for_diag,
+            overflow_checks_cfg,
+            cfg_for_bridge.as_deref(),
+        );
         let t2 = std::time::Instant::now();
         if let Err(e) = lower_signatures(&mut world, &mut items) {
             sig_err = Some(e);
@@ -642,7 +764,7 @@ fn build_crate_with_deps_impl(
     let mut monomorphized = 0usize;
     let mut lower_scratch = LowerScratch::default();
     let mut to_verify: Vec<(FuncId, u32, u8)> = Vec::with_capacity(checked_count);
-    let max_workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(8);
+    let max_workers = max_threads();
 
     let mut pre_lowered: FastSet<u32> = FastSet::default();
     eval_missing_consts_and_statics(
@@ -779,8 +901,8 @@ fn build_crate_with_deps_impl(
     let mut merged_closures: FastMap<String, FuncId> = FastMap::default();
     let file_paths: Vec<String> = items.files.iter().map(|file| file.path.clone()).collect();
 
-    if max_workers >= 2 && concrete_jobs.len() >= 64 {
-        let workers = max_workers.min(concrete_jobs.len() / 24).max(2);
+    if max_workers >= 2 && concrete_jobs.len() >= 16 {
+        let workers = max_workers.min(concrete_jobs.len() / 8).max(2);
         let decl_template = build_decl_template(&ctx, &module);
         let snapshot = WorldSnapshot::from_world(&world, dep_records.clone(), impls_index.clone());
         let items_ref = &items;
@@ -817,9 +939,14 @@ fn build_crate_with_deps_impl(
                     let mut prev_unresolved = 0usize;
                     while let Ok(cmd) = cmd_rx.recv() {
                         match cmd {
-                            WorkerCmd::Lower(defs) => {
-                                let mut results = Vec::with_capacity(defs.len());
-                                for def in defs {
+                            WorkerCmd::Lower { jobs, next } => {
+                                let mut results = Vec::new();
+                                loop {
+                                    let pos = next.fetch_add(1, Ordering::Relaxed);
+                                    if pos >= jobs.len() {
+                                        break;
+                                    }
+                                    let (slot_idx, def) = jobs[pos];
                                     let Some(t) = checked_base_ref[def as usize].as_ref() else {
                                         continue;
                                     };
@@ -841,6 +968,7 @@ fn build_crate_with_deps_impl(
                                     let outcome = l.lower_fn_with_scratch(&mut w_scratch);
                                     let symbol = w_module.funcs[abi.func.index()].name.clone();
                                     results.push(WorkerJobResult {
+                                        slot_idx,
                                         def,
                                         symbol,
                                         func: abi.func,
@@ -866,6 +994,7 @@ fn build_crate_with_deps_impl(
                             }
                             WorkerCmd::Mono {
                                 specs,
+                                next,
                                 main_delta,
                                 new_closures,
                             } => {
@@ -896,8 +1025,13 @@ fn build_crate_with_deps_impl(
                                         }),
                                     );
                                 }
-                                let mut results = Vec::with_capacity(specs.len());
-                                for spec in specs {
+                                let mut results = Vec::new();
+                                loop {
+                                    let pos = next.fetch_add(1, Ordering::Relaxed);
+                                    if pos >= specs.len() {
+                                        break;
+                                    }
+                                    let spec = &specs[pos];
                                     let t_ref: &Typeck = if let Some(ref ov) = spec.override_tc {
                                         ov.as_ref()
                                     } else if let Some(t) = checked_base_ref.get(spec.def as usize).and_then(|o| o.as_ref()) {
@@ -945,8 +1079,9 @@ fn build_crate_with_deps_impl(
                                     );
                                     let outcome = l.lower_fn_with_scratch(&mut w_scratch);
                                     results.push(WorkerJobResult {
+                                        slot_idx: spec.slot_idx,
                                         def: spec.def,
-                                        symbol: spec.symbol,
+                                        symbol: spec.symbol.clone(),
                                         func,
                                         outcome,
                                     });
@@ -974,12 +1109,21 @@ fn build_crate_with_deps_impl(
                 });
             }
 
-            let mut buckets: Vec<Vec<u32>> = (0..workers).map(|_| Vec::new()).collect();
-            for (i, &def) in concrete_jobs.iter().enumerate() {
-                buckets[i % workers].push(def);
-            }
-            for (w, defs) in buckets.into_iter().enumerate() {
-                let _ = cmd_txs[w].send(WorkerCmd::Lower(defs));
+            let total_wave0 = concrete_jobs.len();
+            let mut lpt_jobs: Vec<(usize, u32, usize)> = concrete_jobs
+                .iter()
+                .enumerate()
+                .map(|(slot_idx, &def)| (slot_idx, def, ast_body_weight(&world, &items, def)))
+                .collect();
+            lpt_jobs.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.1.cmp(&b.1)));
+            let shared_jobs: std::sync::Arc<Vec<(usize, u32)>> =
+                std::sync::Arc::new(lpt_jobs.into_iter().map(|(s, d, _)| (s, d)).collect());
+            let shared_next = std::sync::Arc::new(AtomicUsize::new(0));
+            for tx in &cmd_txs {
+                let _ = tx.send(WorkerCmd::Lower {
+                    jobs: std::sync::Arc::clone(&shared_jobs),
+                    next: std::sync::Arc::clone(&shared_next),
+                });
             }
             let mut wave0_deltas = Vec::with_capacity(workers);
             for rx in &res_rxs {
@@ -987,6 +1131,7 @@ fn build_crate_with_deps_impl(
             }
             merge_wave_deltas(
                 wave0_deltas,
+                total_wave0,
                 &mut worker_maps,
                 &mut world,
                 &items,
@@ -1023,6 +1168,7 @@ fn build_crate_with_deps_impl(
                     let symbol = module.funcs[abi.func.index()].name.clone();
                     if checked_base_ref.get(idx).and_then(|o| o.as_ref()).is_some() && def < local_defs_end {
                         wave.push(MonoWaveSpec {
+                            slot_idx: 0,
                             def,
                             subst,
                             symbol,
@@ -1034,7 +1180,7 @@ fn build_crate_with_deps_impl(
                             ret_cast: abi.ret_cast.clone(),
                             override_tc: None,
                         });
-                    } else if def >= local_defs_end && items.def_file.contains_key(&def) {
+                    } else if (def >= local_defs_end || world.ext.def_src.contains_key(&def)) && items.def_file.contains_key(&def) {
                         if let std::collections::hash_map::Entry::Vacant(entry) = lazy_checked.entry(def) {
                             let mut cx = Cx::new_with_scratch(&mut world, &items, def, check_scratch);
                             let res = cx.check_fn_nonstrict();
@@ -1051,6 +1197,8 @@ fn build_crate_with_deps_impl(
                 }
                 main_only.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.3.cmp(&b.3)));
                 let ran_main_only = !main_only.is_empty();
+                let prev_funcs = module.funcs.len();
+                let prev_datas = module.datas.len();
                 for (def, subst, abi, _) in main_only {
                     let Some(t) = lazy_checked.get(&def) else {
                         continue;
@@ -1069,7 +1217,11 @@ fn build_crate_with_deps_impl(
                     );
                     match l.lower_fn_with_scratch(&mut lower_scratch) {
                         Ok(body) => {
-                            module.funcs[abi.func.index()].linkage = if def < local_defs_end { Linkage::Export } else { Linkage::Local };
+                            module.funcs[abi.func.index()].linkage = if def < local_defs_end && !world.ext.def_src.contains_key(&def) {
+                                Linkage::Export
+                            } else {
+                                Linkage::Local
+                            };
                             module.funcs[abi.func.index()].body = Some(body);
                             to_verify.push((abi.func, def, 1));
                         }
@@ -1089,21 +1241,30 @@ fn build_crate_with_deps_impl(
                     }
                 }
                 if ran_main_only {
-                    merge_state = ModuleMergeState::from_module(&module);
+                    merge_state.update_from_module(&module, prev_funcs, prev_datas);
                 }
                 if wave.is_empty() {
                     continue;
                 }
                 wave.sort_by(|a, b| a.def.cmp(&b.def).then_with(|| a.symbol.cmp(&b.symbol)));
+                let total_wave = wave.len();
+                for (slot_idx, spec) in wave.iter_mut().enumerate() {
+                    spec.slot_idx = slot_idx;
+                }
+                let mut weighted_wave: Vec<(usize, MonoWaveSpec)> = wave
+                    .into_iter()
+                    .map(|spec| (ast_body_weight(&world, &items, spec.def), spec))
+                    .collect();
+                weighted_wave.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.slot_idx.cmp(&b.1.slot_idx)));
+                let shared_specs: std::sync::Arc<Vec<MonoWaveSpec>> =
+                    std::sync::Arc::new(weighted_wave.into_iter().map(|(_, s)| s).collect());
+                let shared_next = std::sync::Arc::new(AtomicUsize::new(0));
                 let main_delta = std::sync::Arc::new(world.extract_delta(snap_ref.base_tys, snap_ref.base_defs, snap_ref.base_dyns));
                 let new_closures = std::sync::Arc::new(std::mem::take(&mut pending_closures));
-                let mut w_buckets: Vec<Vec<MonoWaveSpec>> = (0..workers).map(|_| Vec::new()).collect();
-                for (i, spec) in wave.into_iter().enumerate() {
-                    w_buckets[i % workers].push(spec);
-                }
-                for (w, specs) in w_buckets.into_iter().enumerate() {
-                    let _ = cmd_txs[w].send(WorkerCmd::Mono {
-                        specs,
+                for tx in &cmd_txs {
+                    let _ = tx.send(WorkerCmd::Mono {
+                        specs: std::sync::Arc::clone(&shared_specs),
+                        next: std::sync::Arc::clone(&shared_next),
                         main_delta: std::sync::Arc::clone(&main_delta),
                         new_closures: std::sync::Arc::clone(&new_closures),
                     });
@@ -1114,6 +1275,7 @@ fn build_crate_with_deps_impl(
                 }
                 merge_wave_deltas(
                     wave_deltas,
+                    total_wave,
                     &mut worker_maps,
                     &mut world,
                     &items,
@@ -1196,7 +1358,10 @@ fn build_crate_with_deps_impl(
             }
             *count += 1;
             let idx = def as usize;
-            if checked_map.get(idx).and_then(|o| o.as_ref()).is_none() && def >= local_defs_end && items.def_file.contains_key(&def) {
+            if checked_map.get(idx).and_then(|o| o.as_ref()).is_none()
+                && (def >= local_defs_end || world.ext.def_src.contains_key(&def))
+                && items.def_file.contains_key(&def)
+            {
                 let mut cx = Cx::new_with_scratch(&mut world, &items, def, check_scratch);
                 let res = cx.check_fn_nonstrict();
                 let (t, s) = cx.into_parts();
@@ -1216,7 +1381,11 @@ fn build_crate_with_deps_impl(
             let l = Lower::instance_with_scratch(&mut world, src, t, &mut module, &mut ctx, abi.clone(), subst, &mut lower_scratch);
             match l.lower_fn_with_scratch(&mut lower_scratch) {
                 Ok(body) => {
-                    module.funcs[abi.func.index()].linkage = if def < local_defs_end { Linkage::Export } else { Linkage::Local };
+                    module.funcs[abi.func.index()].linkage = if def < local_defs_end && !world.ext.def_src.contains_key(&def) {
+                        Linkage::Export
+                    } else {
+                        Linkage::Local
+                    };
                     module.funcs[abi.func.index()].body = Some(body);
                     to_verify.push((abi.func, def, 1));
                 }
@@ -1271,7 +1440,7 @@ fn build_crate_with_deps_impl(
             to_verify.push((abi.func, cid, 2));
         }
     }
-    let verify_errors: Vec<(usize, String)> = if to_verify.len() < 64 {
+    let verify_errors: Vec<(usize, String)> = if to_verify.len() < 16 || max_workers < 2 {
         let mut scratch = nanorust_ir::VerifyScratch::default();
         let mut errs = Vec::new();
         for (idx, &(func, _, _)) in to_verify.iter().enumerate() {
@@ -1281,29 +1450,34 @@ fn build_crate_with_deps_impl(
         }
         errs
     } else {
-        let workers = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
-            .min(8)
-            .min(to_verify.len());
-        let chunk_size = to_verify.len().div_ceil(workers);
+        let workers = max_workers.min(to_verify.len());
+        let mut order: Vec<(usize, usize)> = to_verify
+            .iter()
+            .enumerate()
+            .map(|(idx, &(func, _, _))| (idx, module.funcs[func.index()].body.as_ref().map_or(0, |b| b.insts.len())))
+            .collect();
+        order.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let next = AtomicUsize::new(0);
+        let order_ref = &order;
+        let next_ref = &next;
         let module_ref = &module;
         let to_verify_ref = &to_verify;
-        let mut all_errs = Vec::new();
+        let mut err_slots: Vec<Option<String>> = (0..to_verify.len()).map(|_| None).collect();
+        let mut parts: Vec<Vec<(usize, String)>> = Vec::with_capacity(workers);
         std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(workers);
-            for w in 0..workers {
-                let start = w * chunk_size;
-                let end = (start + chunk_size).min(to_verify_ref.len());
-                if start >= end {
-                    continue;
-                }
+            for _ in 0..workers {
                 handles.push(scope.spawn(move || {
                     let mut scratch = nanorust_ir::VerifyScratch::default();
                     let mut local_errs = Vec::new();
-                    for (offset, item) in to_verify_ref[start..end].iter().enumerate() {
-                        let idx = start + offset;
-                        if let Err(error) = nanorust_ir::verify_function_scratch(module_ref, item.0, &mut scratch) {
+                    loop {
+                        let pos = next_ref.fetch_add(1, Ordering::Relaxed);
+                        if pos >= order_ref.len() {
+                            break;
+                        }
+                        let idx = order_ref[pos].0;
+                        let func = to_verify_ref[idx].0;
+                        if let Err(error) = nanorust_ir::verify_function_scratch(module_ref, func, &mut scratch) {
                             local_errs.push((idx, format!("ir verify: {error:?}")));
                         }
                     }
@@ -1312,11 +1486,20 @@ fn build_crate_with_deps_impl(
             }
             for h in handles {
                 if let Ok(part) = h.join() {
-                    all_errs.extend(part);
+                    parts.push(part);
                 }
             }
         });
-        all_errs
+        for part in parts {
+            for (idx, msg) in part {
+                err_slots[idx] = Some(msg);
+            }
+        }
+        err_slots
+            .into_iter()
+            .enumerate()
+            .filter_map(|(idx, opt)| opt.map(|msg| (idx, msg)))
+            .collect()
     };
     let mut failed_verify = vec![false; to_verify.len()];
     for (idx, msg) in verify_errors {
@@ -1430,6 +1613,7 @@ struct ClosureSeed {
 }
 
 struct MonoWaveSpec {
+    slot_idx: usize,
     def: u32,
     subst: Vec<Ty>,
     symbol: String,
@@ -1443,9 +1627,13 @@ struct MonoWaveSpec {
 }
 
 enum WorkerCmd {
-    Lower(Vec<u32>),
+    Lower {
+        jobs: std::sync::Arc<Vec<(usize, u32)>>,
+        next: std::sync::Arc<AtomicUsize>,
+    },
     Mono {
-        specs: Vec<MonoWaveSpec>,
+        specs: std::sync::Arc<Vec<MonoWaveSpec>>,
+        next: std::sync::Arc<AtomicUsize>,
         main_delta: std::sync::Arc<WorkerWorldDelta>,
         new_closures: std::sync::Arc<Vec<ClosureSeed>>,
     },
@@ -1453,6 +1641,7 @@ enum WorkerCmd {
 }
 
 struct WorkerJobResult {
+    slot_idx: usize,
     def: u32,
     symbol: String,
     func: FuncId,
@@ -1536,6 +1725,24 @@ impl ModuleMergeState {
             func_by_name,
             data_by_name,
             const_data,
+        }
+    }
+
+    fn update_from_module(&mut self, module: &Module, prev_funcs: usize, prev_datas: usize) {
+        for (i, f) in module.funcs.iter().enumerate().skip(prev_funcs) {
+            self.func_by_name.insert(f.name.clone(), FuncId::new(i));
+        }
+        for (i, d) in module.datas.iter().enumerate().skip(prev_datas) {
+            let id = DataId::new(i);
+            self.data_by_name.insert(d.name.clone(), id);
+            if !d.mutable
+                && !d.tls
+                && d.section.is_none()
+                && let Some(DataInit::Bytes { bytes, relocs }) = &d.init
+                && relocs.is_empty()
+            {
+                self.const_data.insert((d.align, bytes.clone()), id);
+            }
         }
     }
 }
@@ -1675,7 +1882,7 @@ fn collect_worker_wave_delta(
         new_sigs,
         new_funcs,
         new_datas,
-        precompiled: ctx.precompiled.clone(),
+        precompiled: std::mem::take(&mut ctx.precompiled),
         results,
         closures,
         local_helpers,
@@ -1703,6 +1910,7 @@ fn remap_body_ids(body: &mut Body, func_map: &[FuncId], data_map: &[DataId], sig
 #[allow(clippy::too_many_arguments)]
 fn merge_wave_deltas(
     mut deltas: Vec<WorkerWaveDelta>,
+    total_jobs: usize,
     worker_maps: &mut [WorkerIdMap],
     world: &mut World,
     items: &Items,
@@ -1802,21 +2010,28 @@ fn merge_wave_deltas(
         }
     }
 
-    let mut flat_jobs: Vec<(u32, String, usize, usize)> = Vec::new();
+    let mut slots: Vec<Option<(usize, usize)>> = (0..total_jobs).map(|_| None).collect();
     for (wi, wd) in deltas.iter().enumerate() {
         for (ji, job) in wd.results.iter().enumerate() {
-            flat_jobs.push((job.def, job.symbol.clone(), wi, ji));
+            if job.slot_idx < slots.len() {
+                slots[job.slot_idx] = Some((wi, ji));
+            }
         }
     }
-    flat_jobs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    for (def, _, wi, ji) in flat_jobs {
+    for (wi, ji) in slots.into_iter().flatten() {
         let maps = &worker_maps[wi];
         let job = &mut deltas[wi].results[ji];
+        let def = job.def;
+        let _ = &job.symbol;
         let main_func = maps.func_map[job.func.index()];
         match std::mem::replace(&mut job.outcome, Err(Error::Missing(String::new()))) {
             Ok(mut body) => {
                 remap_body_ids(&mut body, &maps.func_map, &maps.data_map, &maps.sig_map);
-                module.funcs[main_func.index()].linkage = if def < local_defs_end { Linkage::Export } else { Linkage::Local };
+                module.funcs[main_func.index()].linkage = if def < local_defs_end && !world.ext.def_src.contains_key(&def) {
+                    Linkage::Export
+                } else {
+                    Linkage::Local
+                };
                 module.funcs[main_func.index()].body = Some(body);
                 to_verify.push((main_func, def, verify_kind));
             }
@@ -2367,6 +2582,143 @@ pub fn emit_nrx_record_into(program: &mut ColdProgram, crate_name: &str, out: &m
     }
 
     builder.finish(crate_name, stable_crate_id, out);
+}
+
+fn bridge_external_rlib_crates(
+    world: &mut World,
+    items: &mut Items,
+    local_crate_name: &str,
+    overflow_checks: bool,
+    cfg: Option<&[(String, Option<String>)]>,
+) {
+    let mut candidates: Vec<(u16, std::path::PathBuf)> = Vec::new();
+    for rec_id in 0..world.ext.recs.len() {
+        let rec = world.ext.recs[rec_id];
+        let krate = rec.krate();
+        if krate.is_empty() || krate == local_crate_name {
+            continue;
+        }
+        let ksym = world.syms.intern(krate);
+        if world.workspace_crates.contains_key(&ksym) {
+            continue;
+        }
+        if let Some(root_path) = world.ext_crate_source_root(rec_id as u16) {
+            candidates.push((rec_id as u16, root_path));
+        }
+    }
+    if candidates.is_empty() {
+        return;
+    }
+    let edition = nanorust_syntax::Edition::E2024;
+    for (rec_id, root_path) in candidates {
+        let mut rs_paths: Vec<std::path::PathBuf> = Vec::new();
+        if let Some(root_dir) = root_path.parent() {
+            let mut stack = vec![root_dir.to_path_buf()];
+            while let Some(dir) = stack.pop() {
+                let Ok(entries) = std::fs::read_dir(&dir) else {
+                    continue;
+                };
+                let mut entries_vec: Vec<std::path::PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
+                entries_vec.sort();
+                for p in entries_vec {
+                    if p.is_dir() {
+                        stack.push(p);
+                    } else if p.extension().and_then(|e| e.to_str()) == Some("rs") {
+                        rs_paths.push(p);
+                    }
+                }
+            }
+        }
+        if !rs_paths.contains(&root_path) {
+            rs_paths.push(root_path.clone());
+        }
+        rs_paths.sort();
+        let mut raw_files: Vec<(std::path::PathBuf, String)> = Vec::with_capacity(rs_paths.len());
+        let mut macro_lib = nanorust_syntax::expand::Library::default();
+        let root_dir = root_path.parent();
+        for p in rs_paths {
+            if let Ok(text) = std::fs::read_to_string(&p) {
+                if text.contains("macro_rules!")
+                    && let Some(rd) = root_dir
+                {
+                    let rel = p.strip_prefix(rd).ok().and_then(|r| r.to_str()).unwrap_or("");
+                    let module = nanorust_syntax::expand::module_of(rel);
+                    macro_lib.add_crate_source_edition("crate", &module, &text, edition);
+                }
+                raw_files.push((p, text));
+            }
+        }
+        let lib_ref = (!macro_lib.is_empty()).then_some(&macro_lib);
+        let max_workers = max_threads();
+        let workers = if raw_files.len() < 2 || max_workers < 2 {
+            1
+        } else {
+            max_workers.min(raw_files.len())
+        };
+        let mut parsed_map: BTreeMap<std::path::PathBuf, SourceFile> = BTreeMap::new();
+        if workers <= 1 {
+            let disk_read = |p: &str| std::fs::read(p).ok();
+            let menv = crate::macros::MacroEnv {
+                env: None,
+                read_file: Some(&disk_read),
+            };
+            for (p, text) in raw_files {
+                let pstr = p.to_string_lossy().into_owned();
+                let sf = expand_file_with_library(&pstr, &text, edition, overflow_checks, cfg, &menv, lib_ref);
+                parsed_map.insert(p, sf);
+            }
+        } else {
+            let mut order: Vec<(usize, usize)> = raw_files.iter().enumerate().map(|(i, (_, t))| (i, t.len())).collect();
+            order.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let next = AtomicUsize::new(0);
+            let order_ref = &order;
+            let next_ref = &next;
+            let raw_ref = &raw_files;
+            let mut slots: Vec<Option<(std::path::PathBuf, SourceFile)>> = (0..raw_files.len()).map(|_| None).collect();
+            let mut batches: Vec<Vec<(usize, std::path::PathBuf, SourceFile)>> = Vec::with_capacity(workers);
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(workers);
+                for _ in 0..workers {
+                    handles.push(scope.spawn(move || {
+                        let mut local = Vec::new();
+                        let disk_read = |p: &str| std::fs::read(p).ok();
+                        let menv = crate::macros::MacroEnv {
+                            env: None,
+                            read_file: Some(&disk_read),
+                        };
+                        loop {
+                            let pos = next_ref.fetch_add(1, Ordering::Relaxed);
+                            if pos >= order_ref.len() {
+                                break;
+                            }
+                            let idx = order_ref[pos].0;
+                            let (p, text) = &raw_ref[idx];
+                            let pstr = p.to_string_lossy().into_owned();
+                            let sf = expand_file_with_library(&pstr, text, edition, overflow_checks, cfg, &menv, lib_ref);
+                            local.push((idx, p.clone(), sf));
+                        }
+                        local
+                    }));
+                }
+                for h in handles {
+                    if let Ok(batch) = h.join() {
+                        batches.push(batch);
+                    }
+                }
+            });
+            for batch in batches {
+                for (idx, p, sf) in batch {
+                    slots[idx] = Some((p, sf));
+                }
+            }
+            for (p, sf) in slots.into_iter().flatten() {
+                parsed_map.insert(p, sf);
+            }
+        }
+        if let Some(root_sf) = parsed_map.remove(&root_path) {
+            crate::collect::bridge_ext_crate(world, items, rec_id, root_sf, parsed_map);
+        }
+    }
 }
 
 fn ensure_dep_derives(sf: SourceFile) -> SourceFile {

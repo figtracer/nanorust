@@ -28,7 +28,7 @@ pub const DROPPED: [&str; 13] = [
     "NANORUST_DRIVER_RETRY",
     "NANORUST_RETRY_LLVM_CRATES",
 ];
-pub const JOBS_MAX: usize = 64;
+pub const JOBS_MAX: usize = 256;
 
 #[derive(Clone, Debug, Default)]
 pub struct Unit {
@@ -319,11 +319,7 @@ pub fn write_index(units_file: &Path, units: &Units) {
         return;
     }
     let unit_count = units.units.len();
-    let threads = std::thread::available_parallelism()
-        .map_or(1, |cores| cores.get())
-        .min(16)
-        .min(unit_count.div_ceil(4))
-        .max(1);
+    let threads = crate::noop::max_workers().min(unit_count.div_ceil(4)).max(1);
     let chunk = unit_count.div_ceil(threads);
     type IndexPart = (Vec<(String, Stamp)>, Vec<(String, u32)>);
     let parts: Vec<Option<IndexPart>> = std::thread::scope(|scope| {
@@ -422,11 +418,7 @@ fn lookup_index(units_file: &Path, changes: &[String], trust_dep_stamps: bool) -
             dep_entries.push((p, s));
         }
         use std::os::unix::ffi::OsStrExt;
-        let threads = std::thread::available_parallelism()
-            .map_or(1, |cores| cores.get())
-            .min(16)
-            .min(dep_count.div_ceil(16))
-            .max(1);
+        let threads = crate::noop::max_workers().min(dep_count.div_ceil(16)).max(1);
         let chunk = dep_count.div_ceil(threads);
         let ok = std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(threads);
@@ -635,7 +627,7 @@ fn changed(plan: &Plan) -> Option<Vec<String>> {
         }
         return Some(out);
     }
-    let threads = crate::noop::parallelism().min(8).min(count.div_ceil(64)).max(1);
+    let threads = crate::noop::max_workers().min(count.div_ceil(64)).max(1);
     let chunk = count.div_ceil(threads);
     let parts: Vec<Vec<String>> = std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(threads);
@@ -936,11 +928,7 @@ pub fn rebuild_with_hint(plan: &Plan, hint: Option<&crate::noop::StaleInfo>, def
             }
         } else {
             let unit_count = units.units.len();
-            let threads = std::thread::available_parallelism()
-                .map_or(1, |cores| cores.get())
-                .min(16)
-                .min(unit_count.div_ceil(4))
-                .max(1);
+            let threads = crate::noop::max_workers().min(unit_count.div_ceil(4)).max(1);
             let chunk = unit_count.div_ceil(threads);
             let scan_results: Vec<Result<Vec<(String, usize)>, String>> = std::thread::scope(|scope| {
                 let mut handles = Vec::with_capacity(threads);
@@ -1132,9 +1120,7 @@ nanorust: 1 crates: 0 restored, 1 compiled and stored, 0 not cacheable; compiled
     let log = crate::config::nanorust_home()
         .join("logs")
         .join(format!("direct-{}.log", std::process::id()));
-    let jobs = std::thread::available_parallelism()
-        .map_or(1, |cores| cores.get())
-        .clamp(1, JOBS_MAX);
+    let jobs = crate::noop::max_workers().clamp(1, JOBS_MAX);
     let debug = std::env::var("NANORUST_DEBUG").is_ok_and(|value| value == "1");
     let skip_dependents_canary = nanorust_sim_core::armed(nanorust_sim_core::Canary::DirectSkipsDependents);
     let mut gates: BTreeMap<usize, Vec<(usize, bool)>> = BTreeMap::new();
@@ -1934,7 +1920,7 @@ fn update_journals(plan: &Plan, units: &Units, dirty: &BTreeSet<usize>, changes:
                 .collect()
         } else {
             let count = path_list.len();
-            let threads = crate::noop::parallelism().min(8).min(count.div_ceil(128)).max(1);
+            let threads = crate::noop::max_workers().min(count.div_ceil(128)).max(1);
             let chunk = count.div_ceil(threads);
             let stamps: Vec<Stamp> = std::thread::scope(|scope| {
                 let mut handles = Vec::with_capacity(threads);

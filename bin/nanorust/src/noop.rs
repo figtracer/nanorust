@@ -10,16 +10,28 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Instant;
 
-pub const STAT_THREADS_MAX: usize = 32;
+pub const STAT_THREADS_MAX: usize = 256;
 pub const STAT_CHUNK_MIN: usize = 128;
+pub const MAX_WORKERS_CAP: usize = 256;
 
 static PARALLELISM: OnceLock<usize> = OnceLock::new();
+static MAX_WORKERS: OnceLock<usize> = OnceLock::new();
 
 pub fn parallelism() -> usize {
     *PARALLELISM.get_or_init(|| std::thread::available_parallelism().map_or(1, |cores| cores.get()))
 }
+
+pub fn max_workers() -> usize {
+    *MAX_WORKERS.get_or_init(|| {
+        std::env::var("NANORUST_MAX_THREADS")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or_else(parallelism)
+            .clamp(1, MAX_WORKERS_CAP)
+    })
+}
 pub const WALK_FILES_MAX: usize = 50_000;
-pub const VOLATILE: [&str; 41] = [
+pub const VOLATILE: [&str; 42] = [
     "_",
     "OLDPWD",
     "PWD",
@@ -60,6 +72,7 @@ pub const VOLATILE: [&str; 41] = [
     "NANORUST_REMOTE_TOKEN",
     "NANORUST_REMOTE_TOKEN_FILE",
     "NANORUST_REMOTE_PUSH",
+    "NANORUST_MAX_THREADS",
     "XDG_SESSION_ID",
 ];
 pub const PROJECT_FILES: [&str; 6] = [
@@ -583,7 +596,7 @@ pub fn fresh_with_hint(plan: &Plan) -> Result<String, StaleInfo> {
         return Err(StaleInfo::default());
     }
     let count = view.len();
-    let threads = parallelism().min(STAT_THREADS_MAX).min(count.div_ceil(STAT_CHUNK_MIN)).max(1);
+    let threads = max_workers().min(STAT_THREADS_MAX).min(count.div_ceil(STAT_CHUNK_MIN)).max(1);
     let neutral_enabled = crate::neutral::enabled();
     let ignore_times = nanorust_sim_core::armed(nanorust_sim_core::Canary::NoopIgnoresTimes);
     let debug = std::env::var("NANORUST_DEBUG").is_ok_and(|value| value == "1");
@@ -1139,7 +1152,7 @@ pub fn record(
         })
         .or_else(|| plan.worktree().map(|(_, manifest, _)| plan.target_root(manifest)));
     let path_vec: Vec<String> = paths.into_iter().collect();
-    let rec_threads = parallelism()
+    let rec_threads = max_workers()
         .min(STAT_THREADS_MAX)
         .min(path_vec.len().div_ceil(STAT_CHUNK_MIN))
         .max(1);

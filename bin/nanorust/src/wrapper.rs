@@ -206,8 +206,8 @@ struct Buffered {
 }
 
 pub const ATTEMPT_SECONDS_DEFAULT: u64 = 120;
-pub const FRONTEND_THREADS_MAX: usize = 8;
-pub const LIBRARY_FRONTEND_THREADS_MAX: usize = 4;
+pub const FRONTEND_THREADS_MAX: usize = 256;
+pub const LIBRARY_FRONTEND_THREADS_MAX: usize = 16;
 pub const SMALL_CRATE_SOURCE_BYTES_MAX: u64 = 32 * 1024;
 pub const SMALL_CRATE_FILES_MAX: usize = 4;
 pub const SMALL_CRATE_EXTERNS_MAX: usize = 16;
@@ -267,7 +267,7 @@ fn frontend_flags(invocation: &Invocation) -> Vec<String> {
     let threads = match std::env::var("NANORUST_THREADS").ok().and_then(|text| text.parse::<usize>().ok()) {
         Some(threads) => threads,
         None if is_small_crate(invocation) => 1,
-        None => std::thread::available_parallelism().map_or(1, |cores| cores.get()).min(cap),
+        None => crate::noop::max_workers().min(cap),
     };
     let user_threads = invocation.args.iter().any(|arg| arg.contains("threads="));
     if threads > 1 && !user_threads {

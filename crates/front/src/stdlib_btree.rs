@@ -4407,6 +4407,88 @@ impl<'a> Lower<'a> {
                     };
                     return Ok(Some(V::Scalar(found)));
                 }
+                "extend" if values.len() == 2 && ret_ty == Tys::UNIT => {
+                    if let Some(opt_def) = self.world.prelude_def("Option", true)
+                        && let Some(some_v) = self.adt_variant_by_name(opt_def, "Some")
+                    {
+                        let mut it_val = values[1].0;
+                        let mut it_ty = values[1].1;
+                        if self.iter_item_ty(it_ty)?.is_none() {
+                            if let Some((mo2, _, bt2)) = self.btree_set_layout(it_ty)? {
+                                let p2 = self.spill(it_val, it_ty)?;
+                                let base2 = self.place_addr(p2, it_ty, expr)?;
+                                let mp2 = self.ptr_add(base2, mo2);
+                                if let Some(ii_def) = self.world.path_def("alloc::collections::btree::set::IntoIter") {
+                                    let args = self.world.tys.args_of(it_ty).to_vec();
+                                    let dst_it = self.world.tys.adt(ii_def, &args);
+                                    if let Some(iv) = self.emit_btree_iter_init(mp2, &bt2, dst_it, expr)? {
+                                        it_val = iv;
+                                        it_ty = dst_it;
+                                    }
+                                }
+                            } else if self.world.tys.kind(it_ty).is_ref() {
+                                let inner2 = self.world.tys.inner(it_ty);
+                                if let Some((mo2, _, bt2)) = self.btree_set_layout(inner2)?
+                                    && let Some(it_def) = self.world.path_def("alloc::collections::btree::set::Iter")
+                                {
+                                    let base2 = self.scalar(it_val, it_ty)?;
+                                    let mp2 = self.ptr_add(base2, mo2);
+                                    let dst_it = self.world.tys.adt(it_def, &[bt2.k_ty]);
+                                    if let Some(iv) = self.emit_btree_iter_init(mp2, &bt2, dst_it, expr)? {
+                                        it_val = iv;
+                                        it_ty = dst_it;
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(item_ty) = self.iter_item_ty(it_ty)? {
+                            let direct_k = item_ty == bt.k_ty;
+                            let ref_k = self.world.tys.kind(item_ty) == K::Ref
+                                && self.world.tys.inner(item_ty) == bt.k_ty
+                                && self.is_bitwise_copy(bt.k_ty);
+                            if direct_k || ref_k {
+                                let it_place = self.spill(it_val, it_ty)?;
+                                let it_addr = self.place_addr(it_place, it_ty, expr)?;
+                                let opt_item_ty = self.world.tys.adt(opt_def, &[item_ty]);
+                                let opt_v_ty = self.world.tys.adt(opt_def, &[bt.v_ty]);
+                                let hdr = self.b.create_block();
+                                let body = self.b.create_block();
+                                let done = self.b.create_block();
+                                self.b.jump(hdr, &[]);
+                                self.b.switch_to_block(hdr);
+                                let Some(next_opt) = self.emit_iter_next(it_addr, it_ty, opt_item_ty, expr)? else {
+                                    return Ok(None);
+                                };
+                                let np = self.spill(next_opt, opt_item_ty)?;
+                                let Some(is_some) = self.variant_test(np, opt_item_ty, some_v)? else {
+                                    return Ok(None);
+                                };
+                                self.b.brif(is_some, body, &[], done, &[]);
+                                self.b.switch_to_block(body);
+                                let kp = self.project_field_any(np, opt_item_ty, some_v, 0, expr)?;
+                                let kv = if direct_k {
+                                    self.read(kp, bt.k_ty)?
+                                } else {
+                                    let kr = self.read(kp, item_ty)?;
+                                    let kptr = self.scalar(kr, item_ty)?;
+                                    self.read(Place::Mem(kptr, None), bt.k_ty)?
+                                };
+                                let Some(_) = self.emit_btree_insert(map_ptr, &bt, kv, V::Zst, opt_v_ty, expr)? else {
+                                    return Ok(None);
+                                };
+                                if !self.dead() {
+                                    self.b.jump(hdr, &[]);
+                                }
+                                self.b.switch_to_block(done);
+                                if self.needs_drop(it_ty)? {
+                                    let pad = self.cleanup_pad()?;
+                                    self.drop_glue(it_addr, it_ty, pad)?;
+                                }
+                                return Ok(Some(V::Zst));
+                            }
+                        }
+                    }
+                }
                 "insert" if values.len() == 2 && values[1].1 == bt.k_ty && ret_ty == Tys::BOOL => {
                     let Some(opt_def) = self.world.prelude_def("Option", true) else {
                         return Ok(None);

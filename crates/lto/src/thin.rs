@@ -1397,58 +1397,73 @@ pub fn extract_summaries(module: &Module, threads: usize) -> (Vec<Signature>, Ve
     }
     let attrs_ref: &[u8] = &attrs_vec;
     let nocapture_ref: &[u64] = &nocapture;
-    let chunks = count.div_ceil(THIN_EXTRACT_CHUNK);
-    let summaries = if threads <= 1 || chunks <= 1 {
+    let mut work: Vec<(usize, u32)> = Vec::new();
+    for (index, func) in module.funcs.iter().enumerate() {
+        if let Some(body) = &func.body {
+            work.push((index, (body.insts.len() + body.blocks.len()).max(1) as u32));
+        }
+    }
+    let summaries = if threads <= 1 || work.len() < 16 {
         let mut scratch = AnalyzeScratch::default();
         let mut out = Vec::new();
-        for index in 0..count {
+        for &(index, _) in &work {
             if let Some(summary) = extract_one_summary(module, datas_ref, index, attrs_ref[index], nocapture_ref[index], &mut scratch) {
                 out.push(summary);
             }
         }
         out
     } else {
-        let next = AtomicUsize::new(0);
-        let mut parts: Vec<Option<Vec<ThinSummary>>> = (0..chunks).map(|_| None).collect();
+        work.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let heavy_end = work.partition_point(|&(_, w)| w >= 64);
+        let worker_count = threads.min(work.len());
+        let next_heavy = AtomicUsize::new(0);
+        let next_light = AtomicUsize::new(heavy_end);
+        let work_slice = work.as_slice();
+        let mut ordered: Vec<Option<ThinSummary>> = (0..count).map(|_| None).collect();
         std::thread::scope(|scope| {
-            let workers: Vec<_> = (0..threads.min(chunks))
+            let workers: Vec<_> = (0..worker_count)
                 .map(|_| {
                     scope.spawn(|| {
                         let mut scratch = AnalyzeScratch::default();
-                        let mut done: Vec<(usize, Vec<ThinSummary>)> = Vec::new();
+                        let mut done: Vec<(usize, ThinSummary)> = Vec::new();
                         loop {
-                            let chunk = next.fetch_add(1, Ordering::Relaxed);
-                            if chunk >= chunks {
-                                break;
-                            }
-                            let start = chunk * THIN_EXTRACT_CHUNK;
-                            let end = (start + THIN_EXTRACT_CHUNK).min(count);
-                            let mut local = Vec::new();
-                            for index in start..end {
+                            let (start, stop) = {
+                                let h = next_heavy.fetch_add(1, Ordering::Relaxed);
+                                if h < heavy_end {
+                                    (h, h + 1)
+                                } else {
+                                    let cur = next_light.load(Ordering::Relaxed);
+                                    if cur >= work_slice.len() {
+                                        break;
+                                    }
+                                    let rem = work_slice.len() - cur;
+                                    let step = (rem / (worker_count * 2)).clamp(1, 32);
+                                    let s = next_light.fetch_add(step, Ordering::Relaxed);
+                                    if s >= work_slice.len() {
+                                        break;
+                                    }
+                                    (s, (s + step).min(work_slice.len()))
+                                }
+                            };
+                            for &(index, _) in &work_slice[start..stop] {
                                 if let Some(summary) =
                                     extract_one_summary(module, datas_ref, index, attrs_ref[index], nocapture_ref[index], &mut scratch)
                                 {
-                                    local.push(summary);
+                                    done.push((index, summary));
                                 }
                             }
-                            done.push((chunk, local));
                         }
                         done
                     })
                 })
                 .collect();
             for worker in workers {
-                for (chunk, local) in worker.join().expect("thin extract worker panicked") {
-                    parts[chunk] = Some(local);
+                for (index, summary) in worker.join().expect("thin extract worker panicked") {
+                    ordered[index] = Some(summary);
                 }
             }
         });
-        let total: usize = parts.iter().filter_map(|p| p.as_ref()).map(Vec::len).sum();
-        let mut out = Vec::with_capacity(total);
-        for part in parts.into_iter().flatten() {
-            out.extend(part);
-        }
-        out
+        ordered.into_iter().flatten().collect()
     };
 
     let mut summary_by_func = vec![NO_SUMMARY; count];
@@ -1566,8 +1581,14 @@ pub fn extract_summaries(module: &Module, threads: usize) -> (Vec<Signature>, Ve
     }
 
     let summary_count = summaries.len();
-    let enc_chunks = summary_count.div_ceil(THIN_EXTRACT_CHUNK);
-    let inline_body_bytes = if threads <= 1 || enc_chunks <= 1 {
+    let mut enc_work: Vec<(usize, u32)> = Vec::new();
+    for (pos, summary) in summaries.iter().enumerate() {
+        if (summary.flags & THIN_FLAG_HAS_BODY) != 0 {
+            let body = module.funcs[summary.func as usize].body.as_ref().expect("summary func has body");
+            enc_work.push((pos, (body.insts.len() + body.blocks.len()).max(1) as u32));
+        }
+    }
+    let inline_body_bytes = if threads <= 1 || enc_work.len() < 16 {
         let mut writer = Writer {
             bytes: Vec::with_capacity(summary_count * 128),
         };
@@ -1584,63 +1605,74 @@ pub fn extract_summaries(module: &Module, threads: usize) -> (Vec<Signature>, Ve
         }
         writer.bytes
     } else {
-        let next = AtomicUsize::new(0);
-        type EncChunk = (Vec<u8>, Vec<(u32, u32)>);
-        let mut chunk_outs: Vec<Option<EncChunk>> = (0..enc_chunks).map(|_| None).collect();
+        enc_work.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let heavy_end = enc_work.partition_point(|&(_, w)| w >= 64);
+        let worker_count = threads.min(enc_work.len());
+        let next_heavy = AtomicUsize::new(0);
+        let next_light = AtomicUsize::new(heavy_end);
+        let work_slice = enc_work.as_slice();
         let summaries_ref: &[ThinSummary] = &summaries;
         let sig_remap_ref: &[u32] = &sig_remap;
-        std::thread::scope(|scope| {
-            let workers: Vec<_> = (0..threads.min(enc_chunks))
+        type EncodedWorker = (Vec<u8>, Vec<(usize, usize, usize)>);
+        let worker_results: Vec<EncodedWorker> = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..worker_count)
                 .map(|_| {
                     scope.spawn(|| {
-                        let mut done = Vec::new();
+                        let mut writer = Writer { bytes: Vec::new() };
+                        let mut spans: Vec<(usize, usize, usize)> = Vec::new();
                         loop {
-                            let chunk = next.fetch_add(1, Ordering::Relaxed);
-                            if chunk >= enc_chunks {
-                                break;
-                            }
-                            let start = chunk * THIN_EXTRACT_CHUNK;
-                            let end = (start + THIN_EXTRACT_CHUNK).min(summary_count);
-                            let mut writer = Writer {
-                                bytes: Vec::with_capacity((end - start) * 128),
-                            };
-                            let mut spans = Vec::with_capacity(end - start);
-                            for summary in &summaries_ref[start..end] {
-                                if (summary.flags & THIN_FLAG_HAS_BODY) == 0 {
-                                    spans.push((0u32, 0u32));
-                                    continue;
+                            let (start, stop) = {
+                                let h = next_heavy.fetch_add(1, Ordering::Relaxed);
+                                if h < heavy_end {
+                                    (h, h + 1)
+                                } else {
+                                    let cur = next_light.load(Ordering::Relaxed);
+                                    if cur >= work_slice.len() {
+                                        break;
+                                    }
+                                    let rem = work_slice.len() - cur;
+                                    let step = (rem / (worker_count * 2)).clamp(1, 32);
+                                    let s = next_light.fetch_add(step, Ordering::Relaxed);
+                                    if s >= work_slice.len() {
+                                        break;
+                                    }
+                                    (s, (s + step).min(work_slice.len()))
                                 }
-                                let s = writer.bytes.len() as u32;
+                            };
+                            for &(pos, _) in &work_slice[start..stop] {
+                                let summary = &summaries_ref[pos];
+                                let s = writer.bytes.len();
                                 let body = module.funcs[summary.func as usize].body.as_ref().expect("summary func has body");
                                 writer.body_with_sig_remap(body, Some(sig_remap_ref));
-                                let e = writer.bytes.len() as u32;
-                                spans.push((s, e));
+                                let e = writer.bytes.len();
+                                spans.push((pos, s, e));
                             }
-                            done.push((chunk, writer.bytes, spans));
                         }
-                        done
+                        (writer.bytes, spans)
                     })
                 })
                 .collect();
-            for worker in workers {
-                for (chunk, bytes, spans) in worker.join().expect("thin encode worker panicked") {
-                    chunk_outs[chunk] = Some((bytes, spans));
-                }
-            }
+            workers
+                .into_iter()
+                .map(|w| w.join().expect("thin encode worker panicked"))
+                .collect()
         });
-        let total_bytes: usize = chunk_outs.iter().filter_map(|c| c.as_ref()).map(|(b, _)| b.len()).sum();
-        let mut combined = Vec::with_capacity(total_bytes);
-        for (chunk, item) in chunk_outs.into_iter().enumerate() {
-            let (bytes, spans) = item.expect("chunk encoded");
-            let base = u32::try_from(combined.len()).expect("inline body bytes fit in u32");
-            let start = chunk * THIN_EXTRACT_CHUNK;
-            for (offset, (s, e)) in spans.into_iter().enumerate() {
-                if e > s {
-                    summaries[start + offset].body_start = base.checked_add(s).expect("inline body span fits in u32");
-                    summaries[start + offset].body_end = base.checked_add(e).expect("inline body span fits in u32");
-                }
+        let total_bytes: usize = worker_results.iter().map(|(b, _)| b.len()).sum();
+        let mut loc: Vec<Option<(usize, usize, usize)>> = vec![None; summary_count];
+        for (wid, (_, spans)) in worker_results.iter().enumerate() {
+            for &(pos, s, e) in spans {
+                loc[pos] = Some((wid, s, e));
             }
-            combined.extend_from_slice(&bytes);
+        }
+        let mut combined = Vec::with_capacity(total_bytes);
+        for (pos, entry) in loc.into_iter().enumerate() {
+            if let Some((wid, s, e)) = entry {
+                let start = combined.len();
+                combined.extend_from_slice(&worker_results[wid].0[s..e]);
+                let end = combined.len();
+                summaries[pos].body_start = u32::try_from(start).expect("inline body bytes fit in u32");
+                summaries[pos].body_end = u32::try_from(end).expect("inline body bytes fit in u32");
+            }
         }
         combined
     };
@@ -1720,64 +1752,75 @@ fn extract_own_summaries(
     threads: usize,
 ) -> (Vec<ThinSummary>, Vec<Option<Body>>, Vec<u32>) {
     let count = own_func_ids.len();
-    let chunks = count.div_ceil(THIN_EXTRACT_CHUNK);
-    let pairs: Vec<(ThinSummary, Option<Body>)> = if threads <= 1 || chunks <= 1 {
+    let mut work: Vec<(usize, u32)> = Vec::new();
+    for (pos, body_opt) in taken_bodies.iter().enumerate() {
+        if let Some(body) = body_opt {
+            work.push((pos, (body.insts.len() + body.blocks.len()).max(1) as u32));
+        }
+    }
+    let pairs: Vec<(ThinSummary, Option<Body>)> = if threads <= 1 || work.len() < 16 {
         let mut scratch = AnalyzeScratch::default();
         let mut out = Vec::new();
-        for (pos, &fid_id) in own_func_ids.iter().enumerate() {
-            let Some(body) = taken_bodies[pos].as_ref() else {
-                continue;
-            };
-            if let Some(pair) = extract_one_own_summary(funcs, datas, fid_id.index(), body, own_referenced[pos], &mut scratch) {
+        for &(pos, _) in &work {
+            let body = taken_bodies[pos].as_ref().expect("body exists");
+            let fid = own_func_ids[pos].index();
+            if let Some(pair) = extract_one_own_summary(funcs, datas, fid, body, own_referenced[pos], &mut scratch) {
                 out.push(pair);
             }
         }
         out
     } else {
-        let next = AtomicUsize::new(0);
-        type OwnChunk = Vec<(ThinSummary, Option<Body>)>;
-        let mut parts: Vec<Option<OwnChunk>> = (0..chunks).map(|_| None).collect();
+        work.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let heavy_end = work.partition_point(|&(_, w)| w >= 64);
+        let worker_count = threads.min(work.len());
+        let next_heavy = AtomicUsize::new(0);
+        let next_light = AtomicUsize::new(heavy_end);
+        let work_slice = work.as_slice();
+        let mut ordered: Vec<Option<(ThinSummary, Option<Body>)>> = (0..count).map(|_| None).collect();
         std::thread::scope(|scope| {
-            let workers: Vec<_> = (0..threads.min(chunks))
+            let workers: Vec<_> = (0..worker_count)
                 .map(|_| {
                     scope.spawn(|| {
                         let mut scratch = AnalyzeScratch::default();
-                        let mut done = Vec::new();
+                        let mut done: Vec<(usize, (ThinSummary, Option<Body>))> = Vec::new();
                         loop {
-                            let chunk = next.fetch_add(1, Ordering::Relaxed);
-                            if chunk >= chunks {
-                                break;
-                            }
-                            let start = chunk * THIN_EXTRACT_CHUNK;
-                            let end = (start + THIN_EXTRACT_CHUNK).min(count);
-                            let mut local = Vec::new();
-                            for pos in start..end {
-                                let Some(body) = taken_bodies[pos].as_ref() else {
-                                    continue;
-                                };
+                            let (start, stop) = {
+                                let h = next_heavy.fetch_add(1, Ordering::Relaxed);
+                                if h < heavy_end {
+                                    (h, h + 1)
+                                } else {
+                                    let cur = next_light.load(Ordering::Relaxed);
+                                    if cur >= work_slice.len() {
+                                        break;
+                                    }
+                                    let rem = work_slice.len() - cur;
+                                    let step = (rem / (worker_count * 2)).clamp(1, 32);
+                                    let s = next_light.fetch_add(step, Ordering::Relaxed);
+                                    if s >= work_slice.len() {
+                                        break;
+                                    }
+                                    (s, (s + step).min(work_slice.len()))
+                                }
+                            };
+                            for &(pos, _) in &work_slice[start..stop] {
+                                let body = taken_bodies[pos].as_ref().expect("body exists");
                                 let fid = own_func_ids[pos].index();
                                 if let Some(pair) = extract_one_own_summary(funcs, datas, fid, body, own_referenced[pos], &mut scratch) {
-                                    local.push(pair);
+                                    done.push((pos, pair));
                                 }
                             }
-                            done.push((chunk, local));
                         }
                         done
                     })
                 })
                 .collect();
             for worker in workers {
-                for (chunk, local) in worker.join().expect("own thin extract worker panicked") {
-                    parts[chunk] = Some(local);
+                for (pos, pair) in worker.join().expect("own thin extract worker panicked") {
+                    ordered[pos] = Some(pair);
                 }
             }
         });
-        let total: usize = parts.iter().filter_map(|p| p.as_ref()).map(Vec::len).sum();
-        let mut out = Vec::with_capacity(total);
-        for part in parts.into_iter().flatten() {
-            out.extend(part);
-        }
-        out
+        ordered.into_iter().flatten().collect()
     };
 
     let mut summaries = Vec::with_capacity(pairs.len());
@@ -3992,7 +4035,13 @@ pub(crate) fn optimize_cross_cgu_with_profile(input: CrossCguInput<'_>, profile:
     let mut modified_pos: Vec<bool> = vec![false; own_count];
     let mut all_sites: Vec<SpecSite> = Vec::new();
 
-    if input.threads <= 1 || own_count < THIN_INLINE_CHUNK {
+    let mut inline_work: Vec<(usize, u32)> = Vec::new();
+    for (pos, body_opt) in own_bodies.iter().enumerate() {
+        if let Some(body) = body_opt {
+            inline_work.push((pos, (body.insts.len() + body.blocks.len()).max(1) as u32));
+        }
+    }
+    if input.threads <= 1 || inline_work.len() < 4 {
         let mut scratch = InlineScratch::default();
         for pos in 0..own_count {
             let Some(body) = own_bodies[pos].as_mut() else {
@@ -4005,28 +4054,43 @@ pub(crate) fn optimize_cross_cgu_with_profile(input: CrossCguInput<'_>, profile:
             all_sites.extend(sites);
         }
     } else {
-        let chunks = own_count.div_ceil(THIN_INLINE_CHUNK);
-        let next = AtomicUsize::new(0);
+        inline_work.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let heavy_end = inline_work.partition_point(|&(_, w)| w >= 32);
+        let worker_count = input.threads.min(inline_work.len());
+        let next_heavy = AtomicUsize::new(0);
+        let next_light = AtomicUsize::new(heavy_end);
+        let work_slice = inline_work.as_slice();
         let slots: Vec<std::sync::Mutex<Option<Body>>> = own_bodies.iter_mut().map(|b| std::sync::Mutex::new(b.take())).collect();
         type InlineOutcome = (usize, usize, bool, Vec<SpecSite>, Option<Body>);
         let mut ordered: Vec<Option<InlineOutcome>> = (0..own_count).map(|_| None).collect();
 
         std::thread::scope(|scope| {
-            let workers: Vec<_> = (0..input.threads.min(chunks))
+            let workers: Vec<_> = (0..worker_count)
                 .map(|_| {
                     scope.spawn(|| {
                         let mut scratch = InlineScratch::default();
                         let mut local = Vec::new();
                         loop {
-                            let chunk = next.fetch_add(1, Ordering::Relaxed);
-                            if chunk >= chunks {
-                                break;
-                            }
-                            let start = chunk * THIN_INLINE_CHUNK;
-                            let end = (start + THIN_INLINE_CHUNK).min(own_count);
-                            for (offset, slot) in slots[start..end].iter().enumerate() {
-                                let pos = start + offset;
-                                let mut body_opt = slot.lock().expect("inline slot").take();
+                            let (start, stop) = {
+                                let h = next_heavy.fetch_add(1, Ordering::Relaxed);
+                                if h < heavy_end {
+                                    (h, h + 1)
+                                } else {
+                                    let cur = next_light.load(Ordering::Relaxed);
+                                    if cur >= work_slice.len() {
+                                        break;
+                                    }
+                                    let rem = work_slice.len() - cur;
+                                    let step = (rem / (worker_count * 2)).clamp(1, THIN_INLINE_CHUNK);
+                                    let s = next_light.fetch_add(step, Ordering::Relaxed);
+                                    if s >= work_slice.len() {
+                                        break;
+                                    }
+                                    (s, (s + step).min(work_slice.len()))
+                                }
+                            };
+                            for &(pos, _) in &work_slice[start..stop] {
+                                let mut body_opt = slots[pos].lock().expect("inline slot").take();
                                 if let Some(body) = body_opt.as_mut() {
                                     let (inl, dev, chg, sites) = process_one(pos, body, &mut scratch);
                                     local.push((pos, inl, dev, chg, sites, body_opt));

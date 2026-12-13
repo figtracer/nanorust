@@ -17,8 +17,7 @@ use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const DEAD: u32 = u32::MAX;
-const CHUNK_FUNCTIONS: usize = 64;
-const HASH_CHUNK_FUNCS: usize = 128;
+const CHUNK_FUNCTIONS: usize = 32;
 
 #[derive(Debug)]
 pub enum LtoError {
@@ -863,8 +862,7 @@ fn hash_module_targets(
     if targets.is_empty() {
         return Vec::new();
     }
-    let chunk_count = targets.len().div_ceil(HASH_CHUNK_FUNCS);
-    if threads <= 1 || chunk_count <= 1 {
+    if threads <= 1 || targets.len() < 16 {
         let mut keyer = Keyer::new();
         let mut out = Vec::with_capacity(targets.len());
         for &index in targets {
@@ -877,39 +875,73 @@ fn hash_module_targets(
         }
         return out;
     }
-    let next = AtomicUsize::new(0);
-    let slots: Vec<std::sync::Mutex<Vec<LocalHashed>>> = (0..chunk_count).map(|_| std::sync::Mutex::new(Vec::new())).collect();
+    let mut work: Vec<(usize, u32)> = targets
+        .iter()
+        .enumerate()
+        .map(|(pos, &index)| {
+            let weight = funcs[index]
+                .body
+                .as_ref()
+                .map_or(1, |body| (body.insts.len() + body.blocks.len()).max(1) as u32);
+            (pos, weight)
+        })
+        .collect();
+    work.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let heavy_end = work.partition_point(|&(_, w)| w >= 64);
+    let workers = threads.min(work.len());
+    let next_heavy = AtomicUsize::new(0);
+    let next_light = AtomicUsize::new(heavy_end);
+    let work_slice = work.as_slice();
+    let mut ordered: Vec<Option<LocalHashed>> = (0..targets.len()).map(|_| None).collect();
     std::thread::scope(|scope| {
-        let workers = threads.min(chunk_count);
-        for _ in 0..workers {
-            scope.spawn(|| {
-                let mut keyer = Keyer::new();
-                loop {
-                    let chunk_idx = next.fetch_add(1, Ordering::Relaxed);
-                    if chunk_idx >= chunk_count {
-                        break;
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut keyer = Keyer::new();
+                    let mut local: Vec<(usize, LocalHashed)> = Vec::new();
+                    loop {
+                        let (start, stop) = {
+                            let h = next_heavy.fetch_add(1, Ordering::Relaxed);
+                            if h < heavy_end {
+                                (h, h + 1)
+                            } else {
+                                let cur = next_light.load(Ordering::Relaxed);
+                                if cur >= work_slice.len() {
+                                    break;
+                                }
+                                let rem = work_slice.len() - cur;
+                                let step = (rem / (workers * 2)).clamp(1, CHUNK_FUNCTIONS);
+                                let s = next_light.fetch_add(step, Ordering::Relaxed);
+                                if s >= work_slice.len() {
+                                    break;
+                                }
+                                (s, (s + step).min(work_slice.len()))
+                            }
+                        };
+                        for &(pos, _) in &work_slice[start..stop] {
+                            let index = targets[pos];
+                            let body_hash = keyer.body_hash_parts(funcs, data_count, sigs, FuncId::new(index), context);
+                            local.push((
+                                pos,
+                                LocalHashed {
+                                    body_hash,
+                                    refs: keyer.refs().to_vec(),
+                                    addr_taken: keyer.addr_taken().to_vec(),
+                                },
+                            ));
+                        }
                     }
-                    let start = chunk_idx * HASH_CHUNK_FUNCS;
-                    let end = (start + HASH_CHUNK_FUNCS).min(targets.len());
-                    let mut local = Vec::with_capacity(end - start);
-                    for &index in &targets[start..end] {
-                        let body_hash = keyer.body_hash_parts(funcs, data_count, sigs, FuncId::new(index), context);
-                        local.push(LocalHashed {
-                            body_hash,
-                            refs: keyer.refs().to_vec(),
-                            addr_taken: keyer.addr_taken().to_vec(),
-                        });
-                    }
-                    *slots[chunk_idx].lock().expect("unique slot") = local;
-                }
-            });
+                    local
+                })
+            })
+            .collect();
+        for h in handles {
+            for (pos, hashed) in h.join().expect("LTO local hash worker panicked") {
+                ordered[pos] = Some(hashed);
+            }
         }
     });
-    let mut out = Vec::with_capacity(targets.len());
-    for slot in slots {
-        out.extend(slot.into_inner().expect("unique slot"));
-    }
-    out
+    ordered.into_iter().map(|slot| slot.expect("hashed target")).collect()
 }
 
 pub fn prepare<'a>(input: &LtoInput<'a>) -> Result<Prepared<'a>, LtoError> {
@@ -1632,7 +1664,7 @@ fn group_for_generate(fin: &Final<'_>, threads: usize) -> (Vec<GenGroup>, Vec<us
         }
         out
     } else {
-        let chunk_size = (count / (threads * 4)).max(64);
+        let chunk_size = (count / (threads * 4)).max(16);
         let chunks = count.div_ceil(chunk_size);
         let next = AtomicUsize::new(0);
         let mut parts: Vec<Option<Vec<(usize, Key)>>> = (0..chunks).map(|_| None).collect();
@@ -1769,10 +1801,30 @@ pub fn generate(prepared: &mut Prepared<'_>, input: &LtoInput<'_>) -> Result<Gen
     let count = fin.shell.funcs.len();
     let (groups, dups) = group_for_generate(fin, input.threads);
     let group_count = groups.len();
-    let next = AtomicUsize::new(0);
+    let mut work: Vec<(usize, u32)> = groups
+        .iter()
+        .enumerate()
+        .map(|(gid, group)| {
+            let weight = match fin.srcs[group.primary] {
+                Src::Local(local_idx) => {
+                    let body = &fin.local_bodies[local_idx as usize];
+                    ((body.insts.len() + body.blocks.len()).max(1) as u32).saturating_add(64)
+                }
+                Src::Image(img_idx) => u32::from(fin.image.funcs[img_idx as usize].body_insts).max(1),
+                Src::None => 1,
+            };
+            (gid, weight)
+        })
+        .collect();
+    work.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let heavy_end = work.partition_point(|&(_, w)| w >= 32);
+    let worker_count = input.threads.clamp(1, group_count.max(1));
+    let next_heavy = AtomicUsize::new(0);
+    let next_light = AtomicUsize::new(heavy_end);
+    let work_slice = work.as_slice();
     let mut parts: Vec<(Vec<Done>, [usize; 5])> = Vec::new();
     std::thread::scope(|scope| {
-        let workers: Vec<_> = (0..input.threads.clamp(1, group_count.max(1)))
+        let workers: Vec<_> = (0..worker_count)
             .map(|_| {
                 scope.spawn(|| {
                     let mut worker = Worker {
@@ -1790,12 +1842,26 @@ pub fn generate(prepared: &mut Prepared<'_>, input: &LtoInput<'_>) -> Result<Gen
                     let mut dup_refs: Vec<SymbolRef> = Vec::new();
                     let mut done: Vec<Done> = Vec::new();
                     loop {
-                        let start = next.fetch_add(CHUNK_FUNCTIONS, Ordering::Relaxed);
-                        if start >= group_count {
-                            break;
-                        }
-                        for group in &groups[start..(start + CHUNK_FUNCTIONS).min(group_count)] {
-                            worker.generate_group(fin, input, group, &dups, &mut scratch, &mut dup_refs, &mut done);
+                        let (start, stop) = {
+                            let h = next_heavy.fetch_add(1, Ordering::Relaxed);
+                            if h < heavy_end {
+                                (h, h + 1)
+                            } else {
+                                let cur = next_light.load(Ordering::Relaxed);
+                                if cur >= work_slice.len() {
+                                    break;
+                                }
+                                let rem = work_slice.len() - cur;
+                                let step = (rem / (worker_count * 2)).clamp(1, CHUNK_FUNCTIONS);
+                                let s = next_light.fetch_add(step, Ordering::Relaxed);
+                                if s >= work_slice.len() {
+                                    break;
+                                }
+                                (s, (s + step).min(work_slice.len()))
+                            }
+                        };
+                        for &(gid, _) in &work_slice[start..stop] {
+                            worker.generate_group(fin, input, &groups[gid], &dups, &mut scratch, &mut dup_refs, &mut done);
                         }
                     }
                     (
@@ -1817,7 +1883,7 @@ pub fn generate(prepared: &mut Prepared<'_>, input: &LtoInput<'_>) -> Result<Gen
     });
     let mut compiled: Vec<Option<CompiledFunction>> = vec![None; count];
     let mut ids: Vec<FnId> = Vec::new();
-    let mut image_keys: Vec<Key> = Vec::new();
+    let mut image_key_entries: Vec<(usize, Key)> = Vec::new();
     let mut first_error: Option<(usize, LtoError)> = None;
     for (done, [hits, own_misses, pack_hits, pack_misses, image_misses]) in parts {
         stats.image_misses += image_misses;
@@ -1830,7 +1896,7 @@ pub fn generate(prepared: &mut Prepared<'_>, input: &LtoInput<'_>) -> Result<Gen
                 Ok((code, key, link)) => {
                     compiled[index] = Some(code);
                     if matches!(fin.srcs[index], Src::Image(_)) {
-                        image_keys.push(key);
+                        image_key_entries.push((index, key));
                     }
                     if input.identities {
                         ids.push(FnId {
@@ -1851,5 +1917,8 @@ pub fn generate(prepared: &mut Prepared<'_>, input: &LtoInput<'_>) -> Result<Gen
     if let Some((_, error)) = first_error {
         return Err(error);
     }
+    ids.sort_unstable_by_key(|id| id.func);
+    image_key_entries.sort_unstable_by_key(|(index, _)| *index);
+    let image_keys: Vec<Key> = image_key_entries.into_iter().map(|(_, key)| key).collect();
     Ok(Generated { compiled, ids, image_keys })
 }

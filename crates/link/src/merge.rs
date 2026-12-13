@@ -25,7 +25,7 @@ const R_AARCH64_LDST64_ABS_LO12_NC: u32 = 286;
 const R_AARCH64_LDST128_ABS_LO12_NC: u32 = 299;
 const MERGE_ALIGN_MAX: u64 = 64;
 const MERGE_ENTSIZE_MAX: u64 = 64;
-const MERGE_SHARDS: usize = 64;
+const MERGE_SHARDS: usize = 256;
 const TAIL_BUCKETS: usize = 256;
 const PAR_PIECE_THRESHOLD: usize = 4096;
 
@@ -164,7 +164,7 @@ impl MergeIndex {
 
 #[inline]
 fn shard_of(hash: u64) -> usize {
-    ((hash >> 58) as usize) & (MERGE_SHARDS - 1)
+    ((hash >> 56) as usize) & (MERGE_SHARDS - 1)
 }
 
 #[inline]
@@ -338,14 +338,14 @@ fn build_tail_string_pool<'a>(
     total_pieces: usize,
     sections: &mut [MergedSection],
 ) -> MergePool {
-    if total_pieces < PAR_PIECE_THRESHOLD || crate::par::threads() <= 1 {
+    if total_pieces < PAR_PIECE_THRESHOLD {
         return build_tail_string_pool_serial(linker, items, section_ids, total_pieces, sections);
     }
     let workers = crate::par::threads().max(1);
-    let target_chunks = (workers * 2).min(section_ids.len()).max(1);
+    let target_chunks = (workers * 4).min(section_ids.len()).max(1);
     let step = section_ids.len().div_ceil(target_chunks).max(1);
     let chunks = section_ids.len().div_ceil(step);
-    let chunk_data: Vec<([u32; MERGE_SHARDS], Vec<PoolPiece<'a>>)> = crate::par::map_unit(chunks, |chunk| {
+    let chunk_data: Vec<([u32; MERGE_SHARDS], Vec<PoolPiece<'a>>)> = crate::par::map_work_steal(chunks, |chunk| {
         let start = (chunk * step).min(section_ids.len());
         let end = (start + step).min(section_ids.len());
         let mut counts = [0u32; MERGE_SHARDS];
@@ -397,7 +397,10 @@ fn build_tail_string_pool<'a>(
         }
         chunk_starts.push(st);
     }
-    let sharded: Vec<StringShard<'a>> = crate::par::map_unit(MERGE_SHARDS, |shard_idx| {
+    let shard_weights: Vec<u64> = (0..MERGE_SHARDS)
+        .map(|s| chunk_data.iter().map(|(c, _)| c[s] as u64).sum())
+        .collect();
+    let sharded: Vec<StringShard<'a>> = crate::par::map_work_steal_lpt(&shard_weights, |shard_idx| {
         let total: usize = chunk_data.iter().map(|(c, _)| c[shard_idx] as usize).sum();
         let mut index = MergeIndex::with_capacity(total / 2);
         let mut hashes: Vec<u64> = Vec::with_capacity(total / 2);
@@ -416,7 +419,7 @@ fn build_tail_string_pool<'a>(
         }
         StringShard { uniques, refs }
     });
-    let shard_hist: Vec<[u32; TAIL_BUCKETS]> = crate::par::map_unit(MERGE_SHARDS, |shard_idx| {
+    let shard_hist: Vec<[u32; TAIL_BUCKETS]> = crate::par::map_work_steal(MERGE_SHARDS, |shard_idx| {
         let mut counts = [0u32; TAIL_BUCKETS];
         for &s in &sharded[shard_idx].uniques {
             counts[tail_bucket_of(s)] += 1;
@@ -442,7 +445,7 @@ fn build_tail_string_pool<'a>(
     };
     let mut flat_tails = vec![dummy; cursor];
     let flat_ptr = flat_tails.as_mut_ptr() as usize;
-    crate::par::for_each(MERGE_SHARDS, |shard_idx| {
+    crate::par::for_each_work_steal(MERGE_SHARDS, |shard_idx| {
         let mut local_off = shard_bucket_off[shard_idx];
         let base_ptr = flat_ptr as *mut TailItem<'a>;
         for (uid, &s) in sharded[shard_idx].uniques.iter().enumerate() {
@@ -461,7 +464,11 @@ fn build_tail_string_pool<'a>(
     });
     let non_empty: Vec<usize> = (0..TAIL_BUCKETS).filter(|&b| bucket_starts[b] < bucket_starts[b + 1]).collect();
     let flat_ptr_mut = flat_tails.as_mut_ptr() as usize;
-    let active_buckets: Vec<TailBucket> = crate::par::map_unit(non_empty.len(), |idx| {
+    let bucket_weights: Vec<u64> = non_empty
+        .iter()
+        .map(|&b| (bucket_starts[b + 1] - bucket_starts[b]) as u64)
+        .collect();
+    let active_buckets: Vec<TailBucket> = crate::par::map_work_steal_lpt(&bucket_weights, |idx| {
         let b = non_empty[idx];
         let s0 = bucket_starts[b];
         let s1 = bucket_starts[b + 1];
@@ -486,7 +493,8 @@ fn build_tail_string_pool<'a>(
             rest = tail;
             slabs.push((idx, mine));
         }
-        crate::par::for_each_mut(&mut slabs, |_, (idx, dst)| {
+        let slab_weights: Vec<u64> = slabs.iter().map(|(_, dst)| dst.len() as u64).collect();
+        crate::par::for_each_mut_work_steal_lpt(&mut slabs, &slab_weights, |_, (idx, dst)| {
             let src = &active_buckets[*idx].bytes;
             unsafe {
                 std::ptr::copy_nonoverlapping(src.as_ptr(), dst.as_mut_ptr() as *mut u8, src.len());
@@ -499,7 +507,8 @@ fn build_tail_string_pool<'a>(
     let pool_bytes: Vec<u8> = unsafe { Vec::from_raw_parts(pool_ptr, total_bytes, pool_cap) };
     let shard_offsets: Vec<Vec<u32>> = sharded.iter().map(|s| vec![0u32; s.uniques.len()]).collect();
     let shard_ptrs: Vec<usize> = shard_offsets.iter().map(|v| v.as_ptr() as usize).collect();
-    crate::par::for_each(active_buckets.len(), |idx| {
+    let place_weights: Vec<u64> = active_buckets.iter().map(|bucket| bucket.placements.len() as u64).collect();
+    crate::par::for_each_work_steal_lpt(&place_weights, |idx| {
         let base = bases[idx];
         for &(shard_idx, uid, off) in &active_buckets[idx].placements {
             unsafe {
@@ -509,7 +518,8 @@ fn build_tail_string_pool<'a>(
         }
     });
     let sec_ptr = sections.as_mut_ptr() as usize;
-    crate::par::for_each(MERGE_SHARDS, |shard_idx| {
+    let ref_weights: Vec<u64> = sharded.iter().map(|shard| shard.refs.len() as u64).collect();
+    crate::par::for_each_work_steal_lpt(&ref_weights, |shard_idx| {
         let shard = &sharded[shard_idx];
         if shard.refs.is_empty() {
             return;
@@ -565,14 +575,14 @@ fn build_fixed_pool<'a>(
     align: u64,
     sections: &mut [MergedSection],
 ) -> MergePool {
-    if total_pieces < PAR_PIECE_THRESHOLD || crate::par::threads() <= 1 {
+    if total_pieces < PAR_PIECE_THRESHOLD {
         return build_fixed_pool_serial(linker, items, section_ids, total_pieces, align, sections);
     }
     let workers = crate::par::threads().max(1);
-    let target_chunks = (workers * 2).min(section_ids.len()).max(1);
+    let target_chunks = (workers * 4).min(section_ids.len()).max(1);
     let step = section_ids.len().div_ceil(target_chunks).max(1);
     let chunks = section_ids.len().div_ceil(step);
-    let chunk_data: Vec<([u32; MERGE_SHARDS], Vec<PoolPiece<'a>>)> = crate::par::map_unit(chunks, |chunk| {
+    let chunk_data: Vec<([u32; MERGE_SHARDS], Vec<PoolPiece<'a>>)> = crate::par::map_work_steal(chunks, |chunk| {
         let start = (chunk * step).min(section_ids.len());
         let end = (start + step).min(section_ids.len());
         let mut counts = [0u32; MERGE_SHARDS];
@@ -624,7 +634,10 @@ fn build_fixed_pool<'a>(
         }
         chunk_starts.push(st);
     }
-    let sharded: Vec<FixedShard> = crate::par::map_unit(MERGE_SHARDS, |shard_idx| {
+    let shard_weights: Vec<u64> = (0..MERGE_SHARDS)
+        .map(|s| chunk_data.iter().map(|(c, _)| c[s] as u64).sum())
+        .collect();
+    let sharded: Vec<FixedShard> = crate::par::map_work_steal_lpt(&shard_weights, |shard_idx| {
         let total: usize = chunk_data.iter().map(|(c, _)| c[shard_idx] as usize).sum();
         let mut index = MergeIndex::with_capacity(total / 2);
         let mut hashes: Vec<u64> = Vec::with_capacity(total / 2);
@@ -671,12 +684,14 @@ fn build_fixed_pool<'a>(
             cursor = bases[shard_idx] as usize + shard.bytes.len();
             slabs.push((shard_idx, mine));
         }
-        crate::par::for_each_mut(&mut slabs, |_, (shard_idx, dst)| {
+        let slab_weights: Vec<u64> = slabs.iter().map(|(_, dst)| dst.len() as u64).collect();
+        crate::par::for_each_mut_work_steal_lpt(&mut slabs, &slab_weights, |_, (shard_idx, dst)| {
             dst.copy_from_slice(&sharded[*shard_idx].bytes);
         });
     }
     let sec_ptr = sections.as_mut_ptr() as usize;
-    crate::par::for_each(MERGE_SHARDS, |shard_idx| {
+    let ref_weights: Vec<u64> = sharded.iter().map(|shard| shard.refs.len() as u64).collect();
+    crate::par::for_each_work_steal_lpt(&ref_weights, |shard_idx| {
         let shard = &sharded[shard_idx];
         if shard.refs.is_empty() {
             return;
@@ -1082,7 +1097,8 @@ impl MergeTable {
         sec_base.push(total_sections);
 
         let gc_sections = linker.options.gc_sections;
-        let per_obj: Vec<Vec<Prepared>> = crate::par::map_unit(obj_count, |object_index| {
+        let obj_weights: Vec<u64> = linker.objects.iter().map(|object| object.bytes.len() as u64).collect();
+        let per_obj: Vec<Vec<Prepared>> = crate::par::map_work_steal_lpt(&obj_weights, |object_index| {
             let object = &linker.objects[object_index];
             let allow_anon = !skip_direct_anon || linker.is_member(object.file);
             prepare_object(object, object_index, object.machine != elf::EM_X86_64, gc_sections, allow_anon)
@@ -1176,7 +1192,7 @@ impl MergeTable {
             pool_base[pid] = bytes.len() as u32;
             bytes.extend_from_slice(&pool.bytes);
         }
-        crate::par::for_each_mut(&mut sections, |idx, sec| {
+        crate::par::for_each_mut_work_steal(&mut sections, |idx, sec| {
             let base = pool_base[section_pool[idx] as usize];
             if base != 0 {
                 for out in &mut sec.outputs {

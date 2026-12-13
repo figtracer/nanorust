@@ -121,7 +121,7 @@ fn collect_rs_files(roots: &[PathBuf], fixed_edition: Option<Edition>) -> Vec<(P
 
 pub fn cmd_parse_bench(args: &[String]) -> ExitCode {
     let mut roots: Vec<PathBuf> = Vec::new();
-    let mut jobs: usize = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    let mut jobs: usize = nanorust_front::program::max_threads();
     let mut rounds: usize = 5;
     let mut fixed_edition: Option<Edition> = None;
     let mut strict = strict_from_env();
@@ -681,7 +681,7 @@ pub fn cmd_compile_workspace(args: &[String]) -> ExitCode {
     let mut dep_paths: Vec<PathBuf> = Vec::new();
     let mut use_sysroot = true;
     let mut fixed_edition: Option<Edition> = None;
-    let mut jobs: usize = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    let mut jobs: usize = nanorust_front::program::max_threads();
     let mut emit_dir: Option<PathBuf> = None;
     let mut emit_obj = false;
     let mut emit_rlib = false;

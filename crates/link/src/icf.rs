@@ -20,7 +20,7 @@ const R_AARCH64_CONDBR19: u32 = 280;
 const R_AARCH64_JUMP26: u32 = 282;
 const R_AARCH64_CALL26: u32 = 283;
 const REFINE_ROUNDS_MAX: usize = 16;
-const ICF_SHARDS: usize = 64;
+const ICF_SHARDS: usize = 256;
 
 fn canonical_reloc_kind(machine: u16, kind: u32) -> u32 {
     if machine == elf::EM_X86_64 && kind == R_X86_64_PLT32 {
@@ -927,17 +927,17 @@ fn shard_groups_from_hashes(mut items: Vec<(u64, u32)>) -> FlatGroups {
         }
         return FlatGroups { items: flat_items, starts };
     }
-    let target_chunks = (workers * 2).min(items.len().div_ceil(1024)).max(1);
+    let target_chunks = (workers * 4).min(items.len().div_ceil(1024)).max(1);
     let step = items.len().div_ceil(target_chunks).max(1);
     let chunks = items.len().div_ceil(step);
     let items_ref: &[(u64, u32)] = &items;
-    let chunk_data = crate::par::map_unit(chunks, |chunk| {
+    let chunk_data = crate::par::map_work_steal(chunks, |chunk| {
         let start = (chunk * step).min(items_ref.len());
         let end = (start + step).min(items_ref.len());
         let slice = &items_ref[start..end];
         let mut counts = [0u32; ICF_SHARDS];
         for &(h, _) in slice {
-            counts[(h >> 58) as usize] += 1;
+            counts[(h >> 56) as usize] += 1;
         }
         let mut offsets = [0usize; ICF_SHARDS];
         let mut acc = 0usize;
@@ -950,7 +950,7 @@ fn shard_groups_from_hashes(mut items: Vec<(u64, u32)>) -> FlatGroups {
             flat.set_len(slice.len());
         }
         for &item in slice {
-            let s = (item.0 >> 58) as usize;
+            let s = (item.0 >> 56) as usize;
             let pos = offsets[s];
             offsets[s] = pos + 1;
             flat[pos].write(item);
@@ -972,7 +972,8 @@ fn shard_groups_from_hashes(mut items: Vec<(u64, u32)>) -> FlatGroups {
         }
         chunk_starts.push(st);
     }
-    let per_shard: Vec<(Vec<u32>, Vec<u32>)> = crate::par::map(ICF_SHARDS, |shard_idx| {
+    let shard_weights: Vec<u64> = (0..ICF_SHARDS).map(|s| chunk_data.iter().map(|(c, _)| c[s] as u64).sum()).collect();
+    let per_shard: Vec<(Vec<u32>, Vec<u32>)> = crate::par::map_work_steal_lpt(&shard_weights, |shard_idx| {
         let total: usize = chunk_data.iter().map(|(c, _)| c[shard_idx] as usize).sum();
         if total < 2 {
             return (Vec::new(), Vec::new());
@@ -1034,9 +1035,9 @@ fn fold_lsdas(
     merge: &MergeTable,
     result: &mut IcfMap,
 ) {
-    let obj_count = linker.objects.len();
     let _ = skip_direct;
-    let per_object = crate::par::map_unit(obj_count, |object_index| {
+    let obj_weights: Vec<u64> = linker.objects.iter().map(|object| object.sections.len() as u64).collect();
+    let per_object = crate::par::map_work_steal_lpt(&obj_weights, |object_index| {
         let object = &linker.objects[object_index];
         let base = sec_base[object_index];
         let flags = sec_flags.map(|sf| &sf[base..base + object.sections.len()]);
@@ -1107,7 +1108,8 @@ fn fold_lsdas(
     if groups.is_empty() {
         return;
     }
-    let verified: Vec<Vec<Vec<u32>>> = crate::par::map(groups.len(), |gi| {
+    let group_weights: Vec<u64> = (0..groups.len()).map(|gi| groups.group(gi).len() as u64).collect();
+    let verified: Vec<Vec<Vec<u32>>> = crate::par::map_work_steal_lpt(&group_weights, |gi| {
         let group = groups.group(gi);
         if group.len() == 2 {
             let (oa_idx, sa) = cands[group[0] as usize];
@@ -1453,7 +1455,8 @@ pub fn fold(linker: &Linker, frames: &mut [EhFrame], mode: Icf, dedup_lsdas: boo
         );
         return result;
     }
-    let addrsig_sec: Vec<u32> = crate::par::map_unit(obj_count, |object_index| {
+    let sec_weights: Vec<u64> = linker.objects.iter().map(|object| object.sections.len() as u64).collect();
+    let addrsig_sec: Vec<u32> = crate::par::map_work_steal_lpt(&sec_weights, |object_index| {
         let object = &linker.objects[object_index];
         let base = sec_base[object_index];
         let mut addrsig = NONE;
@@ -1477,7 +1480,8 @@ pub fn fold(linker: &Linker, frames: &mut [EhFrame], mode: Icf, dedup_lsdas: boo
     std::mem::forget(raw_lsda);
     let lsda_of: Vec<AtomicU32> = unsafe { Vec::from_raw_parts(lsda_ptr, total_sections, lsda_cap) };
     let frames_ref: &[EhFrame] = frames;
-    crate::par::for_each_unit(frames_ref.len(), |fi| {
+    let frame_weights: Vec<u64> = frames_ref.iter().map(|frame| frame.records.len() as u64).collect();
+    crate::par::for_each_work_steal_lpt(&frame_weights, |fi| {
         let frame = &frames_ref[fi];
         let obj = frame.object as usize;
         let object = &linker.objects[obj];
@@ -1558,7 +1562,8 @@ pub fn fold(linker: &Linker, frames: &mut [EhFrame], mode: Icf, dedup_lsdas: boo
         Vec::new()
     };
     if need_taken {
-        crate::par::for_each_unit(obj_count, |object_index| {
+        let scan_weights: Vec<u64> = linker.objects.iter().map(|object| object.bytes.len() as u64).collect();
+        crate::par::for_each_work_steal_lpt(&scan_weights, |object_index| {
             let object = &linker.objects[object_index];
             let base = sec_base[object_index];
             let own_flags = &sec_flags[base..base + object.sections.len()];
@@ -1698,7 +1703,8 @@ pub fn fold(linker: &Linker, frames: &mut [EhFrame], mode: Icf, dedup_lsdas: boo
         });
     }
     let has_synthetic_bounds = !synthetic_bounds.is_empty();
-    let per_object: Vec<Vec<(Candidate, u64)>> = crate::par::map_unit(obj_count, |object_index| {
+    let cand_weights: Vec<u64> = linker.objects.iter().map(|object| object.bytes.len() as u64).collect();
+    let per_object: Vec<Vec<(Candidate, u64)>> = crate::par::map_work_steal_lpt(&cand_weights, |object_index| {
         let object = &linker.objects[object_index];
         if skip_direct && !linker.is_member(object.file) {
             return Vec::new();
@@ -1850,7 +1856,8 @@ pub fn fold(linker: &Linker, frames: &mut [EhFrame], mode: Icf, dedup_lsdas: boo
                     qgroup_of[ci as usize] = gi as u32;
                 }
             }
-            let per_quick: Vec<QuickOut> = crate::par::map(quick_count, |gi| {
+            let quick_weights: Vec<u64> = (0..quick_count).map(|gi| quick_groups.group(gi).len() as u64).collect();
+            let per_quick: Vec<QuickOut> = crate::par::map_work_steal_lpt(&quick_weights, |gi| {
                 let slice = quick_groups.group(gi);
                 if slice.len() == 2 {
                     let a = slice[0];
@@ -2044,7 +2051,14 @@ pub fn fold(linker: &Linker, frames: &mut [EhFrame], mode: Icf, dedup_lsdas: boo
                 for (slot, &ci) in refine_members.iter().enumerate() {
                     member_slot[ci as usize] = slot as u32;
                 }
-                let extracted: Vec<Vec<RefineEdge>> = crate::par::map(refine_members.len(), |slot| {
+                let edge_weights: Vec<u64> = refine_members
+                    .iter()
+                    .map(|&ci| {
+                        let cand = candidates[ci as usize];
+                        linker.objects[cand.object as usize].relocations(cand.section).len() as u64
+                    })
+                    .collect();
+                let extracted: Vec<Vec<RefineEdge>> = crate::par::map_work_steal_lpt(&edge_weights, |slot| {
                     let cand = candidates[refine_members[slot] as usize];
                     let object = &linker.objects[cand.object as usize];
                     let mut edges = Vec::new();
@@ -2166,7 +2180,8 @@ pub fn fold(linker: &Linker, frames: &mut [EhFrame], mode: Icf, dedup_lsdas: boo
                     let splits: Vec<Option<Vec<Vec<u32>>>> = if groups.len() < 16 {
                         (0..groups.len()).map(split_group).collect()
                     } else {
-                        crate::par::map(groups.len(), split_group)
+                        let split_weights: Vec<u64> = groups.iter().map(|group| group.len() as u64).collect();
+                        crate::par::map_work_steal_lpt(&split_weights, split_group)
                     };
                     cur_gen += 1;
                     let mut changed = false;
@@ -2253,7 +2268,8 @@ pub fn fold(linker: &Linker, frames: &mut [EhFrame], mode: Icf, dedup_lsdas: boo
                     let checked: Vec<Option<Vec<Vec<u32>>>> = if groups.len() < 16 {
                         (0..groups.len()).map(check_one).collect()
                     } else {
-                        crate::par::map(groups.len(), check_one)
+                        let check_weights: Vec<u64> = groups.iter().map(|group| group.len() as u64).collect();
+                        crate::par::map_work_steal_lpt(&check_weights, check_one)
                     };
                     cur_gen += 1;
                     let mut split = false;

@@ -10,7 +10,7 @@ pub const SCHEMA: &str = "nanorust-incremental-v1";
 pub const SNAPSHOT_MILLIS_MIN: u128 = 1000;
 pub const SESSION_FILES_MAX: usize = 65536;
 pub const RECORD_BYTES_MAX: u64 = 16 * 1024 * 1024;
-pub const SEED_THREADS_MAX: usize = 8;
+pub const SEED_THREADS_MAX: usize = 256;
 pub const STAGING_HINT: &str = "nanorust-snapshot";
 pub const STAGING_AGE_MAX: Duration = Duration::from_secs(3600);
 pub const GC_INTERVAL: Duration = Duration::from_secs(15 * 60);
@@ -278,22 +278,43 @@ pub fn blobs_of(record: &Record) -> Vec<Digest> {
 fn copy_parallel(jobs: &[(PathBuf, PathBuf, u64)]) -> Result<(), StoreError> {
     let mut order: Vec<usize> = (0..jobs.len()).collect();
     order.sort_by(|left, right| jobs[*right].2.cmp(&jobs[*left].2).then(left.cmp(right)));
-    let threads = jobs.len().clamp(1, SEED_THREADS_MAX);
+    let threads = crate::noop::max_workers().min(SEED_THREADS_MAX).min(jobs.len().max(1)).max(1);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let failed = std::sync::atomic::AtomicBool::new(false);
     std::thread::scope(|scope| {
         let workers: Vec<_> = (0..threads)
-            .map(|worker| {
-                let mine: Vec<usize> = order.iter().copied().skip(worker).step_by(threads).collect();
+            .map(|_| {
+                let (order, next, failed) = (&order, &next, &failed);
                 scope.spawn(move || -> Result<(), StoreError> {
-                    for index in mine {
+                    loop {
+                        if failed.load(std::sync::atomic::Ordering::Relaxed) {
+                            return Ok(());
+                        }
+                        let slot = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(&index) = order.get(slot) else {
+                            return Ok(());
+                        };
                         let (source, destination, bytes) = &jobs[index];
-                        fs::copy(source, destination).map_err(io_at(destination))?;
-                        fs::set_permissions(destination, fs::Permissions::from_mode(0o644)).map_err(io_at(destination))?;
-                        let length = fs::metadata(destination).map_err(io_at(destination))?.len();
+                        if let Err(err) = fs::copy(source, destination).map_err(io_at(destination)) {
+                            failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                            return Err(err);
+                        }
+                        if let Err(err) = fs::set_permissions(destination, fs::Permissions::from_mode(0o644)).map_err(io_at(destination)) {
+                            failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                            return Err(err);
+                        }
+                        let length = match fs::metadata(destination).map_err(io_at(destination)) {
+                            Ok(meta) => meta.len(),
+                            Err(err) => {
+                                failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                                return Err(err);
+                            }
+                        };
                         if length != *bytes {
+                            failed.store(true, std::sync::atomic::Ordering::Relaxed);
                             return Err(StoreError::Corrupt(source.clone(), format!("{length} bytes, record says {bytes}")));
                         }
                     }
-                    Ok(())
                 })
             })
             .collect();
@@ -544,7 +565,7 @@ fn store_session(
         }
         out
     } else {
-        let workers = crate::noop::parallelism().clamp(1, 16).min(names.len());
+        let workers = crate::noop::max_workers().min(names.len());
         let next = std::sync::atomic::AtomicUsize::new(0);
         let failed = std::sync::atomic::AtomicBool::new(false);
         let first_err: std::sync::Mutex<Option<StoreError>> = std::sync::Mutex::new(None);

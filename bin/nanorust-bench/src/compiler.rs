@@ -32,6 +32,7 @@ pub enum Compiler {
     Llvm,
     Forge,
     Nanorust,
+    ColdFront,
 }
 
 impl Compiler {
@@ -40,7 +41,8 @@ impl Compiler {
             "llvm" => Ok(Compiler::Llvm),
             "forge" => Ok(Compiler::Forge),
             "nanorust" => Ok(Compiler::Nanorust),
-            _ => Err(format!("compiler {name:?} is not llvm, forge or nanorust")),
+            "cold-front" | "cold_front" | "nanorust-cold-front" => Ok(Compiler::ColdFront),
+            _ => Err(format!("compiler {name:?} is not llvm, forge, nanorust or cold-front")),
         }
     }
 
@@ -49,6 +51,7 @@ impl Compiler {
             Compiler::Llvm => "llvm",
             Compiler::Forge => "forge",
             Compiler::Nanorust => "nanorust",
+            Compiler::ColdFront => "cold-front",
         }
     }
 
@@ -56,7 +59,7 @@ impl Compiler {
         match self {
             Compiler::Llvm => None,
             Compiler::Forge => Some("forge: warning: the Forge backend cannot compile"),
-            Compiler::Nanorust => Some(" built with LLVM"),
+            Compiler::Nanorust | Compiler::ColdFront => Some(" built with LLVM"),
         }
     }
 }
@@ -97,6 +100,7 @@ pub enum Nanorust {
     Backend(PathBuf),
 }
 
+#[derive(Clone)]
 pub struct Tools {
     pub toolchain: String,
     pub cargo: PathBuf,
@@ -230,6 +234,14 @@ impl Tools {
                 Some(reason) => Err(reason.clone()),
                 None => Ok(()),
             },
+            Compiler::ColdFront => match (&self.nanorust, &self.nanorust_refused) {
+                (None, _) => Err("nanorust not built (run cargo build --release --bin nanorust or pass --nanorust PATH)".to_string()),
+                (Some(Nanorust::Backend(_)), _) => Err(
+                    "cold-front requires the nanorust driver binary (pass --nanorust PATH to nanorust, not the .so backend)".to_string(),
+                ),
+                (Some(Nanorust::Driver(_)), Some(reason)) => Err(reason.clone()),
+                (Some(Nanorust::Driver(_)), None) => Ok(()),
+            },
         }
     }
 
@@ -350,14 +362,15 @@ pub fn clean(command: &mut Command, tools: &Tools, dirs: &Dirs) {
         .env("CARGO_TARGET_DIR", dirs.target)
         .env("CARGO_TERM_COLOR", "never")
         .env("XDG_CACHE_HOME", dirs.cache);
-    for (name, value) in &tools.env {
-        command.env(name, value);
-    }
     if let Some(jobs) = tools.jobs {
         command
             .env("CARGO_BUILD_JOBS", jobs.to_string())
             .env("FORGE_JOBS", jobs.to_string())
-            .env("RUST_TEST_THREADS", jobs.to_string());
+            .env("RUST_TEST_THREADS", jobs.to_string())
+            .env("NANORUST_MAX_THREADS", jobs.to_string());
+    }
+    for (name, value) in &tools.env {
+        command.env(name, value);
     }
 }
 
@@ -375,7 +388,7 @@ pub fn command(tools: &Tools, compiler: Compiler, profile: Profile, verb: Verb, 
                 .expect("forge availability is checked before commands are built");
             Command::new(forge)
         }
-        (Compiler::Nanorust, Some(Nanorust::Driver(path))) => Command::new(path),
+        (Compiler::Nanorust | Compiler::ColdFront, Some(Nanorust::Driver(path))) => Command::new(path),
         _ => Command::new(&tools.cargo),
     };
     clean(&mut command, tools, dirs);
@@ -396,7 +409,7 @@ pub fn command(tools: &Tools, compiler: Compiler, profile: Profile, verb: Verb, 
                 .env("FORGE_CARGO", &tools.cargo)
                 .env("FORGE_RUSTC", &tools.rustc);
         }
-        Compiler::Nanorust => match &tools.nanorust {
+        Compiler::Nanorust | Compiler::ColdFront => match &tools.nanorust {
             Some(Nanorust::Driver(_)) => {
                 command
                     .envs(tools.nanorust_env.iter().map(|(name, value)| (name.as_str(), value.as_os_str())))
@@ -405,6 +418,12 @@ pub fn command(tools: &Tools, compiler: Compiler, profile: Profile, verb: Verb, 
                     .env("NANORUST_COMPONENTS", "1")
                     .env("NANORUST_LD_COMPONENT_LOG", dirs.cache.join(LINK_COMPONENT_FILE))
                     .env("NANORUST_TOOLCHAIN", &tools.toolchain);
+                if compiler == Compiler::ColdFront {
+                    command.env("NANORUST_COLD_FRONT", "1");
+                }
+                for (name, value) in &tools.env {
+                    command.env(name, value);
+                }
             }
             Some(Nanorust::Backend(path)) => {
                 command.env("RUSTFLAGS", format!("-Zcodegen-backend={}", path.display()));

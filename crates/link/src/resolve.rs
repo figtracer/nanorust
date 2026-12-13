@@ -55,7 +55,7 @@ pub const SYNTHETIC_NAMES: &[&[u8]] = &[
 ];
 
 const SCRIPT_DEPTH_MAX: u32 = 8;
-const SHARD_BITS: u32 = 7;
+const SHARD_BITS: u32 = 8;
 const SHARDS: usize = 1 << SHARD_BITS;
 const NONE: u32 = u32::MAX;
 const ENTRY_DEFINED: u8 = 1;
@@ -997,7 +997,14 @@ impl<'a> Linker<'a> {
     }
 
     fn parse_sources(&self) -> Vec<Parsed<'a>> {
-        crate::par::map_unit(self.sources.len(), |index| {
+        let weights: Vec<u64> = self
+            .sources
+            .iter()
+            .map(|source| match source {
+                Source::Object { bytes, .. } | Source::Shared { bytes, .. } => bytes.len() as u64,
+            })
+            .collect();
+        crate::par::map_work_steal_lpt(&weights, |index| {
             let mut parsed = Parsed {
                 object: None,
                 shared: None,
@@ -1034,7 +1041,8 @@ impl<'a> Linker<'a> {
     }
 
     fn parse_lazy_archives(&self) -> Vec<ParsedLazy<'a>> {
-        crate::par::map_unit(self.lazy_archives.len(), |index| {
+        let weights: Vec<u64> = self.lazy_archives.iter().map(|lazy| lazy.symtab.len() as u64).collect();
+        crate::par::map_work_steal_lpt(&weights, |index| {
             let lazy = &self.lazy_archives[index];
             let mut entries = Vec::with_capacity(lazy.symtab.len());
             for (offset, name) in lazy.symtab.iter() {
@@ -1068,7 +1076,7 @@ impl<'a> Linker<'a> {
             return Ok(());
         }
         let files = self.files;
-        let pre: Vec<ArchiveMembers<'a>> = crate::par::map_unit(options.inputs.len(), |index| {
+        let pre: Vec<ArchiveMembers<'a>> = crate::par::map_work_steal(options.inputs.len(), |index| {
             let input = &options.inputs[index];
             let path = match &input.kind {
                 InputKind::Path(path) => path.clone(),
@@ -1278,7 +1286,8 @@ impl<'a> Linker<'a> {
         }
         let mut results: Vec<Option<(Shard<'a>, LazyShard<'a>)>> = (0..SHARDS).map(|_| None).collect();
         let mut work: Vec<_> = per_shard.into_iter().zip(results.iter_mut()).collect();
-        crate::par::for_each_mut(&mut work, |shard_index, (files, slot)| {
+        let shard_weights: Vec<u64> = (0..SHARDS).map(|s| (capacity[s] + lazy_capacity[s]) as u64).collect();
+        crate::par::for_each_mut_work_steal_lpt(&mut work, &shard_weights, |shard_index, (files, slot)| {
             let mut shard = Shard::new(capacity[shard_index] + (lazy_capacity[shard_index] >> 3));
             let mut lazy_shard = LazyShard::new(lazy_capacity[shard_index]);
             for (file, out) in files.iter_mut() {
@@ -1369,7 +1378,7 @@ impl<'a> Linker<'a> {
             let ids_ref: &[Vec<u32>] = ids.as_slice();
             if first_wave {
                 first_wave = false;
-                crate::par::for_each_mut(shards, |shard_index, shard| {
+                crate::par::for_each_mut_work_steal(shards, |shard_index, shard| {
                     for &file in &frontier {
                         let file_parsed = &parsed_ref[file as usize];
                         if file_parsed.object.is_none() {
@@ -1452,7 +1461,7 @@ impl<'a> Linker<'a> {
                 let base_file = self.sources.len() as u32;
                 let lazy_archives = &self.lazy_archives;
                 let archive_paths = &self.archive_paths;
-                let mut loaded: Vec<LoadedLazy<'a>> = crate::par::map_unit(lazy_next.len(), |index| {
+                let mut loaded: Vec<LoadedLazy<'a>> = crate::par::map_work_steal(lazy_next.len(), |index| {
                     let (lazy_idx, offset) = lazy_next[index];
                     let lazy = &lazy_archives[lazy_idx as usize];
                     let file_id = base_file + index as u32;
@@ -1668,7 +1677,7 @@ impl<'a> Linker<'a> {
                         }
                     }
                     let mut work: Vec<ShardWork<'_, 'a>> = shards.iter_mut().zip(per_shard).collect();
-                    crate::par::for_each_mut(&mut work, |shard_index, (shard, files)| {
+                    crate::par::for_each_mut_work_steal(&mut work, |shard_index, (shard, files)| {
                         for &file in eager_files {
                             let file_parsed = &parsed_slice[file as usize];
                             if file_parsed.object.is_none() {
@@ -1801,7 +1810,16 @@ impl<'a> Linker<'a> {
     }
 
     fn discard_groups(&self, parsed: &mut [Parsed<'a>], live_files: &[u32]) -> Result<(), LinkError> {
-        let records = crate::par::map(live_files.len(), |pos| {
+        let group_weights: Vec<u64> = live_files
+            .iter()
+            .map(|&idx| {
+                parsed[idx as usize]
+                    .object
+                    .as_ref()
+                    .map_or(0, |object| object.sections.len() as u64)
+            })
+            .collect();
+        let records = crate::par::map_work_steal_lpt(&group_weights, |pos| {
             let index = live_files[pos] as usize;
             match &parsed[index].object {
                 Some(object) => self.group_records(index, object),
@@ -1857,7 +1875,7 @@ impl<'a> Linker<'a> {
             buckets
         });
         let tiled_ref: &[GroupBuckets<'a>] = &tiled;
-        let loser_parts: Vec<Vec<(u32, u32)>> = crate::par::map(SHARDS, |shard| {
+        let loser_parts: Vec<Vec<(u32, u32)>> = crate::par::map_work_steal(SHARDS, |shard| {
             let mut winners: FastSet<&'a [u8]> = FastSet::default();
             let mut losers = Vec::new();
             for worker in tiled_ref {
@@ -1960,7 +1978,7 @@ impl<'a> Linker<'a> {
                 shared_count += 1;
             }
         }
-        crate::par::for_each_mut(&mut shards, |shard_index, shard| {
+        crate::par::for_each_mut_work_steal(&mut shards, |shard_index, shard| {
             self.final_pass(shard_index, shard, &parsed, &ids, &live_files)
         });
         if let Some((id, first, second)) = shards.iter().find_map(|shard| {
@@ -2003,7 +2021,11 @@ impl<'a> Linker<'a> {
         let obj_idx: &[u32] = &object_index;
         let sh_idx: &[u32] = &shared_index;
         let sources: &[Source<'a>] = &self.sources;
-        crate::par::for_each_mut(&mut slices, |_, (shard_index, out)| {
+        let mat_weights: Vec<u64> = slices
+            .iter()
+            .map(|(shard_index, _)| shards[*shard_index].entries.len() as u64)
+            .collect();
+        crate::par::for_each_mut_work_steal_lpt(&mut slices, &mat_weights, |_, (shard_index, out)| {
             let shard = &shared_shards[*shard_index];
             for (id, slot) in out.iter_mut().enumerate() {
                 let res = shard.res[id];
@@ -2058,7 +2080,8 @@ impl<'a> Linker<'a> {
             .iter()
             .map(|&file| parsed[file as usize].object.take().expect("live object parsed once"))
             .collect();
-        crate::par::for_each_mut_unit(&mut objects, |_, object| {
+        let obj_weights: Vec<u64> = objects.iter().map(|object| object.symbol_count() as u64).collect();
+        crate::par::for_each_mut_work_steal_lpt(&mut objects, &obj_weights, |_, object| {
             let file = object.file as usize;
             let file_parsed = &parsed[file];
             let mut globals = vec![u32::MAX; (object.symbol_count() - object.first_global) as usize];

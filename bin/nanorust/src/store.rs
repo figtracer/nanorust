@@ -16,7 +16,7 @@ pub const HASH_STACK_BYTES: usize = 64 * 1024;
 pub const PARALLEL_COPY_MIN_BYTES: u64 = 4 * 1024 * 1024;
 #[cfg(target_os = "linux")]
 pub const PARALLEL_COPY_SLICE_BYTES: usize = 8 * 1024 * 1024;
-pub const PARALLEL_COPY_THREADS_MAX: usize = 32;
+pub const PARALLEL_COPY_THREADS_MAX: usize = 256;
 pub const STAT_SETTLED: Duration = Duration::from_secs(2);
 pub const MANIFESTS_PER_KEY_MAX: usize = 64;
 pub const WS_ALIAS_HEX: usize = 32;
@@ -1030,8 +1030,7 @@ fn try_copy_and_patch_linux(
                     s = end;
                 }
             }
-            let threads = std::thread::available_parallelism()
-                .map_or(1, |cores| cores.get())
+            let threads = crate::noop::max_workers()
                 .clamp(1, max_threads.clamp(1, PARALLEL_COPY_THREADS_MAX))
                 .min(slices.len().max(1));
             let next = std::sync::atomic::AtomicUsize::new(0);
@@ -1109,9 +1108,7 @@ fn try_copy_and_patch_linux(
         let _ = fs::remove_file(destination);
         return None;
     }
-    let threads = std::thread::available_parallelism()
-        .map_or(1, |cores| cores.get())
-        .clamp(1, max_threads.clamp(1, PARALLEL_COPY_THREADS_MAX));
+    let threads = crate::noop::max_workers().clamp(1, max_threads.clamp(1, PARALLEL_COPY_THREADS_MAX));
     if let Err(error) = dst_file.set_len(size) {
         drop(dst_file);
         let _ = fs::remove_file(destination);
@@ -1252,9 +1249,7 @@ fn scan_worktree_mmap(
         return None;
     }
     let slice = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) };
-    let threads = std::thread::available_parallelism()
-        .map_or(1, |cores| cores.get())
-        .clamp(1, PARALLEL_COPY_THREADS_MAX);
+    let threads = crate::noop::max_workers().clamp(1, PARALLEL_COPY_THREADS_MAX);
     let overlap = ws_needle.len().max(target_needle.len()).max(alias_bytes.map_or(0, <[u8]>::len));
     let chunk = len.div_ceil(threads);
     let found_bad = AtomicBool::new(false);
@@ -2493,21 +2488,33 @@ impl Store {
         let prepped: Vec<Option<PrepItem<'a>>> = if order.len() <= 2 {
             order.iter().map(|&idx| prep_one(idx)).collect()
         } else {
-            let workers = crate::noop::parallelism().min(16).min(order.len());
-            let chunk = order.len().div_ceil(workers);
-            std::thread::scope(|scope| {
-                let handles: Vec<_> = order
-                    .chunks(chunk)
-                    .map(|slice| scope.spawn(move || slice.iter().map(|&idx| prep_one(idx)).collect::<Vec<_>>()))
+            let workers = crate::noop::max_workers().min(order.len());
+            let next = AtomicUsize::new(0);
+            let mut ordered: Vec<Option<PrepItem<'a>>> = (0..order.len()).map(|_| None).collect();
+            let parts: Vec<Vec<(usize, Option<PrepItem<'a>>)>> = std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..workers)
+                    .map(|_| {
+                        let (order_ref, next_ref, prep_ref) = (&order, &next, &prep_one);
+                        scope.spawn(move || {
+                            let mut local = Vec::new();
+                            loop {
+                                let pos = next_ref.fetch_add(1, Ordering::Relaxed);
+                                let Some(&idx) = order_ref.get(pos) else {
+                                    return local;
+                                };
+                                local.push((pos, prep_ref(idx)));
+                            }
+                        })
+                    })
                     .collect();
-                let mut out = Vec::with_capacity(order.len());
-                for h in handles {
-                    if let Ok(part) = h.join() {
-                        out.extend(part);
-                    }
+                handles.into_iter().filter_map(|h| h.join().ok()).collect()
+            });
+            for part in parts {
+                for (pos, item) in part {
+                    ordered[pos] = item;
                 }
-                out
-            })
+            }
+            ordered
         };
         for item in prepped.into_iter().flatten() {
             match item {
@@ -2728,7 +2735,7 @@ impl Store {
                 }
             }
         } else {
-            let workers = crate::noop::parallelism().clamp(1, 16).min(leaf_parents.len());
+            let workers = crate::noop::max_workers().min(leaf_parents.len());
             let next_dir = AtomicUsize::new(0);
             std::thread::scope(|scope| {
                 for _ in 0..workers {
@@ -2772,7 +2779,7 @@ impl Store {
             Vec::new()
         };
         const BATCH: usize = 16;
-        let threads = crate::noop::parallelism().clamp(1, 32).min(count.div_ceil(BATCH).max(1));
+        let threads = crate::noop::max_workers().min(count.div_ceil(BATCH).max(1));
         let next = AtomicUsize::new(0);
         let hydrated = AtomicUsize::new(0);
         std::thread::scope(|scope| {

@@ -929,11 +929,25 @@ pub fn compile_owned_with_mono(
             writer.enqueue_batch(pending_puts);
         }
     } else {
-        let next = std::sync::atomic::AtomicUsize::new(0);
+        let mut work: Vec<(usize, u32)> = Vec::with_capacity(count);
+        for (index, function) in module.funcs.iter().enumerate() {
+            if pre_hit.get(index).is_some_and(Option::is_some) {
+                continue;
+            }
+            if let Some(body) = &function.body {
+                work.push((index, (body.insts.len() + body.blocks.len()).max(1) as u32));
+            }
+        }
+        work.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let heavy_end = work.partition_point(|&(_, w)| w >= 64);
+        let worker_count = threads.min(work.len().max(1));
+        let next_heavy = AtomicUsize::new(0);
+        let next_light = AtomicUsize::new(heavy_end);
+        let work_slice = work.as_slice();
         let mut parts = Vec::new();
         let shared_module: &Module = module;
         std::thread::scope(|scope| {
-            let workers: Vec<_> = (0..threads.min(count.max(1)))
+            let workers: Vec<_> = (0..worker_count)
                 .map(|_| {
                     scope.spawn(|| {
                         let mut generator = nanorust_backend::code_generator(target);
@@ -946,18 +960,26 @@ pub fn compile_owned_with_mono(
                         let mut recorded_mono = false;
                         let mut done: Vec<(usize, Result<CompiledFunction, BackendError>, Option<FnId>)> = Vec::new();
                         loop {
-                            let start = next.fetch_add(CHUNK_FUNCTIONS, Ordering::Relaxed);
-                            if start >= count {
-                                break;
-                            }
-                            for index in start..(start + CHUNK_FUNCTIONS).min(count) {
-                                if pre_hit.get(index).is_some_and(Option::is_some) {
-                                    continue;
+                            let (start, stop) = {
+                                let h = next_heavy.fetch_add(1, Ordering::Relaxed);
+                                if h < heavy_end {
+                                    (h, h + 1)
+                                } else {
+                                    let cur = next_light.load(Ordering::Relaxed);
+                                    if cur >= work_slice.len() {
+                                        break;
+                                    }
+                                    let rem = work_slice.len() - cur;
+                                    let step = (rem / (worker_count * 2)).clamp(1, CHUNK_FUNCTIONS);
+                                    let s = next_light.fetch_add(step, Ordering::Relaxed);
+                                    if s >= work_slice.len() {
+                                        break;
+                                    }
+                                    (s, (s + step).min(work_slice.len()))
                                 }
+                            };
+                            for &(index, _) in &work_slice[start..stop] {
                                 let function = &shared_module.funcs[index];
-                                if function.body.is_none() {
-                                    continue;
-                                }
                                 local_stats.functions += 1;
                                 let func = FuncId::new(index);
                                 let key = keyer.key(shared_module, func, &context);
@@ -1449,11 +1471,21 @@ pub fn preopt_prepare(
         };
     }
     let context = KeyContext { target, opt, salt };
-    let key_workers = threads.clamp(1, 16).min(count);
+    let mut key_work: Vec<(usize, u32)> = Vec::new();
+    for (idx, function) in module.funcs.iter().enumerate() {
+        if let Some(body) = &function.body {
+            key_work.push((idx, (body.insts.len() + body.blocks.len()).max(1) as u32));
+        }
+    }
+    key_work.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let key_heavy_end = key_work.partition_point(|&(_, w)| w >= 64);
+    let key_workers = threads.clamp(1, 256).min(key_work.len().max(1));
     let mut func_keys: Vec<Option<(Key, Vec<SymbolRef>)>> = (0..count).map(|_| None).collect();
     {
         let shared_module: &Module = module;
-        let next = AtomicUsize::new(0);
+        let next_heavy = AtomicUsize::new(0);
+        let next_light = AtomicUsize::new(key_heavy_end);
+        let key_work_ref = key_work.as_slice();
         let mut parts: Vec<Vec<(usize, Key, Vec<SymbolRef>)>> = Vec::with_capacity(key_workers);
         std::thread::scope(|scope| {
             let workers: Vec<_> = (0..key_workers)
@@ -1462,16 +1494,27 @@ pub fn preopt_prepare(
                         let mut keyer = Keyer::new();
                         let mut out: Vec<(usize, Key, Vec<SymbolRef>)> = Vec::new();
                         loop {
-                            let start = next.fetch_add(CHUNK_FUNCTIONS, Ordering::Relaxed);
-                            if start >= count {
-                                break;
-                            }
-                            let end = (start + CHUNK_FUNCTIONS).min(count);
-                            for idx in start..end {
-                                if shared_module.funcs[idx].body.is_some() {
-                                    let k = keyer.key(shared_module, FuncId::new(idx), &context);
-                                    out.push((idx, k, keyer.refs().to_vec()));
+                            let (start, stop) = {
+                                let h = next_heavy.fetch_add(1, Ordering::Relaxed);
+                                if h < key_heavy_end {
+                                    (h, h + 1)
+                                } else {
+                                    let cur = next_light.load(Ordering::Relaxed);
+                                    if cur >= key_work_ref.len() {
+                                        break;
+                                    }
+                                    let rem = key_work_ref.len() - cur;
+                                    let step = (rem / (key_workers * 2)).clamp(1, CHUNK_FUNCTIONS);
+                                    let s = next_light.fetch_add(step, Ordering::Relaxed);
+                                    if s >= key_work_ref.len() {
+                                        break;
+                                    }
+                                    (s, (s + step).min(key_work_ref.len()))
                                 }
+                            };
+                            for &(idx, _) in &key_work_ref[start..stop] {
+                                let k = keyer.key(shared_module, FuncId::new(idx), &context);
+                                out.push((idx, k, keyer.refs().to_vec()));
                             }
                         }
                         out
@@ -1488,14 +1531,27 @@ pub fn preopt_prepare(
             }
         }
     }
-    let worker_count = threads.clamp(1, 16).min(candidates.len());
-    let next = AtomicUsize::new(0);
+    let mut cand_work: Vec<(usize, u32)> = candidates
+        .iter()
+        .map(|&idx| {
+            let weight = module.funcs[idx]
+                .body
+                .as_ref()
+                .map_or(1, |body| (body.insts.len() + body.blocks.len()).max(1) as u32);
+            (idx, weight)
+        })
+        .collect();
+    cand_work.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let cand_heavy_end = cand_work.partition_point(|&(_, w)| w >= 64);
+    let worker_count = threads.clamp(1, 256).min(cand_work.len());
+    let next_heavy = AtomicUsize::new(0);
+    let next_light = AtomicUsize::new(cand_heavy_end);
     let shared_module: &Module = module;
     let func_keys_ref: &[Option<(Key, Vec<SymbolRef>)>] = &func_keys;
     let data_hashes_ref: &[Option<Key>] = &data_hashes;
     let direct_callers_ref: &[u32] = &direct_callers;
     let address_taken_ref: &[bool] = &address_taken;
-    let candidates_ref: &[usize] = &candidates;
+    let cand_work_ref = cand_work.as_slice();
     let mut hit_parts: Vec<Vec<crate::monoprelower::MonoHit>> = Vec::with_capacity(worker_count);
     let mut pending_parts: Vec<Vec<PreoptPending>> = Vec::with_capacity(worker_count);
     let mut eligible_total = 0usize;
@@ -1511,12 +1567,25 @@ pub fn preopt_prepare(
                     let mut seen_datas: Vec<DataId> = Vec::with_capacity(PREOPT_DATA_MAX);
                     let mut unique_refs: Vec<SymbolRef> = Vec::with_capacity(32);
                     loop {
-                        let start = next.fetch_add(CHUNK_FUNCTIONS, Ordering::Relaxed);
-                        if start >= candidates_ref.len() {
-                            break;
-                        }
-                        let end = (start + CHUNK_FUNCTIONS).min(candidates_ref.len());
-                        for &index in &candidates_ref[start..end] {
+                        let (start, stop) = {
+                            let h = next_heavy.fetch_add(1, Ordering::Relaxed);
+                            if h < cand_heavy_end {
+                                (h, h + 1)
+                            } else {
+                                let cur = next_light.load(Ordering::Relaxed);
+                                if cur >= cand_work_ref.len() {
+                                    break;
+                                }
+                                let rem = cand_work_ref.len() - cur;
+                                let step = (rem / (worker_count * 2)).clamp(1, CHUNK_FUNCTIONS);
+                                let s = next_light.fetch_add(step, Ordering::Relaxed);
+                                if s >= cand_work_ref.len() {
+                                    break;
+                                }
+                                (s, (s + step).min(cand_work_ref.len()))
+                            }
+                        };
+                        for &(index, _) in &cand_work_ref[start..stop] {
                             let root = FuncId::new(index);
                             let function = &shared_module.funcs[index];
                             let mut digest = StreamDigest::new();
@@ -2145,10 +2214,24 @@ pub fn generate_with_preopt(
             None => Ok(compiled),
         }
     } else {
-        let next = AtomicUsize::new(0);
+        let mut work: Vec<(usize, u32)> = Vec::with_capacity(count);
+        for (index, function) in module.funcs.iter().enumerate() {
+            if pre_hit.get(index).is_some_and(Option::is_some) {
+                continue;
+            }
+            if let Some(body) = &function.body {
+                work.push((index, (body.insts.len() + body.blocks.len()).max(1) as u32));
+            }
+        }
+        work.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let heavy_end = work.partition_point(|&(_, w)| w >= 64);
+        let worker_count = threads.min(work.len().max(1));
+        let next_heavy = AtomicUsize::new(0);
+        let next_light = AtomicUsize::new(heavy_end);
+        let work_slice = work.as_slice();
         let mut parts: Vec<GeneratedPart> = Vec::new();
         std::thread::scope(|scope| {
-            let workers: Vec<_> = (0..threads.min(count.max(1)))
+            let workers: Vec<_> = (0..worker_count)
                 .map(|_| {
                     scope.spawn(|| {
                         let mut generator = nanorust_backend::code_generator(target);
@@ -2160,18 +2243,26 @@ pub fn generate_with_preopt(
                         let mut recorded_mono = false;
                         let mut done: Vec<(usize, Result<CompiledFunction, BackendError>)> = Vec::new();
                         loop {
-                            let start = next.fetch_add(CHUNK_FUNCTIONS, Ordering::Relaxed);
-                            if start >= count {
-                                break;
-                            }
-                            for index in start..(start + CHUNK_FUNCTIONS).min(count) {
-                                if pre_hit.get(index).is_some_and(Option::is_some) {
-                                    continue;
+                            let (start, stop) = {
+                                let h = next_heavy.fetch_add(1, Ordering::Relaxed);
+                                if h < heavy_end {
+                                    (h, h + 1)
+                                } else {
+                                    let cur = next_light.load(Ordering::Relaxed);
+                                    if cur >= work_slice.len() {
+                                        break;
+                                    }
+                                    let rem = work_slice.len() - cur;
+                                    let step = (rem / (worker_count * 2)).clamp(1, CHUNK_FUNCTIONS);
+                                    let s = next_light.fetch_add(step, Ordering::Relaxed);
+                                    if s >= work_slice.len() {
+                                        break;
+                                    }
+                                    (s, (s + step).min(work_slice.len()))
                                 }
+                            };
+                            for &(index, _) in &work_slice[start..stop] {
                                 let function = &module.funcs[index];
-                                if function.body.is_none() {
-                                    continue;
-                                }
                                 local_stats.functions += 1;
                                 let func = FuncId::new(index);
                                 let key = keyer.key(module, func, &context);

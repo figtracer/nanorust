@@ -655,13 +655,8 @@ pub fn compile_object(module: &nanorust_ir::Module) -> Result<Vec<u8>, String> {
         nanorust_backend::Target::X86_64Linux
     };
     let defined = module.funcs.iter().filter(|f| f.body.is_some()).count();
-    let threads = if defined >= 32 {
-        std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(1)
-            .min(8)
-            .min(defined / 16)
-            .max(1)
+    let threads = if defined >= 16 {
+        crate::program::max_threads().min(defined / 8).max(1)
     } else {
         1
     };

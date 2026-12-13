@@ -2970,6 +2970,61 @@ impl<'a> Lower<'a> {
             self.b.store(MemFlags::aligned(4), mv, slot, 0);
             return self.canonical_owned(slot, ret_ty).map(Some);
         }
+        if name == "new"
+            && values.len() == 1
+            && self.world.tys.kind(ret_ty) == K::Adt
+            && self.world.path(self.world.tys.a(ret_ty)) == "alloc::io::buffered::bufwriter::BufWriter"
+            && let Some((buf_off, buf_ty)) = self.field_offset_by_name(ret_ty, "buf")?
+            && let Some((pan_off, _)) = self.field_offset_by_name(ret_ty, "panicked")?
+            && let Some((inner_off, inner_ty)) = self.field_offset_by_name(ret_ty, "inner")?
+            && inner_ty == values[0].1
+            && let Some((ptr_off, cap_off, len_off, _)) = self.vec_field_offsets(buf_ty)?
+        {
+            let lay = self.lay(ret_ty)?;
+            let slot = self.slot(lay.size.max(1), lay.align.max(1))?;
+            let buf_ptr = self.ptr_add(slot, buf_off);
+            let align1 = self.b.iconst(Type::Ptr, 1);
+            let zero64 = self.b.iconst(Type::I64, 0);
+            let zero8 = self.b.iconst(Type::I8, 0);
+            self.b.store(MemFlags::aligned(8), align1, buf_ptr, ptr_off as i32);
+            self.b.store(MemFlags::aligned(8), zero64, buf_ptr, cap_off as i32);
+            self.b.store(MemFlags::aligned(8), zero64, buf_ptr, len_off as i32);
+            self.b.store(MemFlags::aligned(1), zero8, slot, pan_off as i32);
+            let ip = self.ptr_add(slot, inner_off);
+            self.store(Place::Mem(ip, None), values[0].0, inner_ty)?;
+            return self.canonical_owned(slot, ret_ty).map(Some);
+        }
+        if name == "from"
+            && values.len() == 1
+            && values[0].1 == Tys::U8
+            && self.world.tys.kind(ret_ty) == K::Adt
+            && self.world.path(self.world.tys.a(ret_ty)) == "std::process::ExitCode"
+        {
+            let code = self.scalar(values[0].0, Tys::U8)?;
+            let slot = self.slot(1, 1)?;
+            self.b.store(MemFlags::aligned(1), code, slot, 0);
+            return self.canonical_owned(slot, ret_ty).map(Some);
+        }
+        if name == "mode"
+            && values.len() == 2
+            && self.world.tys.kind(values[0].1) == K::RefMut
+            && values[1].1 == Tys::U32
+            && self.world.tys.kind(self.world.tys.inner(values[0].1)) == K::Adt
+            && self.world.path(self.world.tys.a(self.world.tys.inner(values[0].1))) == "std::fs::OpenOptions"
+            && ret_ty == values[0].1
+        {
+            let oo_ty = self.world.tys.inner(values[0].1);
+            let (offs, ftys) = self.field_layout(oo_ty, NONE)?;
+            if !ftys.is_empty()
+                && let Some((mode_off, _)) = self.field_offset_by_name(ftys[0], "mode")?
+            {
+                let base = self.scalar(values[0].0, values[0].1)?;
+                let mode_v = self.scalar(values[1].0, Tys::U32)?;
+                let total_off = offs.offsets[0] + mode_off;
+                self.b.store(MemFlags::aligned(4), mode_v, base, total_off as i32);
+                return Ok(Some(values[0].0));
+            }
+        }
         if matches!(name.as_str(), "piped" | "null" | "inherit")
             && values.is_empty()
             && self.world.tys.kind(ret_ty) == K::Adt

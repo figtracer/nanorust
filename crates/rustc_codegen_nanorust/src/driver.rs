@@ -40,8 +40,8 @@ pub struct NanoModule {
     pub shared_funcs: Vec<bool>,
 }
 
-pub const LTO_THREADS_MAX: usize = 64;
-pub const LIBRARY_THREADS_MAX: usize = 8;
+pub const LTO_THREADS_MAX: usize = 256;
+pub const LIBRARY_THREADS_MAX: usize = 64;
 
 fn library_threads() -> usize {
     lto_threads().min(LIBRARY_THREADS_MAX)
@@ -49,6 +49,12 @@ fn library_threads() -> usize {
 
 pub fn lto_threads() -> usize {
     if let Some(value) = std::env::var("NANORUST_BACKEND_THREADS")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+    {
+        return value.clamp(1, LTO_THREADS_MAX);
+    }
+    if let Some(value) = std::env::var("NANORUST_MAX_THREADS")
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
     {
@@ -182,7 +188,7 @@ pub fn embed_ir_for_session(tcx: TyCtxt<'_>) -> bool {
 }
 
 pub const LOWER_SHARD_SIZE: usize = 16 * 1024;
-pub const LOWER_SHARDS_MAX: usize = 64;
+pub const LOWER_SHARDS_MAX: usize = 256;
 pub const CANARY_SHARD_KEEPS_LOCAL: &str = "lower-shard-keeps-local";
 
 type MonoHits = Vec<crate::monoprelower::MonoHit>;
@@ -1521,14 +1527,10 @@ pub(crate) fn merge_for_lto(
         }
         let pre_pinned = crate::fncache::prepare_prelowered_hits_for_opt(&mut own, &pre_lowered_hits);
         let initial_defined = own.funcs.iter().filter(|function| function.body.is_some()).count();
-        let preopt_threads = if initial_defined < 64 {
+        let preopt_threads = if initial_defined < 32 {
             1
-        } else if initial_defined < 256 {
-            threads.min(2)
-        } else if initial_defined < 1024 {
-            threads.min(4)
         } else {
-            threads.min(8)
+            threads.min(initial_defined.div_ceil(32)).max(1)
         };
         let opt_start = std::time::Instant::now();
         let own_insts = if components() { instructions(&own) } else { 0 };
@@ -1553,16 +1555,10 @@ pub(crate) fn merge_for_lto(
             (Vec::new(), Vec::new(), Vec::new())
         };
         let defined = own.funcs.iter().filter(|function| function.body.is_some()).count();
-        let thin_threads = if defined < 64 {
+        let thin_threads = if defined < 32 {
             1
-        } else if defined < 256 {
-            threads.min(2)
-        } else if defined < 1024 {
-            threads.min(4)
-        } else if defined < 4096 {
-            threads.min(8)
         } else {
-            threads.min(16)
+            threads.min(defined.div_ceil(32)).max(1)
         };
         crate::fncache::pin_locals(&mut own, &pre_pinned);
         if crate::lower::verify_ir_enabled() || defined > 0 {

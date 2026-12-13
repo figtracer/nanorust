@@ -846,7 +846,7 @@ impl<'a> Lower<'a> {
                     op: nanorust_ir::CastOp::Trunc,
                     arg,
                     ..
-                } if cmp_const == Some(0) && lower.value_type(other) == Type::I8 => {
+                } if matches!(cmp_const, Some(0) | Some(1)) && lower.value_type(other) == Type::I8 => {
                     let inner = body.resolve(arg);
                     if lower.use_count(inner) != 1 || (lower.s.val_flags[inner.index()] & VAL_PLAN_OPERAND) != 0 {
                         continue;
@@ -914,7 +914,7 @@ impl<'a> Lower<'a> {
                 lower.s.inst_flags[t_inst.index()] |= INST_ABSORBED;
             }
             lower.s.inst_flags[band_inst.index()] |= INST_ABSORBED;
-            if matches!(ty, Type::I8 | Type::I16 | Type::I32 | Type::I64) && cmp_const == Some(0) {
+            if matches!(ty, Type::I8 | Type::I16 | Type::I32 | Type::I64) && matches!(cmp_const, Some(0) | Some(1)) {
                 let mut absorbed_shift = false;
                 for (a, b) in [(band_args[0], band_args[1]), (band_args[1], band_args[0])] {
                     if lower.const_of(b) == Some(1) {
@@ -937,7 +937,7 @@ impl<'a> Lower<'a> {
                                     op: nanorust_ir::CastOp::Trunc,
                                     arg: inner_sh,
                                     ..
-                                } if ty == Type::I8 => {
+                                } if matches!(ty, Type::I8 | Type::I16 | Type::I32) => {
                                     let sr = body.resolve(inner_sh);
                                     if lower.use_count(sr) == 1
                                         && matches!(lower.value_type(sr), Type::I16 | Type::I32 | Type::I64)
@@ -3983,10 +3983,30 @@ impl<'a> Lower<'a> {
         if (self.s.inst_flags[mask_inst.index()] & INST_ABSORBED) != 0 {
             return;
         }
+        let (cast_inst, cand_inst) = match self.body.insts[mask_inst.index()] {
+            InstData::Cast {
+                op: nanorust_ir::CastOp::Zext | nanorust_ir::CastOp::Sext | nanorust_ir::CastOp::Trunc,
+                arg,
+                ..
+            } => {
+                let inner = self.body.resolve(arg);
+                if self.use_count(inner) != 1 || (self.s.val_flags[inner.index()] & VAL_PLAN_OPERAND) != 0 {
+                    return;
+                }
+                let ValueDef::Result(mi, 0) = self.body.values[inner.index()].def else {
+                    return;
+                };
+                if (self.s.inst_flags[mi.index()] & INST_ABSORBED) != 0 {
+                    return;
+                }
+                (Some(mask_inst), mi)
+            }
+            _ => (None, mask_inst),
+        };
         if let InstData::Binary {
             op: nanorust_ir::BinaryOp::Band,
             args: margs,
-        } = self.body.insts[mask_inst.index()]
+        } = self.body.insts[cand_inst.index()]
         {
             let other = if self.const_of(margs[1]) == Some(need_mask) {
                 Some(margs[0])
@@ -3998,7 +4018,10 @@ impl<'a> Lower<'a> {
             if let Some(o) = other
                 && self.value_type(o) != Type::I128
             {
-                self.s.inst_flags[mask_inst.index()] |= INST_ABSORBED;
+                if let Some(ci) = cast_inst {
+                    self.s.inst_flags[ci.index()] |= INST_ABSORBED;
+                }
+                self.s.inst_flags[cand_inst.index()] |= INST_ABSORBED;
             }
         }
     }

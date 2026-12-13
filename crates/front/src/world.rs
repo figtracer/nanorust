@@ -492,15 +492,13 @@ impl World {
         let args_start: Vec<u32> = self.tys.args_start[bt..].iter().map(|&s| s - base_args as u32).collect();
         let args = self.tys.args[base_args..].to_vec();
         let mut new_def_hashes: FastMap<u32, u128> = FastMap::default();
-        for (&def, &hash) in &self.def_hash {
-            if def >= base_defs {
+        let end_defs = self.def_kind.len() as u32;
+        for def in base_defs..end_defs {
+            if let Some(&hash) = self.def_hash.get(&def) {
                 new_def_hashes.insert(def, hash);
-            }
-        }
-        for (&def, &(rec_id, row)) in &self.ext.def_src {
-            if def >= base_defs {
+            } else if let Some(&(rec_id, row)) = self.ext.def_src.get(&def) {
                 let hash = self.ext.recs[rec_id as usize].def_hash(row);
-                new_def_hashes.entry(def).or_insert(hash);
+                new_def_hashes.insert(def, hash);
             }
         }
         let bd = base_dyns as usize;
@@ -684,7 +682,11 @@ pub struct WorldSnapshot {
     opaque_bounds: FastMap<u32, Vec<(u32, Vec<Ty>)>>,
     opaque_proj: FastMap<u32, Vec<(u32, u32, Ty)>>,
     async_fns: FastSet<u32>,
-    dep_records: Vec<&'static [u8]>,
+    ext_recs: Vec<nanorust_export::Record<'static>>,
+    ext_universe: Option<std::sync::Arc<nanorust_export::Universe<'static>>>,
+    ext_lang: FastMap<String, u128>,
+    ext_marker_hashes: [u128; 7],
+    ext_marker_hashes_len: usize,
     impls_index: Option<ImplsBySelfIndex>,
     ext_def_of_hash: FastMap<u128, u32>,
     ext_def_src: FastMap<u32, (u16, u32)>,
@@ -713,7 +715,7 @@ pub struct WorldSnapshot {
 }
 
 impl WorldSnapshot {
-    pub fn from_world(world: &World, dep_records: Vec<&'static [u8]>, impls_index: Option<ImplsBySelfIndex>) -> WorldSnapshot {
+    pub fn from_world(world: &World, _dep_records: Vec<&'static [u8]>, impls_index: Option<ImplsBySelfIndex>) -> WorldSnapshot {
         WorldSnapshot {
             base_tys: world.tys.len() as u32,
             base_defs: world.def_kind.len() as u32,
@@ -769,7 +771,11 @@ impl WorldSnapshot {
             opaque_bounds: world.opaque_bounds.clone(),
             opaque_proj: world.opaque_proj.clone(),
             async_fns: world.async_fns.clone(),
-            dep_records,
+            ext_recs: world.ext.recs.clone(),
+            ext_universe: world.ext.universe.as_ref().map(std::sync::Arc::clone),
+            ext_lang: world.ext.lang.clone(),
+            ext_marker_hashes: world.ext.marker_hashes,
+            ext_marker_hashes_len: world.ext.marker_hashes_len,
             impls_index,
             ext_def_of_hash: world.ext.def_of_hash.clone(),
             ext_def_src: world.ext.def_src.clone(),
@@ -853,9 +859,11 @@ impl WorldSnapshot {
             opaque_proj: self.opaque_proj.clone(),
             async_fns: self.async_fns.clone(),
         };
-        if !self.dep_records.is_empty() {
-            let _ = world.load_records(self.dep_records.clone(), None);
-        }
+        world.ext.recs = self.ext_recs.clone();
+        world.ext.universe = self.ext_universe.as_ref().map(std::sync::Arc::clone);
+        world.ext.lang = self.ext_lang.clone();
+        world.ext.marker_hashes = self.ext_marker_hashes;
+        world.ext.marker_hashes_len = self.ext_marker_hashes_len;
         if let Some((ref pool, ref ranges)) = self.impls_index {
             world.install_impls_by_self_index_arc(std::sync::Arc::clone(pool), std::sync::Arc::clone(ranges));
         }

@@ -1005,7 +1005,7 @@ pub fn optimize_threads_marked_with_profile_and_facts(
         let nocapture_ref: &[u64] = &late_nocapture;
         let escape_nc_ref: &escape::EscapeNocapture = &late_escape_nc;
         let work_slice: &[(u32, u32)] = &work;
-        let heavy_end = work_slice.partition_point(|&(_, w)| w >= 64);
+        let heavy_end = work_slice.partition_point(|&(_, w)| w >= 32);
         let next_heavy = std::sync::atomic::AtomicUsize::new(0);
         let next_light = std::sync::atomic::AtomicUsize::new(heavy_end);
         let cells_ref = &sync_cells;
@@ -1039,11 +1039,17 @@ pub fn optimize_threads_marked_with_profile_and_facts(
                         );
                     }
                     loop {
-                        let pos = next_light.fetch_add(PARALLEL_CHUNK_FUNCTIONS, std::sync::atomic::Ordering::Relaxed);
+                        let cur = next_light.load(std::sync::atomic::Ordering::Relaxed);
+                        if cur >= work_slice.len() {
+                            break;
+                        }
+                        let rem = work_slice.len() - cur;
+                        let step = (rem / (workers * 2)).clamp(1, PARALLEL_CHUNK_FUNCTIONS);
+                        let pos = next_light.fetch_add(step, std::sync::atomic::Ordering::Relaxed);
                         if pos >= work_slice.len() {
                             break;
                         }
-                        let end = (pos + PARALLEL_CHUNK_FUNCTIONS).min(work_slice.len());
+                        let end = (pos + step).min(work_slice.len());
                         for &(idx_u32, _) in &work_slice[pos..end] {
                             let idx = idx_u32 as usize;
                             let body = unsafe { (&mut *cells_ref.0[idx].get()).as_mut().expect("defined body") };

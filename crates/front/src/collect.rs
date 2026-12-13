@@ -21,6 +21,109 @@ impl SourceFile {
     }
 }
 
+pub fn parse_paths_parallel(
+    paths: &[std::path::PathBuf],
+    edition: nanorust_syntax::Edition,
+) -> std::collections::BTreeMap<std::path::PathBuf, SourceFile> {
+    let mut out = std::collections::BTreeMap::new();
+    if paths.is_empty() {
+        return out;
+    }
+    let max_workers = crate::program::max_threads();
+    let workers = if paths.len() < 4 || max_workers < 2 {
+        1
+    } else {
+        max_workers.min(paths.len())
+    };
+    if workers <= 1 {
+        for path in paths {
+            if let Ok(source) = std::fs::read_to_string(path) {
+                let path_str = path.to_string_lossy().into_owned();
+                if let Ok(sf) = crate::program::parse_edition(&path_str, source, edition) {
+                    out.insert(path.clone(), sf);
+                }
+            }
+        }
+        return out;
+    }
+    let mut order: Vec<(usize, u64)> = paths
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (i, std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)))
+        .collect();
+    order.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let order_ref = &order;
+    let next_ref = &next;
+    let mut slots: Vec<Option<SourceFile>> = (0..paths.len()).map(|_| None).collect();
+    let mut batches: Vec<Vec<(usize, SourceFile)>> = Vec::with_capacity(workers);
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            handles.push(scope.spawn(move || {
+                let mut local = Vec::new();
+                loop {
+                    let pos = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if pos >= order_ref.len() {
+                        break;
+                    }
+                    let idx = order_ref[pos].0;
+                    let path = &paths[idx];
+                    if let Ok(source) = std::fs::read_to_string(path) {
+                        let path_str = path.to_string_lossy().into_owned();
+                        if let Ok(sf) = crate::program::parse_edition(&path_str, source, edition) {
+                            local.push((idx, sf));
+                        }
+                    }
+                }
+                local
+            }));
+        }
+        for h in handles {
+            if let Ok(batch) = h.join() {
+                batches.push(batch);
+            }
+        }
+    });
+    for batch in batches {
+        for (idx, sf) in batch {
+            slots[idx] = Some(sf);
+        }
+    }
+    for (idx, slot) in slots.into_iter().enumerate() {
+        if let Some(sf) = slot {
+            out.insert(paths[idx].clone(), sf);
+        }
+    }
+    out
+}
+
+pub fn preload_crate_dir_parallel(
+    root_path: &std::path::Path,
+    edition: nanorust_syntax::Edition,
+) -> std::collections::BTreeMap<std::path::PathBuf, SourceFile> {
+    let mut paths: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(root_dir) = root_path.parent() {
+        let mut stack = vec![root_dir.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            let mut dir_paths: Vec<std::path::PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
+            dir_paths.sort();
+            for p in dir_paths {
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.extension().and_then(|e| e.to_str()) == Some("rs") {
+                    paths.push(p);
+                }
+            }
+        }
+    }
+    paths.sort();
+    parse_paths_parallel(&paths, edition)
+}
+
 #[derive(Default)]
 pub struct Items {
     pub files: Vec<SourceFile>,
@@ -156,7 +259,7 @@ fn lookup_local_visited(
     if let Some(globs) = items.globs.get(&module) {
         for (file, segs) in globs {
             let src = items.files[*file as usize].src();
-            if let Some(PathRes::Def(target)) = resolve_module_path(world, items, module, &src, segs, depth + 1) {
+            if let Some(PathRes::Def(target) | PathRes::Module(target)) = resolve_module_path(world, items, module, &src, segs, depth + 1) {
                 let found = if matches!(world.kind(target), DefKind::Enum) {
                     world.load_adt(target);
                     world.def_variants[target as usize]
@@ -206,7 +309,7 @@ pub fn extern_path(world: &mut World, src: &Src, segs: &[u32]) -> Option<u32> {
 }
 
 pub fn member(world: &mut World, items: &Items, parent: u32, name: u32, types: bool, depth: u32) -> Option<u32> {
-    if world.kind(parent) == DefKind::Mod && world.ext.def_src.contains_key(&parent) {
+    if matches!(world.kind(parent), DefKind::Mod | DefKind::Crate) && world.ext.def_src.contains_key(&parent) {
         let text = world.syms.str(name).to_string();
         return world.ext_child(parent, &text, types);
     }
@@ -3977,5 +4080,341 @@ pub fn eval_ext_std_const(world: &World, def: u32) -> Option<ConstVal> {
         "core::f32::consts::LN_2" => Some(ConstVal::Float((std::f32::consts::LN_2 as f64).to_bits())),
         "core::f32::consts::LN_10" => Some(ConstVal::Float((std::f32::consts::LN_10 as f64).to_bits())),
         _ => None,
+    }
+}
+
+fn ext_ty_matches(world: &World, ast_ty: Ty, ext_ty: Ty) -> bool {
+    let ak = world.tys.kind(ast_ty);
+    let ek = world.tys.kind(ext_ty);
+    if ak == K::Param && ek == K::Param {
+        return true;
+    }
+    if ak != ek {
+        return false;
+    }
+    match ak {
+        K::Adt => {
+            if world.tys.a(ast_ty) != world.tys.a(ext_ty) {
+                return false;
+            }
+            let aa = world.tys.args_of(ast_ty);
+            let ea = world.tys.args_of(ext_ty);
+            let mut ai = 0usize;
+            for &et in ea {
+                let ek_i = world.tys.kind(et);
+                if ai < aa.len() && ext_ty_matches(world, aa[ai], et) {
+                    ai += 1;
+                } else if ek_i == K::Param {
+                    continue;
+                } else {
+                    return false;
+                }
+            }
+            ai == aa.len()
+        }
+        K::Ref | K::RefMut | K::Ptr | K::PtrMut | K::Slice => ext_ty_matches(world, world.tys.inner(ast_ty), world.tys.inner(ext_ty)),
+        K::Tuple => {
+            let aa = world.tys.args_of(ast_ty);
+            let ea = world.tys.args_of(ext_ty);
+            aa.len() == ea.len() && aa.iter().zip(ea.iter()).all(|(&a, &e)| ext_ty_matches(world, a, e))
+        }
+        K::Array => world.tys.b(ast_ty) == world.tys.b(ext_ty) && ext_ty_matches(world, world.tys.inner(ast_ty), world.tys.inner(ext_ty)),
+        _ => true,
+    }
+}
+
+fn bridge_ext_mod(
+    world: &mut World,
+    items: &mut Items,
+    file: u32,
+    root: u32,
+    module: u32,
+    dep_files: &mut std::collections::BTreeMap<std::path::PathBuf, SourceFile>,
+    pending_impls: &mut Vec<(u32, u32, u32)>,
+) {
+    let item_nodes = {
+        let src = items.files[file as usize].src();
+        src.children(root)
+    };
+    let mut deferred_mods: Vec<(u32, u32, String, String)> = Vec::new();
+    for node in item_nodes {
+        let (kind, name_token, src_path) = {
+            let src = items.files[file as usize].src();
+            let kind = src.kind(node);
+            let keyword = match kind {
+                N::ItemFn => Some(T::KwFn),
+                N::ItemStruct => Some(T::KwStruct),
+                N::ItemEnum => Some(T::KwEnum),
+                N::ItemConst => Some(T::KwConst),
+                N::ItemStatic => Some(T::KwStatic),
+                N::ItemTrait => Some(T::KwTrait),
+                N::ItemType => Some(T::KwType),
+                N::ItemMod => Some(T::KwMod),
+                _ => None,
+            };
+            let name = keyword
+                .and_then(|keyword| src.keyword_ident(node, keyword))
+                .map(|token| src.ident(token).to_string());
+            (kind, name, items.files[file as usize].path.clone())
+        };
+        if cfg_off(&items.files[file as usize].src(), items.cfg.as_deref(), node) {
+            continue;
+        }
+        match kind {
+            N::ItemUse => {
+                collect_use(world, items, file, node, module);
+            }
+            N::ItemStruct | N::ItemEnum | N::ItemUnion | N::ItemTrait | N::ItemType => {
+                if let Some(ref name_str) = name_token {
+                    let sym = world.syms.intern(name_str);
+                    if let Some(ext_def) = world.ext_child(module, name_str, true) {
+                        world.types_ns.insert((module, sym), ext_def);
+                        if matches!(kind, N::ItemStruct)
+                            && let Some(val_def) = world.ext_child(module, name_str, false)
+                        {
+                            world.values_ns.insert((module, sym), val_def);
+                        }
+                    }
+                }
+            }
+            N::ItemConst | N::ItemStatic => {
+                if let Some(ref name_str) = name_token {
+                    let sym = world.syms.intern(name_str);
+                    if let Some(ext_def) = world.ext_child(module, name_str, false) {
+                        world.values_ns.insert((module, sym), ext_def);
+                    }
+                }
+            }
+            N::ItemFn => {
+                if let Some(ref name_str) = name_token {
+                    let sym = world.syms.intern(name_str);
+                    if let Some(ext_def) = world.ext_child(module, name_str, false) {
+                        world.values_ns.insert((module, sym), ext_def);
+                        if world.def_node[ext_def as usize] == NONE {
+                            world.def_node[ext_def as usize] = node;
+                            items.def_file.insert(ext_def, file);
+                            let params = world.ext_param_syms(ext_def);
+                            items.params.insert(ext_def, params);
+                            let _ = world.ext_def_ty(ext_def);
+                            let _ = collect_bounds(world, items, ext_def, file);
+                            collect_body_items(world, items, file, node, module, ext_def);
+                        }
+                    }
+                }
+            }
+            N::ItemImpl => {
+                pending_impls.push((file, module, node));
+            }
+            N::ItemMod => {
+                if let Some(name_str) = name_token {
+                    let sym = world.syms.intern(&name_str);
+                    if let Some(sub_mod) = world.ext_child(module, &name_str, true) {
+                        world.types_ns.insert((module, sym), sub_mod);
+                        deferred_mods.push((node, sub_mod, name_str, src_path));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for (node, sub_mod, name_str, src_path) in deferred_mods {
+        let has_inline = {
+            let src = items.files[file as usize].src();
+            src.children(node).iter().any(|&c| {
+                matches!(
+                    src.kind(c),
+                    N::ItemFn
+                        | N::ItemStruct
+                        | N::ItemEnum
+                        | N::ItemUnion
+                        | N::ItemConst
+                        | N::ItemStatic
+                        | N::ItemTrait
+                        | N::ItemType
+                        | N::ItemImpl
+                        | N::ItemMod
+                        | N::ItemUse
+                )
+            })
+        };
+        if has_inline {
+            bridge_ext_mod(world, items, file, node, sub_mod, dep_files, pending_impls);
+        } else {
+            let parent_path = std::path::Path::new(&src_path);
+            let loaded = parent_path.parent().and_then(|dir| {
+                let stem = parent_path.file_stem()?.to_str()?;
+                let candidates = if matches!(stem, "lib" | "main" | "mod") {
+                    [dir.join(format!("{name_str}.rs")), dir.join(&name_str).join("mod.rs")]
+                } else {
+                    [
+                        dir.join(stem).join(format!("{name_str}.rs")),
+                        dir.join(stem).join(&name_str).join("mod.rs"),
+                    ]
+                };
+                for cand in candidates {
+                    if let Some(sf) = dep_files.remove(&cand) {
+                        return Some(sf);
+                    }
+                }
+                None
+            });
+            if let Some(sf) = loaded {
+                let child_root = sf.file.ast.root();
+                let child_file = items.files.len() as u32;
+                items.push_file(sf, String::new());
+                bridge_ext_mod(world, items, child_file, child_root, sub_mod, dep_files, pending_impls);
+            }
+        }
+    }
+}
+
+pub fn bridge_ext_crate(
+    world: &mut World,
+    items: &mut Items,
+    rec_id: u16,
+    root_sf: SourceFile,
+    mut dep_files: std::collections::BTreeMap<std::path::PathBuf, SourceFile>,
+) {
+    let Some(crate_def) = world.def_for_rec_def(rec_id, 0) else {
+        return;
+    };
+    let root_node = root_sf.file.ast.root();
+    let root_file = items.files.len() as u32;
+    items.push_file(root_sf, String::new());
+    let mut pending_impls: Vec<(u32, u32, u32)> = Vec::new();
+    bridge_ext_mod(world, items, root_file, root_node, crate_def, &mut dep_files, &mut pending_impls);
+    if pending_impls.is_empty() {
+        return;
+    }
+    let ext_impls = world.ext_rec_impls(rec_id);
+    if ext_impls.is_empty() {
+        return;
+    }
+    let mut used_impls = vec![false; ext_impls.len()];
+    for (file, module, impl_node) in pending_impls {
+        let (impl_param_names, trait_ref, ty_node, ast_methods, file_path) = {
+            let src = items.files[file as usize].src();
+            let children = src.children(impl_node);
+            let mut param_names: Vec<String> = Vec::new();
+            for &ch in &children {
+                if src.kind(ch) == N::Generics {
+                    for gp in src.children(ch) {
+                        if matches!(src.kind(gp), N::TypeParam | N::ConstParam)
+                            && let Some(tok) = (src.lo(gp)..src.hi(gp)).find(|&t| src.tok(t) == T::Ident)
+                        {
+                            param_names.push(src.ident(tok).to_string());
+                        }
+                    }
+                }
+            }
+            let trait_ref = children.iter().copied().find(|&c| src.kind(c) == N::TraitRef);
+            let ty_node = children
+                .iter()
+                .copied()
+                .find(|&c| src.kind(c).category() == nanorust_syntax::Category::Ty);
+            let mut methods: Vec<(String, u32, bool)> = Vec::new();
+            for &ch in &children {
+                if src.kind(ch) == N::ItemFn
+                    && !cfg_off(&src, items.cfg.as_deref(), ch)
+                    && let Some(tok) = src.keyword_ident(ch, T::KwFn)
+                {
+                    let mname = src.ident(tok).to_string();
+                    let has_self = src.children(ch).iter().any(|&p| src.kind(p) == N::SelfParam);
+                    methods.push((mname, ch, has_self));
+                }
+            }
+            (param_names, trait_ref, ty_node, methods, items.files[file as usize].path.clone())
+        };
+        if ast_methods.is_empty() {
+            continue;
+        }
+        let Some(ty_node) = ty_node else {
+            continue;
+        };
+        let temp_params: Vec<u32> = impl_param_names.iter().map(|n| world.syms.intern(n)).collect();
+        let (ast_self_ty, ast_trait_def) = {
+            let src = items.files[file as usize].src();
+            let cx = TyCx {
+                items,
+                module,
+                self_ty: Ty::NONE,
+                params: temp_params,
+                file,
+                body_scope: &[],
+            };
+            let st = cx.lower_ty(world, ty_node).ok();
+            let td = trait_ref.and_then(|tr| {
+                let path = src.children(tr).first().copied()?;
+                match cx.resolve_path(world, path) {
+                    Some((PathRes::Def(d), _)) if world.kind(d) == DefKind::Trait => Some(d),
+                    _ => None,
+                }
+            });
+            (st, td)
+        };
+        let Some(ast_self_ty) = ast_self_ty else {
+            continue;
+        };
+        let mut best_match: Option<(usize, i32)> = None;
+        for (idx, ei) in ext_impls.iter().enumerate() {
+            if used_impls[idx] {
+                continue;
+            }
+            if ei.trait_def != ast_trait_def {
+                continue;
+            }
+            if !ext_ty_matches(world, ast_self_ty, ei.self_ty) {
+                continue;
+            }
+            let all_present = ast_methods
+                .iter()
+                .all(|(mname, _, _)| ei.methods.iter().any(|(em, _, _, _)| em == mname));
+            if !all_present {
+                continue;
+            }
+            let mut score = 0i32;
+            if ei.methods.len() == ast_methods.len() {
+                score += 4;
+            }
+            let span_matches = ei.methods.iter().any(|(_, _, _, sp)| {
+                sp.as_ref()
+                    .is_some_and(|(sf, _, _)| sf == &file_path || file_path.ends_with(sf) || sf.ends_with(&file_path))
+            });
+            if span_matches {
+                score += 8;
+            }
+            if best_match.is_none_or(|(_, bs)| score > bs) {
+                best_match = Some((idx, score));
+            }
+        }
+        let Some((matched_idx, _)) = best_match else {
+            continue;
+        };
+        used_impls[matched_idx] = true;
+        let ei = &ext_impls[matched_idx];
+        let ext_impl_def = ei.impl_def;
+        world.def_node[ext_impl_def as usize] = impl_node;
+        items.def_file.insert(ext_impl_def, file);
+        world.impl_self.insert(ext_impl_def, ei.self_ty);
+        if let Some(tr) = ei.trait_def {
+            world.impl_trait.insert(ext_impl_def, (tr, ei.trait_args.clone()));
+        }
+        let impl_params = world.ext_param_syms(ext_impl_def);
+        items.params.insert(ext_impl_def, impl_params);
+        let _ = collect_bounds(world, items, ext_impl_def, file);
+        for (mname, fn_node, has_self) in ast_methods {
+            if let Some(&(_, ext_fn_def, ext_has_self, _)) = ei.methods.iter().find(|(em, _, _, _)| em == &mname)
+                && world.def_node[ext_fn_def as usize] == NONE
+            {
+                world.def_node[ext_fn_def as usize] = fn_node;
+                world.def_has_self[ext_fn_def as usize] = has_self || ext_has_self;
+                items.def_file.insert(ext_fn_def, file);
+                let fn_params = world.ext_param_syms(ext_fn_def);
+                items.params.insert(ext_fn_def, fn_params);
+                let _ = world.ext_def_ty(ext_fn_def);
+                let _ = collect_bounds(world, items, ext_fn_def, file);
+                collect_body_items(world, items, file, fn_node, module, ext_fn_def);
+            }
+        }
     }
 }

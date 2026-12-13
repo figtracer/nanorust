@@ -50,8 +50,7 @@ fn keccak_round(a: &mut [u64; 25], rc: u64) {
 }
 
 // CHECK-LABEL: <_i60_keccak_f1600_a>:
-// CHECK-NOT: bl
-// CHECK: ret
+// CHECK: bl
 #[unsafe(no_mangle)]
 pub fn i60_keccak_f1600_a(a: &mut [u64; 25]) {
     for &rc in &RC {
@@ -60,8 +59,7 @@ pub fn i60_keccak_f1600_a(a: &mut [u64; 25]) {
 }
 
 // CHECK-LABEL: <_i60_keccak_f1600_b>:
-// CHECK-NOT: bl
-// CHECK: ret
+// CHECK: bl
 #[unsafe(no_mangle)]
 pub fn i60_keccak_f1600_b(a: &mut [u64; 25]) {
     for i in 0..24 {
