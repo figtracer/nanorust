@@ -44,8 +44,9 @@ pub const COMPARE_VARIABLE_LENGTH_MAX: u64 = 31;
 pub const ZERO_CHECK_LENGTHS: [u64; 10] = [1, 2, 3, 4, 7, 8, 9, 16, 33, 64];
 pub const ZERO_CHECK_HEADER_VALUE_PER_MILLE: u64 = 300;
 pub const ZERO_CHECK_HEADER_CURSOR_PER_MILLE: u64 = 0;
-pub const ZERO_CHECK_BURST: u64 = 18;
-pub const ZERO_CHECK_BURST_PER_MILLE: u64 = 60;
+pub const ZERO_CHECK_BURST: u64 = 52;
+pub const ZERO_CHECK_BURST_PER_MILLE: u64 = 50;
+pub const ZERO_CHECK_STEP_COST: u64 = 6;
 pub const SCAN_LIMIT_PAST_BUFFER_PER_MILLE: u64 = 0;
 pub const SCAN_PAST_LIMIT: u64 = 80;
 pub const HEAP_SIZES: [u64; 6] = [8, 16, 32, 64, 8192, 8193];
@@ -54,7 +55,7 @@ pub const PHASED_TRIPS_MAX: u64 = 12;
 pub const FLAT_PER_MILLE: u64 = 120;
 pub const FLAT_HUGE_PER_MILLE: u64 = 300;
 pub const FLAT_INSTS: u64 = 90;
-pub const FLAT_HUGE_INSTS: u64 = 320;
+pub const FLAT_HUGE_INSTS: u64 = 500;
 pub const VOLATILE_PER_MILLE: u64 = 80;
 pub const SPECIAL_FLOAT_PER_MILLE: u64 = 80;
 pub const SPECIAL_FLOATS: [u64; 6] = [
@@ -79,6 +80,7 @@ pub const LEAF_STEPS_MAX: u64 = 60;
 pub const LEAF_LOCALS_MAX: u64 = 4;
 pub const LEAF_TRIPS_MASK: u128 = 15;
 pub const FILL_UNIFORM_PER_MILLE: u64 = 400;
+pub const FRESH_SELECT_SLOTS_PER_MILLE: u64 = 600;
 pub const PARAMS_MAX: u64 = 9;
 pub const DATAS_MAX: u64 = 2;
 pub const DATA_BYTES: u32 = 64;
@@ -182,6 +184,7 @@ struct FunctionGen<'a> {
 #[derive(Clone, Copy)]
 struct Helpers {
     record: FuncId,
+    forward: FuncId,
     recurse: FuncId,
     recurse_sig: SigId,
     constants: DataId,
@@ -249,7 +252,7 @@ pub fn generate(seed: u64) -> Generated {
             relocs: Vec::new(),
         }),
     });
-    let helpers = helper_funcs.map(|(record, recurse, recurse_sig, _)| {
+    let helpers = helper_funcs.map(|(record, forward, recurse, recurse_sig, _)| {
         let zeros = module.declare_data(Data {
             name: "zeros".to_string(),
             linkage: Linkage::Local,
@@ -293,6 +296,7 @@ pub fn generate(seed: u64) -> Generated {
         datas.push((zeros, false));
         Helpers {
             record,
+            forward,
             recurse,
             recurse_sig,
             constants,
@@ -432,7 +436,7 @@ pub fn generate(seed: u64) -> Generated {
             exports.push(id);
         }
     }
-    if let Some((_, _, _, leaf)) = helper_funcs {
+    if let Some((_, _, _, _, leaf)) = helper_funcs {
         exports.push(leaf);
     }
     Generated { module, exports }
@@ -451,7 +455,7 @@ fn declare_libc(module: &mut Module) -> Libc {
     }
 }
 
-fn declare_helpers(module: &mut Module, shape: &mut Prng) -> (FuncId, FuncId, SigId, FuncId) {
+fn declare_helpers(module: &mut Module, shape: &mut Prng) -> (FuncId, FuncId, FuncId, SigId, FuncId) {
     let mut record_sig = Signature::new(&[Type::Ptr, Type::I64, Type::I64], &[]);
     record_sig.params[0].kind = ParamKind::Sret;
     let record = module.declare_func("record", record_sig.clone(), Linkage::Local, Visibility::Default);
@@ -477,6 +481,22 @@ fn declare_helpers(module: &mut Module, shape: &mut Prng) -> (FuncId, FuncId, Si
     }
     builder.ret(&[]);
     module.funcs[record.index()].body = Some(builder.finish());
+
+    let forward = module.declare_func("forward", record_sig.clone(), Linkage::Local, Visibility::Default);
+    let mut builder = FunctionBuilder::new(&record_sig);
+    let params = builder.block_params(builder.entry_block()).to_vec();
+    let (out, x, y) = (params[0], params[1], params[2]);
+    let temporary = builder.create_slot(RECORD_FIELDS * 8, 8);
+    let local = builder.stack_addr(temporary, 0);
+    let swapped = builder.binary(BinaryOp::Isub, y, x);
+    builder.call(record, &[local, swapped, x], &[]);
+    if shape.chance(300) {
+        builder.store(MemFlags::aligned(8), y, out, 0);
+    }
+    let length = builder.iconst(Type::I64, u128::from(RECORD_FIELDS * 8));
+    builder.memcpy(out, local, length);
+    builder.ret(&[]);
+    module.funcs[forward.index()].body = Some(builder.finish());
 
     let recurse_sig = Signature::new(&[Type::I32, Type::I64], &[Type::I64]);
     let recurse = module.declare_func("recurse", recurse_sig.clone(), Linkage::Local, Visibility::Default);
@@ -514,7 +534,7 @@ fn declare_helpers(module: &mut Module, shape: &mut Prng) -> (FuncId, FuncId, Si
     }
     module.funcs[recurse.index()].body = Some(builder.finish());
     let leaf = declare_leaf(module, shape);
-    (record, recurse, recurse_sig_id, leaf)
+    (record, forward, recurse, recurse_sig_id, leaf)
 }
 
 fn declare_leaf(module: &mut Module, shape: &mut Prng) -> FuncId {
@@ -622,7 +642,7 @@ fn declare_leaf(module: &mut Module, shape: &mut Prng) -> FuncId {
         result = builder.binary(BinaryOp::Bxor, result, seen);
     }
     let tail = values.len().saturating_sub(6);
-    for value in values[tail..].to_vec() {
+    for value in values[tail..].iter().copied() {
         let wide = leaf_cast(&mut builder, value, Type::I64);
         result = builder.binary(BinaryOp::Iadd, result, wide);
     }
@@ -1769,6 +1789,7 @@ impl FunctionGen<'_> {
                 self.shape(builder, depth);
             }
             let nested = if depth < REGION_DEPTH_MAX && !self.tiny { 1 } else { 0 };
+            let nested = if self.flat && depth > 0 { 0 } else { nested };
             let loops = if self.flat { 0 } else { 2 * nested };
             match self.prng.weighted(&[20, 2 * nested, loops, nested]) {
                 0 => self.inst(builder),
@@ -2269,7 +2290,8 @@ impl FunctionGen<'_> {
         let out = builder.stack_addr(temporary, 0);
         let x = self.shape_value(builder, Type::I64);
         let y = self.shape_value(builder, Type::I64);
-        builder.call(helpers.record, &[out, x, y], &[]);
+        let callee = if self.shape.chance(500) { helpers.forward } else { helpers.record };
+        builder.call(callee, &[out, x, y], &[]);
         let destination = builder.create_slot(SLOT_BYTES, 8);
         let offset = *self.shape.pick(&[0i32, 8, 32]);
         let target = builder.stack_addr(destination, offset);
@@ -2443,8 +2465,8 @@ impl FunctionGen<'_> {
         if self.shape.chance(SCAN_PLANT_PER_MILLE) {
             bytes[self.shape.index(bytes.len())] = stop;
         }
-        for (index, chunk) in bytes.chunks_exact(8).enumerate() {
-            let word = u64::from_le_bytes(chunk.try_into().expect("eight bytes"));
+        for (index, chunk) in bytes.as_chunks::<8>().0.iter().enumerate() {
+            let word = u64::from_le_bytes(*chunk);
             let value = builder.iconst(Type::I64, u128::from(word));
             builder.store(MemFlags::aligned(1), value, base, i32::try_from(index * 8).expect("small"));
         }
@@ -3042,20 +3064,20 @@ impl FunctionGen<'_> {
     }
 
     fn zero_check_loop(&mut self, builder: &mut FunctionBuilder) {
-        if !self.spend(u64::from(SLOT_BYTES) * SHAPE_STEP_COST) {
+        let length = *self.shape.pick(&ZERO_CHECK_LENGTHS);
+        if !self.spend((length + 4) * ZERO_CHECK_STEP_COST) {
             return;
         }
         let slot = builder.create_slot(SLOT_BYTES, 8);
         let base = builder.stack_addr(slot, 0);
         let zero = builder.iconst(Type::I8, 0);
-        let length = builder.iconst(Type::I64, u128::from(SLOT_BYTES));
-        builder.memset(base, zero, length);
+        let whole = builder.iconst(Type::I64, u128::from(SLOT_BYTES));
+        builder.memset(base, zero, whole);
         if self.shape.chance(500) {
             let value = self.shape_value(builder, Type::I8);
             let at = self.shape.below(u64::from(SLOT_BYTES));
             builder.store(MemFlags::aligned(1), value, base, i32::try_from(at).expect("small"));
         }
-        let length = *self.shape.pick(&ZERO_CHECK_LENGTHS);
         let offset = self.shape.below(u64::from(SLOT_BYTES) - length + 1);
         let start = builder.stack_addr(slot, i32::try_from(offset).expect("small"));
         let length = builder.iconst(Type::Ptr, u128::from(length));
@@ -3126,16 +3148,26 @@ impl FunctionGen<'_> {
     }
 
     fn select_slots(&mut self, builder: &mut FunctionBuilder) {
-        if self.slots.len() < 2 {
-            return;
-        }
         self.cost += self.multiplier * 4;
-        let first = self.shape.index(self.slots.len());
-        let second = (first + 1 + self.shape.index(self.slots.len() - 1)) % self.slots.len();
+        let (first, second) = if self.slots.len() < 2 || self.shape.chance(FRESH_SELECT_SLOTS_PER_MILLE) {
+            let mut fresh = [builder.create_slot(SLOT_BYTES, 8), builder.create_slot(SLOT_BYTES, 8)];
+            for slot in &mut fresh {
+                let base = builder.stack_addr(*slot, 0);
+                for offset in (0..SLOT_BYTES).step_by(8) {
+                    let value = self.shape_value(builder, Type::I64);
+                    builder.store(MemFlags::aligned(8), value, base, i32::try_from(offset).expect("small"));
+                }
+            }
+            (fresh[0], fresh[1])
+        } else {
+            let first = self.shape.index(self.slots.len());
+            let second = (first + 1 + self.shape.index(self.slots.len() - 1)) % self.slots.len();
+            (self.slots[first], self.slots[second])
+        };
         let offsets = [self.shape.below(7) * 8, self.shape.below(7) * 8];
         let cond = self.shape_condition(builder);
-        let a = builder.stack_addr(self.slots[first], i32::try_from(offsets[0]).expect("small"));
-        let b = builder.stack_addr(self.slots[second], i32::try_from(offsets[1]).expect("small"));
+        let a = builder.stack_addr(first, i32::try_from(offsets[0]).expect("small"));
+        let b = builder.stack_addr(second, i32::try_from(offsets[1]).expect("small"));
         let mut chosen = builder.select(cond, a, b);
         if self.shape.chance(300) {
             let eight = builder.iconst(Type::Ptr, 8);
@@ -3150,7 +3182,7 @@ impl FunctionGen<'_> {
                 builder.store(MemFlags::aligned(bytes), value, chosen, offset);
             }
             1 => {
-                let third = builder.stack_addr(self.slots[first], 56);
+                let third = builder.stack_addr(first, 56);
                 let length = builder.iconst(Type::I64, 8);
                 builder.memmove(chosen, third, length);
             }
@@ -3166,7 +3198,7 @@ impl FunctionGen<'_> {
             }
             4 => {
                 let other = self.shape_condition(builder);
-                let third = builder.stack_addr(self.slots[first], 48);
+                let third = builder.stack_addr(first, 48);
                 chosen = builder.select(other, chosen, third);
             }
             _ => {}
@@ -3454,6 +3486,14 @@ impl FunctionGen<'_> {
         let arms = *self.shape.pick(&[2u64, 4]);
         let mask = builder.iconst(ty, u128::from(arms - 1));
         let key = builder.binary(BinaryOp::Band, raw, mask);
+        let holder = builder.create_slot(ty.bytes(), ty.bytes());
+        let holder = builder.stack_addr(holder, 0);
+        let opaque = MemFlags {
+            align_log2: ty.bytes().trailing_zeros() as u8,
+            volatile: true,
+        };
+        builder.store(opaque, key, holder, 0);
+        let key = builder.load(ty, opaque, holder, 0);
         let dead = builder.create_block();
         let join = builder.create_block();
         let result = builder.append_block_param(join, Type::I64);
@@ -3836,7 +3876,76 @@ impl FunctionGen<'_> {
             BinaryOp::Bxor,
             BinaryOp::Imul,
         ];
-        let made = match self.shape.below(if self.features.vectors { 12 } else { 11 }) {
+        let made = match self.shape.below(if self.features.vectors { 17 } else { 15 }) {
+            11 => {
+                let holder = builder.create_slot(8, 8);
+                let pair = builder.create_slot(16, 8);
+                let holder = builder.stack_addr(holder, 0);
+                let target = builder.stack_addr(pair, 0);
+                let low = self.shape_value(builder, Type::I64);
+                let high = self.shape_value(builder, Type::I64);
+                builder.store(MemFlags::aligned(8), low, target, 0);
+                builder.store(MemFlags::aligned(8), high, target, 8);
+                builder.atomic_store(AtomicOrdering::Relaxed, target, holder);
+                let chased = builder.atomic_load(Type::Ptr, AtomicOrdering::Relaxed, holder);
+                let first = builder.load(Type::I64, MemFlags::aligned(8), chased, 0);
+                let second = builder.load(Type::I64, MemFlags::aligned(8), chased, 8);
+                self.pool.push(first);
+                second
+            }
+            12 => {
+                let wide = if ty == Type::I8 { Type::I16 } else { ty };
+                let narrow = Type::int_of_bytes(wide.bytes() / 2).expect("half width");
+                let source = self.shape_value(builder, wide);
+                let amount = builder.iconst(wide, u128::from(self.shape.between(1, u64::from(narrow.bits()))));
+                let op = if self.shape.chance(500) { BinaryOp::Ushr } else { BinaryOp::Sshr };
+                let moved = builder.binary(op, source, amount);
+                builder.cast(CastOp::Trunc, narrow, moved)
+            }
+            13 => {
+                let narrow = *self.shape.pick(&[Type::I8, Type::I16, Type::I32]);
+                let x = self.shape_value(builder, narrow);
+                let y = self.shape_value(builder, narrow);
+                let op = if self.shape.chance(500) { CastOp::Zext } else { CastOp::Sext };
+                let x = builder.cast(op, Type::I64, x);
+                let y = builder.cast(op, Type::I64, y);
+                let product = builder.binary(BinaryOp::Imul, x, y);
+                let acc = self.shape_value(builder, Type::I64);
+                builder.binary(BinaryOp::Iadd, acc, product)
+            }
+            14 => {
+                if !self.features.wide {
+                    builder.binary(BinaryOp::Bxor, a, b)
+                } else {
+                    let wide = self.shape_value(builder, Type::I128);
+                    let high = u128::from(self.shape.next_u64()) << 64;
+                    match self.shape.below(3) {
+                        0 => {
+                            let constant = builder.iconst(Type::I128, high);
+                            builder.binary(BinaryOp::Iadd, wide, constant)
+                        }
+                        1 => {
+                            let constant = builder.iconst(Type::I128, high);
+                            builder.binary(BinaryOp::Isub, wide, constant)
+                        }
+                        _ => {
+                            let divisor = builder.iconst(Type::I128, high | (1 << 127) | 1);
+                            let op = if self.shape.chance(500) { BinaryOp::Udiv } else { BinaryOp::Urem };
+                            builder.binary(op, wide, divisor)
+                        }
+                    }
+                }
+            }
+            15 => {
+                let lanes = *self.shape.pick(&[Lanes::I8x16, Lanes::I16x8, Lanes::I32x4, Lanes::I64x2]);
+                let lane = lanes.lane();
+                let local = builder.create_slot(8, 8);
+                let addr = builder.stack_addr(local, 0);
+                let seed = self.shape_value(builder, Type::I64);
+                builder.store(MemFlags::aligned(8), seed, addr, 0);
+                let loaded = builder.load(lane, MemFlags::aligned(lane.bytes()), addr, 0);
+                builder.splat(lanes, loaded)
+            }
             0 => {
                 let op = *self.shape.pick(&ops[..5]);
                 let dead = builder.binary(op, a, b);
@@ -3844,7 +3953,7 @@ impl FunctionGen<'_> {
                 let cc = *self.shape.pick(IntCC::ALL);
                 builder.icmp(cc, dead, zero)
             }
-            1 | 2 | 3 => {
+            1..=3 => {
                 let local = builder.create_slot(8, 8);
                 let addr = builder.stack_addr(local, 0);
                 let seed = self.shape_value(builder, Type::I64);
@@ -3974,10 +4083,18 @@ impl FunctionGen<'_> {
                 result
             }
             _ => {
-                let cond = self.shape_condition(builder);
                 let x = self.vector_value(builder);
                 let y = self.vector_value(builder);
-                builder.select(cond, x, y)
+                if self.shape.chance(500) {
+                    let cond = self.shape_condition(builder);
+                    builder.select(cond, x, y)
+                } else {
+                    let lanes = *self.shape.pick(&[Lanes::I8x16, Lanes::I16x8, Lanes::I32x4, Lanes::I64x2]);
+                    let from = self.shape.below(u64::from(lanes.count())) as u8;
+                    let to = self.shape.below(u64::from(lanes.count())) as u8;
+                    let lane = builder.extract_lane(lanes, x, from);
+                    builder.insert_lane(lanes, y, lane, to)
+                }
             }
         };
         self.pool.push(made);
