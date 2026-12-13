@@ -25,6 +25,8 @@ impl FunctionGen<'_> {
             (3, &Self::range_facts),
             (2, &Self::unreachable_arm),
             (4, &Self::fused),
+            (3, &Self::const_load),
+            (3, &Self::record_call),
             (frame, &Self::big_frame),
             (2, &Self::fill_single),
             (2, &Self::promoted_cell),

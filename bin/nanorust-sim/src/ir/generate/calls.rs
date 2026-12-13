@@ -1,12 +1,23 @@
 use super::loops::SCAN_BYTES;
 use super::shapes::SHAPE_STEP_COST;
-use super::{FunctionGen, SLOT_BYTES};
-use nanorust_ir::{BinaryOp, CastOp, FuncId, FunctionBuilder, IntCC, Linkage, MemFlags, Module, Signature, Type, Value, Visibility};
+use super::{DATA_BYTES, FunctionGen, SLOT_BYTES};
+use nanorust_ir::{
+    BinaryOp, CastOp, Data, DataId, DataInit, FuncId, FunctionBuilder, IntCC, Linkage, MemFlags, Module, ParamKind, Reloc, SigId,
+    Signature, SymbolRef, Type, UnaryOp, Value, Visibility,
+};
+use nanorust_sim_core::Prng;
 
 pub const LIBC_PER_MILLE: u64 = 600;
 pub const COMPARE_LENGTHS: [u64; 17] = [0, 1, 2, 3, 4, 6, 7, 8, 10, 12, 16, 20, 24, 28, 32, 33, 64];
 pub const COMPARE_VARIABLE_LENGTH_MAX: u64 = 31;
 pub const HEAP_SIZES: [u64; 6] = [8, 16, 32, 64, 8192, 8193];
+pub const RECURSION_DEPTH_MAX: u64 = 7;
+pub const RECORD_FIELDS: u32 = 4;
+pub const CONST_DATA_RELOC_BYTES: u64 = 24;
+pub const LEAF_PARAMS_MAX: u64 = 6;
+pub const LEAF_STEPS_MAX: u64 = 60;
+pub const LEAF_LOCALS_MAX: u64 = 4;
+pub const LEAF_TRIPS_MASK: u128 = 15;
 
 #[derive(Clone, Copy)]
 pub(super) struct Libc {
@@ -15,6 +26,16 @@ pub(super) struct Libc {
     malloc: FuncId,
     calloc: FuncId,
     free: FuncId,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Helpers {
+    record: FuncId,
+    forward: FuncId,
+    recurse_sig: SigId,
+    pub(super) leaf: FuncId,
+    pub(super) zeros: DataId,
+    constants: DataId,
 }
 
 pub(super) fn declare_libc(module: &mut Module) -> Libc {
@@ -27,6 +48,254 @@ pub(super) fn declare_libc(module: &mut Module) -> Libc {
         malloc: import("malloc", &[Type::I64], &[Type::Ptr]),
         calloc: import("calloc", &[Type::I64, Type::I64], &[Type::Ptr]),
         free: import("free", &[Type::Ptr], &[]),
+    }
+}
+
+pub(super) fn declare_helpers(module: &mut Module, shape: &mut Prng) -> Helpers {
+    let (record, forward) = declare_records(module, shape);
+    let (recurse, recurse_sig) = declare_recurse(module, shape);
+    let leaf = declare_leaf(module, shape);
+    let zeros = module.declare_data(Data {
+        name: "zeros".to_string(),
+        linkage: Linkage::Local,
+        visibility: Visibility::Default,
+        align: 16,
+        mutable: true,
+        tls: false,
+        section: None,
+        init: Some(DataInit::Zeros(u64::from(DATA_BYTES))),
+    });
+    let own = DataId::new(module.datas.len());
+    let mut bytes: Vec<u8> = (0..DATA_BYTES).map(|_| shape.next_u64() as u8).collect();
+    bytes[..CONST_DATA_RELOC_BYTES as usize].fill(0);
+    let relocs = [
+        (SymbolRef::Func(recurse), 0),
+        (SymbolRef::Data(zeros), 8),
+        (SymbolRef::Data(own), 32),
+    ]
+    .into_iter()
+    .zip((0..).step_by(8))
+    .map(|((target, addend), offset)| Reloc { offset, target, addend })
+    .collect();
+    let constants = module.declare_data(Data {
+        name: "constants".to_string(),
+        linkage: Linkage::Local,
+        visibility: Visibility::Default,
+        align: *shape.pick(&[8, 16]),
+        mutable: false,
+        tls: false,
+        section: None,
+        init: Some(DataInit::Bytes { bytes, relocs }),
+    });
+    assert_eq!(constants, own);
+    Helpers {
+        record,
+        forward,
+        recurse_sig,
+        leaf,
+        zeros,
+        constants,
+    }
+}
+
+fn declare_records(module: &mut Module, shape: &mut Prng) -> (FuncId, FuncId) {
+    let mut sig = Signature::new(&[Type::Ptr, Type::I64, Type::I64], &[]);
+    sig.params[0].kind = ParamKind::Sret;
+    let bytes = u128::from(RECORD_FIELDS * 8);
+    let record = module.declare_func("record", sig.clone(), Linkage::Local, Visibility::Default);
+    let mut builder = FunctionBuilder::new(&sig);
+    let params = builder.block_params(builder.entry_block()).to_vec();
+    let (out, x, y) = (params[0], params[1], params[2]);
+    let mixed = builder.binary(BinaryOp::Bxor, x, y);
+    let sum = builder.binary(BinaryOp::Iadd, x, y);
+    let through = shape.chance(500).then(|| {
+        let slot = builder.create_slot(RECORD_FIELDS * 8, 8);
+        builder.stack_addr(slot, 0)
+    });
+    for (field, at) in [x, y, mixed, sum].into_iter().zip((0..).step_by(8)) {
+        builder.store(MemFlags::aligned(8), field, through.unwrap_or(out), at);
+    }
+    if let Some(local) = through {
+        let length = builder.iconst(Type::I64, bytes);
+        builder.memcpy(out, local, length);
+    }
+    builder.ret(&[]);
+    module.funcs[record.index()].body = Some(builder.finish());
+
+    let forward = module.declare_func("forward", sig.clone(), Linkage::Local, Visibility::Default);
+    let mut builder = FunctionBuilder::new(&sig);
+    let params = builder.block_params(builder.entry_block()).to_vec();
+    let (out, x, y) = (params[0], params[1], params[2]);
+    let temporary = builder.create_slot(RECORD_FIELDS * 8, 8);
+    let local = builder.stack_addr(temporary, 0);
+    let swapped = builder.binary(BinaryOp::Isub, y, x);
+    builder.call(record, &[local, swapped, x], &[]);
+    if shape.chance(300) {
+        builder.store(MemFlags::aligned(8), y, out, 0);
+    }
+    let length = builder.iconst(Type::I64, bytes);
+    builder.memcpy(out, local, length);
+    builder.ret(&[]);
+    module.funcs[forward.index()].body = Some(builder.finish());
+    (record, forward)
+}
+
+fn declare_recurse(module: &mut Module, shape: &mut Prng) -> (FuncId, SigId) {
+    let sig = Signature::new(&[Type::I32, Type::I64], &[Type::I64]);
+    let recurse = module.declare_func("recurse", sig.clone(), Linkage::Local, Visibility::Default);
+    let sig_id = module.add_sig(sig.clone());
+    let mut builder = FunctionBuilder::new(&sig);
+    let params = builder.block_params(builder.entry_block()).to_vec();
+    let (depth, acc) = (params[0], params[1]);
+    let slot = builder.create_slot(16, 8);
+    let local = builder.stack_addr(slot, 0);
+    builder.store(MemFlags::aligned(8), acc, local, 0);
+    let zero = builder.iconst(Type::I32, 0);
+    let done = builder.icmp(IntCC::Eq, depth, zero);
+    let base = builder.create_block();
+    let step = builder.create_block();
+    builder.brif(done, base, &[], step, &[]);
+    builder.switch_to_block(base);
+    builder.seal_block(base);
+    let seen = builder.load(Type::I64, MemFlags::aligned(8), local, 0);
+    builder.ret(&[seen]);
+    builder.switch_to_block(step);
+    builder.seal_block(step);
+    let one = builder.iconst(Type::I32, 1);
+    let less = builder.binary(BinaryOp::Isub, depth, one);
+    let seen = builder.load(Type::I64, MemFlags::aligned(8), local, 0);
+    let factor = builder.iconst(Type::I64, 31);
+    let scaled = builder.binary(BinaryOp::Imul, seen, factor);
+    let wide = builder.cast(CastOp::Zext, Type::I64, depth);
+    let next = builder.binary(BinaryOp::Iadd, scaled, wide);
+    let inner = builder.call(recurse, &[less, next], &[Type::I64])[0];
+    if shape.chance(500) {
+        builder.ret(&[inner]);
+    } else {
+        let mixed = builder.binary(BinaryOp::Bxor, inner, seen);
+        builder.ret(&[mixed]);
+    }
+    module.funcs[recurse.index()].body = Some(builder.finish());
+    (recurse, sig_id)
+}
+
+fn declare_leaf(module: &mut Module, shape: &mut Prng) -> FuncId {
+    let params: Vec<Type> = (0..shape.between(2, LEAF_PARAMS_MAX))
+        .map(|_| *shape.pick(&[Type::I32, Type::I64]))
+        .collect();
+    let sig = Signature::new(&params, &[Type::I64]);
+    let leaf = module.declare_func("leaf", sig.clone(), Linkage::Export, Visibility::Default);
+    let mut builder = FunctionBuilder::new(&sig);
+    let mut values = builder.block_params(builder.entry_block()).to_vec();
+    let profile = shape.below(3);
+    let locals: Vec<Value> = if profile == 0 {
+        Vec::new()
+    } else {
+        (0..shape.between(1, LEAF_LOCALS_MAX))
+            .map(|index| {
+                let slot = builder.create_slot(8, 8);
+                let addr = builder.stack_addr(slot, 0);
+                let value = values[index as usize % values.len()];
+                let wide = leaf_cast(&mut builder, value, Type::I64);
+                builder.store(MemFlags::aligned(8), wide, addr, 0);
+                addr
+            })
+            .collect()
+    };
+    let params = values.len();
+    let looped = (profile == 2).then(|| {
+        let header = builder.create_block();
+        let index = builder.append_block_param(header, Type::I64);
+        let body = builder.create_block();
+        let exit = builder.create_block();
+        let first = leaf_cast(&mut builder, values[0], Type::I64);
+        let mask = builder.iconst(Type::I64, LEAF_TRIPS_MASK);
+        let trips = builder.binary(BinaryOp::Band, first, mask);
+        let zero = builder.iconst(Type::I64, 0);
+        builder.jump(header, &[zero]);
+        builder.switch_to_block(header);
+        let more = builder.icmp(IntCC::Ult, index, trips);
+        builder.brif(more, body, &[], exit, &[]);
+        builder.switch_to_block(body);
+        builder.seal_block(body);
+        values.push(index);
+        (header, index, exit)
+    });
+    for _ in 0..shape.between(8, LEAF_STEPS_MAX) {
+        let ty = *shape.pick(&[Type::I32, Type::I64]);
+        let pick = values[shape.index(values.len())];
+        let a = if locals.is_empty() || shape.chance(500) {
+            leaf_cast(&mut builder, pick, ty)
+        } else {
+            builder.load(ty, MemFlags::aligned(ty.bytes()), locals[shape.index(locals.len())], 0)
+        };
+        let pick = values[shape.index(values.len())];
+        let b = if shape.chance(300) {
+            builder.iconst(ty, u128::from(shape.below(1 << 16)))
+        } else {
+            leaf_cast(&mut builder, pick, ty)
+        };
+        let made = match shape.below(10) {
+            0 => builder.binary(BinaryOp::Iadd, a, b),
+            1 => builder.binary(BinaryOp::Isub, a, b),
+            2 => builder.binary(BinaryOp::Band, a, b),
+            3 => builder.binary(BinaryOp::Bor, a, b),
+            4 => builder.binary(BinaryOp::Bxor, a, b),
+            5 => builder.binary(BinaryOp::Imul, a, b),
+            6 => {
+                let op = *shape.pick(&[BinaryOp::Ishl, BinaryOp::Ushr, BinaryOp::Sshr]);
+                let amount = builder.iconst(ty, u128::from(shape.below(u64::from(ty.bits()))));
+                builder.binary(op, a, amount)
+            }
+            7 => builder.unary(UnaryOp::Ineg, a),
+            8 => builder.unary(UnaryOp::Bnot, a),
+            _ => {
+                if ty == Type::I32 {
+                    let op = if shape.chance(500) { CastOp::Sext } else { CastOp::Zext };
+                    builder.cast(op, Type::I64, a)
+                } else {
+                    builder.cast(CastOp::Trunc, Type::I32, a)
+                }
+            }
+        };
+        if !locals.is_empty() && shape.chance(600) {
+            let local = locals[shape.index(locals.len())];
+            let bytes = builder.body.value_type(made).bytes();
+            builder.store(MemFlags::aligned(bytes), made, local, 0);
+        }
+        if looped.is_none() {
+            values.push(made);
+        }
+    }
+    if let Some((header, index, exit)) = looped {
+        let one = builder.iconst(Type::I64, 1);
+        let next = builder.binary(BinaryOp::Iadd, index, one);
+        builder.jump(header, &[next]);
+        builder.seal_block(header);
+        builder.switch_to_block(exit);
+        builder.seal_block(exit);
+        values.truncate(params);
+    }
+    let mut result = builder.iconst(Type::I64, 0);
+    for local in &locals {
+        let seen = builder.load(Type::I64, MemFlags::aligned(8), *local, 0);
+        result = builder.binary(BinaryOp::Bxor, result, seen);
+    }
+    let tail = values.len().saturating_sub(6);
+    for value in values[tail..].iter().copied() {
+        let wide = leaf_cast(&mut builder, value, Type::I64);
+        result = builder.binary(BinaryOp::Iadd, result, wide);
+    }
+    builder.ret(&[result]);
+    module.funcs[leaf.index()].body = Some(builder.finish());
+    leaf
+}
+
+fn leaf_cast(builder: &mut FunctionBuilder, value: Value, ty: Type) -> Value {
+    match (builder.body.value_type(value), ty) {
+        (Type::I32, Type::I64) => builder.cast(CastOp::Zext, Type::I64, value),
+        (Type::I64, Type::I32) => builder.cast(CastOp::Trunc, Type::I32, value),
+        _ => value,
     }
 }
 
@@ -225,5 +494,87 @@ impl FunctionGen<'_> {
             }
         }
         builder.call(libc.free, &[block], &[]);
+    }
+
+    fn recurse_args(&mut self, builder: &mut FunctionBuilder) -> [Value; 2] {
+        let depth = self.masked(builder, Type::I32, RECURSION_DEPTH_MAX);
+        [depth, self.shape_value(builder, Type::I64)]
+    }
+
+    pub(super) fn const_load(&mut self, builder: &mut FunctionBuilder) {
+        let helpers = self.helpers.expect("shape modules declare helpers");
+        if !self.spend(RECURSION_DEPTH_MAX * SHAPE_STEP_COST) {
+            return;
+        }
+        let base = builder.data_addr(helpers.constants, 0);
+        let made = match self.shape.below(5) {
+            0 => {
+                let target = builder.load(Type::Ptr, MemFlags::aligned(8), base, 0);
+                let args = self.recurse_args(builder);
+                builder.call_indirect(helpers.recurse_sig, target, &args, &[Type::I64])[0]
+            }
+            1 => {
+                let at = *self.shape.pick(&[8, 16]);
+                let target = builder.load(Type::Ptr, MemFlags::aligned(8), base, at);
+                builder.load(Type::I64, MemFlags::aligned(8), target, 0)
+            }
+            _ => {
+                let ty = *self.shape.pick(&[Type::I8, Type::I16, Type::I32, Type::I64]);
+                let bytes = ty.bytes();
+                let room = (u64::from(DATA_BYTES) - CONST_DATA_RELOC_BYTES) / u64::from(bytes);
+                let offset = CONST_DATA_RELOC_BYTES + self.shape.below(room) * u64::from(bytes);
+                let offset = i32::try_from(offset).expect("small");
+                if self.shape.chance(500) {
+                    let addr = builder.data_addr(helpers.constants, offset);
+                    builder.load(ty, MemFlags::aligned(bytes), addr, 0)
+                } else {
+                    builder.load(ty, MemFlags::aligned(1), base, offset)
+                }
+            }
+        };
+        self.pool.push(made);
+    }
+
+    pub(super) fn record_call(&mut self, builder: &mut FunctionBuilder) {
+        let helpers = self.helpers.expect("shape modules declare helpers");
+        if !self.spend(4 * SHAPE_STEP_COST) {
+            return;
+        }
+        let bytes = RECORD_FIELDS * 8;
+        let temporary = builder.create_slot(bytes, 8);
+        let out = builder.stack_addr(temporary, 0);
+        let x = self.shape_value(builder, Type::I64);
+        let y = self.shape_value(builder, Type::I64);
+        let callee = if self.shape.chance(500) { helpers.forward } else { helpers.record };
+        builder.call(callee, &[out, x, y], &[]);
+        let destination = builder.create_slot(SLOT_BYTES, 8);
+        let offset = *self.shape.pick(&[0i32, 8, 32]);
+        let target = builder.stack_addr(destination, offset);
+        let length = builder.iconst(Type::I64, u128::from(bytes));
+        match self.shape.below(4) {
+            0 => {
+                for at in (0..).step_by(8).take(RECORD_FIELDS as usize) {
+                    let value = builder.load(Type::I64, MemFlags::aligned(8), out, at);
+                    builder.store(MemFlags::aligned(8), value, target, at);
+                }
+            }
+            1 => {
+                builder.memcpy(target, out, length);
+                let cell = builder.data_addr(self.cell, 0);
+                let volatile = MemFlags {
+                    align_log2: 3,
+                    volatile: true,
+                };
+                builder.store(volatile, target, cell, 0);
+            }
+            _ => builder.memcpy(target, out, length),
+        }
+        for at in (offset..).step_by(8).take(RECORD_FIELDS as usize) {
+            if self.shape.chance(700) {
+                let base = builder.stack_addr(destination, 0);
+                let seen = builder.load(Type::I64, MemFlags::aligned(8), base, at);
+                self.pool.push(seen);
+            }
+        }
     }
 }

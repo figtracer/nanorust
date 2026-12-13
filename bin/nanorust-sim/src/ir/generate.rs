@@ -10,7 +10,7 @@ mod loops;
 mod peepholes;
 mod shapes;
 
-use calls::{LIBC_PER_MILLE, Libc, declare_libc};
+use calls::{Helpers, LIBC_PER_MILLE, Libc, declare_helpers, declare_libc};
 use shapes::{SHAPE_MODULE_PER_MILLE, SHAPE_PER_MILLE, SHAPE_SEED_SALT};
 
 pub const FUNCTIONS_MAX: u64 = 5;
@@ -130,6 +130,7 @@ struct FunctionGen<'a> {
     shape: &'a mut Prng,
     shapes: bool,
     libc: Option<Libc>,
+    helpers: Option<Helpers>,
     big_frame: bool,
 }
 
@@ -154,6 +155,7 @@ pub fn generate(seed: u64) -> Generated {
     let mut shape = Prng::new(seed ^ SHAPE_SEED_SALT);
     let shapes = shape.chance(SHAPE_MODULE_PER_MILLE);
     let libc = (shapes && shape.chance(LIBC_PER_MILLE)).then(|| declare_libc(&mut module));
+    let helpers = shapes.then(|| declare_helpers(&mut module, &mut shape));
     let count = prng.between(1, FUNCTIONS_MAX);
     let mut declared: Vec<(FuncId, Signature, u64, SigId)> = Vec::new();
     let mut datas = Vec::new();
@@ -185,6 +187,7 @@ pub fn generate(seed: u64) -> Generated {
             relocs: Vec::new(),
         }),
     });
+    datas.extend(helpers.map(|helpers| (helpers.zeros, false)));
     let mut side = Prng::new(seed ^ NOALIAS_SEED_SALT);
     let mut invoke_prng = Prng::new(seed ^ INVOKE_SEED_SALT);
     let mut exports = Vec::new();
@@ -238,6 +241,7 @@ pub fn generate(seed: u64) -> Generated {
             shape: &mut shape,
             shapes,
             libc,
+            helpers,
             big_frame: false,
         };
         let slots = function.prng.between(0, SLOTS_MAX);
@@ -316,6 +320,7 @@ pub fn generate(seed: u64) -> Generated {
             exports.push(id);
         }
     }
+    exports.extend(helpers.map(|helpers| helpers.leaf));
     Generated { module, exports }
 }
 
