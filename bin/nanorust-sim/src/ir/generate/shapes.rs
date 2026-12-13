@@ -10,12 +10,15 @@ type Emit<G> = dyn Fn(&mut G, &mut FunctionBuilder);
 
 impl FunctionGen<'_> {
     pub(super) fn shape(&mut self, builder: &mut FunctionBuilder, depth: u32) {
+        let libc = u64::from(self.libc.is_some());
         let table: &[(u64, &Emit<Self>)] = &[
             (6, &Self::byte_scan),
             (5, &Self::byte_compare),
             (5, &Self::reduce_loop),
             (3, &Self::zero_check),
             (3, &move |this, builder| this.phased_loop(builder, depth)),
+            (4 * libc, &Self::libc_compare),
+            (3 * libc, &Self::heap),
             (3, &Self::range_facts),
             (2, &Self::fill_single),
             (2, &Self::promoted_cell),
@@ -40,6 +43,14 @@ impl FunctionGen<'_> {
             return builder.iconst(ty, bits);
         }
         candidates[self.shape.index(candidates.len())]
+    }
+
+    pub(super) fn shape_condition(&mut self, builder: &mut FunctionBuilder) -> Value {
+        let ty = *self.shape.pick(&[Type::I8, Type::I32, Type::I64]);
+        let a = self.shape_value(builder, ty);
+        let b = self.shape_value(builder, ty);
+        let cc = *self.shape.pick(IntCC::ALL);
+        builder.icmp(cc, a, b)
     }
 
     pub(super) fn masked(&mut self, builder: &mut FunctionBuilder, ty: Type, mask: u64) -> Value {

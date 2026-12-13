@@ -5,9 +5,11 @@ use nanorust_ir::{
 };
 use nanorust_sim_core::Prng;
 
+mod calls;
 mod loops;
 mod shapes;
 
+use calls::{LIBC_PER_MILLE, Libc, declare_libc};
 use shapes::{SHAPE_MODULE_PER_MILLE, SHAPE_PER_MILLE, SHAPE_SEED_SALT};
 
 pub const FUNCTIONS_MAX: u64 = 5;
@@ -126,6 +128,7 @@ struct FunctionGen<'a> {
     tiny: bool,
     shape: &'a mut Prng,
     shapes: bool,
+    libc: Option<Libc>,
 }
 
 pub fn generate(seed: u64) -> Generated {
@@ -148,6 +151,7 @@ pub fn generate(seed: u64) -> Generated {
     let mut module = Module::new();
     let mut shape = Prng::new(seed ^ SHAPE_SEED_SALT);
     let shapes = shape.chance(SHAPE_MODULE_PER_MILLE);
+    let libc = (shapes && shape.chance(LIBC_PER_MILLE)).then(|| declare_libc(&mut module));
     let count = prng.between(1, FUNCTIONS_MAX);
     let mut declared: Vec<(FuncId, Signature, u64, SigId)> = Vec::new();
     let mut datas = Vec::new();
@@ -231,6 +235,7 @@ pub fn generate(seed: u64) -> Generated {
             tiny,
             shape: &mut shape,
             shapes,
+            libc,
         };
         let slots = function.prng.between(0, SLOTS_MAX);
         let mut aligns = Vec::new();
