@@ -12,6 +12,7 @@ pub const ZERO_CHECK_LENGTHS: [u64; 10] = [1, 2, 3, 4, 7, 8, 9, 16, 33, 64];
 pub const ZERO_CHECK_BURST: u64 = 52;
 pub const ZERO_CHECK_BURST_PER_MILLE: u64 = 200;
 pub const ZERO_CHECK_STEP_COST: u64 = 6;
+pub const FILL_UNIFORM_PER_MILLE: u64 = 400;
 
 impl FunctionGen<'_> {
     fn bounded(&mut self, builder: &mut FunctionBuilder, ty: Type, max: u64) -> Value {
@@ -380,6 +381,123 @@ impl FunctionGen<'_> {
         self.pool.push(result);
     }
 
+    pub(super) fn reduce_loop(&mut self, builder: &mut FunctionBuilder) {
+        if !self.spend(u64::from(SLOT_BYTES) * SHAPE_STEP_COST) {
+            return;
+        }
+        let ty = *self.shape.pick(&[Type::I8, Type::I8, Type::I16, Type::I32, Type::I64]);
+        let bytes = ty.bytes();
+        let common = *self.shape.pick(&SCAN_BYTES);
+        let stop = *self.shape.pick(&SCAN_BYTES);
+        let (_, base) = self.scan_buffer(builder, common, stop, 16);
+        let elements = u64::from(SLOT_BYTES / bytes);
+        let displaced = elements >= 2 && self.shape.chance(200);
+        let displacement = if displaced { i32::try_from(bytes).expect("small") } else { 0 };
+        let iv_ty = *self.shape.pick(&[Type::I64, Type::I64, Type::I32, Type::Ptr]);
+        let count_ty = if iv_ty == Type::I32 { Type::I32 } else { Type::I64 };
+        let count = self.bounded(builder, count_ty, if displaced { elements / 2 } else { elements });
+        let kind = self.shape.below(if ty == Type::I8 { 3 } else { 2 });
+        let acc_ty = if kind == 2 { *self.shape.pick(&[Type::I32, Type::I64]) } else { ty };
+        let initial = self.shape_value(builder, acc_ty);
+        let needle = if self.shape.chance(500) {
+            builder.iconst(Type::I8, u128::from(common))
+        } else {
+            self.shape_value(builder, Type::I8)
+        };
+        let post_test = self.shape.chance(350);
+        let (start, end) = if iv_ty == Type::Ptr {
+            let length = builder.cast(CastOp::Bitcast, Type::Ptr, count);
+            let size = builder.iconst(Type::Ptr, u128::from(bytes));
+            let length = builder.binary(BinaryOp::Imul, length, size);
+            (base, builder.binary(BinaryOp::Iadd, base, length))
+        } else {
+            (builder.iconst(iv_ty, 0), count)
+        };
+        let header = builder.create_block();
+        let iv = builder.append_block_param(header, iv_ty);
+        let acc = builder.append_block_param(header, acc_ty);
+        let exit = builder.create_block();
+        let result = builder.append_block_param(exit, acc_ty);
+        if post_test {
+            let zero = builder.iconst(count_ty, 0);
+            let any = builder.icmp(IntCC::Ne, count, zero);
+            builder.brif(any, header, &[start, initial], exit, &[initial]);
+            builder.switch_to_block(header);
+        } else {
+            let body = builder.create_block();
+            builder.jump(header, &[start, initial]);
+            builder.switch_to_block(header);
+            self.loop_test(builder, iv, end, (body, &[]), (exit, &[acc]));
+            builder.switch_to_block(body);
+            builder.seal_block(body);
+        }
+        let loaded = if iv_ty == Type::Ptr {
+            builder.load(ty, MemFlags::aligned(bytes), iv, displacement)
+        } else {
+            let addr = self.element_addr(builder, base, iv, bytes);
+            builder.load(ty, MemFlags::aligned(bytes), addr, displacement)
+        };
+        let flip = self.shape.chance(500);
+        let (left, right) = if flip { (loaded, acc) } else { (acc, loaded) };
+        let reduced = match kind {
+            0 => {
+                let op = *self.shape.pick(&[BinaryOp::Iadd, BinaryOp::Bxor, BinaryOp::Bor, BinaryOp::Band]);
+                builder.binary(op, left, right)
+            }
+            1 => {
+                let cc = *self.shape.pick(&[
+                    IntCC::Ult,
+                    IntCC::Ule,
+                    IntCC::Ugt,
+                    IntCC::Uge,
+                    IntCC::Slt,
+                    IntCC::Sle,
+                    IntCC::Sgt,
+                    IntCC::Sge,
+                ]);
+                let keep = builder.icmp(cc, left, right);
+                if self.shape.chance(500) {
+                    builder.select(keep, acc, loaded)
+                } else {
+                    builder.select(keep, loaded, acc)
+                }
+            }
+            _ => {
+                let hit = if flip {
+                    builder.icmp(IntCC::Eq, needle, loaded)
+                } else {
+                    builder.icmp(IntCC::Eq, loaded, needle)
+                };
+                if self.shape.chance(500) {
+                    let wide = builder.cast(CastOp::Zext, acc_ty, hit);
+                    builder.binary(BinaryOp::Iadd, acc, wide)
+                } else {
+                    let one = builder.iconst(acc_ty, 1);
+                    let more = builder.binary(BinaryOp::Iadd, acc, one);
+                    builder.select(hit, more, acc)
+                }
+            }
+        };
+        let stride = if iv_ty == Type::Ptr { u128::from(bytes) } else { 1 };
+        let step = builder.iconst(iv_ty, stride);
+        let next = if self.shape.chance(300) {
+            builder.binary(BinaryOp::Iadd, step, iv)
+        } else {
+            builder.binary(BinaryOp::Iadd, iv, step)
+        };
+        if post_test {
+            let cc = *self.shape.pick(&[IntCC::Ult, IntCC::Ne]);
+            let more = builder.icmp(cc, next, end);
+            builder.brif(more, header, &[next, reduced], exit, &[reduced]);
+        } else {
+            builder.jump(header, &[next, reduced]);
+        }
+        builder.seal_block(header);
+        builder.switch_to_block(exit);
+        builder.seal_block(exit);
+        self.pool.push(result);
+    }
+
     pub(super) fn zero_check(&mut self, builder: &mut FunctionBuilder) {
         let burst = if self.multiplier == 1 && self.shape.chance(ZERO_CHECK_BURST_PER_MILLE) {
             ZERO_CHECK_BURST
@@ -454,5 +572,57 @@ impl FunctionGen<'_> {
         builder.switch_to_block(join);
         builder.seal_block(join);
         self.pool.push(result);
+    }
+
+    pub(super) fn fill_single(&mut self, builder: &mut FunctionBuilder) {
+        if !self.spend(u64::from(SLOT_BYTES) * SHAPE_STEP_COST) {
+            return;
+        }
+        let shift = self.shape.below(4) as u32;
+        let stride = 1u32 << shift;
+        let ty = Type::int_of_bytes(stride).expect("power of two up to 8");
+        let elements = u64::from(SLOT_BYTES / stride);
+        let slot = builder.create_slot(SLOT_BYTES, 8);
+        let base = builder.stack_addr(slot, 0);
+        let zero = builder.iconst(Type::I8, 0);
+        let length = builder.iconst(Type::I64, u128::from(SLOT_BYTES));
+        builder.memset(base, zero, length);
+        let last = self.shape.below(elements);
+        let value = if self.shape.chance(FILL_UNIFORM_PER_MILLE) {
+            u128::from(*self.shape.pick(&SCAN_BYTES)) * (ty.mask() / 0xff)
+        } else {
+            u128::from(self.shape.next_u64()) & ty.mask()
+        };
+        let value = builder.iconst(ty, value);
+        let header = builder.create_block();
+        let index = builder.append_block_param(header, Type::I64);
+        let exit = builder.create_block();
+        let start = builder.iconst(Type::I64, 0);
+        builder.jump(header, &[start]);
+        builder.switch_to_block(header);
+        let addr = self.element_addr(builder, base, index, stride);
+        builder.store(MemFlags::aligned(stride), value, addr, 0);
+        let one = builder.iconst(Type::I64, 1);
+        let next = if self.shape.chance(300) {
+            builder.binary(BinaryOp::Iadd, one, index)
+        } else {
+            builder.binary(BinaryOp::Iadd, index, one)
+        };
+        let last = builder.iconst(Type::I64, u128::from(last));
+        let more = if self.shape.chance(300) {
+            builder.icmp(IntCC::Ne, last, index)
+        } else {
+            builder.icmp(IntCC::Ne, index, last)
+        };
+        builder.brif(more, header, &[next], exit, &[]);
+        builder.seal_block(header);
+        builder.switch_to_block(exit);
+        builder.seal_block(exit);
+        for offset in (0..SLOT_BYTES).step_by(8) {
+            if self.shape.chance(400) {
+                let seen = builder.load(Type::I64, MemFlags::aligned(8), base, i32::try_from(offset).expect("small"));
+                self.pool.push(seen);
+            }
+        }
     }
 }

@@ -247,7 +247,8 @@ pub fn generate(seed: u64) -> Generated {
             builder.memset(addr, zero, length);
         }
         let filled = if side.chance(FILL_PER_MILLE) {
-            fill_loop(&mut builder, &mut side, &function.pool)
+            let variants = shapes.then_some(&mut *function.shape);
+            fill_loop(&mut builder, &mut side, &function.pool, variants)
         } else {
             Vec::new()
         };
@@ -1771,7 +1772,12 @@ impl FunctionGen<'_> {
     }
 }
 
-fn fill_loop(builder: &mut FunctionBuilder, side: &mut Prng, params: &[Value]) -> Vec<Value> {
+fn fill_loop(builder: &mut FunctionBuilder, side: &mut Prng, params: &[Value], mut variants: Option<&mut Prng>) -> Vec<Value> {
+    let mut variant = |per_mille: u64| variants.as_mut().is_some_and(|shape| shape.chance(per_mille));
+    let uniform = variant(loops::FILL_UNIFORM_PER_MILLE);
+    let displaced = variant(300);
+    let commuted = variant(300);
+    let multiplied = variant(300);
     let shift = side.below(4) as u32;
     let stride = 1u32 << shift;
     let ty = Type::int_of_bytes(stride).expect("power of two up to 8");
@@ -1793,9 +1799,11 @@ fn fill_loop(builder: &mut FunctionBuilder, side: &mut Prng, params: &[Value]) -
         },
         None => builder.iconst(Type::I64, u128::from(side.below(u64::from(elements)))),
     };
-    let mask = builder.iconst(Type::I64, u128::from(elements - 1));
+    let displaced = displaced && elements >= 2;
+    let mask = builder.iconst(Type::I64, u128::from(if displaced { elements / 2 - 1 } else { elements - 1 }));
     let bound = builder.binary(BinaryOp::Band, raw, mask);
-    let value = builder.iconst(ty, u128::from(side.next_u64()) & ty.mask());
+    let bits = u128::from(side.next_u64()) & ty.mask();
+    let value = builder.iconst(ty, if uniform { (bits & 0xff) * (ty.mask() / 0xff) } else { bits });
     let header = builder.create_block();
     let index = builder.append_block_param(header, Type::I64);
     let body = builder.create_block();
@@ -1810,14 +1818,30 @@ fn fill_loop(builder: &mut FunctionBuilder, side: &mut Prng, params: &[Value]) -
     let wide = builder.cast(CastOp::Bitcast, Type::Ptr, index);
     let scaled = if shift == 0 {
         wide
+    } else if multiplied {
+        let size = builder.iconst(Type::Ptr, u128::from(stride));
+        builder.binary(BinaryOp::Imul, wide, size)
     } else {
         let amount = builder.iconst(Type::Ptr, u128::from(shift));
         builder.binary(BinaryOp::Ishl, wide, amount)
     };
-    let addr = builder.binary(BinaryOp::Iadd, base, scaled);
-    builder.store(MemFlags::aligned(stride), value, addr, 0);
+    let addr = if commuted {
+        builder.binary(BinaryOp::Iadd, scaled, base)
+    } else {
+        builder.binary(BinaryOp::Iadd, base, scaled)
+    };
+    builder.store(
+        MemFlags::aligned(stride),
+        value,
+        addr,
+        if displaced { i32::try_from(stride).expect("small") } else { 0 },
+    );
     let one = builder.iconst(Type::I64, 1);
-    let next = builder.binary(BinaryOp::Iadd, index, one);
+    let next = if commuted {
+        builder.binary(BinaryOp::Iadd, one, index)
+    } else {
+        builder.binary(BinaryOp::Iadd, index, one)
+    };
     builder.jump(header, &[next]);
     builder.seal_block(header);
     builder.switch_to_block(exit);
