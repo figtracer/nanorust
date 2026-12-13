@@ -32,6 +32,7 @@ impl Gen {
         if self.simd {
             items.push(Item::Text(super::simd::SIMD_ITEMS.to_string()));
         }
+        items.extend(self.wide.items().into_iter().map(Item::Text));
         let structs = self.between(0, STRUCTS_MAX);
         let enums = self.between(0, ENUMS_MAX);
         for _ in 0..structs.max(enums) {
@@ -403,8 +404,12 @@ impl Gen {
                 break;
             }
             self.budget -= 1;
+            if let Some(line) = self.wide.stmt() {
+                body.push(Stmt::line(line, Vec::new()));
+            }
             self.stmt(0, &mut body);
         }
+        body.extend(self.wide.closing().into_iter().map(|line| Stmt::line(line, Vec::new())));
         body.push(Stmt::line("println!(\"{} {}\", *h, DROPS.load(Ordering::SeqCst));", Vec::new()));
         if self.chance(100) {
             body.push(Stmt::line("std::process::exit((*h % 3) as i32);", Vec::new()));

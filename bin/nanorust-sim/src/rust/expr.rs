@@ -1,4 +1,5 @@
 use super::ast::{Expr, Int, Ty};
+use super::wide::Wide;
 use nanorust_sim_core::Prng;
 
 pub const ARRAY_LENGTH_MAX: u64 = 6;
@@ -90,6 +91,7 @@ pub struct Gen {
     pub scale: u64,
     pub corpus: bool,
     pub simd: bool,
+    pub wide: Wide,
 }
 
 impl Gen {
@@ -128,6 +130,7 @@ impl Gen {
             scale,
             corpus,
             simd,
+            wide: Wide::new(seed),
         }
     }
 
