@@ -9,6 +9,9 @@ pub const FLAT_PER_MILLE: u64 = 120;
 pub const FLAT_HUGE_PER_MILLE: u64 = 300;
 pub const FLAT_INSTS: u64 = 90;
 pub const FLAT_HUGE_INSTS: u64 = 500;
+pub const VARIABLE_LENGTH_PER_MILLE: u64 = 150;
+pub const VARIABLE_LENGTH_MAX: u64 = 31;
+pub const WIDE_ATOMIC_PER_MILLE: u64 = 150;
 
 type Emit<G> = dyn Fn(&mut G, &mut FunctionBuilder);
 

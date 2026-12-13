@@ -11,7 +11,10 @@ mod peepholes;
 mod shapes;
 
 use calls::{Helpers, LIBC_PER_MILLE, Libc, declare_helpers, declare_libc};
-use shapes::{FLAT_HUGE_INSTS, FLAT_HUGE_PER_MILLE, FLAT_INSTS, FLAT_PER_MILLE, SHAPE_MODULE_PER_MILLE, SHAPE_PER_MILLE, SHAPE_SEED_SALT};
+use shapes::{
+    FLAT_HUGE_INSTS, FLAT_HUGE_PER_MILLE, FLAT_INSTS, FLAT_PER_MILLE, SHAPE_MODULE_PER_MILLE, SHAPE_PER_MILLE, SHAPE_SEED_SALT,
+    VARIABLE_LENGTH_MAX, VARIABLE_LENGTH_PER_MILLE, WIDE_ATOMIC_PER_MILLE,
+};
 
 pub const FUNCTIONS_MAX: u64 = 5;
 pub const ARM_SEED_SALT: u64 = 0x6172_6d6f_7073_0001;
@@ -736,7 +739,8 @@ impl FunctionGen<'_> {
 
     fn atomic(&mut self, builder: &mut FunctionBuilder) -> Option<Value> {
         let region = self.prng.index(self.region_count());
-        let ty = if self.features.wide && self.prng.chance(15) {
+        let wide = self.features.wide && self.prng.chance(15);
+        let ty = if wide || (self.features.wide && self.shapes && self.shape.chance(WIDE_ATOMIC_PER_MILLE)) {
             Type::I128
         } else {
             *self.prng.pick(&[Type::I8, Type::I16, Type::I32, Type::I64])
@@ -797,6 +801,20 @@ impl FunctionGen<'_> {
         builder.cast(CastOp::Bitcast, Type::V128, wide)
     }
 
+    fn canonical_lanes(&mut self, builder: &mut FunctionBuilder, lanes: Lanes, value: Value) -> Value {
+        let ordered = builder.vector(VectorOp::CmpEq, lanes, value, value);
+        let kept = builder.vector(VectorOp::And, lanes, value, ordered);
+        let unordered = builder.vector(VectorOp::CmpUnord, lanes, value, value);
+        let nan = if lanes.lane() == Type::F32 {
+            builder.fconst(Type::F32, 0x7fc0_0000)
+        } else {
+            builder.fconst(Type::F64, 0x7ff8_0000_0000_0000)
+        };
+        let nan = builder.splat(lanes, nan);
+        let patch = builder.vector(VectorOp::And, lanes, unordered, nan);
+        builder.vector(VectorOp::Or, lanes, kept, patch)
+    }
+
     fn lane_value(&mut self, builder: &mut FunctionBuilder, lanes: Lanes) -> Value {
         let value = self.value(builder, lanes.lane());
         if lanes.is_float() { self.canonical(builder, value) } else { value }
@@ -814,6 +832,7 @@ impl FunctionGen<'_> {
                     .filter(|op| !(*op == VectorOp::PackU && lanes == Lanes::I32x4))
                     .filter(|op| {
                         !lanes.is_float()
+                            || (self.shapes && matches!(op, VectorOp::Add | VectorOp::Sub | VectorOp::Mul | VectorOp::Div))
                             || matches!(
                                 op,
                                 VectorOp::And
@@ -831,7 +850,12 @@ impl FunctionGen<'_> {
                     .collect();
                 let op = legal[self.prng.index(legal.len())];
                 let b = self.vector_value(builder);
-                builder.vector(op, lanes, a, b)
+                let made = builder.vector(op, lanes, a, b);
+                if lanes.is_float() && matches!(op, VectorOp::Add | VectorOp::Sub | VectorOp::Mul | VectorOp::Div) {
+                    self.canonical_lanes(builder, lanes, made)
+                } else {
+                    made
+                }
             }
             1 => {
                 let legal: Vec<VectorShiftOp> = VectorShiftOp::ALL.iter().copied().filter(|op| op.legal(lanes)).collect();
@@ -1100,8 +1124,18 @@ impl FunctionGen<'_> {
                 let source = self.prng.index(self.region_count());
                 let length = self.prng.between(0, u64::from(SLOT_BYTES / 2));
                 let start = self.prng.below(u64::from(SLOT_BYTES) - length);
+                let variable = self.shapes && self.shape.chance(VARIABLE_LENGTH_PER_MILLE);
+                let start = if variable {
+                    start.min(u64::from(SLOT_BYTES) - VARIABLE_LENGTH_MAX)
+                } else {
+                    start
+                };
                 let dst = self.region_addr(builder, destination, i32::try_from(start).expect("small"));
-                let len = builder.iconst(Type::I64, u128::from(length));
+                let len = if variable {
+                    self.masked(builder, Type::I64, VARIABLE_LENGTH_MAX)
+                } else {
+                    builder.iconst(Type::I64, u128::from(length))
+                };
                 match self.prng.below(3) {
                     0 => {
                         let byte = self.value(builder, Type::I8);
