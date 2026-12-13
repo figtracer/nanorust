@@ -2842,9 +2842,15 @@ pub fn emit_nrx_record_into(program: &mut ColdProgram, crate_name: &str, out: &m
         }
     }
 
-    let mut foreign_needed: FastSet<u32> = FastSet::default();
+    let mut foreign_needed: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
     let mut seen_walk_tys: FastSet<Ty> = FastSet::default();
-    fn collect_foreign_defs_in_ty(world: &World, ty: Ty, total_defs: usize, seen_tys: &mut FastSet<Ty>, out: &mut FastSet<u32>) {
+    fn collect_foreign_defs_in_ty(
+        world: &World,
+        ty: Ty,
+        total_defs: usize,
+        seen_tys: &mut FastSet<Ty>,
+        out: &mut std::collections::BTreeSet<u32>,
+    ) {
         if ty.is_none() || !seen_tys.insert(ty) {
             return;
         }
