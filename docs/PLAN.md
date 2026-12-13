@@ -303,10 +303,30 @@ Landed in Cycle 32:
    - `as_offset(&[u8; 32])` vectorized to 12 insns (`ldp`+`ldr`+`orr`+`cbnz`, zero byte loop); `k256` `field_5x52` u128 mul-acc `mov #0: 2 -> 0` + `10/10` immediate `0xfffffffffffff` masks; `ptr::swap_nonoverlapping::<[u64; 4]>` -> 5 insns (`ldp q`/`stp q`, `0` calls).
    - **Verification:** `227/227` Linux UI tests pass (`1` Darwin-only test gated), `9/9` `nanorust-jit verify` suites pass (`0` fallbacks), `0` failures across `nanorust-sim --seeds 0..8`.
 
-Active targets for Cycle 33:
-1. **Push 19-crate workspace cold build past `10x` wall-clock (`3.13 s -> < 2.0 s`) + finish `nanoevolve` bin & `harnesslang` (58k LOC) cold-front (`0` `rustc`):** parallelize `nanorust-front` parsing/checking + eliminate duplicate cold-front codegen work, and fix `sysroot-export` foreign-crate mono isolation so `nanoevolve` bin links cleanly under `NANORUST_NO_RUSTC=1`.
-2. **External-rlib & proc-macro cold-front bridge + production remote CAS daemon (`nanorust store serve`)** with OIDC/WIF auth, untrusted-upload re-verification, continuous warmer, and parallel multi-binary `nextest` linking (`< 500 ms` for 89 test binaries).
-3. **Whole-program escape + allocator elision** targeting `harnesslang` `hl sim` runtime well below `0.85x` LLVM `-O3`.
+Landed in Cycle 33 (closing `#60`, `#61`, `#62` — zero open issues on `master`):
+1. **Closed Issue `#60` (`crates/aarch64/src/{lower_vector.rs,neon.rs}`, `crates/ir/src/vector.rs`, `crates/opt/src/inline.rs`, `crates/rustc_codegen_nanorust/src/neon.rs`, `tests/ui/codegen/aarch64/issue60_pairwise_and_scalar_neon.rs`):**
+   - Fixed 64-bit pairwise FP NEON miscompile (`vpmax_f32`/`vpmin_f32`/`vpmaxnm_f32`/`vpminnm_f32`) with native 64-bit `fmaxp.2s`/`fminp.2s`/`fmaxnmp.2s`/`fminnmp.2s`.
+   - Fixed `inline.rs` leaf-round cap shadowing & `c61ffbd` pure-leaf loop cap: `sha512_by_val_80`/`sha512_ref_mut_80`/`sha512_sched_80` dropped `47/37/71 bl -> 0 bl`, and `keccak_f1600_loop` dropped `24 calls (442 insns) -> 0 bl (236 insns vs LLVM 288 insns)`.
+   - Implemented all 10 refused scalar NEON float intrinsics (`vcvtns`/`vcvtnd` signed/unsigned -> `fcvtns`/`fcvtnu`, `vrecpes`/`vrecped` -> `frecpe`, `vrsqrtes`/`vrsqrted` -> `frsqrte`, `vrndns_f32`/`llvm.roundeven.f64` -> `frintn`) under `NANORUST_NO_FALLBACK=1`.
+2. **Closed Issue `#61` (`crates/ir/src/lib.rs`, `crates/object/src/lib.rs`, `crates/x86_64/src/*`, `crates/rustc_codegen_nanorust/src/{constant.rs,lower.rs,simd.rs}`, `tests/ui/codegen/x86_64/issue61_align_cfa_cvt.rs`):**
+   - Raised `ALIGN_BYTES_MAX`, `SECTION_ALIGN_MAX_BYTES`, and `FRAME_ALIGN_BYTES_MAX` to `2^29` (512 MiB) and replaced silent alignment clamping with typed `Unsupported` errors; verified `128 KiB..2 MiB` stack locals at `-O0`/`-O3` and ELF `sh_addralign=2097152`.
+   - Emitted exact `R11`/`R10`-anchored `DW_CFA_def_cfa` inside frameless stack-probe loops + immediate post-`popq` CFA rows before alignment NOPs.
+   - Lowered `_mm_cvtsd_si32/si64`, `_mm_cvtss_si32/si64`, `_mm_cvtps_epi32`, and `_mm_cvtpd_epi32` to native SSE2 `cvtsd2si`/`cvtss2si`/`cvtps2dq`/`cvtpd2dq` (zero `roundeven` calls, obeys `MXCSR`) and preserved `_MM_FROUND_CUR_DIRECTION` (`0x0c`) in `round*` immediates.
+   - Branchless zero-popcnt `u128::is_power_of_two`, `bt` for select/branch/u8 variable bit tests, and AVX2 `vpsrlvd`/`vpsravd`.
+3. **Closed Issue `#62` (`crates/opt/src/cfgopt.rs`, `crates/lto/src/thin.rs`):**
+   - Re-planted `armed(Canary::OptCfg)` in `cfgopt::merge` (caught on seed 0).
+   - Fixed `LtoFastMismatch` on seeds `1103` and `1278` by stripping active upstream bodies before computing external readonly/nounwind/nocapture facts in `thin::optimize_modified_bodies` and scanning own bodies for referenced upstream names (`0/400` failures on `900..1300`, `0/200` failures on `0..200`).
+
+Next-Horizon Goals (Cycles 34+):
+1. **>10x Cold Build Wall-Clock on Multi-Crate Workspaces (`3.13 s -> < 1.8 s` on 19-crate workspace, `< 1.5 s` on 58k-LOC `harnesslang`):**
+   - Parallelize `crates/front` parsing, name resolution, and type-checking across files/items, and isolate foreign-crate mono symbols in `sysroot-export` so binaries (starting with `nanoevolve` and `harnesslang`) link cleanly under `NANORUST_COLD_FRONT=1 NANORUST_NO_RUSTC=1`.
+   - Build the **external-rlib + proc-macro cold-front bridge** so workspaces depending on `serde`/`tokio`/`clap`/`alloy` compile local workspace crates with zero `rustc` invocations.
+2. **Production Multi-Tenant Remote CAS Daemon & Parallel `nextest` Linking:**
+   - Zero-config `nanorust store serve` with OIDC/WIF auth, untrusted-upload re-verification (anti-poisoning), multi-toolchain capacity (no fixed toolchain cap), continuous warmer, and parallel multi-binary test linking (`< 500 ms` for 89+ test binaries, `< 25 ms` affected-test JIT).
+3. **Real-Codebase Runtime Dominance (`<= 0.80x` LLVM `-O3` Geomean on Real Binaries):**
+   - Interprocedural `Pass::Escape` + allocator/small-buffer promotion (eliminating the `~40%` `malloc`/`free` tax in `harnesslang` `hl sim`), whole-program LTO devirtualization & monomorphic iterator fusion, and full AVX2/NEON vectorization (including VEX encoder for 256-bit FMA/shifts and `u128 / 10` magic division).
+4. **Tier-1 Real-World Codebase Gate (Zero Fallbacks, 100% Tests Green, Byte-Identical Cold Builds):**
+   - Continuous end-to-end build + test + runtime + reproducibility gate across large protocol, compiler, and CLI codebases (`harnesslang`, `nanoevolve`, `ripgrep`, `ruff`, `uv`, `alloy`, `reth`, `foundry`).
 
 ### Build Wall-Clock & Artifact Sizes (`0a18f7e`, `--runs 2`, `LLVM / nanorust`)
 

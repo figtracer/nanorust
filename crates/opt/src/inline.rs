@@ -1873,9 +1873,10 @@ fn inline_into(
             let leaf_hint_round = !profile.is_size()
                 && callee_hint == nanorust_ir::InlineHint::Hint
                 && callee_hot_calls == 0
-                && callee_cost <= 128
-                && added_hot <= 96
-                && slot_bytes(callee_body) <= 64;
+                && callee_cost <= 160
+                && added_hot <= 128
+                && slot_bytes(callee_body) <= 64
+                && (!callee_is_loop || (callee_cost <= 128 && added_hot <= 96));
             let large_sret_wrapper =
                 !profile.is_size() && single_local && sret_slot_arg && added_hot <= INLINE_LARGE_WRAPPER_HOT_MAX && !callee_is_loop;
             let const_arg_count = args.iter().filter(|a| caller_const_of(body, **a).is_some()).count();
@@ -1891,12 +1892,15 @@ fn inline_into(
                 CALLER_ALWAYS_INSTS_MAX
             } else if profile.is_size() && single_local && added_hot <= 200 && slot_bytes(callee_body) <= 192 {
                 (original + 320).min(2_200)
-            } else if small_loop_callee || large_sret_wrapper || const_folded_callee {
-                (original + INLINE_BIG_CALLER_GROWTH).min(CALLER_ALWAYS_INSTS_MAX)
-            } else if leaf_hint_round {
-                budget.max(5_600)
             } else {
-                budget
+                let mut c = budget;
+                if small_loop_callee || large_sret_wrapper || const_folded_callee {
+                    c = c.max((original + INLINE_BIG_CALLER_GROWTH).min(CALLER_ALWAYS_INSTS_MAX));
+                }
+                if leaf_hint_round {
+                    c = c.max(12_000);
+                }
+                c
             };
             if added > 1 && size + added > cap {
                 position += 1;
@@ -2158,9 +2162,14 @@ fn should_inline(
         let thin_sret_wrapper =
             single && has_sret_slot_arg && callee_hot <= INLINE_LARGE_WRAPPER_HOT_MAX && !callee_has_loop && !recursive_caller;
         if in_loop {
-            if callee_slots >= 64
-                && caller_slots.saturating_add(callee_slots) > 256
-                && (!single || callee_slots >= 128)
+            let (slot_min, slot_sum, single_slot_max) = if !callee_has_hot_call && profile == crate::OptProfile::Speed {
+                (128, 512, 256)
+            } else {
+                (64, 256, 128)
+            };
+            if callee_slots >= slot_min
+                && caller_slots.saturating_add(callee_slots) > slot_sum
+                && (!single || callee_slots >= single_slot_max)
                 && !thin_sret_wrapper
             {
                 return false;
@@ -2247,15 +2256,26 @@ fn should_inline(
             }
             crate::OptProfile::Speed => {
                 if in_loop && callee_has_loop {
-                    let leaf_loop_cap = if !callee_has_hot_call && sites <= 2 && caller_loop_size <= 120 {
-                        64
+                    let leaf_loop_cap = if !callee_has_hot_call && caller_loop_size <= 120 {
+                        if callee_function.inline == nanorust_ir::InlineHint::Hint && sites <= 4 {
+                            380
+                        } else if sites <= 2 {
+                            160
+                        } else {
+                            40
+                        }
                     } else {
                         40
                     };
                     if !single && cost > leaf_loop_cap {
                         return false;
                     }
-                    if single && caller_loop_size > 32 && cost > 160 {
+                    let single_loop_block = if !callee_has_hot_call {
+                        caller_loop_size > 240 && cost > 320
+                    } else {
+                        caller_loop_size > 32 && cost > 160
+                    };
+                    if single && single_loop_block {
                         return false;
                     }
                 }
@@ -2264,7 +2284,13 @@ fn should_inline(
                     if !single && caller_loop_size > 180 && callee_hot > 32 && next_loop > 360 {
                         return false;
                     }
-                    if next_loop > 480 && callee_hot > 48 {
+                    let (loop_limit, hot_limit) =
+                        if !callee_has_hot_call && (single || callee_function.inline == nanorust_ir::InlineHint::Hint) {
+                            (768, 64)
+                        } else {
+                            (480, 48)
+                        };
+                    if next_loop > loop_limit && callee_hot > hot_limit {
                         return false;
                     }
                 }
@@ -2275,10 +2301,11 @@ fn should_inline(
                     && eff_hot + 6 <= callee_hot;
                 let leaf_hint_small = callee_function.inline == nanorust_ir::InlineHint::Hint
                     && !eff_has_hot_call
-                    && cost <= 128
-                    && eff_hot <= 96
+                    && cost <= 160
+                    && eff_hot <= 128
                     && callee_slots <= 64
-                    && (in_loop || caller_size < 5_600);
+                    && (!callee_has_loop || (cost <= 128 && eff_hot <= 96))
+                    && (in_loop || caller_size < 12_000);
                 let small_callee_bypass = (!callee_has_loop
                     && !callee_has_hot_call
                     && cost <= INLINE_BIG_CALLER_COST_MAX
@@ -2435,7 +2462,13 @@ fn should_inline(
     };
     if callee_has_loop {
         let loop_single_cap = match profile {
-            crate::OptProfile::Speed => 160,
+            crate::OptProfile::Speed => {
+                if !callee_has_hot_call {
+                    480
+                } else {
+                    160
+                }
+            }
             crate::OptProfile::Size => 110,
             crate::OptProfile::SizeMin => 64,
         };
@@ -2449,10 +2482,11 @@ fn should_inline(
             && eff_hot + 6 <= callee_hot;
         let leaf_hint_small2 = callee_function.inline == nanorust_ir::InlineHint::Hint
             && !eff_has_hot_call
-            && cost <= 128
-            && eff_hot <= 96
+            && cost <= 160
+            && eff_hot <= 128
             && callee_slots <= 64
-            && (in_loop || caller_size < 5_600);
+            && (!callee_has_loop || (cost <= 128 && eff_hot <= 96))
+            && (in_loop || caller_size < 12_000);
         let big_caller_small_bypass = (!callee_has_loop
             && !callee_has_hot_call
             && cost <= INLINE_BIG_CALLER_COST_MAX

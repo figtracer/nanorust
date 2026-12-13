@@ -436,7 +436,11 @@ pub fn define_all(mcx: &mut ModuleCx<'_>) -> R<()> {
         };
         let alloc = alloc.inner();
         let raw = alloc.inspect_with_uninit_and_ptr_outside_interpreter(0..alloc.len());
-        let align = alloc.align.bytes().clamp(1, u64::from(nanorust_ir::ALIGN_BYTES_MAX)) as u32;
+        let align_bytes = alloc.align.bytes().max(1);
+        if align_bytes > u64::from(nanorust_ir::ALIGN_BYTES_MAX) || !align_bytes.is_power_of_two() {
+            return unsupported(format!("allocation alignment of {align_bytes} bytes"));
+        }
+        let align = align_bytes as u32;
         if alloc.provenance().ptrs().is_empty() && is_all_zero(raw) {
             let data = &mut mcx.module.datas[id.index()];
             data.align = align;

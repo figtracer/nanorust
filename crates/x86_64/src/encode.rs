@@ -327,6 +327,26 @@ impl Encoder {
         self.moved(offset)
     }
 
+    pub fn final_offset_end(&self, offset: u32) -> u32 {
+        assert!(self.finished);
+        if self.fast {
+            return offset;
+        }
+        self.moved_end(offset)
+    }
+
+    fn vex3_0f38_66_rr(&mut self, opcode: u8, reg: u8, vvvv: u8, rm: u8) {
+        let r = (reg >> 3) & 1;
+        let b = (rm >> 3) & 1;
+        let b1 = ((r ^ 1) << 7) | (1 << 6) | ((b ^ 1) << 5) | 2;
+        let b2 = (((!vvvv) & 0x0f) << 3) | 1;
+        self.bytes.push(0xc4);
+        self.bytes.push(b1);
+        self.bytes.push(b2);
+        self.bytes.push(opcode);
+        self.bytes.push(0xc0 | ((reg & 7) << 3) | (rm & 7));
+    }
+
     fn removed_until(&self, offset: u32) -> u32 {
         if self.branches.is_empty() {
             return 0;
@@ -1125,6 +1145,50 @@ impl Encoder {
                 };
                 self.op_rr(&[0x66], false, &[0x0f, 0x3a, opcode], dst.number(), src.number(), false);
                 self.put(mode);
+            }
+            Inst::RoundPacked { precision, dst, src, mode } => {
+                let opcode = match precision {
+                    Precision::F32 => 0x08,
+                    Precision::F64 => 0x09,
+                };
+                self.op_rr(&[0x66], false, &[0x0f, 0x3a, opcode], dst.number(), src.number(), false);
+                self.put(mode);
+            }
+            Inst::CvtFloatToIntRound {
+                width,
+                precision,
+                dst,
+                src,
+            } => {
+                let w = match width {
+                    Width::W32 => false,
+                    Width::W64 => true,
+                    _ => unreachable!("cvtsd2si/cvtss2si width"),
+                };
+                self.op_rr(&[scalar_prefix(precision)], w, &[0x0f, 0x2d], dst.number(), src.number(), false);
+            }
+            Inst::CvtPackedFloatToInt {
+                precision,
+                truncate,
+                dst,
+                src,
+            } => {
+                let (prefix, opcode) = match (precision, truncate) {
+                    (Precision::F32, false) => (0x66, 0x5b),
+                    (Precision::F32, true) => (0xf3, 0x5b),
+                    (Precision::F64, false) => (0xf2, 0xe6),
+                    (Precision::F64, true) => (0x66, 0xe6),
+                };
+                self.op_rr(&[prefix], false, &[0x0f, opcode], dst.number(), src.number(), false);
+            }
+            Inst::VexVarShiftD {
+                arithmetic,
+                dst,
+                src,
+                count,
+            } => {
+                let opcode = if arithmetic { 0x46 } else { 0x45 };
+                self.vex3_0f38_66_rr(opcode, dst.number(), src.number(), count.number());
             }
             Inst::SseRM { op, precision, dst, src } => {
                 self.op_rm(

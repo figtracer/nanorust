@@ -536,6 +536,30 @@ pub enum Inst {
         src: Xmm,
         mode: u8,
     },
+    RoundPacked {
+        precision: Precision,
+        dst: Xmm,
+        src: Xmm,
+        mode: u8,
+    },
+    CvtFloatToIntRound {
+        width: Width,
+        precision: Precision,
+        dst: Gpr,
+        src: Xmm,
+    },
+    CvtPackedFloatToInt {
+        precision: Precision,
+        truncate: bool,
+        dst: Xmm,
+        src: Xmm,
+    },
+    VexVarShiftD {
+        arithmetic: bool,
+        dst: Xmm,
+        src: Xmm,
+        count: Xmm,
+    },
     SseRM {
         op: SseOp,
         precision: Precision,

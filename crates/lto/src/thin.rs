@@ -3597,6 +3597,8 @@ fn rewrite_call_to_specialized(body: &mut Body, inst: Inst, spec_fid: FuncId, ke
 #[allow(clippy::too_many_arguments)]
 fn optimize_modified_bodies(
     funcs: &mut Vec<Function>,
+    upstream_count: usize,
+    upstream_active: &[bool],
     upstream_funcs: Option<&[ShellFunc]>,
     upstream_summaries: &[ThinSummary],
     upstream_by_func: &[u32],
@@ -3612,20 +3614,37 @@ fn optimize_modified_bodies(
     let mut is_target = vec![false; funcs.len()];
     let mut need_data = vec![false; datas.len()];
     let mut data_work: Vec<usize> = Vec::new();
+    let mut saved_upstream: Vec<(usize, Body)> = Vec::new();
+    for (idx, &active) in upstream_active.iter().enumerate().take(upstream_count.min(funcs.len())) {
+        if active && let Some(body) = funcs[idx].body.take() {
+            saved_upstream.push((idx, body));
+        }
+    }
     let mut populated_names: Vec<usize> = Vec::new();
     for &func in targets {
         is_target[func.index()] = true;
         if let Some(body) = funcs[func.index()].body.as_ref() {
             for &b in &body.layout {
                 for &inst in &body.blocks[b.index()].insts {
-                    match body.insts[inst.index()] {
-                        InstData::DataAddr { data, .. } | InstData::TlsAddr { data } => {
-                            let d = data.index();
-                            if d < need_data.len() && !need_data[d] {
-                                need_data[d] = true;
-                                data_work.push(d);
-                            }
+                    if let InstData::DataAddr { data, .. } | InstData::TlsAddr { data } = body.insts[inst.index()] {
+                        let d = data.index();
+                        if d < need_data.len() && !need_data[d] {
+                            need_data[d] = true;
+                            data_work.push(d);
                         }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(up) = upstream_funcs {
+        for func in funcs.iter() {
+            let Some(body) = func.body.as_ref() else {
+                continue;
+            };
+            for &b in &body.layout {
+                for &inst in &body.blocks[b.index()].insts {
+                    match body.insts[inst.index()] {
                         InstData::Call {
                             callee: Callee::Direct(callee),
                             ..
@@ -3640,11 +3659,7 @@ fn optimize_modified_bodies(
                         }
                         | InstData::FuncAddr { func: callee } => {
                             let ci = callee.index();
-                            if let Some(up) = upstream_funcs
-                                && ci < up.len()
-                                && funcs[ci].name.is_empty()
-                                && !up[ci].name.is_empty()
-                            {
+                            if ci < up.len() && funcs[ci].name.is_empty() && !up[ci].name.is_empty() {
                                 populated_names.push(ci);
                             }
                         }
@@ -3653,14 +3668,12 @@ fn optimize_modified_bodies(
                 }
             }
         }
-    }
-    if let Some(up) = upstream_funcs
-        && !populated_names.is_empty()
-    {
-        populated_names.sort_unstable();
-        populated_names.dedup();
-        for &ci in &populated_names {
-            funcs[ci].name = up[ci].name.clone();
+        if !populated_names.is_empty() {
+            populated_names.sort_unstable();
+            populated_names.dedup();
+            for &ci in &populated_names {
+                funcs[ci].name = up[ci].name.clone();
+            }
         }
     }
     while let Some(d) = data_work.pop() {
@@ -3768,6 +3781,9 @@ fn optimize_modified_bodies(
         if let Some(body) = body {
             funcs[index].body = Some(body);
         }
+    }
+    for (index, body) in saved_upstream {
+        funcs[index].body = Some(body);
     }
     for ci in populated_names {
         funcs[ci].name.clear();
@@ -4141,6 +4157,8 @@ pub(crate) fn optimize_cross_cgu_with_profile(input: CrossCguInput<'_>, profile:
     if !to_optimize.is_empty() {
         optimize_modified_bodies(
             input.funcs,
+            input.upstream_count,
+            input.upstream_active,
             input.upstream_funcs,
             input.summaries,
             &upstream_by_func,

@@ -39,4 +39,4 @@ pub const SYMBOL_NAME_BYTES_MAX: usize = 4096;
 pub const BLOCK_PARAMS_MAX: usize = 1 << 16;
 pub const CALL_ARGS_MAX: usize = 1 << 12;
 pub const STACK_SLOT_BYTES_MAX: u32 = 1 << 30;
-pub const ALIGN_BYTES_MAX: u32 = 1 << 16;
+pub const ALIGN_BYTES_MAX: u32 = 1 << 29;

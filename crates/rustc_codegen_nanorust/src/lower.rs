@@ -945,7 +945,10 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
         if size > u64::from(nanorust_ir::STACK_SLOT_BYTES_MAX) {
             return unsupported(format!("stack slot of {size} bytes"));
         }
-        let align = align.clamp(1, u64::from(nanorust_ir::ALIGN_BYTES_MAX));
+        let align = align.max(1);
+        if align > u64::from(nanorust_ir::ALIGN_BYTES_MAX) || !align.is_power_of_two() {
+            return unsupported(format!("stack slot alignment of {align} bytes"));
+        }
         let slot = self.b.create_slot(size as u32, align as u32);
         Ok(self.b.stack_addr(slot, 0))
     }

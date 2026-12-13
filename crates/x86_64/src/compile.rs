@@ -755,7 +755,7 @@ impl Compiler {
             return unsupported("function code larger than CODE_BYTES_MAX");
         }
         for entry in &mut cfi {
-            entry.0 = self.encoder.final_offset(entry.0);
+            entry.0 = self.encoder.final_offset_end(entry.0);
         }
         let mut call_sites: Vec<CallSite> = Vec::new();
         let mut any_landing_pad = false;
@@ -763,7 +763,7 @@ impl Compiler {
             call_sites.reserve(self.emit_scratch.calls.len());
             for &(start, end, pad) in &self.emit_scratch.calls {
                 let start = self.encoder.final_offset(start);
-                let end = self.encoder.final_offset(end);
+                let end = self.encoder.final_offset_end(end);
                 let landing_pad = if pad == LANDING_PAD_NONE {
                     None
                 } else {

@@ -65,6 +65,14 @@ fn scalar_type(text: &str) -> Option<Type> {
     }
 }
 
+fn scalar_float_type(text: &str) -> Option<Type> {
+    match text {
+        "f32" => Some(Type::F32),
+        "f64" => Some(Type::F64),
+        _ => None,
+    }
+}
+
 fn vector_lanes(shape: Shape) -> Option<Lanes> {
     match (shape.ty, shape.count) {
         (Type::I8, 16) => Some(Lanes::I8x16),
@@ -403,6 +411,12 @@ fn arm_op(name: &str) -> Option<ArmOp> {
 }
 
 pub fn lower_arm_intrinsic<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, values: &[CValue<'tcx>], dest: CPlace<'tcx>) -> R<bool> {
+    if matches!(name, "llvm.roundeven.f32" | "llvm.roundeven.f64") && values.len() == 1 {
+        let arg = values[0].load_scalar(fx)?;
+        let res = fx.b.unary(nanorust_ir::UnaryOp::Nearest, arg);
+        crate::simd::write_scalar(fx, dest, res)?;
+        return Ok(true);
+    }
     if name == "llvm.roundeven.v2f32"
         && fx.tcx.sess.target.arch == rustc_target::spec::Arch::AArch64
         && values.len() == 1
@@ -1131,6 +1145,37 @@ pub fn lower_neon<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, values: &[CVa
             Ok(true)
         }
         ("frecpe" | "frsqrte", [vector_str]) => {
+            if let Some(ty) = scalar_float_type(vector_str) {
+                if values.len() != 1 {
+                    return Ok(false);
+                }
+                let arg = values[0].load_scalar(fx)?;
+                if fx.tcx.sess.target.arch == rustc_target::spec::Arch::AArch64 {
+                    let arm = match (op, ty) {
+                        ("frecpe", Type::F32) => ArmOp::FrecpeS32,
+                        ("frecpe", Type::F64) => ArmOp::FrecpeD64,
+                        (_, Type::F32) => ArmOp::FrsqrteS32,
+                        _ => ArmOp::FrsqrteD64,
+                    };
+                    let r = fx.b.arm(arm, &[arg]);
+                    crate::simd::write_scalar(fx, dest, r)?;
+                    return Ok(true);
+                }
+                let one_bits = if ty == Type::F32 {
+                    f32::to_bits(1.0) as u64
+                } else {
+                    f64::to_bits(1.0)
+                };
+                let one = fx.b.fconst(ty, one_bits);
+                let result = if op == "frecpe" {
+                    fx.b.binary(BinaryOp::Fdiv, one, arg)
+                } else {
+                    let sq = fx.b.unary(nanorust_ir::UnaryOp::Sqrt, arg);
+                    fx.b.binary(BinaryOp::Fdiv, one, sq)
+                };
+                crate::simd::write_scalar(fx, dest, result)?;
+                return Ok(true);
+            }
             let Some(shape) = shape(vector_str) else {
                 return Ok(false);
             };
@@ -1184,6 +1229,53 @@ pub fn lower_neon<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, values: &[CVa
             "fcvtns" | "fcvtnu" | "fcvtps" | "fcvtpu" | "fcvtms" | "fcvtmu" | "fcvtzs" | "fcvtzu" | "fcvtas" | "fcvtau",
             [result_str, source_str],
         ) => {
+            if let (Some(result_ty), Some(source_ty)) = (scalar_type(result_str), scalar_float_type(source_str)) {
+                if values.len() != 1 {
+                    return Ok(false);
+                }
+                let arg = values[0].load_scalar(fx)?;
+                if fx.tcx.sess.target.arch == rustc_target::spec::Arch::AArch64 && result_ty.bytes() == source_ty.bytes() {
+                    let arm = match (op, source_ty) {
+                        ("fcvtns", Type::F32) => Some(ArmOp::FcvtnsS32),
+                        ("fcvtns", Type::F64) => Some(ArmOp::FcvtnsD64),
+                        ("fcvtnu", Type::F32) => Some(ArmOp::FcvtnuS32),
+                        ("fcvtnu", Type::F64) => Some(ArmOp::FcvtnuD64),
+                        ("fcvtps", Type::F32) => Some(ArmOp::FcvtpsS32),
+                        ("fcvtps", Type::F64) => Some(ArmOp::FcvtpsD64),
+                        ("fcvtpu", Type::F32) => Some(ArmOp::FcvtpuS32),
+                        ("fcvtpu", Type::F64) => Some(ArmOp::FcvtpuD64),
+                        ("fcvtms", Type::F32) => Some(ArmOp::FcvtmsS32),
+                        ("fcvtms", Type::F64) => Some(ArmOp::FcvtmsD64),
+                        ("fcvtmu", Type::F32) => Some(ArmOp::FcvtmuS32),
+                        ("fcvtmu", Type::F64) => Some(ArmOp::FcvtmuD64),
+                        ("fcvtzs", Type::F32) => Some(ArmOp::FcvtzsS32),
+                        ("fcvtzs", Type::F64) => Some(ArmOp::FcvtzsD64),
+                        ("fcvtzu", Type::F32) => Some(ArmOp::FcvtzuS32),
+                        ("fcvtzu", Type::F64) => Some(ArmOp::FcvtzuD64),
+                        ("fcvtas", Type::F32) => Some(ArmOp::FcvtasS32),
+                        ("fcvtas", Type::F64) => Some(ArmOp::FcvtasD64),
+                        ("fcvtau", Type::F32) => Some(ArmOp::FcvtauS32),
+                        ("fcvtau", Type::F64) => Some(ArmOp::FcvtauD64),
+                        _ => None,
+                    };
+                    if let Some(arm) = arm {
+                        let r = fx.b.arm(arm, &[arg]);
+                        crate::simd::write_scalar(fx, dest, r)?;
+                        return Ok(true);
+                    }
+                }
+                let rounded = match op {
+                    "fcvtns" | "fcvtnu" => fx.b.unary(nanorust_ir::UnaryOp::Nearest, arg),
+                    "fcvtps" | "fcvtpu" => fx.b.unary(nanorust_ir::UnaryOp::Ceil, arg),
+                    "fcvtms" | "fcvtmu" => fx.b.unary(nanorust_ir::UnaryOp::Floor, arg),
+                    "fcvtzs" | "fcvtzu" => fx.b.unary(nanorust_ir::UnaryOp::Ftrunc, arg),
+                    _ => arg,
+                };
+                let cast_op = if op.ends_with('s') { CastOp::FtoSSat } else { CastOp::FtoUSat };
+                let converted = fx.b.cast(cast_op, result_ty, rounded);
+                crate::simd::write_scalar(fx, dest, converted)?;
+                return Ok(true);
+            }
             let Some(result_shape) = shape(result_str) else {
                 return Ok(false);
             };
@@ -1379,11 +1471,21 @@ pub fn lower_neon<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, values: &[CVa
                         return Ok(true);
                     }
                     if bytes == 8 && dest.layout.size.bytes() == 8 {
-                        let a = load_v64(fx, values[0])?;
-                        let b = load_v64(fx, values[1])?;
-                        let r = fx.b.arm(arm, &[a, b]);
-                        write_v64(fx, dest, r)?;
-                        return Ok(true);
+                        let arm8 = match arm {
+                            ArmOp::Fmaxp32 => Some(ArmOp::Fmaxp32x2),
+                            ArmOp::Fminp32 => Some(ArmOp::Fminp32x2),
+                            ArmOp::Fmaxnmp32 => Some(ArmOp::Fmaxnmp32x2),
+                            ArmOp::Fminnmp32 => Some(ArmOp::Fminnmp32x2),
+                            ArmOp::Fmaxp64 | ArmOp::Fminp64 | ArmOp::Fmaxnmp64 | ArmOp::Fminnmp64 => None,
+                            other => Some(other),
+                        };
+                        if let Some(arm8) = arm8 {
+                            let a = load_v64(fx, values[0])?;
+                            let b = load_v64(fx, values[1])?;
+                            let r = fx.b.arm(arm8, &[a, b]);
+                            write_v64(fx, dest, r)?;
+                            return Ok(true);
+                        }
                     }
                 }
             }

@@ -433,6 +433,36 @@ pub enum MInst {
         src: Reg,
         mode: u8,
     },
+    RoundScalarVec {
+        precision: Precision,
+        dst: Reg,
+        src: Reg,
+        mode: u8,
+    },
+    RoundPacked {
+        precision: Precision,
+        dst: Reg,
+        src: Reg,
+        mode: u8,
+    },
+    CvtFloatToIntRound {
+        width: Width,
+        precision: Precision,
+        dst: Reg,
+        src: Reg,
+    },
+    CvtPackedFloatToInt {
+        precision: Precision,
+        truncate: bool,
+        dst: Reg,
+        src: Reg,
+    },
+    VexVarShiftD {
+        arithmetic: bool,
+        dst: Reg,
+        src: Reg,
+        count: Reg,
+    },
     Logic {
         op: LogicOp,
         precision: Precision,
@@ -612,8 +642,11 @@ impl MInst {
             | MInst::MovFromXmm { dst, src, .. }
             | MInst::CvtIntToFloat { dst, src, .. }
             | MInst::CvtFloatToInt { dst, src, .. }
+            | MInst::CvtFloatToIntRound { dst, src, .. }
+            | MInst::CvtPackedFloatToInt { dst, src, .. }
             | MInst::CvtFloatToFloat { dst, src, .. }
             | MInst::FloatRound { dst, src, .. }
+            | MInst::RoundPacked { dst, src, .. }
             | MInst::ImulImm { dst, src, .. } => {
                 f(src, Use);
                 f(dst, Def);
@@ -644,9 +677,14 @@ impl MInst {
                 f(src, Use);
                 f(dst, Def);
             }
-            MInst::Punpcklqdq { dst, src } | MInst::Movhlps { dst, src } => {
+            MInst::Punpcklqdq { dst, src } | MInst::Movhlps { dst, src } | MInst::RoundScalarVec { dst, src, .. } => {
                 f(dst, Mod);
                 f(src, Use);
+            }
+            MInst::VexVarShiftD { dst, src, count, .. } => {
+                f(src, Use);
+                f(count, Use);
+                f(dst, Def);
             }
             MInst::Imul { dst, src, .. }
             | MInst::Cmov { dst, src, .. }
@@ -788,8 +826,13 @@ impl MInst {
             | MInst::MovFromXmm { .. }
             | MInst::CvtIntToFloat { .. }
             | MInst::CvtFloatToInt { .. }
+            | MInst::CvtFloatToIntRound { .. }
+            | MInst::CvtPackedFloatToInt { .. }
             | MInst::CvtFloatToFloat { .. }
             | MInst::FloatRound { .. }
+            | MInst::RoundScalarVec { .. }
+            | MInst::RoundPacked { .. }
+            | MInst::VexVarShiftD { .. }
             | MInst::Sse { .. }
             | MInst::Logic { .. }
             | MInst::CmpScalar { .. }
@@ -815,6 +858,7 @@ impl MInst {
             | MInst::DoubleShift { dst, src, .. }
             | MInst::Punpcklqdq { dst, src }
             | MInst::Movhlps { dst, src }
+            | MInst::RoundScalarVec { dst, src, .. }
             | MInst::Pinsrw { dst, src, .. }
             | MInst::Pinsr { dst, src, .. }
             | MInst::Crc32 { dst, src, .. } => {
@@ -838,8 +882,11 @@ impl MInst {
             | MInst::MovFromXmm { dst, src, .. }
             | MInst::CvtIntToFloat { dst, src, .. }
             | MInst::CvtFloatToInt { dst, src, .. }
+            | MInst::CvtFloatToIntRound { dst, src, .. }
+            | MInst::CvtPackedFloatToInt { dst, src, .. }
             | MInst::CvtFloatToFloat { dst, src, .. }
             | MInst::FloatRound { dst, src, .. }
+            | MInst::RoundPacked { dst, src, .. }
             | MInst::ImulImm { dst, src, .. }
             | MInst::BitScan { dst, src, .. }
             | MInst::Pextrw { dst, src, .. }
@@ -928,8 +975,11 @@ impl MInst {
             | MInst::MovFromXmm { .. }
             | MInst::CvtIntToFloat { .. }
             | MInst::CvtFloatToInt { .. }
+            | MInst::CvtFloatToIntRound { .. }
+            | MInst::CvtPackedFloatToInt { .. }
             | MInst::CvtFloatToFloat { .. }
             | MInst::FloatRound { .. }
+            | MInst::RoundPacked { .. }
             | MInst::ImulImm { .. }
             | MInst::BitScan { .. }
             | MInst::Pextrw { .. }
@@ -980,6 +1030,7 @@ impl MInst {
             | MInst::DoubleShift { .. }
             | MInst::Punpcklqdq { .. }
             | MInst::Movhlps { .. }
+            | MInst::RoundScalarVec { .. }
             | MInst::Pinsrw { .. }
             | MInst::Pinsr { .. }
             | MInst::Crc32 { .. } => (gpr_bit(pregs[0]) | gpr_bit(pregs[1]), 0),
@@ -1024,8 +1075,11 @@ impl MachInst for MInst {
             | MInst::MovFromXmm { dst, src, .. }
             | MInst::CvtIntToFloat { dst, src, .. }
             | MInst::CvtFloatToInt { dst, src, .. }
+            | MInst::CvtFloatToIntRound { dst, src, .. }
+            | MInst::CvtPackedFloatToInt { dst, src, .. }
             | MInst::CvtFloatToFloat { dst, src, .. }
             | MInst::FloatRound { dst, src, .. }
+            | MInst::RoundPacked { dst, src, .. }
             | MInst::ImulImm { dst, src, .. }
             | MInst::BitScan { dst, src, .. }
             | MInst::Pextrw { dst, src, .. }
@@ -1083,6 +1137,7 @@ impl MachInst for MInst {
             | MInst::DoubleShift { dst, src, .. }
             | MInst::Punpcklqdq { dst, src }
             | MInst::Movhlps { dst, src }
+            | MInst::RoundScalarVec { dst, src, .. }
             | MInst::Pinsrw { dst, src, .. }
             | MInst::Pinsr { dst, src, .. }
             | MInst::Crc32 { dst, src, .. } => {
@@ -1182,6 +1237,11 @@ impl MachInst for MInst {
                 operands.push(Operand::mod_of(gpr_reg(Gpr::Rdi)));
                 operands.push(Operand::mod_of(gpr_reg(Gpr::Rsi)));
                 operands.push(Operand::mod_of(gpr_reg(Gpr::Rcx)));
+            }
+            MInst::VexVarShiftD { dst, src, count, .. } => {
+                operands.push(Operand::use_of(src));
+                operands.push(Operand::use_of(count));
+                operands.push(Operand::def_of(dst));
             }
             MInst::RepStosb => {
                 operands.push(Operand::mod_of(gpr_reg(Gpr::Rdi)));

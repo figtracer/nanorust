@@ -48,6 +48,17 @@ impl Lower<'_> {
             return self.lower_binary_wide(inst, op, args);
         }
         let dst = self.result(inst, 0).one();
+        if op == BinaryOp::Band
+            && ty == Type::I8
+            && let Some((x, bit)) = self.try_absorbed_var_bt(args)
+        {
+            self.emit_var_bt(x, bit)?;
+            self.push(MInst::Setcc {
+                cond: Cond::B,
+                dst: virt(dst),
+            });
+            return Ok(());
+        }
         if let Some((base, index, pre_scale, scale, disp)) = self.scaled_add(inst) {
             let base = self.get_one(base)?;
             let index = self.get_one(index)?;
@@ -1836,12 +1847,17 @@ impl Lower<'_> {
             }) if int_or_ptr && self.use_count(args[0]) == 1 && self.fused_icmp_before(args[0]) => Some((*code, *compared)),
             _ => None,
         };
-        if let Some((code, compared)) = fused
+        let has_absorbed_cond = ty != Type::V128 && self.absorbed_band_of(self.body.resolve(args[0])).is_some();
+        if (fused.is_some() || has_absorbed_cond)
+            && int_or_ptr
             && ty != Type::I128
             && let (Some(ct), Some(cf)) = (self.const_of(args[1]), self.const_of(args[2]))
             && ((ct == 1 && cf == 0) || (ct == 0 && cf == 1))
         {
-            let flag = self.emit_icmp(code, compared)?;
+            let flag = match fused {
+                Some((code, compared)) => self.emit_icmp(code, compared)?,
+                None => self.emit_cond_flag(args[0])?,
+            };
             let cond = if ct == 1 { flag } else { flag.invert() };
             let dst = self.result(inst, 0).one();
             if ty == Type::I8 {
@@ -1873,31 +1889,11 @@ impl Lower<'_> {
                 let base = self.get_one(base_val)?;
                 let src = self.amode(addr, offset)?;
                 self.copy(RegClass::Int, dst, base);
-                let cc = if let Some((code, compared)) = fused {
-                    let flag = self.emit_icmp(code, compared)?;
-                    if mem_is_true { flag } else { flag.invert() }
-                } else {
-                    let (cond, cond_ty) = if cond_ty == Type::I128 {
-                        let (lo, hi) = self.get_two(args[0])?;
-                        let merged = self.int();
-                        self.copy(RegClass::Int, merged, lo);
-                        self.push(MInst::Alu {
-                            op: AluOp::Or,
-                            width: Width::W64,
-                            dst: virt(merged),
-                            src: virt(hi),
-                        });
-                        (merged, Type::I64)
-                    } else {
-                        (self.get_one(args[0])?, cond_ty)
-                    };
-                    self.push(MInst::Test {
-                        width: int_width(cond_ty),
-                        left: virt(cond),
-                        right: virt(cond),
-                    });
-                    if mem_is_true { Cond::Ne } else { Cond::E }
+                let flag = match fused {
+                    Some((code, compared)) => self.emit_icmp(code, compared)?,
+                    None => self.emit_cond_flag(args[0])?,
                 };
+                let cc = if mem_is_true { flag } else { flag.invert() };
                 self.push(MInst::CmovMem {
                     cond: cc,
                     width: op_width(ty),
@@ -1909,59 +1905,22 @@ impl Lower<'_> {
         }
         let when_true = self.get(args[1])?;
         let when_false = self.get(args[2])?;
-        if let Some((code, compared)) = fused {
-            let flag = self.emit_icmp(code, compared)?;
-            match (self.result(inst, 0), when_true, when_false) {
-                (Vals::Two(lo, hi), Vals::Two(true_lo, true_hi), Vals::Two(false_lo, false_hi)) => {
-                    self.copy(RegClass::Int, lo, false_lo);
-                    self.copy(RegClass::Int, hi, false_hi);
-                    self.push(MInst::Cmov {
-                        cond: flag,
-                        width: Width::W64,
-                        dst: virt(lo),
-                        src: virt(true_lo),
-                    });
-                    self.push(MInst::Cmov {
-                        cond: flag,
-                        width: Width::W64,
-                        dst: virt(hi),
-                        src: virt(true_hi),
-                    });
-                }
-                (Vals::One(dst), Vals::One(when_true), Vals::One(when_false)) => {
-                    let (base, alt, cond) = if self.use_count(args[2]) > 1 && self.use_count(args[1]) == 1 {
-                        (when_true, when_false, flag.invert())
-                    } else {
-                        (when_false, when_true, flag)
-                    };
-                    self.copy(RegClass::Int, dst, base);
-                    self.push(MInst::Cmov {
-                        cond,
-                        width: op_width(ty),
-                        dst: virt(dst),
-                        src: virt(alt),
-                    });
-                }
-                _ => unreachable!("select operands share a shape"),
-            }
-            return Ok(());
-        }
-        let (cond, cond_ty) = if cond_ty == Type::I128 {
-            let (lo, hi) = self.get_two(args[0])?;
-            let merged = self.int();
-            self.copy(RegClass::Int, merged, lo);
-            self.push(MInst::Alu {
-                op: AluOp::Or,
-                width: Width::W64,
-                dst: virt(merged),
-                src: virt(hi),
-            });
-            (merged, Type::I64)
-        } else {
-            (self.get_one(args[0])?, cond_ty)
-        };
         let dst = self.result(inst, 0);
         if ty == Type::V128 {
+            let (cond, cond_ty) = if cond_ty == Type::I128 {
+                let (lo, hi) = self.get_two(args[0])?;
+                let merged = self.int();
+                self.copy(RegClass::Int, merged, lo);
+                self.push(MInst::Alu {
+                    op: AluOp::Or,
+                    width: Width::W64,
+                    dst: virt(merged),
+                    src: virt(hi),
+                });
+                (merged, Type::I64)
+            } else {
+                (self.get_one(args[0])?, cond_ty)
+            };
             self.select_vector(dst.one(), cond, cond_ty, when_true.one(), when_false.one());
             return Ok(());
         }
@@ -1979,13 +1938,12 @@ impl Lower<'_> {
                 dst: virt(false_bits),
                 src: virt(when_false.one()),
             });
-            self.push(MInst::Test {
-                width: int_width(cond_ty),
-                left: virt(cond),
-                right: virt(cond),
-            });
+            let flag = match fused {
+                Some((code, compared)) => self.emit_icmp(code, compared)?,
+                None => self.emit_cond_flag(args[0])?,
+            };
             self.push(MInst::Cmov {
-                cond: Cond::Ne,
+                cond: flag,
                 width: Width::W64,
                 dst: virt(false_bits),
                 src: virt(true_bits),
@@ -2001,38 +1959,34 @@ impl Lower<'_> {
             (Vals::Two(lo, hi), Vals::Two(true_lo, true_hi), Vals::Two(false_lo, false_hi)) => {
                 self.copy(RegClass::Int, lo, false_lo);
                 self.copy(RegClass::Int, hi, false_hi);
-                self.push(MInst::Test {
-                    width: int_width(cond_ty),
-                    left: virt(cond),
-                    right: virt(cond),
-                });
+                let flag = match fused {
+                    Some((code, compared)) => self.emit_icmp(code, compared)?,
+                    None => self.emit_cond_flag(args[0])?,
+                };
                 self.push(MInst::Cmov {
-                    cond: Cond::Ne,
+                    cond: flag,
                     width: Width::W64,
                     dst: virt(lo),
                     src: virt(true_lo),
                 });
                 self.push(MInst::Cmov {
-                    cond: Cond::Ne,
+                    cond: flag,
                     width: Width::W64,
                     dst: virt(hi),
                     src: virt(true_hi),
                 });
             }
             (Vals::One(dst), Vals::One(when_true), Vals::One(when_false)) => {
-                let (base, alt, cc) = if self.use_count(args[2]) > 1 && self.use_count(args[1]) == 1 {
-                    (when_true, when_false, Cond::E)
-                } else {
-                    (when_false, when_true, Cond::Ne)
-                };
+                let swap = self.use_count(args[2]) > 1 && self.use_count(args[1]) == 1;
+                let (base, alt) = if swap { (when_true, when_false) } else { (when_false, when_true) };
                 self.copy(RegClass::Int, dst, base);
-                self.push(MInst::Test {
-                    width: int_width(cond_ty),
-                    left: virt(cond),
-                    right: virt(cond),
-                });
+                let flag = match fused {
+                    Some((code, compared)) => self.emit_icmp(code, compared)?,
+                    None => self.emit_cond_flag(args[0])?,
+                };
+                let cond = if swap { flag.invert() } else { flag };
                 self.push(MInst::Cmov {
-                    cond: cc,
+                    cond,
                     width: op_width(ty),
                     dst: virt(dst),
                     src: virt(alt),
@@ -2121,6 +2075,18 @@ impl Lower<'_> {
                 Ok(())
             }
             CastOp::Trunc => {
+                if to == Type::I8
+                    && let Some((_, band_args)) = self.absorbed_band_of(self.body.resolve(arg))
+                    && let Some((x, bit)) = self.try_absorbed_var_bt(band_args)
+                {
+                    let dst = self.result(inst, 0).one();
+                    self.emit_var_bt(x, bit)?;
+                    self.push(MInst::Setcc {
+                        cond: Cond::B,
+                        dst: virt(dst),
+                    });
+                    return Ok(());
+                }
                 let src = match self.get(arg)? {
                     Vals::Two(lo, _) => lo,
                     Vals::One(reg) => reg,

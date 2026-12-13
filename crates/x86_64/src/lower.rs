@@ -109,7 +109,11 @@ const INST_SCALED_ADD: u8 = 1 << 2;
 const VAL_PLAN_OPERAND: u8 = 1 << 0;
 const VAL_ADDR_OVERFLOW: u8 = 1 << 1;
 pub(crate) const VAL_HOISTED: u8 = 1 << 2;
-pub const FRAME_ALIGN_BYTES_MAX: u32 = 1 << 20;
+pub const FRAME_ALIGN_BYTES_MAX: u32 = 1 << 29;
+
+pub fn is_x86_intrinsic_name(name: &str) -> bool {
+    name.starts_with("__nanorust_x86_")
+}
 pub const ADDRESS_FOLD_DEPTH_MAX: u32 = 4;
 pub const LOAD_FOLD_DISTANCE_MAX: usize = 16;
 pub const BLOCK_FORWARD_STEPS_MAX: u32 = 64;
@@ -681,6 +685,7 @@ impl<'a> Lower<'a> {
                         ..
                     }
                     | InstData::Brif { .. }
+                    | InstData::Select { .. }
                     | InstData::InsertLane {
                         lanes: nanorust_ir::Lanes::I64x2,
                         lane: 1,
@@ -803,40 +808,68 @@ impl<'a> Lower<'a> {
                 }
                 continue;
             }
-            let (other, cmp_const) = match body.insts[inst.index()] {
+            let (other, cmp_const, is_cond_use) = match body.insts[inst.index()] {
                 InstData::Icmp {
                     cond: nanorust_ir::IntCC::Eq | nanorust_ir::IntCC::Ne,
                     args,
                 } => {
                     if let Some(c) = lower.const_of(args[1]) {
-                        (args[0], Some(c))
+                        (args[0], Some(c), false)
                     } else if let Some(c) = lower.const_of(args[0]) {
-                        (args[1], Some(c))
+                        (args[1], Some(c), false)
                     } else {
                         continue;
                     }
                 }
-                InstData::Brif { cond, .. } => (cond, Some(0)),
+                InstData::Brif { cond, .. } => (cond, Some(0), true),
+                InstData::Select { args } if lower.value_type(args[1]) != Type::V128 => (args[0], Some(0), true),
                 _ => continue,
             };
             let other = body.resolve(other);
-            let ValueDef::Result(band_inst, 0) = body.values[other.index()].def else {
-                continue;
-            };
-            let InstData::Binary {
-                op: nanorust_ir::BinaryOp::Band,
-                args: band_args,
-            } = body.insts[band_inst.index()]
-            else {
+            let ValueDef::Result(first_inst, 0) = body.values[other.index()].def else {
                 continue;
             };
             if lower.use_count(other) != 1
-                || (lower.s.inst_flags[band_inst.index()] & INST_ABSORBED) != 0
+                || (lower.s.inst_flags[first_inst.index()] & INST_ABSORBED) != 0
                 || (lower.s.val_flags[other.index()] & VAL_PLAN_OPERAND) != 0
             {
                 continue;
             }
-            let ty = lower.value_type(other);
+            let (outer_trunc, band_val, band_inst, band_args) = match body.insts[first_inst.index()] {
+                InstData::Binary {
+                    op: nanorust_ir::BinaryOp::Band,
+                    args: band_args,
+                } => (None, other, first_inst, band_args),
+                InstData::Cast {
+                    op: nanorust_ir::CastOp::Trunc,
+                    arg,
+                    ..
+                } if cmp_const == Some(0) && lower.value_type(other) == Type::I8 => {
+                    let inner = body.resolve(arg);
+                    if lower.use_count(inner) != 1 || (lower.s.val_flags[inner.index()] & VAL_PLAN_OPERAND) != 0 {
+                        continue;
+                    }
+                    let ValueDef::Result(b_inst, 0) = body.values[inner.index()].def else {
+                        continue;
+                    };
+                    if (lower.s.inst_flags[b_inst.index()] & INST_ABSORBED) != 0 {
+                        continue;
+                    }
+                    let InstData::Binary {
+                        op: nanorust_ir::BinaryOp::Band,
+                        args: band_args,
+                    } = body.insts[b_inst.index()]
+                    else {
+                        continue;
+                    };
+                    if lower.const_of(band_args[0]) != Some(1) && lower.const_of(band_args[1]) != Some(1) {
+                        continue;
+                    }
+                    (Some(first_inst), inner, b_inst, band_args)
+                }
+                _ => continue,
+            };
+            let ty = lower.value_type(band_val);
             if cmp_const != Some(0) {
                 if ty == Type::I128 {
                     continue;
@@ -862,7 +895,7 @@ impl<'a> Lower<'a> {
                 }
             }
             if ty == Type::I128 {
-                if matches!(body.insts[inst.index()], InstData::Brif { .. }) {
+                if is_cond_use {
                     continue;
                 }
                 let mask = lower.const_of(band_args[1]).or_else(|| lower.const_of(band_args[0]));
@@ -875,25 +908,55 @@ impl<'a> Lower<'a> {
                     continue;
                 }
             }
+            if let Some(t_inst) = outer_trunc {
+                lower.s.inst_flags[t_inst.index()] |= INST_ABSORBED;
+            }
             lower.s.inst_flags[band_inst.index()] |= INST_ABSORBED;
-            if matches!(ty, Type::I32 | Type::I64) && cmp_const == Some(0) && !matches!(body.insts[inst.index()], InstData::Brif { .. }) {
+            if matches!(ty, Type::I8 | Type::I16 | Type::I32 | Type::I64) && cmp_const == Some(0) {
                 let mut absorbed_shift = false;
                 for (a, b) in [(band_args[0], band_args[1]), (band_args[1], band_args[0])] {
                     if lower.const_of(b) == Some(1) {
                         let ar = body.resolve(a);
                         if lower.use_count(ar) == 1
-                            && let ValueDef::Result(sh_inst, 0) = body.values[ar.index()].def
-                            && (lower.s.inst_flags[sh_inst.index()] & INST_ABSORBED) == 0
-                            && let InstData::Binary {
-                                op: nanorust_ir::BinaryOp::Ushr | nanorust_ir::BinaryOp::Sshr,
-                                args: sh_args,
-                            } = body.insts[sh_inst.index()]
-                            && lower.const_of(sh_args[1]).is_none()
-                            && lower.value_type(sh_args[1]) != Type::I128
+                            && let ValueDef::Result(sh_or_trunc, 0) = body.values[ar.index()].def
+                            && (lower.s.inst_flags[sh_or_trunc.index()] & INST_ABSORBED) == 0
                         {
-                            lower.s.inst_flags[sh_inst.index()] |= INST_ABSORBED;
-                            absorbed_shift = true;
-                            break;
+                            match body.insts[sh_or_trunc.index()] {
+                                InstData::Binary {
+                                    op: nanorust_ir::BinaryOp::Ushr | nanorust_ir::BinaryOp::Sshr,
+                                    args: sh_args,
+                                } if lower.const_of(sh_args[1]).is_none() && lower.value_type(sh_args[1]) != Type::I128 => {
+                                    lower.s.inst_flags[sh_or_trunc.index()] |= INST_ABSORBED;
+                                    lower.absorb_bt_bit_mask(sh_args[0], sh_args[1]);
+                                    absorbed_shift = true;
+                                    break;
+                                }
+                                InstData::Cast {
+                                    op: nanorust_ir::CastOp::Trunc,
+                                    arg: inner_sh,
+                                    ..
+                                } if ty == Type::I8 => {
+                                    let sr = body.resolve(inner_sh);
+                                    if lower.use_count(sr) == 1
+                                        && matches!(lower.value_type(sr), Type::I16 | Type::I32 | Type::I64)
+                                        && let ValueDef::Result(sh_inst, 0) = body.values[sr.index()].def
+                                        && (lower.s.inst_flags[sh_inst.index()] & INST_ABSORBED) == 0
+                                        && let InstData::Binary {
+                                            op: nanorust_ir::BinaryOp::Ushr | nanorust_ir::BinaryOp::Sshr,
+                                            args: sh_args,
+                                        } = body.insts[sh_inst.index()]
+                                        && lower.const_of(sh_args[1]).is_none()
+                                        && lower.value_type(sh_args[1]) != Type::I128
+                                    {
+                                        lower.s.inst_flags[sh_or_trunc.index()] |= INST_ABSORBED;
+                                        lower.s.inst_flags[sh_inst.index()] |= INST_ABSORBED;
+                                        lower.absorb_bt_bit_mask(sh_args[0], sh_args[1]);
+                                        absorbed_shift = true;
+                                        break;
+                                    }
+                                }
+                                _ => {}
+                            }
                         }
                     }
                 }
@@ -912,87 +975,200 @@ impl<'a> Lower<'a> {
                             && lower.value_type(sh_args[1]) != Type::I128
                         {
                             lower.s.inst_flags[sh_inst.index()] |= INST_ABSORBED;
+                            lower.absorb_bt_bit_mask(band_val, sh_args[1]);
                             break;
                         }
                     }
                 }
             }
         }
-        if lower.features & nanorust_ir::features::POPCNT == 0 {
-            for &block in &body.layout {
-                for &inst in &body.blocks[block.index()].insts {
-                    if (lower.s.inst_flags[inst.index()] & INST_ABSORBED) != 0 {
-                        continue;
-                    }
-                    let InstData::Icmp { cond, args } = body.insts[inst.index()] else {
-                        continue;
-                    };
-                    if !matches!(cond, IntCC::Eq | IntCC::Ne) {
-                        continue;
-                    }
-                    let cand = if lower.const_of(args[1]) == Some(1) {
-                        args[0]
-                    } else if lower.const_of(args[0]) == Some(1) {
-                        args[1]
-                    } else {
-                        continue;
-                    };
-                    let cand = body.resolve(cand);
-                    if lower.use_count(cand) != 1 {
-                        continue;
-                    }
-                    let ValueDef::Result(first_inst, 0) = body.values[cand.index()].def else {
-                        continue;
-                    };
-                    if (lower.s.inst_flags[first_inst.index()] & INST_ABSORBED) != 0
-                        || !body.blocks[block.index()].insts.contains(&first_inst)
-                    {
-                        continue;
-                    }
-                    let (cast_inst, pop_inst) = match body.insts[first_inst.index()] {
-                        InstData::Unary {
-                            op: nanorust_ir::UnaryOp::Popcnt,
-                            ..
-                        } => (None, first_inst),
-                        InstData::Cast {
-                            op: nanorust_ir::CastOp::Trunc | nanorust_ir::CastOp::Zext,
-                            arg,
-                            ..
-                        } => {
-                            let inner = body.resolve(arg);
-                            if lower.use_count(inner) != 1 {
-                                continue;
-                            }
-                            let ValueDef::Result(p_inst, 0) = body.values[inner.index()].def else {
-                                continue;
-                            };
-                            if (lower.s.inst_flags[p_inst.index()] & INST_ABSORBED) != 0
-                                || !body.blocks[block.index()].insts.contains(&p_inst)
-                                || !matches!(
-                                    body.insts[p_inst.index()],
-                                    InstData::Unary {
-                                        op: nanorust_ir::UnaryOp::Popcnt,
-                                        ..
-                                    }
-                                )
-                            {
-                                continue;
-                            }
-                            (Some(first_inst), p_inst)
-                        }
-                        _ => continue,
-                    };
-                    let InstData::Unary { arg: pop_arg, .. } = body.insts[pop_inst.index()] else {
-                        unreachable!();
-                    };
-                    if !matches!(lower.value_type(pop_arg), Type::I8 | Type::I16 | Type::I32 | Type::I64) {
-                        continue;
-                    }
-                    if let Some(c_inst) = cast_inst {
-                        lower.s.inst_flags[c_inst.index()] |= INST_ABSORBED;
-                    }
-                    lower.s.inst_flags[pop_inst.index()] |= INST_ABSORBED;
+        for &block in &body.layout {
+            for &inst in &body.blocks[block.index()].insts {
+                if (lower.s.inst_flags[inst.index()] & INST_ABSORBED) != 0 {
+                    continue;
                 }
+                match body.insts[inst.index()] {
+                    InstData::Cast {
+                        op: nanorust_ir::CastOp::Trunc,
+                        arg,
+                        ..
+                    } if lower.value_type(body.inst_results(inst)[0]) == Type::I8 => {
+                        let br = body.resolve(arg);
+                        if lower.use_count(br) != 1 || (lower.s.val_flags[br.index()] & VAL_PLAN_OPERAND) != 0 {
+                            continue;
+                        }
+                        let ValueDef::Result(band_inst, 0) = body.values[br.index()].def else {
+                            continue;
+                        };
+                        if (lower.s.inst_flags[band_inst.index()] & INST_ABSORBED) != 0
+                            || !body.blocks[block.index()].insts.contains(&band_inst)
+                        {
+                            continue;
+                        }
+                        let InstData::Binary {
+                            op: nanorust_ir::BinaryOp::Band,
+                            args: band_args,
+                        } = body.insts[band_inst.index()]
+                        else {
+                            continue;
+                        };
+                        if !matches!(lower.value_type(br), Type::I16 | Type::I32 | Type::I64) {
+                            continue;
+                        }
+                        for (a, b) in [(band_args[0], band_args[1]), (band_args[1], band_args[0])] {
+                            if lower.const_of(b) == Some(1) {
+                                let sr = body.resolve(a);
+                                if lower.use_count(sr) == 1
+                                    && let ValueDef::Result(sh_inst, 0) = body.values[sr.index()].def
+                                    && (lower.s.inst_flags[sh_inst.index()] & INST_ABSORBED) == 0
+                                    && body.blocks[block.index()].insts.contains(&sh_inst)
+                                    && let InstData::Binary {
+                                        op: nanorust_ir::BinaryOp::Ushr | nanorust_ir::BinaryOp::Sshr,
+                                        args: sh_args,
+                                    } = body.insts[sh_inst.index()]
+                                    && lower.const_of(sh_args[1]).is_none()
+                                    && lower.value_type(sh_args[1]) != Type::I128
+                                {
+                                    lower.s.inst_flags[band_inst.index()] |= INST_ABSORBED;
+                                    lower.s.inst_flags[sh_inst.index()] |= INST_ABSORBED;
+                                    lower.absorb_bt_bit_mask(sh_args[0], sh_args[1]);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    InstData::Binary {
+                        op: nanorust_ir::BinaryOp::Band,
+                        args: band_args,
+                    } if lower.value_type(body.inst_results(inst)[0]) == Type::I8 => {
+                        for (a, b) in [(band_args[0], band_args[1]), (band_args[1], band_args[0])] {
+                            if lower.const_of(b) == Some(1) {
+                                let ar = body.resolve(a);
+                                if lower.use_count(ar) == 1
+                                    && let ValueDef::Result(sh_or_trunc, 0) = body.values[ar.index()].def
+                                    && (lower.s.inst_flags[sh_or_trunc.index()] & INST_ABSORBED) == 0
+                                    && body.blocks[block.index()].insts.contains(&sh_or_trunc)
+                                {
+                                    match body.insts[sh_or_trunc.index()] {
+                                        InstData::Binary {
+                                            op: nanorust_ir::BinaryOp::Ushr | nanorust_ir::BinaryOp::Sshr,
+                                            args: sh_args,
+                                        } if lower.const_of(sh_args[1]).is_none() && lower.value_type(sh_args[1]) != Type::I128 => {
+                                            lower.s.inst_flags[sh_or_trunc.index()] |= INST_ABSORBED;
+                                            lower.absorb_bt_bit_mask(sh_args[0], sh_args[1]);
+                                            break;
+                                        }
+                                        InstData::Cast {
+                                            op: nanorust_ir::CastOp::Trunc,
+                                            arg: inner_sh,
+                                            ..
+                                        } => {
+                                            let sr = body.resolve(inner_sh);
+                                            if lower.use_count(sr) == 1
+                                                && matches!(lower.value_type(sr), Type::I16 | Type::I32 | Type::I64)
+                                                && let ValueDef::Result(sh_inst, 0) = body.values[sr.index()].def
+                                                && (lower.s.inst_flags[sh_inst.index()] & INST_ABSORBED) == 0
+                                                && body.blocks[block.index()].insts.contains(&sh_inst)
+                                                && let InstData::Binary {
+                                                    op: nanorust_ir::BinaryOp::Ushr | nanorust_ir::BinaryOp::Sshr,
+                                                    args: sh_args,
+                                                } = body.insts[sh_inst.index()]
+                                                && lower.const_of(sh_args[1]).is_none()
+                                                && lower.value_type(sh_args[1]) != Type::I128
+                                            {
+                                                lower.s.inst_flags[sh_or_trunc.index()] |= INST_ABSORBED;
+                                                lower.s.inst_flags[sh_inst.index()] |= INST_ABSORBED;
+                                                lower.absorb_bt_bit_mask(sh_args[0], sh_args[1]);
+                                                break;
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for &block in &body.layout {
+            for &inst in &body.blocks[block.index()].insts {
+                if (lower.s.inst_flags[inst.index()] & INST_ABSORBED) != 0 {
+                    continue;
+                }
+                let InstData::Icmp { cond, args } = body.insts[inst.index()] else {
+                    continue;
+                };
+                if !matches!(cond, IntCC::Eq | IntCC::Ne) {
+                    continue;
+                }
+                let cand = if lower.const_of(args[1]) == Some(1) {
+                    args[0]
+                } else if lower.const_of(args[0]) == Some(1) {
+                    args[1]
+                } else {
+                    continue;
+                };
+                let cand = body.resolve(cand);
+                if lower.use_count(cand) != 1 {
+                    continue;
+                }
+                let ValueDef::Result(first_inst, 0) = body.values[cand.index()].def else {
+                    continue;
+                };
+                if (lower.s.inst_flags[first_inst.index()] & INST_ABSORBED) != 0 || !body.blocks[block.index()].insts.contains(&first_inst)
+                {
+                    continue;
+                }
+                let (cast_inst, pop_inst) = match body.insts[first_inst.index()] {
+                    InstData::Unary {
+                        op: nanorust_ir::UnaryOp::Popcnt,
+                        ..
+                    } => (None, first_inst),
+                    InstData::Cast {
+                        op: nanorust_ir::CastOp::Trunc | nanorust_ir::CastOp::Zext,
+                        arg,
+                        ..
+                    } => {
+                        let inner = body.resolve(arg);
+                        if lower.use_count(inner) != 1 {
+                            continue;
+                        }
+                        let ValueDef::Result(p_inst, 0) = body.values[inner.index()].def else {
+                            continue;
+                        };
+                        if (lower.s.inst_flags[p_inst.index()] & INST_ABSORBED) != 0
+                            || !body.blocks[block.index()].insts.contains(&p_inst)
+                            || !matches!(
+                                body.insts[p_inst.index()],
+                                InstData::Unary {
+                                    op: nanorust_ir::UnaryOp::Popcnt,
+                                    ..
+                                }
+                            )
+                        {
+                            continue;
+                        }
+                        (Some(first_inst), p_inst)
+                    }
+                    _ => continue,
+                };
+                let InstData::Unary { arg: pop_arg, .. } = body.insts[pop_inst.index()] else {
+                    unreachable!();
+                };
+                let absorb = match lower.value_type(pop_arg) {
+                    Type::I128 => true,
+                    Type::I8 | Type::I16 | Type::I32 | Type::I64 => lower.features & nanorust_ir::features::POPCNT == 0,
+                    _ => false,
+                };
+                if !absorb {
+                    continue;
+                }
+                if let Some(c_inst) = cast_inst {
+                    lower.s.inst_flags[c_inst.index()] |= INST_ABSORBED;
+                }
+                lower.s.inst_flags[pop_inst.index()] |= INST_ABSORBED;
             }
         }
         for &(sa_inst, base, index, _, _, _) in &lower.s.scaled_adds {
@@ -1200,15 +1376,14 @@ impl<'a> Lower<'a> {
                 *slot += 1;
             }
             for &inst in &body.blocks[b].insts {
-                if matches!(
-                    body.insts[inst.index()],
-                    InstData::Call { .. }
-                        | InstData::TailCall { .. }
-                        | InstData::Invoke { .. }
-                        | InstData::Memcpy { .. }
-                        | InstData::Memmove { .. }
-                        | InstData::Memset { .. }
-                ) {
+                let has_call = match body.insts[inst.index()] {
+                    InstData::Call { callee, .. } | InstData::TailCall { callee, .. } => {
+                        !matches!(callee, Callee::Direct(func) if is_x86_intrinsic_name(&self.module.func(func).name))
+                    }
+                    InstData::Invoke { .. } | InstData::Memcpy { .. } | InstData::Memmove { .. } | InstData::Memset { .. } => true,
+                    _ => false,
+                };
+                if has_call {
                     block_has_call[b] = true;
                     break;
                 }
@@ -2120,6 +2295,7 @@ impl<'a> Lower<'a> {
             if index + 2 == insts.len()
                 && self.s.allow_tail_calls
                 && let InstData::Call { callee, args } = body.insts[inst.index()]
+                && !matches!(callee, Callee::Direct(func) if is_x86_intrinsic_name(&self.module.func(func).name))
             {
                 match body.insts[insts[index + 1].index()] {
                     InstData::Return { args: ret_args } => {
@@ -3465,15 +3641,14 @@ impl<'a> Lower<'a> {
         }
         let mut uses_base = false;
         for &other in rest {
-            if matches!(
-                self.body.insts[other.index()],
-                InstData::Call { .. }
-                    | InstData::TailCall { .. }
-                    | InstData::Invoke { .. }
-                    | InstData::Trap
-                    | InstData::Unreachable
-                    | InstData::Return { .. }
-            ) {
+            let blocks_sink = match self.body.insts[other.index()] {
+                InstData::Call { callee, .. } | InstData::TailCall { callee, .. } => {
+                    !matches!(callee, Callee::Direct(func) if is_x86_intrinsic_name(&self.module.func(func).name))
+                }
+                InstData::Invoke { .. } | InstData::Trap | InstData::Unreachable | InstData::Return { .. } => true,
+                _ => false,
+            };
+            if blocks_sink {
                 return false;
             }
             let mut uses_result = false;
@@ -3762,6 +3937,42 @@ impl<'a> Lower<'a> {
         self.push(MInst::Jmp { target });
         self.end();
         Ok(())
+    }
+
+    fn absorb_bt_bit_mask(&mut self, x: Value, bit: Value) {
+        let need_mask: u128 = match self.value_type(x) {
+            Type::I64 | Type::Ptr => 63,
+            Type::I32 => 31,
+            _ => return,
+        };
+        let br = self.body.resolve(bit);
+        if self.use_count(br) != 1 || (self.s.val_flags[br.index()] & VAL_PLAN_OPERAND) != 0 {
+            return;
+        }
+        let ValueDef::Result(mask_inst, 0) = self.body.values[br.index()].def else {
+            return;
+        };
+        if (self.s.inst_flags[mask_inst.index()] & INST_ABSORBED) != 0 {
+            return;
+        }
+        if let InstData::Binary {
+            op: nanorust_ir::BinaryOp::Band,
+            args: margs,
+        } = self.body.insts[mask_inst.index()]
+        {
+            let other = if self.const_of(margs[1]) == Some(need_mask) {
+                Some(margs[0])
+            } else if self.const_of(margs[0]) == Some(need_mask) {
+                Some(margs[1])
+            } else {
+                None
+            };
+            if let Some(o) = other
+                && self.value_type(o) != Type::I128
+            {
+                self.s.inst_flags[mask_inst.index()] |= INST_ABSORBED;
+            }
+        }
     }
 
     pub fn is_absorbed(&self, inst: Inst) -> bool {

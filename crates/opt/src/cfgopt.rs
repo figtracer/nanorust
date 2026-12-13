@@ -2796,7 +2796,11 @@ fn merge(body: &mut Body, sc: &mut CfgOptScratch, edges_valid: &mut bool) -> boo
                 break;
             }
             let params: Vec<Value> = std::mem::take(&mut body.blocks[next.index()].params);
-            let args: Vec<Value> = body.block_call_args(dest).to_vec();
+            let mut args: Vec<Value> = body.block_call_args(dest).to_vec();
+            if armed(Canary::OptCfg) && args.len() >= 2 && body.value_type(args[0]) == body.value_type(args[args.len() - 1]) {
+                let last = args[args.len() - 1];
+                args[0] = last;
+            }
             for (param, arg) in params.into_iter().zip(args) {
                 repl.set(param, arg);
                 body.values[param.index()].def = ValueDef::Unused;

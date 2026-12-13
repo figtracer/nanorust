@@ -349,6 +349,31 @@ fn fmt_sse(inst: &Inst, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match *inst {
         Inst::SseRR { op, precision, dst, src } => write!(f, "{} {dst}, {src}", sse_name(op, precision)),
         Inst::RoundFloat { precision, dst, src, mode } => write!(f, "round{} {dst}, {src}, {mode}", scalar_suffix(precision)),
+        Inst::RoundPacked { precision, dst, src, mode } => write!(f, "round{} {dst}, {src}, {mode}", packed_suffix(precision)),
+        Inst::CvtFloatToIntRound {
+            width,
+            precision,
+            dst,
+            src,
+        } => write!(f, "cvt{}2si {}, {src}", scalar_suffix(precision), gpr(dst, width)),
+        Inst::CvtPackedFloatToInt {
+            precision,
+            truncate,
+            dst,
+            src,
+        } => {
+            let prefix = if truncate { "cvtt" } else { "cvt" };
+            write!(f, "{prefix}{}2dq {dst}, {src}", packed_suffix(precision))
+        }
+        Inst::VexVarShiftD {
+            arithmetic,
+            dst,
+            src,
+            count,
+        } => {
+            let name = if arithmetic { "vpsravd" } else { "vpsrlvd" };
+            write!(f, "{name} {dst}, {src}, {count}")
+        }
         Inst::SseRM { op, precision, dst, src } => write!(f, "{} {dst}, {}", sse_name(op, precision), mem(&src, precision.width())),
         Inst::MovapsRR { dst, src } => write!(f, "movaps {dst}, {src}"),
         Inst::LoadScalar { precision, dst, src } => write!(f, "mov{} {dst}, {}", scalar_suffix(precision), mem(&src, precision.width())),

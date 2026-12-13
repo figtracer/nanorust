@@ -1,7 +1,8 @@
 use crate::lower::{FunctionCx, R, unsupported};
 use crate::place::{CPlace, CValue, CValueInner, is_simd128};
 use nanorust_ir::{
-    ArmOp, BinaryOp, CastOp, FloatCC, IntCC, Lanes as VLanes, MemFlags, OverflowOp, Type, UnaryOp, Value, VectorOp, VectorShiftOp, X86Op,
+    AbiParam, ArmOp, BinaryOp, CallConv, CastOp, FloatCC, FuncId, IntCC, Lanes as VLanes, Linkage, MemFlags, OverflowOp, ParamKind,
+    Signature, Type, UnaryOp, Value, VectorOp, VectorShiftOp, Visibility, X86Op,
 };
 use rustc_abi::BackendRepr;
 use rustc_index::IndexVec;
@@ -1187,6 +1188,29 @@ fn lower_llvm_intrinsic_values<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, 
         | "llvm.x86.avx512.psrav.w.128"
         | "llvm.x86.avx512.psrav.w.256"
         | "llvm.x86.avx512.psrav.w.512" => {
+            if matches!(
+                name,
+                "llvm.x86.avx2.psrlv.d" | "llvm.x86.avx2.psrlv.d.256" | "llvm.x86.avx2.psrav.d" | "llvm.x86.avx2.psrav.d.256"
+            ) && fx.tcx.sess.target.arch == rustc_target::spec::Arch::X86_64
+                && (function_features(fx) & nanorust_ir::features::AVX2) != 0
+                && values.len() == 2
+                && matches!(values[0].layout.size.bytes(), 16 | 32)
+            {
+                let chunks = (values[0].layout.size.bytes() / 16) as usize;
+                let a = load_v128_chunks(fx, values[0], chunks)?;
+                let b = load_v128_chunks(fx, values[1], chunks)?;
+                let intr = if name.contains("psrav") {
+                    "__nanorust_x86_vpsravd"
+                } else {
+                    "__nanorust_x86_vpsrlvd"
+                };
+                let mut out = [a[0]; 4];
+                for c in 0..chunks {
+                    out[c] = call_x86_intrinsic(fx, intr, &[Type::V128, Type::V128], Type::V128, &[a[c], b[c]])?;
+                }
+                store_v128_chunks(fx, dest, chunks, &out[..chunks])?;
+                return Ok(true);
+            }
             let ty = if name.contains("v.w") {
                 Type::I16
             } else if name.contains("v.d") {
@@ -1226,6 +1250,40 @@ fn lower_llvm_intrinsic_values<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, 
         | "llvm.x86.sse41.round.ss"
         | "llvm.x86.sse41.round.sd" => {
             let scalar_form = matches!(name, "llvm.x86.sse41.round.ss" | "llvm.x86.sse41.round.sd");
+            let mode_idx = if scalar_form { 2 } else { 1 };
+            let mode_val = values[mode_idx].load_scalar(fx)?;
+            let const_mode = fx.const_u64(mode_val);
+            if fx.tcx.sess.target.arch == rustc_target::spec::Arch::X86_64
+                && (function_features(fx) & nanorust_ir::features::SSE41) != 0
+                && let Some(m) = const_mode
+            {
+                let imm4 = (m as u8) & 0x0f;
+                let suffix = if name.ends_with(".ss") {
+                    "roundss"
+                } else if name.ends_with(".sd") {
+                    "roundsd"
+                } else if name.contains(".ps") {
+                    "roundps"
+                } else {
+                    "roundpd"
+                };
+                let intr = format!("__nanorust_x86_{suffix}_{imm4:x}");
+                if scalar_form {
+                    let a = load_v128_chunks(fx, values[0], 1)?[0];
+                    let b = load_v128_chunks(fx, values[1], 1)?[0];
+                    let r = call_x86_intrinsic(fx, &intr, &[Type::V128, Type::V128], Type::V128, &[a, b])?;
+                    store_v128_chunks(fx, dest, 1, &[r])?;
+                    return Ok(true);
+                }
+                let chunks = (values[0].layout.size.bytes() / 16) as usize;
+                let a = load_v128_chunks(fx, values[0], chunks)?;
+                let mut out = [a[0]; 4];
+                for c in 0..chunks {
+                    out[c] = call_x86_intrinsic(fx, &intr, &[Type::V128], Type::V128, &[a[c]])?;
+                }
+                store_v128_chunks(fx, dest, chunks, &out[..chunks])?;
+                return Ok(true);
+            }
             let ty = if name.contains(".pd") || name.contains(".sd") {
                 Type::F64
             } else {
@@ -1235,7 +1293,6 @@ fn lower_llvm_intrinsic_values<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, 
             let bytes = values[0].layout.size.bytes();
             let a = vec_ptr(fx, values[0])?;
             let b = if scalar_form { vec_ptr(fx, values[1])? } else { a };
-            let mode_val = values[if scalar_form { 2 } else { 1 }].load_scalar(fx)?;
             let const_op = fx.const_u64(mode_val).map(|m| {
                 if (m & 4) != 0 {
                     UnaryOp::Nearest
@@ -2137,6 +2194,22 @@ fn lower_llvm_intrinsic_values<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, 
         | "llvm.x86.sse.cvttss2si"
         | "llvm.x86.sse.cvtss2si64"
         | "llvm.x86.sse.cvttss2si64" => {
+            if fx.tcx.sess.target.arch == rustc_target::spec::Arch::X86_64 {
+                let (intr, ret_ty) = match name {
+                    "llvm.x86.sse2.cvtsd2si" => ("__nanorust_x86_cvtsd2si", Type::I32),
+                    "llvm.x86.sse2.cvtsd2si64" => ("__nanorust_x86_cvtsd2si64", Type::I64),
+                    "llvm.x86.sse2.cvttsd2si" => ("__nanorust_x86_cvttsd2si", Type::I32),
+                    "llvm.x86.sse2.cvttsd2si64" => ("__nanorust_x86_cvttsd2si64", Type::I64),
+                    "llvm.x86.sse.cvtss2si" => ("__nanorust_x86_cvtss2si", Type::I32),
+                    "llvm.x86.sse.cvtss2si64" => ("__nanorust_x86_cvtss2si64", Type::I64),
+                    "llvm.x86.sse.cvttss2si" => ("__nanorust_x86_cvttss2si", Type::I32),
+                    _ => ("__nanorust_x86_cvttss2si64", Type::I64),
+                };
+                let v = load_v128_chunks(fx, values[0], 1)?[0];
+                let r = call_x86_intrinsic(fx, intr, &[Type::V128], ret_ty, &[v])?;
+                write_scalar(fx, dest, r)?;
+                return Ok(true);
+            }
             let truncate = name.contains("cvtt");
             let src_ty = if name.contains("ss2") { Type::F32 } else { Type::F64 };
             let dst_ty = if name.ends_with("64") { Type::I64 } else { Type::I32 };
@@ -2169,6 +2242,17 @@ fn lower_llvm_intrinsic_values<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, 
             Ok(true)
         }
         "llvm.x86.sse2.cvttpd2dq" | "llvm.x86.sse2.cvtpd2dq" => {
+            if fx.tcx.sess.target.arch == rustc_target::spec::Arch::X86_64 {
+                let intr = if name.contains("cvtt") {
+                    "__nanorust_x86_cvttpd2dq"
+                } else {
+                    "__nanorust_x86_cvtpd2dq"
+                };
+                let a = load_v128_chunks(fx, values[0], 1)?[0];
+                let r = call_x86_intrinsic(fx, intr, &[Type::V128], Type::V128, &[a])?;
+                store_v128_chunks(fx, dest, 1, &[r])?;
+                return Ok(true);
+            }
             let truncate = name.contains("cvtt");
             let a = vec_ptr(fx, values[0])?;
             let (out, _) = dest.addr()?;
@@ -2204,6 +2288,21 @@ fn lower_llvm_intrinsic_values<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, 
             Ok(true)
         }
         "llvm.x86.avx.cvtt.ps2dq.256" | "llvm.x86.sse2.cvttps2dq" | "llvm.x86.avx.cvt.ps2dq.256" | "llvm.x86.sse2.cvtps2dq" => {
+            if fx.tcx.sess.target.arch == rustc_target::spec::Arch::X86_64 {
+                let intr = if name.contains("cvtt") {
+                    "__nanorust_x86_cvttps2dq"
+                } else {
+                    "__nanorust_x86_cvtps2dq"
+                };
+                let chunks = (values[0].layout.size.bytes() / 16) as usize;
+                let a = load_v128_chunks(fx, values[0], chunks)?;
+                let mut out = [a[0]; 4];
+                for c in 0..chunks {
+                    out[c] = call_x86_intrinsic(fx, intr, &[Type::V128], Type::V128, &[a[c]])?;
+                }
+                store_v128_chunks(fx, dest, chunks, &out[..chunks])?;
+                return Ok(true);
+            }
             let truncate = name.contains("cvtt");
             let bytes = values[0].layout.size.bytes();
             let a = vec_ptr(fx, values[0])?;
@@ -2602,6 +2701,34 @@ fn const_imm<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, operand: &Operand<'tcx>) -> Op
         }
         _ => None,
     }
+}
+
+fn x86_intrinsic(fx: &mut FunctionCx<'_, '_>, name: &str, params: &[Type], returns: &[Type]) -> R<FuncId> {
+    let sig = Signature {
+        call_conv: CallConv::PreserveNone,
+        params: params
+            .iter()
+            .map(|ty| AbiParam {
+                ty: *ty,
+                kind: ParamKind::Plain,
+            })
+            .collect(),
+        returns: returns.iter().map(|ty| AbiParam::new(*ty)).collect(),
+        variadic: None,
+    };
+    let origin = crate::module::FuncOrigin::Lib {
+        name: name.to_string(),
+        sig: sig.clone(),
+    };
+    let id = fx.mcx.declare_func(name, sig, Linkage::Import, Visibility::Default)?;
+    fx.mcx.set_func_origin(id, origin);
+    Ok(id)
+}
+
+fn call_x86_intrinsic(fx: &mut FunctionCx<'_, '_>, name: &str, params: &[Type], ret: Type, args: &[Value]) -> R<Value> {
+    let id = x86_intrinsic(fx, name, params, &[ret])?;
+    let res = fx.b.call(id, args, &[ret]);
+    Ok(res[0])
 }
 
 fn function_features(fx: &FunctionCx<'_, '_>) -> u64 {

@@ -821,6 +821,10 @@ impl Mirrors {
             | MInst::CvtIntToFloat { dst: Reg::Physical(d), .. }
             | MInst::CvtFloatToFloat { dst: Reg::Physical(d), .. }
             | MInst::FloatRound { dst: Reg::Physical(d), .. }
+            | MInst::RoundScalarVec { dst: Reg::Physical(d), .. }
+            | MInst::RoundPacked { dst: Reg::Physical(d), .. }
+            | MInst::CvtPackedFloatToInt { dst: Reg::Physical(d), .. }
+            | MInst::VexVarShiftD { dst: Reg::Physical(d), .. }
             | MInst::MovToXmm { dst: Reg::Physical(d), .. }
             | MInst::Sse { dst: Reg::Physical(d), .. }
             | MInst::SseMem { dst: Reg::Physical(d), .. }
@@ -875,6 +879,11 @@ impl Mirrors {
                 ..
             }
             | MInst::CvtFloatToInt {
+                width,
+                dst: Reg::Physical(d),
+                ..
+            }
+            | MInst::CvtFloatToIntRound {
                 width,
                 dst: Reg::Physical(d),
                 ..
@@ -7126,6 +7135,10 @@ fn inst_preserves_flags(inst: &Inst) -> bool {
         Inst::MovRR { .. }
             | Inst::MovRI { .. }
             | Inst::RoundFloat { .. }
+            | Inst::RoundPacked { .. }
+            | Inst::CvtFloatToIntRound { .. }
+            | Inst::CvtPackedFloatToInt { .. }
+            | Inst::VexVarShiftD { .. }
             | Inst::Load { .. }
             | Inst::Store { .. }
             | Inst::StoreI { .. }
@@ -7404,6 +7417,16 @@ impl Emitter<'_> {
                 dst: target,
                 src: Mem::base(Gpr::Rsp, -span),
             });
+            if !self.stencil && !self.frame.frame_pointer {
+                self.cfa_offset += i64::from(span);
+                self.cfi.push((
+                    self.encoder.offset(),
+                    Cfi::DefCfa {
+                        register: dwarf_register(target),
+                        offset: self.cfa_offset,
+                    },
+                ));
+            }
             let loop_label = self.encoder.label();
             self.encoder.bind(loop_label);
             self.put(Inst::AluRI {
@@ -7427,7 +7450,9 @@ impl Emitter<'_> {
                 cond: Cond::Ne,
                 target: loop_label,
             });
-            self.adjust_cfa(i64::from(pages * STACK_PROBE_PAGE_BYTES));
+            if !self.stencil && !self.frame.frame_pointer {
+                self.cfi.push((self.encoder.offset(), Cfi::DefCfaRegister(X86_64_RSP)));
+            }
         }
         if rem > 0 {
             self.put(Inst::AluRI {
@@ -8776,11 +8801,52 @@ impl Emitter<'_> {
                 dst: xmm(dst),
                 src: xmm(src),
             }),
-            MInst::FloatRound { precision, dst, src, mode } => self.put(Inst::RoundFloat {
+            MInst::FloatRound { precision, dst, src, mode } | MInst::RoundScalarVec { precision, dst, src, mode } => {
+                self.put(Inst::RoundFloat {
+                    precision,
+                    dst: xmm(dst),
+                    src: xmm(src),
+                    mode,
+                })
+            }
+            MInst::RoundPacked { precision, dst, src, mode } => self.put(Inst::RoundPacked {
                 precision,
                 dst: xmm(dst),
                 src: xmm(src),
                 mode,
+            }),
+            MInst::CvtFloatToIntRound {
+                width,
+                precision,
+                dst,
+                src,
+            } => self.put(Inst::CvtFloatToIntRound {
+                width,
+                precision,
+                dst: gpr(dst),
+                src: xmm(src),
+            }),
+            MInst::CvtPackedFloatToInt {
+                precision,
+                truncate,
+                dst,
+                src,
+            } => self.put(Inst::CvtPackedFloatToInt {
+                precision,
+                truncate,
+                dst: xmm(dst),
+                src: xmm(src),
+            }),
+            MInst::VexVarShiftD {
+                arithmetic,
+                dst,
+                src,
+                count,
+            } => self.put(Inst::VexVarShiftD {
+                arithmetic,
+                dst: xmm(dst),
+                src: xmm(src),
+                count: xmm(count),
             }),
             MInst::Logic { op, precision, dst, src } => self.put(Inst::Logic {
                 op,
@@ -10382,6 +10448,7 @@ pub fn emit_function(
         }
         let block = &func.blocks[block_index];
         if at > 0 && !scratch.stencil && scratch.loop_heads[block_index] && !scratch.cold[block_index] {
+            emitter.finish_epilogue_cfi();
             emitter.encoder.align_code_max(LOOP_ALIGN_BYTES, LOOP_ALIGN_MAX_PAD);
         }
         emitter.encoder.bind(Label(block_index as u32));

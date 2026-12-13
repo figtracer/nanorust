@@ -1,4 +1,4 @@
-use crate::inst::{CselOp, Inst, MulOp};
+use crate::inst::{CselOp, FpToIntOp, Inst, MulOp};
 use crate::lower::{Lower, Lowered, Vals, unsupported};
 use crate::minst::{def, mod_, use_, v, x};
 use crate::neon::{AesOp, Arr, Elem, Neon, Op2, Op3, ShaOp, ShaTwoOp, ShiftOp};
@@ -1313,7 +1313,11 @@ impl Lower<'_> {
             | ArmOp::Frecpe32
             | ArmOp::Frecpe64
             | ArmOp::Frsqrte32
-            | ArmOp::Frsqrte64 => {
+            | ArmOp::Frsqrte64
+            | ArmOp::FrecpeS32
+            | ArmOp::FrecpeD64
+            | ArmOp::FrsqrteS32
+            | ArmOp::FrsqrteD64 => {
                 let (neon_op, arr) = match op {
                     ArmOp::Fsqrt32 => (Op2::Fsqrt, Arr::S4),
                     ArmOp::Fsqrt64 => (Op2::Fsqrt, Arr::D2),
@@ -1342,7 +1346,11 @@ impl Lower<'_> {
                     ArmOp::Frecpe32 => (Op2::Frecpe, Arr::S4),
                     ArmOp::Frecpe64 => (Op2::Frecpe, Arr::D2),
                     ArmOp::Frsqrte32 => (Op2::Frsqrte, Arr::S4),
-                    _ => (Op2::Frsqrte, Arr::D2),
+                    ArmOp::Frsqrte64 => (Op2::Frsqrte, Arr::D2),
+                    ArmOp::FrecpeS32 => (Op2::FrecpeScalar, Arr::S2),
+                    ArmOp::FrecpeD64 => (Op2::FrecpeScalar, Arr::D2),
+                    ArmOp::FrsqrteS32 => (Op2::FrsqrteScalar, Arr::S2),
+                    _ => (Op2::FrsqrteScalar, Arr::D2),
                 };
                 self.neon(
                     Neon::Op2 {
@@ -1353,6 +1361,60 @@ impl Lower<'_> {
                     },
                     &[def(result), use_(first)],
                 );
+            }
+            ArmOp::FcvtnsS32
+            | ArmOp::FcvtnuS32
+            | ArmOp::FcvtnsD64
+            | ArmOp::FcvtnuD64
+            | ArmOp::FcvtpsS32
+            | ArmOp::FcvtpuS32
+            | ArmOp::FcvtpsD64
+            | ArmOp::FcvtpuD64
+            | ArmOp::FcvtmsS32
+            | ArmOp::FcvtmuS32
+            | ArmOp::FcvtmsD64
+            | ArmOp::FcvtmuD64
+            | ArmOp::FcvtzsS32
+            | ArmOp::FcvtzuS32
+            | ArmOp::FcvtzsD64
+            | ArmOp::FcvtzuD64
+            | ArmOp::FcvtasS32
+            | ArmOp::FcvtauS32
+            | ArmOp::FcvtasD64
+            | ArmOp::FcvtauD64 => {
+                let (fp_op, ty, size) = match op {
+                    ArmOp::FcvtnsS32 => (FpToIntOp::Fcvtns, Fp::S, Size::W),
+                    ArmOp::FcvtnuS32 => (FpToIntOp::Fcvtnu, Fp::S, Size::W),
+                    ArmOp::FcvtnsD64 => (FpToIntOp::Fcvtns, Fp::D, Size::X),
+                    ArmOp::FcvtnuD64 => (FpToIntOp::Fcvtnu, Fp::D, Size::X),
+                    ArmOp::FcvtpsS32 => (FpToIntOp::Fcvtps, Fp::S, Size::W),
+                    ArmOp::FcvtpuS32 => (FpToIntOp::Fcvtpu, Fp::S, Size::W),
+                    ArmOp::FcvtpsD64 => (FpToIntOp::Fcvtps, Fp::D, Size::X),
+                    ArmOp::FcvtpuD64 => (FpToIntOp::Fcvtpu, Fp::D, Size::X),
+                    ArmOp::FcvtmsS32 => (FpToIntOp::Fcvtms, Fp::S, Size::W),
+                    ArmOp::FcvtmuS32 => (FpToIntOp::Fcvtmu, Fp::S, Size::W),
+                    ArmOp::FcvtmsD64 => (FpToIntOp::Fcvtms, Fp::D, Size::X),
+                    ArmOp::FcvtmuD64 => (FpToIntOp::Fcvtmu, Fp::D, Size::X),
+                    ArmOp::FcvtzsS32 => (FpToIntOp::Fcvtzs, Fp::S, Size::W),
+                    ArmOp::FcvtzuS32 => (FpToIntOp::Fcvtzu, Fp::S, Size::W),
+                    ArmOp::FcvtzsD64 => (FpToIntOp::Fcvtzs, Fp::D, Size::X),
+                    ArmOp::FcvtzuD64 => (FpToIntOp::Fcvtzu, Fp::D, Size::X),
+                    ArmOp::FcvtasS32 => (FpToIntOp::Fcvtas, Fp::S, Size::W),
+                    ArmOp::FcvtauS32 => (FpToIntOp::Fcvtau, Fp::S, Size::W),
+                    ArmOp::FcvtasD64 => (FpToIntOp::Fcvtas, Fp::D, Size::X),
+                    _ => (FpToIntOp::Fcvtau, Fp::D, Size::X),
+                };
+                self.op(
+                    Inst::FpToInt {
+                        op: fp_op,
+                        ty,
+                        size,
+                        rd: x(0),
+                        rn: v(1),
+                    },
+                    &[def(dst), use_(first)],
+                );
+                return Ok(());
             }
             ArmOp::Fmla32 | ArmOp::Fmla64 => {
                 let second = self.get_one(args[1])?;
@@ -1599,12 +1661,16 @@ impl Lower<'_> {
             | ArmOp::Fmin32
             | ArmOp::Fmin64
             | ArmOp::Fmaxp32
+            | ArmOp::Fmaxp32x2
             | ArmOp::Fmaxp64
             | ArmOp::Fminp32
+            | ArmOp::Fminp32x2
             | ArmOp::Fminp64
             | ArmOp::Fmaxnmp32
+            | ArmOp::Fmaxnmp32x2
             | ArmOp::Fmaxnmp64
             | ArmOp::Fminnmp32
+            | ArmOp::Fminnmp32x2
             | ArmOp::Fminnmp64 => {
                 let (neon_op, arr) = match op {
                     ArmOp::Fmaxnm32 => (Op3::Fmaxnm, Arr::S4),
@@ -1616,12 +1682,16 @@ impl Lower<'_> {
                     ArmOp::Fmin32 => (Op3::Fmin, Arr::S4),
                     ArmOp::Fmin64 => (Op3::Fmin, Arr::D2),
                     ArmOp::Fmaxp32 => (Op3::Fmaxp, Arr::S4),
+                    ArmOp::Fmaxp32x2 => (Op3::Fmaxp, Arr::S2),
                     ArmOp::Fmaxp64 => (Op3::Fmaxp, Arr::D2),
                     ArmOp::Fminp32 => (Op3::Fminp, Arr::S4),
+                    ArmOp::Fminp32x2 => (Op3::Fminp, Arr::S2),
                     ArmOp::Fminp64 => (Op3::Fminp, Arr::D2),
                     ArmOp::Fmaxnmp32 => (Op3::Fmaxnmp, Arr::S4),
+                    ArmOp::Fmaxnmp32x2 => (Op3::Fmaxnmp, Arr::S2),
                     ArmOp::Fmaxnmp64 => (Op3::Fmaxnmp, Arr::D2),
                     ArmOp::Fminnmp32 => (Op3::Fminnmp, Arr::S4),
+                    ArmOp::Fminnmp32x2 => (Op3::Fminnmp, Arr::S2),
                     _ => (Op3::Fminnmp, Arr::D2),
                 };
                 let second = self.get_one(args[1])?;

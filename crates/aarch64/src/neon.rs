@@ -475,11 +475,13 @@ pub enum Op2 {
     Fcvtau,
     Frecpe,
     Frsqrte,
+    FrecpeScalar,
+    FrsqrteScalar,
     Ushll0,
     Sshll0,
 }
 
-pub const OPS2: [Op2; 39] = [
+pub const OPS2: [Op2; 41] = [
     Op2::Not,
     Op2::Neg,
     Op2::CmltZero,
@@ -517,6 +519,8 @@ pub const OPS2: [Op2; 39] = [
     Op2::Fcvtau,
     Op2::Frecpe,
     Op2::Frsqrte,
+    Op2::FrecpeScalar,
+    Op2::FrsqrteScalar,
     Op2::Ushll0,
     Op2::Sshll0,
 ];
@@ -530,6 +534,7 @@ impl Op2 {
         const PAIR: [Arr; 1] = [Arr::D2];
         const NO_D: [Arr; 6] = [Arr::B8, Arr::B16, Arr::H4, Arr::H8, Arr::S2, Arr::S4];
         const FLOATS: [Arr; 3] = [Arr::S2, Arr::S4, Arr::D2];
+        const SCALAR_FLOATS: [Arr; 2] = [Arr::S2, Arr::D2];
         const F32X4: [Arr; 1] = [Arr::S4];
         const WIDEN: [Arr; 3] = [Arr::B8, Arr::H4, Arr::S2];
         match self {
@@ -555,6 +560,7 @@ impl Op2 {
             | Op2::Fcvtau
             | Op2::Frecpe
             | Op2::Frsqrte => &FLOATS,
+            Op2::FrecpeScalar | Op2::FrsqrteScalar => &SCALAR_FLOATS,
             Op2::Ushll0 | Op2::Sshll0 => &WIDEN,
             Op2::Fmaxnmv | Op2::Fminnmv | Op2::Fmaxv | Op2::Fminv => &F32X4,
         }
@@ -607,6 +613,8 @@ impl Op2 {
                 Op2::Fcvtau => arr.q() | (u32::from(arr.elem == Elem::D) << 22) | 0x2e21_c800,
                 Op2::Frecpe => arr.q() | (u32::from(arr.elem == Elem::D) << 22) | 0x0ea1_d800,
                 Op2::Frsqrte => arr.q() | (u32::from(arr.elem == Elem::D) << 22) | 0x2ea1_d800,
+                Op2::FrecpeScalar => (u32::from(arr.elem == Elem::D) << 22) | 0x5ea1_d800,
+                Op2::FrsqrteScalar => (u32::from(arr.elem == Elem::D) << 22) | 0x7ea1_d800,
                 Op2::Ushll0 => {
                     let immh = match arr.elem {
                         Elem::B => 1u32,
@@ -697,6 +705,14 @@ impl Op2 {
             Op2::Fcvtau => format!("fcvtau {d}.{a}, {n}.{a}"),
             Op2::Frecpe => format!("frecpe {d}.{a}, {n}.{a}"),
             Op2::Frsqrte => format!("frsqrte {d}.{a}, {n}.{a}"),
+            Op2::FrecpeScalar => {
+                let p = if arr.elem == Elem::D { 'd' } else { 's' };
+                format!("frecpe {}, {}", rd.vector_name(p), rn.vector_name(p))
+            }
+            Op2::FrsqrteScalar => {
+                let p = if arr.elem == Elem::D { 'd' } else { 's' };
+                format!("frsqrte {}, {}", rd.vector_name(p), rn.vector_name(p))
+            }
             Op2::Ushll0 => format!("ushll {d}.{}, {n}.{a}, #0", arr.wide().name()),
             Op2::Sshll0 => format!("sshll {d}.{}, {n}.{a}, #0", arr.wide().name()),
         }

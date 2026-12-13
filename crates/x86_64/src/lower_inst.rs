@@ -4,7 +4,7 @@ use crate::lower::{
     precision, swap_int_cond, unsupported,
 };
 use crate::minst::{Amode, Extend, LANDING_PAD_NONE, MInst, gpr_preg, gpr_reg, xmm_preg, xmm_reg};
-use crate::regs::{Cond, Gpr, Width};
+use crate::regs::{Cond, Gpr, Precision, Width};
 
 pub const JUMP_TABLE_CASES_MIN: u64 = 4;
 #[derive(Clone, Copy)]
@@ -458,6 +458,54 @@ impl Lower<'_> {
                     };
                     if let Some(pop_arg) = pop_arg {
                         let x_ty = self.value_type(pop_arg);
+                        if x_ty == Type::I128 {
+                            let (lo, hi) = self.get_two(pop_arg)?;
+                            let m_lo = self.int();
+                            let m_hi = self.int();
+                            self.copy(RegClass::Int, m_lo, lo);
+                            self.copy(RegClass::Int, m_hi, hi);
+                            self.push(MInst::AluImm {
+                                op: AluOp::Sub,
+                                width: Width::W64,
+                                dst: virt(m_lo),
+                                imm: 1,
+                            });
+                            self.push(MInst::AluImm {
+                                op: AluOp::Sbb,
+                                width: Width::W64,
+                                dst: virt(m_hi),
+                                imm: 0,
+                            });
+                            let d_lo = self.int();
+                            let d_hi = self.int();
+                            self.copy(RegClass::Int, d_lo, m_lo);
+                            self.copy(RegClass::Int, d_hi, m_hi);
+                            self.push(MInst::Alu {
+                                op: AluOp::Xor,
+                                width: Width::W64,
+                                dst: virt(d_lo),
+                                src: virt(lo),
+                            });
+                            self.push(MInst::Alu {
+                                op: AluOp::Xor,
+                                width: Width::W64,
+                                dst: virt(d_hi),
+                                src: virt(hi),
+                            });
+                            self.push(MInst::Alu {
+                                op: AluOp::Cmp,
+                                width: Width::W64,
+                                dst: virt(m_lo),
+                                src: virt(d_lo),
+                            });
+                            self.push(MInst::Alu {
+                                op: AluOp::Sbb,
+                                width: Width::W64,
+                                dst: virt(m_hi),
+                                src: virt(d_hi),
+                            });
+                            return Ok(if cond == IntCC::Eq { Cond::B } else { Cond::Ae });
+                        }
                         let x_width = int_width(x_ty);
                         let x = self.get_one(pop_arg)?;
                         let minus_one = self.int();
@@ -485,13 +533,7 @@ impl Lower<'_> {
                         return Ok(if cond == IntCC::Eq { Cond::B } else { Cond::Ae });
                     }
                 }
-                if let nanorust_ir::ValueDef::Result(band_inst, 0) = self.body.values[resolved.index()].def
-                    && self.is_absorbed(band_inst)
-                    && let InstData::Binary {
-                        op: nanorust_ir::BinaryOp::Band,
-                        args: band_args,
-                    } = self.body.insts[band_inst.index()]
-                {
+                if let Some((band_val, band_args)) = self.absorbed_band_of(resolved) {
                     let eff_cond = if cmp_c == 0 {
                         cond
                     } else if cond == IntCC::Eq {
@@ -499,59 +541,25 @@ impl Lower<'_> {
                     } else {
                         IntCC::Eq
                     };
+                    let band_width = int_width(self.value_type(band_val));
+                    if cmp_c == 0
+                        && let Some((x, bit)) = self.try_absorbed_var_bt(band_args)
+                    {
+                        self.emit_var_bt(x, bit)?;
+                        return Ok(if eff_cond == IntCC::Ne { Cond::B } else { Cond::Ae });
+                    }
                     let (lhs, rhs) = if self.const_of(band_args[1]).is_none() && self.const_of(band_args[0]).is_some() {
                         (band_args[1], band_args[0])
                     } else {
                         (band_args[0], band_args[1])
                     };
-                    if cmp_c == 0 && matches!(width, Width::W32 | Width::W64) {
-                        if self.const_of(rhs) == Some(1) {
-                            let lr = self.body.resolve(lhs);
-                            if let nanorust_ir::ValueDef::Result(sh_inst, 0) = self.body.values[lr.index()].def
-                                && self.is_absorbed(sh_inst)
-                                && let InstData::Binary {
-                                    op: nanorust_ir::BinaryOp::Ushr | nanorust_ir::BinaryOp::Sshr,
-                                    args: sh_args,
-                                } = self.body.insts[sh_inst.index()]
-                            {
-                                let left = self.get_one(sh_args[0])?;
-                                let bit = self.get_one(sh_args[1])?;
-                                self.push(MInst::Bt {
-                                    width,
-                                    left: virt(left),
-                                    bit: virt(bit),
-                                });
-                                return Ok(if eff_cond == IntCC::Ne { Cond::B } else { Cond::Ae });
-                            }
-                        }
-                        for (other, maybe_shl) in [(lhs, rhs), (rhs, lhs)] {
-                            let sr = self.body.resolve(maybe_shl);
-                            if let nanorust_ir::ValueDef::Result(sh_inst, 0) = self.body.values[sr.index()].def
-                                && self.is_absorbed(sh_inst)
-                                && let InstData::Binary {
-                                    op: nanorust_ir::BinaryOp::Ishl,
-                                    args: sh_args,
-                                } = self.body.insts[sh_inst.index()]
-                                && self.const_of(sh_args[0]) == Some(1)
-                            {
-                                let left = self.get_one(other)?;
-                                let bit = self.get_one(sh_args[1])?;
-                                self.push(MInst::Bt {
-                                    width,
-                                    left: virt(left),
-                                    bit: virt(bit),
-                                });
-                                return Ok(if eff_cond == IntCC::Ne { Cond::B } else { Cond::Ae });
-                            }
-                        }
-                    }
                     if let Some(imm) = self.imm32_of(rhs) {
                         if let Some((offset, addr)) = self.folded_load_of(lhs) {
                             let dst = self.amode(addr, offset)?;
-                            let (twidth, timm) = if width != Width::W8 && (0..=0xff).contains(&imm) {
+                            let (twidth, timm) = if band_width != Width::W8 && (0..=0xff).contains(&imm) {
                                 (Width::W8, imm)
                             } else {
-                                (width, imm)
+                                (band_width, imm)
                             };
                             self.push(MInst::TestMemImm {
                                 width: twidth,
@@ -562,13 +570,13 @@ impl Lower<'_> {
                         }
                         let left = self.get_one(lhs)?;
                         self.push(MInst::TestImm {
-                            width,
+                            width: band_width,
                             left: virt(left),
                             imm,
                         });
                         return Ok(int_cond(eff_cond));
                     }
-                    if width == Width::W64
+                    if band_width == Width::W64
                         && let Some(c) = self.const_of(rhs)
                         && (c as u64).is_power_of_two()
                     {
@@ -583,7 +591,7 @@ impl Lower<'_> {
                     let left = self.get_one(lhs)?;
                     let right = self.get_one(rhs)?;
                     self.push(MInst::Test {
-                        width,
+                        width: band_width,
                         left: virt(left),
                         right: virt(right),
                     });
@@ -617,109 +625,255 @@ impl Lower<'_> {
         Ok(int_cond(cond))
     }
 
+    pub fn absorbed_band_of(&self, resolved: Value) -> Option<(Value, [Value; 2])> {
+        let nanorust_ir::ValueDef::Result(first_inst, 0) = self.body.values[resolved.index()].def else {
+            return None;
+        };
+        if !self.is_absorbed(first_inst) {
+            return None;
+        }
+        match self.body.insts[first_inst.index()] {
+            InstData::Binary {
+                op: nanorust_ir::BinaryOp::Band,
+                args: band_args,
+            } => Some((resolved, band_args)),
+            InstData::Cast {
+                op: nanorust_ir::CastOp::Trunc,
+                arg,
+                ..
+            } => {
+                let inner = self.body.resolve(arg);
+                let nanorust_ir::ValueDef::Result(b_inst, 0) = self.body.values[inner.index()].def else {
+                    return None;
+                };
+                if !self.is_absorbed(b_inst) {
+                    return None;
+                }
+                if let InstData::Binary {
+                    op: nanorust_ir::BinaryOp::Band,
+                    args: band_args,
+                } = self.body.insts[b_inst.index()]
+                {
+                    Some((inner, band_args))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    pub fn try_absorbed_var_bt(&self, band_args: [Value; 2]) -> Option<(Value, Value)> {
+        for (a, b) in [(band_args[0], band_args[1]), (band_args[1], band_args[0])] {
+            if self.const_of(b) == Some(1) {
+                let ar = self.body.resolve(a);
+                if let nanorust_ir::ValueDef::Result(sh_or_trunc, 0) = self.body.values[ar.index()].def
+                    && self.is_absorbed(sh_or_trunc)
+                {
+                    match self.body.insts[sh_or_trunc.index()] {
+                        InstData::Binary {
+                            op: nanorust_ir::BinaryOp::Ushr | nanorust_ir::BinaryOp::Sshr,
+                            args: sh_args,
+                        } => return Some((sh_args[0], sh_args[1])),
+                        InstData::Cast {
+                            op: nanorust_ir::CastOp::Trunc,
+                            arg: inner_sh,
+                            ..
+                        } => {
+                            let sr = self.body.resolve(inner_sh);
+                            if let nanorust_ir::ValueDef::Result(sh_inst, 0) = self.body.values[sr.index()].def
+                                && self.is_absorbed(sh_inst)
+                                && let InstData::Binary {
+                                    op: nanorust_ir::BinaryOp::Ushr | nanorust_ir::BinaryOp::Sshr,
+                                    args: sh_args,
+                                } = self.body.insts[sh_inst.index()]
+                            {
+                                return Some((sh_args[0], sh_args[1]));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        for (other, maybe_shl) in [(band_args[0], band_args[1]), (band_args[1], band_args[0])] {
+            let sr = self.body.resolve(maybe_shl);
+            if let nanorust_ir::ValueDef::Result(sh_inst, 0) = self.body.values[sr.index()].def
+                && self.is_absorbed(sh_inst)
+                && let InstData::Binary {
+                    op: nanorust_ir::BinaryOp::Ishl,
+                    args: sh_args,
+                } = self.body.insts[sh_inst.index()]
+                && self.const_of(sh_args[0]) == Some(1)
+            {
+                return Some((other, sh_args[1]));
+            }
+        }
+        None
+    }
+
+    pub fn emit_var_bt(&mut self, x: Value, bit: Value) -> Lowered<()> {
+        let x_ty = self.value_type(x);
+        let (bt_width, mask_limit) = match x_ty {
+            Type::I64 | Type::Ptr => (Width::W64, None),
+            Type::I32 => (Width::W32, None),
+            Type::I16 => (Width::W32, Some(15u64)),
+            Type::I8 => (Width::W32, Some(7u64)),
+            _ => unreachable!("variable bit test on non-integer"),
+        };
+        let left = self.get_one(x)?;
+        let bit_reg = if let Some(lim) = mask_limit {
+            let already_masked = self.const_of(bit).is_some_and(|c| (c as u64) <= lim)
+                || match self.defining(bit) {
+                    Some(InstData::Binary {
+                        op: nanorust_ir::BinaryOp::Band,
+                        args: margs,
+                    }) => self
+                        .const_of(margs[1])
+                        .or_else(|| self.const_of(margs[0]))
+                        .is_some_and(|m| ((m as u64) & !lim) == 0),
+                    _ => false,
+                };
+            let raw = self.get_one(bit)?;
+            if already_masked {
+                raw
+            } else {
+                let masked = self.int();
+                self.copy(RegClass::Int, masked, raw);
+                self.push(MInst::AluImm {
+                    op: AluOp::And,
+                    width: Width::W32,
+                    dst: virt(masked),
+                    imm: lim as i32,
+                });
+                masked
+            }
+        } else {
+            let br = self.body.resolve(bit);
+            let unwrapped = if let nanorust_ir::ValueDef::Result(mask_inst, 0) = self.body.values[br.index()].def
+                && self.is_absorbed(mask_inst)
+                && let InstData::Binary {
+                    op: nanorust_ir::BinaryOp::Band,
+                    args: margs,
+                } = self.body.insts[mask_inst.index()]
+            {
+                if self.const_of(margs[1]).is_some() { margs[0] } else { margs[1] }
+            } else {
+                bit
+            };
+            self.get_one(unwrapped)?
+        };
+        self.push(MInst::Bt {
+            width: bt_width,
+            left: virt(left),
+            bit: virt(bit_reg),
+        });
+        Ok(())
+    }
+
+    pub fn emit_cond_flag(&mut self, cond: Value) -> Lowered<Cond> {
+        let ty = self.value_type(cond);
+        let resolved = self.body.resolve(cond);
+        if ty != Type::I128
+            && let Some((band_val, band_args)) = self.absorbed_band_of(resolved)
+        {
+            if let Some((x, bit)) = self.try_absorbed_var_bt(band_args) {
+                self.emit_var_bt(x, bit)?;
+                return Ok(Cond::B);
+            }
+            let (lhs, rhs) = if self.const_of(band_args[1]).is_none() && self.const_of(band_args[0]).is_some() {
+                (band_args[1], band_args[0])
+            } else {
+                (band_args[0], band_args[1])
+            };
+            let width = int_width(self.value_type(band_val));
+            if let Some(imm) = self.imm32_of(rhs) {
+                if let Some((offset, addr)) = self.folded_load_of(lhs) {
+                    let dst = self.amode(addr, offset)?;
+                    let (twidth, timm) = if width != Width::W8 && (0..=0xff).contains(&imm) {
+                        (Width::W8, imm)
+                    } else {
+                        (width, imm)
+                    };
+                    self.push(MInst::TestMemImm {
+                        width: twidth,
+                        dst,
+                        imm: timm,
+                    });
+                } else {
+                    let left = self.get_one(lhs)?;
+                    self.push(MInst::TestImm {
+                        width,
+                        left: virt(left),
+                        imm,
+                    });
+                }
+                Ok(Cond::Ne)
+            } else if width == Width::W64
+                && let Some(c) = self.const_of(rhs)
+                && (c as u64).is_power_of_two()
+            {
+                let left = self.get_one(lhs)?;
+                self.push(MInst::BtImm {
+                    width: Width::W64,
+                    left: virt(left),
+                    bit: (c as u64).trailing_zeros() as u8,
+                });
+                Ok(Cond::B)
+            } else {
+                let left = self.get_one(lhs)?;
+                let right = self.get_one(rhs)?;
+                self.push(MInst::Test {
+                    width,
+                    left: virt(left),
+                    right: virt(right),
+                });
+                Ok(Cond::Ne)
+            }
+        } else if ty != Type::I128
+            && let Some((offset, addr)) = self.folded_load_of(cond)
+        {
+            let dst = self.amode(addr, offset)?;
+            self.push(MInst::CmpMemImm {
+                width: int_width(ty),
+                dst,
+                imm: 0,
+            });
+            Ok(Cond::Ne)
+        } else {
+            let reg = if ty == Type::I128 {
+                let (lo, hi) = self.get_two(cond)?;
+                let merged = self.int();
+                self.copy(RegClass::Int, merged, lo);
+                self.push(MInst::Alu {
+                    op: AluOp::Or,
+                    width: Width::W64,
+                    dst: virt(merged),
+                    src: virt(hi),
+                });
+                merged
+            } else {
+                self.get_one(cond)?
+            };
+            let width = if ty == Type::I128 { Width::W64 } else { int_width(ty) };
+            self.push(MInst::Test {
+                width,
+                left: virt(reg),
+                right: virt(reg),
+            });
+            Ok(Cond::Ne)
+        }
+    }
+
     fn emit_brif_flag(&mut self, cond: Value) -> Lowered<Cond> {
         let fused = match self.defining(cond) {
             Some(InstData::Icmp { cond: code, args }) if self.use_count(cond) == 1 && self.fused_here(cond) => Some((*code, *args)),
             _ => None,
         };
-        let flag = match fused {
-            Some((code, args)) => self.emit_icmp(code, args)?,
-            None => {
-                let ty = self.value_type(cond);
-                let resolved = self.body.resolve(cond);
-                if ty != Type::I128
-                    && let nanorust_ir::ValueDef::Result(band_inst, 0) = self.body.values[resolved.index()].def
-                    && self.is_absorbed(band_inst)
-                    && let InstData::Binary {
-                        op: nanorust_ir::BinaryOp::Band,
-                        args: band_args,
-                    } = self.body.insts[band_inst.index()]
-                {
-                    let (lhs, rhs) = if self.const_of(band_args[1]).is_none() && self.const_of(band_args[0]).is_some() {
-                        (band_args[1], band_args[0])
-                    } else {
-                        (band_args[0], band_args[1])
-                    };
-                    let width = int_width(ty);
-                    if let Some(imm) = self.imm32_of(rhs) {
-                        if let Some((offset, addr)) = self.folded_load_of(lhs) {
-                            let dst = self.amode(addr, offset)?;
-                            let (twidth, timm) = if width != Width::W8 && (0..=0xff).contains(&imm) {
-                                (Width::W8, imm)
-                            } else {
-                                (width, imm)
-                            };
-                            self.push(MInst::TestMemImm {
-                                width: twidth,
-                                dst,
-                                imm: timm,
-                            });
-                        } else {
-                            let left = self.get_one(lhs)?;
-                            self.push(MInst::TestImm {
-                                width,
-                                left: virt(left),
-                                imm,
-                            });
-                        }
-                        Cond::Ne
-                    } else if width == Width::W64
-                        && let Some(c) = self.const_of(rhs)
-                        && (c as u64).is_power_of_two()
-                    {
-                        let left = self.get_one(lhs)?;
-                        self.push(MInst::BtImm {
-                            width: Width::W64,
-                            left: virt(left),
-                            bit: (c as u64).trailing_zeros() as u8,
-                        });
-                        Cond::B
-                    } else {
-                        let left = self.get_one(lhs)?;
-                        let right = self.get_one(rhs)?;
-                        self.push(MInst::Test {
-                            width,
-                            left: virt(left),
-                            right: virt(right),
-                        });
-                        Cond::Ne
-                    }
-                } else if ty != Type::I128
-                    && let Some((offset, addr)) = self.folded_load_of(cond)
-                {
-                    let dst = self.amode(addr, offset)?;
-                    self.push(MInst::CmpMemImm {
-                        width: int_width(ty),
-                        dst,
-                        imm: 0,
-                    });
-                    Cond::Ne
-                } else {
-                    let reg = if ty == Type::I128 {
-                        let (lo, hi) = self.get_two(cond)?;
-                        let merged = self.int();
-                        self.copy(RegClass::Int, merged, lo);
-                        self.push(MInst::Alu {
-                            op: AluOp::Or,
-                            width: Width::W64,
-                            dst: virt(merged),
-                            src: virt(hi),
-                        });
-                        merged
-                    } else {
-                        self.get_one(cond)?
-                    };
-                    let width = if ty == Type::I128 { Width::W64 } else { int_width(ty) };
-                    self.push(MInst::Test {
-                        width,
-                        left: virt(reg),
-                        right: virt(reg),
-                    });
-                    Cond::Ne
-                }
-            }
-        };
-        Ok(flag)
+        match fused {
+            Some((code, args)) => self.emit_icmp(code, args),
+            None => self.emit_cond_flag(cond),
+        }
     }
 
     fn try_lower_brif_select(
@@ -1306,7 +1460,163 @@ impl Lower<'_> {
         dst
     }
 
+    fn try_lower_x86_intrinsic(&mut self, inst: Inst, callee: nanorust_ir::Callee, args: &[Value]) -> Lowered<bool> {
+        let nanorust_ir::Callee::Direct(func) = callee else {
+            return Ok(false);
+        };
+        let Some(rest) = self.module.func(func).name.strip_prefix("__nanorust_x86_") else {
+            return Ok(false);
+        };
+        let dst = self.result(inst, 0).one();
+        match rest {
+            "cvtsd2si" => {
+                let src = self.get_one(args[0])?;
+                self.push(MInst::CvtFloatToIntRound {
+                    width: Width::W32,
+                    precision: Precision::F64,
+                    dst: virt(dst),
+                    src: virt(src),
+                });
+                return Ok(true);
+            }
+            "cvtsd2si64" => {
+                let src = self.get_one(args[0])?;
+                self.push(MInst::CvtFloatToIntRound {
+                    width: Width::W64,
+                    precision: Precision::F64,
+                    dst: virt(dst),
+                    src: virt(src),
+                });
+                return Ok(true);
+            }
+            "cvtss2si" => {
+                let src = self.get_one(args[0])?;
+                self.push(MInst::CvtFloatToIntRound {
+                    width: Width::W32,
+                    precision: Precision::F32,
+                    dst: virt(dst),
+                    src: virt(src),
+                });
+                return Ok(true);
+            }
+            "cvtss2si64" => {
+                let src = self.get_one(args[0])?;
+                self.push(MInst::CvtFloatToIntRound {
+                    width: Width::W64,
+                    precision: Precision::F32,
+                    dst: virt(dst),
+                    src: virt(src),
+                });
+                return Ok(true);
+            }
+            "cvttsd2si" => {
+                let src = self.get_one(args[0])?;
+                self.push(MInst::CvtFloatToInt {
+                    width: Width::W32,
+                    precision: Precision::F64,
+                    dst: virt(dst),
+                    src: virt(src),
+                });
+                return Ok(true);
+            }
+            "cvttsd2si64" => {
+                let src = self.get_one(args[0])?;
+                self.push(MInst::CvtFloatToInt {
+                    width: Width::W64,
+                    precision: Precision::F64,
+                    dst: virt(dst),
+                    src: virt(src),
+                });
+                return Ok(true);
+            }
+            "cvttss2si" => {
+                let src = self.get_one(args[0])?;
+                self.push(MInst::CvtFloatToInt {
+                    width: Width::W32,
+                    precision: Precision::F32,
+                    dst: virt(dst),
+                    src: virt(src),
+                });
+                return Ok(true);
+            }
+            "cvttss2si64" => {
+                let src = self.get_one(args[0])?;
+                self.push(MInst::CvtFloatToInt {
+                    width: Width::W64,
+                    precision: Precision::F32,
+                    dst: virt(dst),
+                    src: virt(src),
+                });
+                return Ok(true);
+            }
+            "cvtps2dq" | "cvttps2dq" | "cvtpd2dq" | "cvttpd2dq" => {
+                let src = self.get_one(args[0])?;
+                let precision = if rest.contains("pd") { Precision::F64 } else { Precision::F32 };
+                let truncate = rest.starts_with("cvtt");
+                self.push(MInst::CvtPackedFloatToInt {
+                    precision,
+                    truncate,
+                    dst: virt(dst),
+                    src: virt(src),
+                });
+                return Ok(true);
+            }
+            "vpsrlvd" | "vpsravd" => {
+                let a = self.get_one(args[0])?;
+                let b = self.get_one(args[1])?;
+                self.push(MInst::VexVarShiftD {
+                    arithmetic: rest == "vpsravd",
+                    dst: virt(dst),
+                    src: virt(a),
+                    count: virt(b),
+                });
+                return Ok(true);
+            }
+            _ => {}
+        }
+        if let Some(hex) = rest.strip_prefix("roundss_").or_else(|| rest.strip_prefix("roundsd_"))
+            && let Ok(mode) = u8::from_str_radix(hex, 16)
+        {
+            let precision = if rest.starts_with("roundsd_") {
+                Precision::F64
+            } else {
+                Precision::F32
+            };
+            let a = self.get_one(args[0])?;
+            let b = self.get_one(args[1])?;
+            self.copy(RegClass::Float, dst, a);
+            self.push(MInst::RoundScalarVec {
+                precision,
+                dst: virt(dst),
+                src: virt(b),
+                mode,
+            });
+            return Ok(true);
+        }
+        if let Some(hex) = rest.strip_prefix("roundps_").or_else(|| rest.strip_prefix("roundpd_"))
+            && let Ok(mode) = u8::from_str_radix(hex, 16)
+        {
+            let precision = if rest.starts_with("roundpd_") {
+                Precision::F64
+            } else {
+                Precision::F32
+            };
+            let src = self.get_one(args[0])?;
+            self.push(MInst::RoundPacked {
+                precision,
+                dst: virt(dst),
+                src: virt(src),
+                mode,
+            });
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     fn lower_call(&mut self, inst: Inst, callee: nanorust_ir::Callee, args: &[Value], landing_pad: u32) -> Lowered<()> {
+        if self.try_lower_x86_intrinsic(inst, callee, args)? {
+            return Ok(());
+        }
         let sig = self.callee_signature(callee);
         if sig.call_conv == nanorust_ir::CallConv::PreserveNone && sig.variadic.is_some() {
             return unsupported("variadic preserve_none call");
