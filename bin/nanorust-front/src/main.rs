@@ -1320,6 +1320,11 @@ fn cmd_compile_crate(args: &[String]) -> ExitCode {
                     let d = path_to_def.get(path).copied();
                     println!("  refused {path}{}: {err:?}", loc_of(d, err.node()));
                 }
+                let mut uext: Vec<(&String, &usize)> = built.unresolved_extern_counts.iter().collect();
+                uext.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
+                for (path, count) in uext.iter().take(40) {
+                    println!("  unresolved_ext {:4}  {path}", count);
+                }
             }
             ExitCode::SUCCESS
         }

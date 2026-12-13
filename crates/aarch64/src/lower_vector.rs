@@ -92,7 +92,7 @@ fn match_permute(bytes: &[u8; 16]) -> Option<(Op3, Arr, bool, bool)> {
 }
 
 impl Lower<'_> {
-    fn neon(&mut self, inst: Neon, operands: &[nanorust_codegen::Operand]) {
+    pub(crate) fn neon(&mut self, inst: Neon, operands: &[nanorust_codegen::Operand]) {
         self.op(Inst::Neon(inst), operands);
     }
 
@@ -319,10 +319,54 @@ impl Lower<'_> {
         );
     }
 
+    fn vec_reg_low64(&mut self, value: Value) -> Lowered<VReg> {
+        let resolved = self.resolve(value);
+        if let Some(fp) = self.vector_param_fp.get(&resolved).copied() {
+            return Ok(fp);
+        }
+        self.get_one(value)
+    }
+
     pub fn lower_vector(&mut self, inst: IrInst, op: VectorOp, lanes: Lanes, args: [Value; 2]) -> Lowered<()> {
+        let dst = self.result(inst, 0).one();
+        if let Some(crate::lower::Fused::Rbit8 { src }) = self.fused_of(inst) {
+            let src_v = self.get_one(src)?;
+            self.neon(
+                Neon::Op2 {
+                    op: Op2::Rbit,
+                    arr: Arr::B16,
+                    rd: v(0),
+                    rn: v(1),
+                },
+                &[def(dst), use_(src_v)],
+            );
+            return Ok(());
+        }
+        if let Some(crate::lower::Fused::Umull { a: lhs, b: rhs, arr }) = self.fused_of(inst) {
+            let av = self.vec_reg_low64(lhs)?;
+            let bv = self.vec_reg_low64(rhs)?;
+            self.v3_into(Op3::Umull, arr, dst, av, bv);
+            return Ok(());
+        }
+        if let Some(crate::lower::Fused::Umlal { acc, a: lhs, b: rhs, arr }) = self.fused_of(inst) {
+            let acc_v = self.get_one(acc)?;
+            let av = self.vec_reg_low64(lhs)?;
+            let bv = self.vec_reg_low64(rhs)?;
+            self.copy(RegClass::Float, dst, acc_v);
+            self.neon(
+                Neon::Mlal {
+                    unsigned: true,
+                    arr,
+                    rd: v(0),
+                    rn: v(1),
+                    rm: v(2),
+                },
+                &[mod_(dst), use_(av), use_(bv)],
+            );
+            return Ok(());
+        }
         let a = self.get_one(args[0])?;
         let b = self.get_one(args[1])?;
-        let dst = self.result(inst, 0).one();
         let arr = arr_of(lanes);
         let float = lanes.is_float();
         let wide = arr.elem == Elem::D;
@@ -571,8 +615,19 @@ impl Lower<'_> {
         }
         let dst = self.result(inst, 0).one();
         if let Some(crate::lower::Fused::GprToLowZeroHi { src }) = self.fused_of(inst) {
+            let resolved = self.resolve(src);
+            if let Some(fp_src) = self.vector_param_fp.get(&resolved).copied() {
+                self.fp_unary(crate::inst::FpUnOp::Fmov, nanorust_ir::Type::F64, dst, fp_src);
+                return Ok(());
+            }
             let gpr = self.get_one(src)?;
             self.gpr_to_low(dst, gpr);
+            return Ok(());
+        }
+        if let Some(crate::lower::Fused::CombineParams64 { lo, hi }) = self.fused_of(inst) {
+            let lo_v = self.vec_reg_low64(lo)?;
+            let hi_v = self.vec_reg_low64(hi)?;
+            self.v3_into(Op3::Zip1, Arr::D2, dst, lo_v, hi_v);
             return Ok(());
         }
         if let Some(crate::lower::Fused::CombineLanes64 {
@@ -700,6 +755,34 @@ impl Lower<'_> {
     }
 
     pub fn lower_shuffle(&mut self, inst: IrInst, args: [Value; 2], mask: u32) -> Lowered<()> {
+        if let Some(crate::lower::Fused::WidenZero { src, arr }) = self.fused_of(inst) {
+            let dst = self.result(inst, 0).one();
+            let src_v = self.vec_reg_low64(src)?;
+            self.neon(
+                Neon::Op2 {
+                    op: Op2::Ushll0,
+                    arr,
+                    rd: v(0),
+                    rn: v(1),
+                },
+                &[def(dst), use_(src_v)],
+            );
+            return Ok(());
+        }
+        if let Some(crate::lower::Fused::Shrn { src, arr, amount }) = self.fused_of(inst) {
+            let dst = self.result(inst, 0).one();
+            let src_v = self.get_one(src)?;
+            self.neon(
+                Neon::Shrn {
+                    arr,
+                    rd: v(0),
+                    rn: v(1),
+                    amount,
+                },
+                &[def(dst), use_(src_v)],
+            );
+            return Ok(());
+        }
         let mut bytes = self.body.shuffles[mask as usize];
         let same = self.body.resolve(args[0]) == self.body.resolve(args[1]);
         if same {
@@ -1203,11 +1286,67 @@ impl Lower<'_> {
                     &[def(result), use_(first)],
                 );
             }
-            ArmOp::Fsqrt32 | ArmOp::Fsqrt64 => {
-                let arr = if op == ArmOp::Fsqrt32 { Arr::S4 } else { Arr::D2 };
+            ArmOp::Fsqrt32
+            | ArmOp::Fsqrt64
+            | ArmOp::Frintn32
+            | ArmOp::Frintn64
+            | ArmOp::Fcvtns32
+            | ArmOp::Fcvtns64
+            | ArmOp::Fcvtnu32
+            | ArmOp::Fcvtnu64
+            | ArmOp::Fcvtps32
+            | ArmOp::Fcvtps64
+            | ArmOp::Fcvtpu32
+            | ArmOp::Fcvtpu64
+            | ArmOp::Fcvtms32
+            | ArmOp::Fcvtms64
+            | ArmOp::Fcvtmu32
+            | ArmOp::Fcvtmu64
+            | ArmOp::Fcvtzs32
+            | ArmOp::Fcvtzs64
+            | ArmOp::Fcvtzu32
+            | ArmOp::Fcvtzu64
+            | ArmOp::Fcvtas32
+            | ArmOp::Fcvtas64
+            | ArmOp::Fcvtau32
+            | ArmOp::Fcvtau64
+            | ArmOp::Frecpe32
+            | ArmOp::Frecpe64
+            | ArmOp::Frsqrte32
+            | ArmOp::Frsqrte64 => {
+                let (neon_op, arr) = match op {
+                    ArmOp::Fsqrt32 => (Op2::Fsqrt, Arr::S4),
+                    ArmOp::Fsqrt64 => (Op2::Fsqrt, Arr::D2),
+                    ArmOp::Frintn32 => (Op2::Frintn, Arr::S4),
+                    ArmOp::Frintn64 => (Op2::Frintn, Arr::D2),
+                    ArmOp::Fcvtns32 => (Op2::Fcvtns, Arr::S4),
+                    ArmOp::Fcvtns64 => (Op2::Fcvtns, Arr::D2),
+                    ArmOp::Fcvtnu32 => (Op2::Fcvtnu, Arr::S4),
+                    ArmOp::Fcvtnu64 => (Op2::Fcvtnu, Arr::D2),
+                    ArmOp::Fcvtps32 => (Op2::Fcvtps, Arr::S4),
+                    ArmOp::Fcvtps64 => (Op2::Fcvtps, Arr::D2),
+                    ArmOp::Fcvtpu32 => (Op2::Fcvtpu, Arr::S4),
+                    ArmOp::Fcvtpu64 => (Op2::Fcvtpu, Arr::D2),
+                    ArmOp::Fcvtms32 => (Op2::Fcvtms, Arr::S4),
+                    ArmOp::Fcvtms64 => (Op2::Fcvtms, Arr::D2),
+                    ArmOp::Fcvtmu32 => (Op2::Fcvtmu, Arr::S4),
+                    ArmOp::Fcvtmu64 => (Op2::Fcvtmu, Arr::D2),
+                    ArmOp::Fcvtzs32 => (Op2::Fcvtzs, Arr::S4),
+                    ArmOp::Fcvtzs64 => (Op2::Fcvtzs, Arr::D2),
+                    ArmOp::Fcvtzu32 => (Op2::Fcvtzu, Arr::S4),
+                    ArmOp::Fcvtzu64 => (Op2::Fcvtzu, Arr::D2),
+                    ArmOp::Fcvtas32 => (Op2::Fcvtas, Arr::S4),
+                    ArmOp::Fcvtas64 => (Op2::Fcvtas, Arr::D2),
+                    ArmOp::Fcvtau32 => (Op2::Fcvtau, Arr::S4),
+                    ArmOp::Fcvtau64 => (Op2::Fcvtau, Arr::D2),
+                    ArmOp::Frecpe32 => (Op2::Frecpe, Arr::S4),
+                    ArmOp::Frecpe64 => (Op2::Frecpe, Arr::D2),
+                    ArmOp::Frsqrte32 => (Op2::Frsqrte, Arr::S4),
+                    _ => (Op2::Frsqrte, Arr::D2),
+                };
                 self.neon(
                     Neon::Op2 {
-                        op: Op2::Fsqrt,
+                        op: neon_op,
                         arr,
                         rd: v(0),
                         rn: v(1),

@@ -150,6 +150,37 @@ pub fn expand_file_with_library(
         text.to_string()
     };
     let (mut source, mut file) = crate::macros::expand_with_env(&pre, path, edition, overflow_checks, cfg, menv);
+    if let Some(lib) = library {
+        let cfg_pairs: Vec<(&str, Option<&str>)> = cfg.unwrap_or(&[]).iter().map(|(k, v)| (k.as_str(), v.as_deref())).collect();
+        let options = nanorust_syntax::expand::Options {
+            edition,
+            file_name: path,
+            crate_name: "",
+            cfg: &cfg_pairs,
+            env: None,
+            library: Some(lib),
+            read: None,
+        };
+        for _ in 0..3 {
+            if !lib.any_invoked_in(&source) {
+                break;
+            }
+            let Ok(exp) = nanorust_syntax::expand::expand_with(&source, &options) else {
+                break;
+            };
+            let next_pre = if exp.source.contains("__nanorust_format_args__") {
+                exp.source.replace("__nanorust_format_args__", "format_args!")
+            } else {
+                exp.source
+            };
+            if next_pre == source {
+                break;
+            }
+            let (next_src, next_file) = crate::macros::expand_with_env(&next_pre, path, edition, overflow_checks, cfg, menv);
+            source = next_src;
+            file = next_file;
+        }
+    }
     if source.contains("derive")
         && let Some(derived) = crate::derive::synthesize(&source, &file)
     {
@@ -559,7 +590,7 @@ fn build_crate_with_deps_impl(
             cold_fn_symbol(&config.crate_name, &world, def, &[])
         };
         let linkage = if checked_map.get(def as usize).and_then(|o| o.as_ref()).is_some() {
-            Linkage::Export
+            if def < local_defs_end { Linkage::Export } else { Linkage::Local }
         } else {
             Linkage::Import
         };
@@ -584,7 +615,7 @@ fn build_crate_with_deps_impl(
     let mut monomorphized = 0usize;
     let mut lower_scratch = LowerScratch::default();
     let mut to_verify: Vec<(FuncId, u32, u8)> = Vec::with_capacity(checked_count);
-    let max_workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(4);
+    let max_workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).min(8);
 
     let mut pre_lowered: FastSet<u32> = FastSet::default();
     eval_missing_consts_and_statics(
@@ -721,8 +752,8 @@ fn build_crate_with_deps_impl(
     let mut merged_closures: FastMap<String, FuncId> = FastMap::default();
     let file_paths: Vec<String> = items.files.iter().map(|file| file.path.clone()).collect();
 
-    if max_workers >= 2 && concrete_jobs.len() >= 150 {
-        let workers = max_workers.min(concrete_jobs.len() / 64).max(2);
+    if max_workers >= 2 && concrete_jobs.len() >= 64 {
+        let workers = max_workers.min(concrete_jobs.len() / 24).max(2);
         let decl_template = build_decl_template(&ctx, &module);
         let snapshot = WorldSnapshot::from_world(&world, dep_records.clone(), impls_index.clone());
         let items_ref = &items;
@@ -855,7 +886,11 @@ fn build_crate_with_deps_impl(
                                         &mut w_module,
                                         &spec.symbol,
                                         spec.sig.clone(),
-                                        Linkage::Export,
+                                        if spec.def < local_defs_end {
+                                            Linkage::Export
+                                        } else {
+                                            Linkage::Local
+                                        },
                                         Visibility::Default,
                                     );
                                     let abi = std::rc::Rc::new(FnAbi {
@@ -936,6 +971,7 @@ fn build_crate_with_deps_impl(
                 &mut to_verify,
                 &mut refused,
                 0,
+                local_defs_end,
                 strict,
                 &crate_name_for_diag,
                 "lower",
@@ -1006,7 +1042,7 @@ fn build_crate_with_deps_impl(
                     );
                     match l.lower_fn_with_scratch(&mut lower_scratch) {
                         Ok(body) => {
-                            module.funcs[abi.func.index()].linkage = Linkage::Export;
+                            module.funcs[abi.func.index()].linkage = if def < local_defs_end { Linkage::Export } else { Linkage::Local };
                             module.funcs[abi.func.index()].body = Some(body);
                             to_verify.push((abi.func, def, 1));
                         }
@@ -1062,6 +1098,7 @@ fn build_crate_with_deps_impl(
                     &mut to_verify,
                     &mut refused,
                     1,
+                    local_defs_end,
                     strict,
                     &crate_name_for_diag,
                     "mono",
@@ -1152,7 +1189,7 @@ fn build_crate_with_deps_impl(
             let l = Lower::instance_with_scratch(&mut world, src, t, &mut module, &mut ctx, abi.clone(), subst, &mut lower_scratch);
             match l.lower_fn_with_scratch(&mut lower_scratch) {
                 Ok(body) => {
-                    module.funcs[abi.func.index()].linkage = Linkage::Export;
+                    module.funcs[abi.func.index()].linkage = if def < local_defs_end { Linkage::Export } else { Linkage::Local };
                     module.funcs[abi.func.index()].body = Some(body);
                     to_verify.push((abi.func, def, 1));
                 }
@@ -1650,6 +1687,7 @@ fn merge_wave_deltas(
     to_verify: &mut Vec<(FuncId, u32, u8)>,
     refused: &mut Vec<(String, Error)>,
     verify_kind: u8,
+    local_defs_end: u32,
     strict: bool,
     crate_name: &str,
     phase: &str,
@@ -1751,7 +1789,7 @@ fn merge_wave_deltas(
         match std::mem::replace(&mut job.outcome, Err(Error::Missing(String::new()))) {
             Ok(mut body) => {
                 remap_body_ids(&mut body, &maps.func_map, &maps.data_map, &maps.sig_map);
-                module.funcs[main_func.index()].linkage = Linkage::Export;
+                module.funcs[main_func.index()].linkage = if def < local_defs_end { Linkage::Export } else { Linkage::Local };
                 module.funcs[main_func.index()].body = Some(body);
                 to_verify.push((main_func, def, verify_kind));
             }

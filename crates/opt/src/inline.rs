@@ -123,10 +123,302 @@ pub fn cost(body: &Body) -> u32 {
     insts.saturating_add(slot_pen)
 }
 
-fn site_cost(callee: &Body, caller: &Body, args: &[Value], max_bonus_div: u32) -> u32 {
+fn caller_const_of(body: &Body, value: Value) -> Option<u128> {
+    if let Some(imm) = crate::util::iconst_of(body, value) {
+        return Some(imm);
+    }
+    let resolved = body.resolve(value);
+    match crate::util::def_data(body, resolved) {
+        Some(InstData::Binary {
+            op: nanorust_ir::BinaryOp::Isub,
+            args: [lhs, rhs],
+        }) => {
+            let lhs = body.resolve(lhs);
+            let rhs = body.resolve(rhs);
+            let mask = body.value_type(resolved).mask();
+            if lhs == rhs {
+                return Some(0);
+            }
+            if let Some(InstData::Binary {
+                op: nanorust_ir::BinaryOp::Iadd,
+                args: [a, b],
+            }) = crate::util::def_data(body, lhs)
+            {
+                let (a, b) = (body.resolve(a), body.resolve(b));
+                if a == rhs
+                    && let Some(c) = crate::util::iconst_of(body, b)
+                {
+                    return Some(c & mask);
+                }
+                if b == rhs
+                    && let Some(c) = crate::util::iconst_of(body, a)
+                {
+                    return Some(c & mask);
+                }
+            }
+            None
+        }
+        Some(InstData::Cast { op, to, arg }) => {
+            let v = caller_const_of(body, arg)?;
+            let from = body.value_type(arg);
+            match op {
+                nanorust_ir::CastOp::Zext => Some(v & from.mask()),
+                nanorust_ir::CastOp::Sext => Some((from.sign_extend(v) as u128) & to.mask()),
+                nanorust_ir::CastOp::Trunc | nanorust_ir::CastOp::Bitcast => Some(v & to.mask()),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+struct SiteFold {
+    cost: u32,
+    hot_insts: usize,
+    has_hot_call: bool,
+    folded_branches: u32,
+    const_memops: u32,
+}
+
+fn eval_binary_const(ty: nanorust_ir::Type, op: nanorust_ir::BinaryOp, a: u128, b: u128) -> Option<u128> {
+    let mask = ty.mask();
+    let bits = ty.bits();
+    match op {
+        nanorust_ir::BinaryOp::Iadd => Some(a.wrapping_add(b) & mask),
+        nanorust_ir::BinaryOp::Isub => Some(a.wrapping_sub(b) & mask),
+        nanorust_ir::BinaryOp::Imul => Some(a.wrapping_mul(b) & mask),
+        nanorust_ir::BinaryOp::Udiv if b != 0 => Some((a & mask) / (b & mask)),
+        nanorust_ir::BinaryOp::Urem if b != 0 => Some((a & mask) % (b & mask)),
+        nanorust_ir::BinaryOp::Band => Some((a & b) & mask),
+        nanorust_ir::BinaryOp::Bor => Some((a | b) & mask),
+        nanorust_ir::BinaryOp::Bxor => Some((a ^ b) & mask),
+        nanorust_ir::BinaryOp::Ishl => Some(((a & mask) << ((b as u32) & (bits - 1))) & mask),
+        nanorust_ir::BinaryOp::Ushr => Some((a & mask) >> ((b as u32) & (bits - 1))),
+        nanorust_ir::BinaryOp::Sshr => Some(((ty.sign_extend(a) >> ((b as u32) & (bits - 1))) as u128) & mask),
+        _ => None,
+    }
+}
+
+fn analyze_site(callee: &Body, caller: &Body, args: &[Value]) -> SiteFold {
     let entry = callee.entry();
-    let known: Vec<Option<u128>> = args.iter().map(|arg| crate::util::iconst_of(caller, *arg)).collect();
-    let const_args = known.iter().filter(|k| k.is_some()).count() as u32;
+    let mut vals: Vec<Option<u128>> = vec![None; callee.values.len()];
+    let mut same_base: Vec<Option<Value>> = vec![None; callee.values.len()];
+    for (param, arg) in callee.block_params(entry).iter().zip(args.iter()) {
+        if let Some(imm) = caller_const_of(caller, *arg) {
+            vals[param.index()] = Some(imm);
+        }
+    }
+    let mut pred_count = vec![0u32; callee.blocks.len()];
+    for &b in &callee.layout {
+        let Some(term) = callee.terminator(b) else { continue };
+        match callee.insts[term.index()] {
+            InstData::Jump { dest } => {
+                pred_count[callee.block_calls[dest.index()].block.index()] += 1;
+            }
+            InstData::Brif { then_dest, else_dest, .. } => {
+                pred_count[callee.block_calls[then_dest.index()].block.index()] += 1;
+                pred_count[callee.block_calls[else_dest.index()].block.index()] += 1;
+            }
+            InstData::Switch { table, .. } => {
+                let data = &callee.jump_tables[table.index()];
+                pred_count[callee.block_calls[data.default.index()].block.index()] += 1;
+                for &(_, dest) in &data.cases {
+                    pred_count[callee.block_calls[dest.index()].block.index()] += 1;
+                }
+            }
+            InstData::Invoke { normal, cleanup, .. } => {
+                pred_count[callee.block_calls[normal.index()].block.index()] += 1;
+                pred_count[callee.block_calls[cleanup.index()].block.index()] += 1;
+            }
+            _ => {}
+        }
+    }
+    let mut seen = vec![false; callee.blocks.len()];
+    let mut work = std::collections::VecDeque::new();
+    seen[entry.index()] = true;
+    work.push_back(entry);
+    let mut cost: u32 = 0;
+    let mut hot_insts: usize = 0;
+    let mut has_hot_call = false;
+    let mut folded_branches: u32 = 0;
+    let mut const_memops: u32 = 0;
+    while let Some(block) = work.pop_front() {
+        let cold = is_cold_block(callee, block);
+        cost = cost.saturating_add(block_cost(callee, block));
+        if !cold {
+            hot_insts += callee.blocks[block.index()].insts.len();
+        }
+        for &inst in &callee.blocks[block.index()].insts {
+            let data = callee.insts[inst.index()];
+            let res = callee.inst_results(inst).first().copied();
+            match data {
+                InstData::Iconst { imm, .. } => {
+                    if let Some(r) = res {
+                        vals[r.index()] = Some(imm);
+                    }
+                }
+                InstData::Cast { op, to, arg } => {
+                    let arg = callee.resolve(arg);
+                    if let Some(r) = res
+                        && let Some(v) = vals[arg.index()]
+                    {
+                        let from = callee.value_type(arg);
+                        vals[r.index()] = match op {
+                            nanorust_ir::CastOp::Zext => Some(v & from.mask()),
+                            nanorust_ir::CastOp::Sext => Some((from.sign_extend(v) as u128) & to.mask()),
+                            nanorust_ir::CastOp::Trunc | nanorust_ir::CastOp::Bitcast => Some(v & to.mask()),
+                            _ => None,
+                        };
+                    }
+                }
+                InstData::Binary { op, args: bargs } => {
+                    let a0 = callee.resolve(bargs[0]);
+                    let a1 = callee.resolve(bargs[1]);
+                    let v0 = vals[a0.index()];
+                    let v1 = vals[a1.index()];
+                    if let Some(r) = res {
+                        if let (Some(av), Some(bv)) = (v0, v1) {
+                            vals[r.index()] = eval_binary_const(callee.value_type(a0), op, av, bv);
+                        } else if matches!(op, nanorust_ir::BinaryOp::Band | nanorust_ir::BinaryOp::Imul)
+                            && (v0 == Some(0) || v1 == Some(0))
+                        {
+                            vals[r.index()] = Some(0);
+                        } else if op == nanorust_ir::BinaryOp::Iadd && v1 == Some(0) {
+                            same_base[r.index()] = Some(same_base[a0.index()].unwrap_or(a0));
+                        } else if op == nanorust_ir::BinaryOp::Iadd && v0 == Some(0) {
+                            same_base[r.index()] = Some(same_base[a1.index()].unwrap_or(a1));
+                        } else if op == nanorust_ir::BinaryOp::Isub && v1 == Some(0) {
+                            same_base[r.index()] = Some(same_base[a0.index()].unwrap_or(a0));
+                        }
+                    }
+                }
+                InstData::Icmp { cond, args: iargs } => {
+                    let a0 = callee.resolve(iargs[0]);
+                    let a1 = callee.resolve(iargs[1]);
+                    if let Some(r) = res {
+                        if let (Some(av), Some(bv)) = (vals[a0.index()], vals[a1.index()]) {
+                            vals[r.index()] = Some(u128::from(crate::fold::eval_icmp(callee.value_type(a0), cond, av, bv)));
+                        } else {
+                            let b0 = same_base[a0.index()].unwrap_or(a0);
+                            let b1 = same_base[a1.index()].unwrap_or(a1);
+                            if b0 == b1 {
+                                vals[r.index()] = match cond {
+                                    nanorust_ir::IntCC::Eq
+                                    | nanorust_ir::IntCC::Ule
+                                    | nanorust_ir::IntCC::Uge
+                                    | nanorust_ir::IntCC::Sle
+                                    | nanorust_ir::IntCC::Sge => Some(1),
+                                    nanorust_ir::IntCC::Ne
+                                    | nanorust_ir::IntCC::Ult
+                                    | nanorust_ir::IntCC::Ugt
+                                    | nanorust_ir::IntCC::Slt
+                                    | nanorust_ir::IntCC::Sgt => Some(0),
+                                };
+                            }
+                        }
+                    }
+                }
+                InstData::Select { args: sargs } => {
+                    let c = callee.resolve(sargs[0]);
+                    let t = callee.resolve(sargs[1]);
+                    let f = callee.resolve(sargs[2]);
+                    if let Some(r) = res
+                        && let Some(cv) = vals[c.index()]
+                    {
+                        vals[r.index()] = if cv != 0 { vals[t.index()] } else { vals[f.index()] };
+                    }
+                }
+                InstData::Memcpy { args: margs, .. } | InstData::Memmove { args: margs, .. } | InstData::Memset { args: margs, .. } => {
+                    let len = callee.resolve(margs[2]);
+                    if !cold && vals[len.index()].is_some_and(|n| n <= 64) {
+                        const_memops = const_memops.saturating_add(1);
+                    }
+                }
+                InstData::Call { .. } | InstData::TailCall { .. } | InstData::Invoke { .. } => {
+                    if !cold {
+                        has_hot_call = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(term) = callee.terminator(block) else { continue };
+        let term_data = callee.insts[term.index()];
+        let term_val = match term_data {
+            InstData::Brif { cond, .. } => vals[callee.resolve(cond).index()],
+            InstData::Switch { arg, .. } => vals[callee.resolve(arg).index()],
+            _ => None,
+        };
+        let mut push = |call: BlockCall| {
+            let target = callee.block_calls[call.index()].block;
+            if pred_count[target.index()] == 1 {
+                let cargs = callee.block_call_args(call);
+                let tparams = callee.block_params(target);
+                for (&tp, &ca) in tparams.iter().zip(cargs.iter()) {
+                    let ca = callee.resolve(ca);
+                    if let Some(v) = vals[ca.index()] {
+                        vals[tp.index()] = Some(v);
+                    }
+                    if let Some(sb) = same_base[ca.index()] {
+                        same_base[tp.index()] = Some(sb);
+                    }
+                }
+            }
+            if !seen[target.index()] {
+                seen[target.index()] = true;
+                work.push_back(target);
+            }
+        };
+        match term_data {
+            InstData::Brif { then_dest, else_dest, .. } => match term_val {
+                Some(imm) => {
+                    folded_branches = folded_branches.saturating_add(1);
+                    push(if imm != 0 { then_dest } else { else_dest });
+                }
+                None => {
+                    push(then_dest);
+                    push(else_dest);
+                }
+            },
+            InstData::Switch { table, .. } => {
+                let data = &callee.jump_tables[table.index()];
+                match term_val {
+                    Some(imm) => {
+                        folded_branches = folded_branches.saturating_add(1);
+                        let target = data
+                            .cases
+                            .iter()
+                            .find(|&&(val, _)| val == imm)
+                            .map_or(data.default, |&(_, dest)| dest);
+                        push(target);
+                    }
+                    None => {
+                        push(data.default);
+                        for &(_, dest) in &data.cases {
+                            push(dest);
+                        }
+                    }
+                }
+            }
+            InstData::Jump { dest } => push(dest),
+            InstData::Invoke { normal, cleanup, .. } => {
+                push(normal);
+                push(cleanup);
+            }
+            _ => {}
+        }
+    }
+    SiteFold {
+        cost,
+        hot_insts,
+        has_hot_call,
+        folded_branches,
+        const_memops,
+    }
+}
+
+fn site_cost(callee: &Body, caller: &Body, args: &[Value], max_bonus_div: u32) -> u32 {
+    let const_args = args.iter().filter(|arg| caller_const_of(caller, **arg).is_some()).count() as u32;
     let slot_args = args
         .iter()
         .filter(|arg| matches!(crate::alias::root_of(caller, **arg, 0).0, crate::alias::Root::Slot(_)))
@@ -140,201 +432,22 @@ fn site_cost(callee: &Body, caller: &Body, args: &[Value], max_bonus_div: u32) -
             )
         })
         .count() as u32;
-    let lookup = |value: Value| -> Option<u128> {
-        match callee.values[value.index()].def {
-            ValueDef::Param(block, index) if block == entry => known.get(index as usize).copied().flatten(),
-            _ => crate::util::iconst_of(callee, value),
-        }
-    };
-    let eval_inner = |value: Value| -> Option<u128> {
-        lookup(value).or_else(|| match crate::util::def_data(callee, value) {
-            Some(InstData::Cast { op, to, arg }) => {
-                let v = lookup(arg)?;
-                let from = callee.value_type(arg);
-                match op {
-                    nanorust_ir::CastOp::Zext => Some(v & from.mask()),
-                    nanorust_ir::CastOp::Trunc => Some(v & to.mask()),
-                    _ => None,
-                }
-            }
-            Some(InstData::Binary { op, args }) => {
-                let (a, b) = (lookup(args[0])?, lookup(args[1])?);
-                let mask = callee.value_type(args[0]).mask();
-                match op {
-                    nanorust_ir::BinaryOp::Iadd => Some(a.wrapping_add(b) & mask),
-                    nanorust_ir::BinaryOp::Isub => Some(a.wrapping_sub(b) & mask),
-                    nanorust_ir::BinaryOp::Band => Some((a & b) & mask),
-                    nanorust_ir::BinaryOp::Bor => Some((a | b) & mask),
-                    nanorust_ir::BinaryOp::Bxor => Some((a ^ b) & mask),
-                    _ => None,
-                }
-            }
-            _ => None,
-        })
-    };
-    let eval = |value: Value| -> Option<u128> {
-        eval_inner(value).or_else(|| match crate::util::def_data(callee, value) {
-            Some(InstData::Icmp { cond, args }) => {
-                let (a, b) = (eval_inner(args[0])?, eval_inner(args[1])?);
-                Some(u128::from(crate::fold::eval_icmp(callee.value_type(args[0]), cond, a, b)))
-            }
-            Some(InstData::Select { args }) => {
-                let c = eval_inner(args[0])?;
-                if c != 0 { eval_inner(args[1]) } else { eval_inner(args[2]) }
-            }
-            _ => None,
-        })
-    };
-    let mut seen = vec![false; callee.blocks.len()];
-    let mut work: Vec<Block> = vec![entry];
-    seen[entry.index()] = true;
-    let mut total: u32 = 0;
-    while let Some(block) = work.pop() {
-        total = total.saturating_add(block_cost(callee, block));
-        let Some(term) = callee.terminator(block) else { continue };
-        let mut push = |call: BlockCall| {
-            let target = callee.block_calls[call.index()].block;
-            if !seen[target.index()] {
-                seen[target.index()] = true;
-                work.push(target);
-            }
-        };
-        match callee.insts[term.index()] {
-            InstData::Brif {
-                cond,
-                then_dest,
-                else_dest,
-            } => match eval(cond) {
-                Some(imm) => push(if imm != 0 { then_dest } else { else_dest }),
-                None => {
-                    push(then_dest);
-                    push(else_dest);
-                }
-            },
-            InstData::Switch { arg, table } => {
-                let data = &callee.jump_tables[table.index()];
-                match lookup(arg) {
-                    Some(key) => push(match data.cases.binary_search_by_key(&key, |case| case.0) {
-                        Ok(index) => data.cases[index].1,
-                        Err(_) => data.default,
-                    }),
-                    None => {
-                        for case in &data.cases {
-                            push(case.1);
-                        }
-                        push(data.default);
-                    }
-                }
-            }
-            _ => crate::cfg::for_each_successor(callee, term, &mut push),
-        }
-    }
-    let bonus = INLINE_SLOT_ARG_BONUS
-        .saturating_mul(slot_args)
-        .saturating_add(INLINE_CONST_ARG_BONUS.saturating_mul(const_args))
-        .saturating_add(INLINE_FUNC_ARG_BONUS.saturating_mul(func_args))
-        .min(total / max_bonus_div.max(1));
-    total.saturating_sub(bonus)
+    let fold = analyze_site(callee, caller, args);
+    let total = fold.cost;
+    let sb = slot_bytes(callee);
+    let slot_pen = if sb > 64 { (sb - 64) / 16 } else { 0 };
+    let total = total.saturating_add(slot_pen);
+    let bonus = slot_args
+        .saturating_mul(INLINE_SLOT_ARG_BONUS)
+        .saturating_add(const_args.saturating_mul(INLINE_CONST_ARG_BONUS))
+        .saturating_add(func_args.saturating_mul(INLINE_FUNC_ARG_BONUS))
+        .saturating_add(fold.const_memops.saturating_mul(24))
+        .saturating_add(fold.folded_branches.saturating_mul(12));
+    total.saturating_sub(bonus.min(total / max_bonus_div))
 }
 
 fn site_hot_insts(callee: &Body, caller: &Body, args: &[Value]) -> usize {
-    let entry = callee.entry();
-    let known: Vec<Option<u128>> = args.iter().map(|arg| crate::util::iconst_of(caller, *arg)).collect();
-    if known.iter().all(|k| k.is_none()) {
-        return hot_insts(callee);
-    }
-    let lookup = |value: Value| -> Option<u128> {
-        match callee.values[value.index()].def {
-            ValueDef::Param(block, index) if block == entry => known.get(index as usize).copied().flatten(),
-            _ => crate::util::iconst_of(callee, value),
-        }
-    };
-    let eval_inner = |value: Value| -> Option<u128> {
-        lookup(value).or_else(|| match crate::util::def_data(callee, value) {
-            Some(InstData::Cast { op, to, arg }) => {
-                let v = lookup(arg)?;
-                let from = callee.value_type(arg);
-                match op {
-                    nanorust_ir::CastOp::Zext => Some(v & from.mask()),
-                    nanorust_ir::CastOp::Trunc => Some(v & to.mask()),
-                    _ => None,
-                }
-            }
-            Some(InstData::Binary { op, args }) => {
-                let (a, b) = (lookup(args[0])?, lookup(args[1])?);
-                let mask = callee.value_type(args[0]).mask();
-                match op {
-                    nanorust_ir::BinaryOp::Iadd => Some(a.wrapping_add(b) & mask),
-                    nanorust_ir::BinaryOp::Isub => Some(a.wrapping_sub(b) & mask),
-                    nanorust_ir::BinaryOp::Band => Some((a & b) & mask),
-                    nanorust_ir::BinaryOp::Bor => Some((a | b) & mask),
-                    nanorust_ir::BinaryOp::Bxor => Some((a ^ b) & mask),
-                    _ => None,
-                }
-            }
-            _ => None,
-        })
-    };
-    let eval = |value: Value| -> Option<u128> {
-        eval_inner(value).or_else(|| match crate::util::def_data(callee, value) {
-            Some(InstData::Icmp { cond, args }) => {
-                let (a, b) = (eval_inner(args[0])?, eval_inner(args[1])?);
-                Some(u128::from(crate::fold::eval_icmp(callee.value_type(args[0]), cond, a, b)))
-            }
-            Some(InstData::Select { args }) => {
-                let c = eval_inner(args[0])?;
-                if c != 0 { eval_inner(args[1]) } else { eval_inner(args[2]) }
-            }
-            _ => None,
-        })
-    };
-    let mut seen = vec![false; callee.blocks.len()];
-    let mut work: Vec<Block> = vec![entry];
-    seen[entry.index()] = true;
-    let mut total = 0usize;
-    while let Some(block) = work.pop() {
-        if !is_cold_block(callee, block) {
-            total += callee.blocks[block.index()].insts.len();
-        }
-        let Some(term) = callee.terminator(block) else { continue };
-        let mut push = |call: BlockCall| {
-            let target = callee.block_calls[call.index()].block;
-            if !seen[target.index()] {
-                seen[target.index()] = true;
-                work.push(target);
-            }
-        };
-        match callee.insts[term.index()] {
-            InstData::Brif {
-                cond,
-                then_dest,
-                else_dest,
-            } => match eval(cond) {
-                Some(imm) => push(if imm != 0 { then_dest } else { else_dest }),
-                None => {
-                    push(then_dest);
-                    push(else_dest);
-                }
-            },
-            InstData::Switch { arg, table } => {
-                let data = &callee.jump_tables[table.index()];
-                match lookup(arg) {
-                    Some(key) => push(match data.cases.binary_search_by_key(&key, |case| case.0) {
-                        Ok(index) => data.cases[index].1,
-                        Err(_) => data.default,
-                    }),
-                    None => {
-                        for case in &data.cases {
-                            push(case.1);
-                        }
-                        push(data.default);
-                    }
-                }
-            }
-            _ => crate::cfg::for_each_successor(callee, term, &mut push),
-        }
-    }
-    total
+    analyze_site(callee, caller, args).hot_insts
 }
 
 pub fn resume_func(module: &Module) -> Option<FuncId> {
@@ -1745,33 +1858,45 @@ fn inline_into(
             let has_slot_arg_here = args
                 .iter()
                 .any(|&a| matches!(crate::alias::root_of(body, a, 0).0, crate::alias::Root::Slot(_)));
+            let callee_hint = module.func(callee).inline;
+            let callee_is_loop = has_loop(callee_body);
             let small_loop_callee = !profile.is_size()
-                && (block_loop_size > 0 || has_slot_arg_here || sret_slot_arg)
-                && !has_loop(callee_body)
+                && ((block_loop_size > 0 || has_slot_arg_here || sret_slot_arg)
+                    && !callee_is_loop
+                    && callee_hot_calls == 0
+                    && callee_cost <= INLINE_BIG_CALLER_COST_MAX
+                    && added_hot <= INLINE_BIG_CALLER_HOT_MAX
+                    || block_loop_size > 0
+                        && callee_hint == nanorust_ir::InlineHint::Hint
+                        && callee_hot_calls == 0
+                        && callee_cost <= 128
+                        && added_hot <= 96
+                        && slot_bytes(callee_body) <= 64);
+            let leaf_hint_round = !profile.is_size()
+                && callee_hint == nanorust_ir::InlineHint::Hint
                 && callee_hot_calls == 0
-                && callee_cost <= INLINE_BIG_CALLER_COST_MAX
-                && added_hot <= INLINE_BIG_CALLER_HOT_MAX;
+                && callee_cost <= 128
+                && added_hot <= 96
+                && slot_bytes(callee_body) <= 64;
             let large_sret_wrapper =
-                !profile.is_size() && single_local && sret_slot_arg && added_hot <= INLINE_LARGE_WRAPPER_HOT_MAX && !has_loop(callee_body);
-            let const_arg_count = args.iter().filter(|a| crate::util::iconst_of(body, **a).is_some()).count();
-            let eff_if_const = if const_arg_count > 0
-                && module.func(callee).inline != nanorust_ir::InlineHint::Never
-                && !has_loop(callee_body)
-                && callee_hot_calls <= 1
-            {
+                !profile.is_size() && single_local && sret_slot_arg && added_hot <= INLINE_LARGE_WRAPPER_HOT_MAX && !callee_is_loop;
+            let const_arg_count = args.iter().filter(|a| caller_const_of(body, **a).is_some()).count();
+            let eff_if_const = if const_arg_count > 0 && callee_hint != nanorust_ir::InlineHint::Never && callee_hot_calls <= 1 {
                 let eff = site_hot_insts(callee_body, body, &args);
                 if eff + 6 <= added_hot { Some(eff) } else { None }
             } else {
                 None
             };
-            let const_folded_tiny = eff_if_const.is_some_and(|eff| eff <= 8);
+            let const_folded_tiny = !callee_is_loop && eff_if_const.is_some_and(|eff| eff <= 8);
             let const_folded_callee = !profile.is_size() && eff_if_const.is_some_and(|eff| eff <= INLINE_BIG_CALLER_HOT_MAX);
-            let cap = if module.func(callee).inline == nanorust_ir::InlineHint::Always || tiny_callee || const_folded_tiny {
+            let cap = if callee_hint == nanorust_ir::InlineHint::Always || tiny_callee || const_folded_tiny {
                 CALLER_ALWAYS_INSTS_MAX
             } else if profile.is_size() && single_local && added_hot <= 200 && slot_bytes(callee_body) <= 192 {
                 (original + 320).min(2_200)
             } else if small_loop_callee || large_sret_wrapper || const_folded_callee {
                 (original + INLINE_BIG_CALLER_GROWTH).min(CALLER_ALWAYS_INSTS_MAX)
+            } else if leaf_hint_round {
+                budget.max(5_600)
             } else {
                 budget
             };
@@ -2051,12 +2176,16 @@ fn should_inline(
             return false;
         }
     }
-    let const_args = args.iter().filter(|a| crate::util::iconst_of(caller_body, **a).is_some()).count();
-    let eff_hot = if const_args > 0 {
-        site_hot_insts(callee_body, caller_body, args)
+    let const_args = args.iter().filter(|a| caller_const_of(caller_body, **a).is_some()).count();
+    let site_fold = if const_args > 0 {
+        Some(analyze_site(callee_body, caller_body, args))
     } else {
-        callee_hot
+        None
     };
+    let eff_hot = site_fold.as_ref().map_or(callee_hot, |f| f.hot_insts);
+    let eff_has_hot_call = site_fold.as_ref().map_or(callee_has_hot_call, |f| f.has_hot_call);
+    let const_folded_branches = site_fold.as_ref().map_or(0, |f| f.folded_branches);
+    let const_memops = site_fold.as_ref().map_or(0, |f| f.const_memops);
     let site_hot = if const_args > 0 && eff_hot + 6 <= callee_hot {
         eff_hot
     } else {
@@ -2146,17 +2275,24 @@ fn should_inline(
                     && !callee_has_loop
                     && callee_hot_calls <= 1
                     && eff_hot + 6 <= callee_hot;
+                let leaf_hint_small = callee_function.inline == nanorust_ir::InlineHint::Hint
+                    && !eff_has_hot_call
+                    && cost <= 128
+                    && eff_hot <= 96
+                    && callee_slots <= 64
+                    && (in_loop || caller_size < 5_600);
                 let small_callee_bypass = (!callee_has_loop
                     && !callee_has_hot_call
                     && cost <= INLINE_BIG_CALLER_COST_MAX
                     && callee_hot <= INLINE_BIG_CALLER_HOT_MAX
                     && (in_loop || has_slot_arg || has_sret_slot_arg))
-                    || const_folded_small;
+                    || const_folded_small
+                    || leaf_hint_small;
                 if caller_size > 2_000 && (cost > 48 || callee_hot > 32 || callee_has_loop) && !small_callee_bypass {
                     return false;
                 }
                 let med_loop_cap = if !callee_has_hot_call && sites <= 4 { 110 } else { 64 };
-                if caller_size > 1_200 && callee_has_loop && cost > med_loop_cap {
+                if caller_size > 1_200 && callee_has_loop && cost > med_loop_cap && !leaf_hint_small {
                     return false;
                 }
             }
@@ -2166,7 +2302,15 @@ fn should_inline(
         if !single && !in_loop {
             let inst_cap = match callee_function.inline {
                 nanorust_ir::InlineHint::None => Some(if sites >= 6 { 80 } else { INLINE_MULTI_SITE_INSTS_MAX }),
-                nanorust_ir::InlineHint::Hint => Some(if sites >= 8 { 128 } else { INLINE_MULTI_SITE_HINT_INSTS_MAX }),
+                nanorust_ir::InlineHint::Hint => Some(if sites >= 8 {
+                    if const_args > 0 && (const_folded_branches > 0 || const_memops > 0) {
+                        192
+                    } else {
+                        128
+                    }
+                } else {
+                    INLINE_MULTI_SITE_HINT_INSTS_MAX
+                }),
                 nanorust_ir::InlineHint::Always | nanorust_ir::InlineHint::Never => None,
             };
             if let Some(cap) = inst_cap {
@@ -2247,21 +2391,29 @@ fn should_inline(
             base_limit.saturating_add(arg_bonus).saturating_add(small_bonus)
         }
         crate::OptProfile::Speed => {
-            let const_fold_bonus = if const_args > 0 && eff_hot + 6 <= callee_hot {
-                let saved = callee_hot - eff_hot;
-                (saved as u32).min(base_limit / 2)
+            let const_fold_bonus = if const_args > 0 && (eff_hot + 6 <= callee_hot || const_folded_branches > 0 || const_memops > 0) {
+                let saved = callee_hot.saturating_sub(eff_hot) as u32;
+                let extra = const_memops
+                    .saturating_mul(24)
+                    .saturating_add(const_folded_branches.saturating_mul(16));
+                let cap_bonus = if callee_function.inline == nanorust_ir::InlineHint::Hint {
+                    base_limit
+                } else {
+                    base_limit / 2
+                };
+                saved.saturating_add(extra).min(cap_bonus)
             } else {
                 0
             };
             if in_loop {
-                if !single && sites >= 6 && callee_has_hot_call && callee_function.inline != nanorust_ir::InlineHint::Always {
+                if !single && sites >= 6 && eff_has_hot_call && callee_function.inline != nanorust_ir::InlineHint::Always {
                     base_limit.saturating_add(const_fold_bonus)
-                } else if callee_function.inline == nanorust_ir::InlineHint::Hint && !single && callee_has_hot_call {
+                } else if callee_function.inline == nanorust_ir::InlineHint::Hint && !single && eff_has_hot_call {
                     base_limit.saturating_add(60).saturating_add(const_fold_bonus)
                 } else {
                     base_limit.saturating_mul(2).saturating_add(const_fold_bonus)
                 }
-            } else if !single && sites >= 6 && callee_has_hot_call && callee_function.inline != nanorust_ir::InlineHint::Always {
+            } else if !single && sites >= 6 && eff_has_hot_call && callee_function.inline != nanorust_ir::InlineHint::Always {
                 (base_limit.saturating_mul(2) / 3).saturating_add(const_fold_bonus)
             } else {
                 base_limit.saturating_add(const_fold_bonus)
@@ -2297,12 +2449,19 @@ fn should_inline(
             && !callee_has_loop
             && callee_hot_calls <= 1
             && eff_hot + 6 <= callee_hot;
+        let leaf_hint_small2 = callee_function.inline == nanorust_ir::InlineHint::Hint
+            && !eff_has_hot_call
+            && cost <= 128
+            && eff_hot <= 96
+            && callee_slots <= 64
+            && (in_loop || caller_size < 5_600);
         let big_caller_small_bypass = (!callee_has_loop
             && !callee_has_hot_call
             && cost <= INLINE_BIG_CALLER_COST_MAX
             && callee_hot <= INLINE_BIG_CALLER_HOT_MAX
             && (in_loop || has_slot_arg || has_sret_slot_arg))
-            || const_folded_small2;
+            || const_folded_small2
+            || leaf_hint_small2;
         if caller_size > 1_600 && !big_caller_small_bypass {
             limit /= 2;
             single_limit = single_limit.min(180);

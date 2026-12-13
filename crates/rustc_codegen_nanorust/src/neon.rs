@@ -392,6 +392,8 @@ fn arm_op(name: &str) -> Option<ArmOp> {
         "llvm.aarch64.crc32ch" => ArmOp::Crc32ch,
         "llvm.aarch64.crc32cw" => ArmOp::Crc32cw,
         "llvm.aarch64.crc32cx" => ArmOp::Crc32cx,
+        "llvm.roundeven.v4f32" => ArmOp::Frintn32,
+        "llvm.roundeven.v2f64" => ArmOp::Frintn64,
         _ if name.starts_with("llvm.aarch64.crypto.bcaxu.") || name.starts_with("llvm.aarch64.crypto.bcaxs.") => ArmOp::Bcax,
         _ if name.starts_with("llvm.aarch64.crypto.eor3u.") || name.starts_with("llvm.aarch64.crypto.eor3s.") => ArmOp::Eor3,
         _ if name.starts_with("llvm.aarch64.crypto.rax1.") => ArmOp::Rax1,
@@ -401,6 +403,16 @@ fn arm_op(name: &str) -> Option<ArmOp> {
 }
 
 pub fn lower_arm_intrinsic<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, values: &[CValue<'tcx>], dest: CPlace<'tcx>) -> R<bool> {
+    if name == "llvm.roundeven.v2f32"
+        && fx.tcx.sess.target.arch == rustc_target::spec::Arch::AArch64
+        && values.len() == 1
+        && dest.layout.size.bytes() == 8
+    {
+        let v = load_v64(fx, values[0])?;
+        let r = fx.b.arm(ArmOp::Frintn32, &[v]);
+        write_v64(fx, dest, r)?;
+        return Ok(true);
+    }
     let Some(op) = arm_op(name) else {
         return Ok(false);
     };
@@ -1125,6 +1137,27 @@ pub fn lower_neon<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, values: &[CVa
             if values.len() != 1 || !shape.ty.is_float() {
                 return Ok(false);
             }
+            let arm = match (op, shape.ty) {
+                ("frecpe", Type::F32) => ArmOp::Frecpe32,
+                ("frecpe", Type::F64) => ArmOp::Frecpe64,
+                (_, Type::F32) => ArmOp::Frsqrte32,
+                _ => ArmOp::Frsqrte64,
+            };
+            let bytes = shape.count * u64::from(shape.ty.bytes());
+            if fx.tcx.sess.target.arch == rustc_target::spec::Arch::AArch64 {
+                if bytes == 16 && is_simd128(fx.tcx, values[0].layout) && is_simd128(fx.tcx, dest.layout) {
+                    let v = crate::simd::v128(fx, values[0])?;
+                    let r = fx.b.arm(arm, &[v]);
+                    dest.write_cvalue(fx, CValue::by_val(r, dest.layout))?;
+                    return Ok(true);
+                }
+                if bytes == 8 && dest.layout.size.bytes() == 8 {
+                    let v = load_v64(fx, values[0])?;
+                    let r = fx.b.arm(arm, &[v]);
+                    write_v64(fx, dest, r)?;
+                    return Ok(true);
+                }
+            }
             let one_bits = if shape.ty == Type::F32 {
                 f32::to_bits(1.0) as u64
             } else {
@@ -1159,6 +1192,46 @@ pub fn lower_neon<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, values: &[CVa
             };
             if values.len() != 1 || !source_shape.ty.is_float() || result_shape.count != source_shape.count {
                 return Ok(false);
+            }
+            if fx.tcx.sess.target.arch == rustc_target::spec::Arch::AArch64 && result_shape.ty.bytes() == source_shape.ty.bytes() {
+                let arm = match (op, source_shape.ty) {
+                    ("fcvtns", Type::F32) => Some(ArmOp::Fcvtns32),
+                    ("fcvtns", Type::F64) => Some(ArmOp::Fcvtns64),
+                    ("fcvtnu", Type::F32) => Some(ArmOp::Fcvtnu32),
+                    ("fcvtnu", Type::F64) => Some(ArmOp::Fcvtnu64),
+                    ("fcvtps", Type::F32) => Some(ArmOp::Fcvtps32),
+                    ("fcvtps", Type::F64) => Some(ArmOp::Fcvtps64),
+                    ("fcvtpu", Type::F32) => Some(ArmOp::Fcvtpu32),
+                    ("fcvtpu", Type::F64) => Some(ArmOp::Fcvtpu64),
+                    ("fcvtms", Type::F32) => Some(ArmOp::Fcvtms32),
+                    ("fcvtms", Type::F64) => Some(ArmOp::Fcvtms64),
+                    ("fcvtmu", Type::F32) => Some(ArmOp::Fcvtmu32),
+                    ("fcvtmu", Type::F64) => Some(ArmOp::Fcvtmu64),
+                    ("fcvtzs", Type::F32) => Some(ArmOp::Fcvtzs32),
+                    ("fcvtzs", Type::F64) => Some(ArmOp::Fcvtzs64),
+                    ("fcvtzu", Type::F32) => Some(ArmOp::Fcvtzu32),
+                    ("fcvtzu", Type::F64) => Some(ArmOp::Fcvtzu64),
+                    ("fcvtas", Type::F32) => Some(ArmOp::Fcvtas32),
+                    ("fcvtas", Type::F64) => Some(ArmOp::Fcvtas64),
+                    ("fcvtau", Type::F32) => Some(ArmOp::Fcvtau32),
+                    ("fcvtau", Type::F64) => Some(ArmOp::Fcvtau64),
+                    _ => None,
+                };
+                if let Some(arm) = arm {
+                    let bytes = source_shape.count * u64::from(source_shape.ty.bytes());
+                    if bytes == 16 && is_simd128(fx.tcx, values[0].layout) && is_simd128(fx.tcx, dest.layout) {
+                        let v = crate::simd::v128(fx, values[0])?;
+                        let r = fx.b.arm(arm, &[v]);
+                        dest.write_cvalue(fx, CValue::by_val(r, dest.layout))?;
+                        return Ok(true);
+                    }
+                    if bytes == 8 && dest.layout.size.bytes() == 8 {
+                        let v = load_v64(fx, values[0])?;
+                        let r = fx.b.arm(arm, &[v]);
+                        write_v64(fx, dest, r)?;
+                        return Ok(true);
+                    }
+                }
             }
             let signed = op.ends_with('s');
             let cast_op = if signed { CastOp::FtoSSat } else { CastOp::FtoUSat };
@@ -1205,10 +1278,17 @@ pub fn lower_neon<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, values: &[CVa
                 Type::I16 => ArmOp::Clz16,
                 _ => ArmOp::Clz32,
             };
-            if shape.count * u64::from(shape.ty.bytes()) == 16 && is_simd128(fx.tcx, values[0].layout) && is_simd128(fx.tcx, dest.layout) {
+            let bytes = shape.count * u64::from(shape.ty.bytes());
+            if bytes == 16 && is_simd128(fx.tcx, values[0].layout) && is_simd128(fx.tcx, dest.layout) {
                 let v = crate::simd::v128(fx, values[0])?;
                 let r = fx.b.arm(arm, &[v]);
                 dest.write_cvalue(fx, CValue::by_val(r, dest.layout))?;
+                return Ok(true);
+            }
+            if bytes == 8 && dest.layout.size.bytes() == 8 {
+                let v = load_v64(fx, values[0])?;
+                let r = fx.b.arm(arm, &[v]);
+                write_v64(fx, dest, r)?;
                 return Ok(true);
             }
             if shape.count * u64::from(shape.ty.bytes()) == 8 && dest.layout.size.bytes() == 8 {
@@ -1269,11 +1349,7 @@ pub fn lower_neon<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, values: &[CVa
             if values.len() != 2 {
                 return Ok(false);
             }
-            if shape.ty.is_float()
-                && shape.count * u64::from(shape.ty.bytes()) == 16
-                && values.iter().all(|v| is_simd128(fx.tcx, v.layout))
-                && is_simd128(fx.tcx, dest.layout)
-            {
+            if shape.ty.is_float() {
                 let arm = match (op, shape.ty) {
                     ("fmaxnm", Type::F32) => Some(ArmOp::Fmaxnm32),
                     ("fmaxnm", Type::F64) => Some(ArmOp::Fmaxnm64),
@@ -1294,11 +1370,21 @@ pub fn lower_neon<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, name: &str, values: &[CVa
                     _ => None,
                 };
                 if let Some(arm) = arm {
-                    let a = crate::simd::v128(fx, values[0])?;
-                    let b = crate::simd::v128(fx, values[1])?;
-                    let r = fx.b.arm(arm, &[a, b]);
-                    dest.write_cvalue(fx, CValue::by_val(r, dest.layout))?;
-                    return Ok(true);
+                    let bytes = shape.count * u64::from(shape.ty.bytes());
+                    if bytes == 16 && values.iter().all(|v| is_simd128(fx.tcx, v.layout)) && is_simd128(fx.tcx, dest.layout) {
+                        let a = crate::simd::v128(fx, values[0])?;
+                        let b = crate::simd::v128(fx, values[1])?;
+                        let r = fx.b.arm(arm, &[a, b]);
+                        dest.write_cvalue(fx, CValue::by_val(r, dest.layout))?;
+                        return Ok(true);
+                    }
+                    if bytes == 8 && dest.layout.size.bytes() == 8 {
+                        let a = load_v64(fx, values[0])?;
+                        let b = load_v64(fx, values[1])?;
+                        let r = fx.b.arm(arm, &[a, b]);
+                        write_v64(fx, dest, r)?;
+                        return Ok(true);
+                    }
                 }
             }
             if vector_fast(fx, op, shape, values, dest)? {

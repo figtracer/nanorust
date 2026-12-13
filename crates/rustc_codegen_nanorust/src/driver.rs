@@ -373,7 +373,7 @@ fn merge_shards(
 > {
     let mut modules = Vec::with_capacity(parts.len());
     let mut precompiled = std::collections::BTreeMap::new();
-    let mut promoted: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut promoted: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut named_hits: Vec<(
         String,
         nanorust_backend::CompiledFunction,
@@ -441,6 +441,18 @@ fn merge_shards(
         data.linkage = nanorust_ir::Linkage::Local;
         data.visibility = nanorust_ir::Visibility::Default;
     }
+    let mut shard_pinned: rustc_data_structures::fx::FxHashSet<String> = rustc_data_structures::fx::FxHashSet::default();
+    for (_, _, _, _, reloc_names, pers_name) in &named_hits {
+        for (_, is_func, name) in reloc_names {
+            if !is_func {
+                shard_pinned.insert(name.clone());
+            }
+        }
+        if let Some((false, name)) = pers_name {
+            shard_pinned.insert(name.clone());
+        }
+    }
+    dedup_local_rodata(&mut module, &shard_pinned);
     let mut mono_hits = Vec::with_capacity(named_hits.len());
     let mut mono_misses = Vec::with_capacity(named_misses.len());
     if !named_hits.is_empty() || !named_misses.is_empty() {
@@ -504,6 +516,15 @@ fn merge_shards(
     Ok((module, precompiled, mono_hits, mono_misses))
 }
 
+fn check_code_model(tcx: TyCtxt<'_>, target: Target) {
+    if target == Target::X86_64Linux
+        && let Some(model) = tcx.sess.code_model()
+        && model != rustc_target::spec::CodeModel::Small
+    {
+        tcx.dcx().fatal(format!("{UNSUPPORTED_PREFIX} x86_64 code model {model:?}"));
+    }
+}
+
 fn frontend_threads(tcx: TyCtxt<'_>) -> usize {
     match tcx.sess.opts.jobs.frontend {
         rustc_session::config::JobsMode::Parallel(threads) => threads.get(),
@@ -512,13 +533,14 @@ fn frontend_threads(tcx: TyCtxt<'_>) -> usize {
 }
 
 fn lower_cgu<'tcx>(tcx: TyCtxt<'tcx>, cgu_name: Symbol, pool: Option<&CachePool<'tcx>>, in_parallel: bool) -> NanoModule {
+    let target = crate::target_of(&tcx.sess.target.llvm_target).expect("target checked in init");
+    check_code_model(tcx, target);
     let cgu = tcx.codegen_unit(cgu_name);
     let primary = cgu.is_primary();
     let items = cgu.items_in_deterministic_order(tcx);
     let estimate: u64 = items.iter().map(|(_, data)| data.size_estimate as u64).sum();
     let ranges = shard_ranges(&items);
     let opt = opt_level_of(tcx);
-    let target = crate::target_of(&tcx.sess.target.llvm_target).expect("target checked in init");
     let local_pool = (pool.is_none() && ranges.len() > 1).then(|| CachePool::new(tcx));
     let active_pool = pool.or(local_pool.as_ref());
     let mono_info = match active_pool {
@@ -1097,12 +1119,14 @@ fn dedup_local_rodata(module: &mut Module, pinned_data_names: &rustc_data_struct
             }
         }
     }
+    let mut name_order: Vec<usize> = (0..count).collect();
+    name_order.sort_by(|&a, &b| module.datas[a].name.cmp(&module.datas[b].name).then_with(|| a.cmp(&b)));
     let mut remap: Vec<nanorust_ir::DataId> = (0..count).map(nanorust_ir::DataId::new).collect();
     let mut any_dup = false;
     for round in 0..2u8 {
         let mut buckets: FxHashMap<u64, Vec<usize>> = FxHashMap::default();
         let mut round_dup = false;
-        for idx in 0..count {
+        for &idx in &name_order {
             if remap[idx].index() != idx {
                 continue;
             }
@@ -1220,17 +1244,48 @@ fn dedup_local_rodata(module: &mut Module, pinned_data_names: &rustc_data_struct
             }
         }
     }
-    if !any_dup {
+    let is_sortable_alloc = |d: &nanorust_ir::Data| {
+        d.linkage == nanorust_ir::Linkage::Local && d.section.is_none() && d.name.starts_with(crate::constant::ALLOC_NAME_PREFIX)
+    };
+    let mut alloc_positions: Vec<usize> = Vec::new();
+    let mut alloc_sorted = true;
+    let mut prev_alloc_name: Option<&str> = None;
+    for idx in 0..count {
+        if remap[idx].index() != idx {
+            continue;
+        }
+        let d = &module.datas[idx];
+        if is_sortable_alloc(d) {
+            if let Some(prev) = prev_alloc_name
+                && d.name.as_str() < prev
+            {
+                alloc_sorted = false;
+            }
+            prev_alloc_name = Some(d.name.as_str());
+            alloc_positions.push(idx);
+        }
+    }
+    if !any_dup && alloc_sorted {
         return;
     }
-    let mut new_ids: Vec<nanorust_ir::DataId> = vec![nanorust_ir::DataId::new(0); count];
-    let mut kept: Vec<nanorust_ir::Data> = Vec::with_capacity(count);
-    let old_datas = std::mem::take(&mut module.datas);
-    for (idx, data) in old_datas.into_iter().enumerate() {
-        if remap[idx].index() == idx {
-            new_ids[idx] = nanorust_ir::DataId::new(kept.len());
-            kept.push(data);
+    let mut emit_order: Vec<usize> = (0..count).filter(|&idx| remap[idx].index() == idx).collect();
+    if !alloc_sorted {
+        let mut sorted_allocs = alloc_positions.clone();
+        sorted_allocs.sort_by(|&a, &b| module.datas[a].name.cmp(&module.datas[b].name).then_with(|| a.cmp(&b)));
+        let mut cursor = 0usize;
+        for slot in &mut emit_order {
+            if is_sortable_alloc(&module.datas[*slot]) {
+                *slot = sorted_allocs[cursor];
+                cursor += 1;
+            }
         }
+    }
+    let mut new_ids: Vec<nanorust_ir::DataId> = vec![nanorust_ir::DataId::new(0); count];
+    let mut old_datas: Vec<Option<nanorust_ir::Data>> = std::mem::take(&mut module.datas).into_iter().map(Some).collect();
+    let mut kept: Vec<nanorust_ir::Data> = Vec::with_capacity(emit_order.len());
+    for idx in emit_order {
+        new_ids[idx] = nanorust_ir::DataId::new(kept.len());
+        kept.push(old_datas[idx].take().expect("kept data"));
     }
     for idx in 0..count {
         if remap[idx].index() != idx {
@@ -1720,6 +1775,7 @@ pub(crate) fn merge_for_lto(
             );
         }
     }
+    dedup_local_rodata(&mut linked, &rustc_data_structures::fx::FxHashSet::default());
     Ok(NanoModule {
         module: linked,
         target,
@@ -1761,7 +1817,7 @@ fn compile_unit<'tcx>(
 
 type LoweredUnit = (ModuleCodegen<NanoModule>, u64);
 
-type Prelowered = std::collections::HashMap<String, LoweredUnit>;
+type Prelowered = std::collections::BTreeMap<String, LoweredUnit>;
 
 static PRELOWERED: std::sync::Mutex<Option<Prelowered>> = std::sync::Mutex::new(None);
 
@@ -1822,9 +1878,6 @@ pub fn prelower_units(tcx: TyCtxt<'_>) {
     with_active_pool(tcx, |existing| {
         let local = existing.is_none().then(|| CachePool::new(tcx));
         let pool = existing.or(local.as_ref()).expect("pool");
-        // Fill the pool's mono_info OnceLock here, before the parallel map. Filling it inside
-        // par_map blocks the other pool threads in the OnceLock while they hold jobserver
-        // thread tokens, and the filling thread's queries can then wait forever for a token.
         let target = crate::target_of(&tcx.sess.target.llvm_target).expect("target checked in init");
         let _ = pool.mono_info(tcx, target, opt_level_of(tcx));
         let lowered: Vec<(String, rustc_data_structures::sync::IntoDynSyncSend<LoweredUnit>)> =
@@ -1848,6 +1901,8 @@ impl ExtraBackendMethods for Driver {
     type Module = NanoModule;
 
     fn codegen_allocator<'tcx>(&self, tcx: TyCtxt<'tcx>, _module_name: &str, methods: &[AllocatorMethod]) -> NanoModule {
+        let target = crate::target_of(&tcx.sess.target.llvm_target).expect("target checked in init");
+        check_code_model(tcx, target);
         let mut mcx = ModuleCx::new(tcx);
         crate::shims::codegen_allocator(&mut mcx, methods);
         new_module(tcx, mcx.module, mcx.precompiled)

@@ -1118,6 +1118,14 @@ impl Encoder {
                     false,
                 );
             }
+            Inst::RoundFloat { precision, dst, src, mode } => {
+                let opcode = match precision {
+                    Precision::F32 => 0x0a,
+                    Precision::F64 => 0x0b,
+                };
+                self.op_rr(&[0x66], false, &[0x0f, 0x3a, opcode], dst.number(), src.number(), false);
+                self.put(mode);
+            }
             Inst::SseRM { op, precision, dst, src } => {
                 self.op_rm(
                     &[scalar_prefix(precision)],

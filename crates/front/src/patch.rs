@@ -574,7 +574,20 @@ pub fn compile_object(module: &nanorust_ir::Module) -> Result<Vec<u8>, String> {
     } else {
         nanorust_backend::Target::X86_64Linux
     };
-    nanorust_backend::compile_module(module, target, nanorust_backend::OptLevel::None).map_err(|e| format!("codegen failed: {e:?}"))
+    let defined = module.funcs.iter().filter(|f| f.body.is_some()).count();
+    let threads = if defined >= 32 {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(8)
+            .min(defined / 16)
+            .max(1)
+    } else {
+        1
+    };
+    let empty = std::collections::BTreeMap::new();
+    nanorust_backend::compile_module_threads(module, target, nanorust_backend::OptLevel::None, &empty, threads)
+        .map_err(|e| format!("codegen failed: {e:?}"))
 }
 
 #[derive(Default)]

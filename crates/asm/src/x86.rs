@@ -429,7 +429,7 @@ struct Lin {
 struct Expr<'a> {
     tokens: Vec<&'a str>,
     at: usize,
-    symbols: &'a [String],
+    symbols: &'a mut Vec<String>,
 }
 
 fn tokenize(text: &str) -> Result<Vec<&str>, AsmError> {
@@ -587,6 +587,19 @@ impl<'a> Expr<'a> {
                         ..Lin::default()
                     });
                 }
+                let is_ident = is_numeric_local_ref(token)
+                    || token
+                        .as_bytes()
+                        .first()
+                        .is_some_and(|&c| c.is_ascii_alphabetic() || c == b'_' || c == b'.' || c == b'$');
+                if is_ident && self.symbols.len() < u16::MAX as usize {
+                    let index = self.symbols.len() as u16;
+                    self.symbols.push(token.to_string());
+                    return Ok(Lin {
+                        symbol: Some(index),
+                        ..Lin::default()
+                    });
+                }
                 Err(AsmError::Syntax(format!("term {token}")))
             }
         }
@@ -633,7 +646,7 @@ fn constant_of(lin: &Lin) -> Result<i128, AsmError> {
     }
 }
 
-fn eval(text: &str, symbols: &[String]) -> Result<Lin, AsmError> {
+fn eval(text: &str, symbols: &mut Vec<String>) -> Result<Lin, AsmError> {
     let mut expr = Expr {
         tokens: tokenize(text)?,
         at: 0,
@@ -650,7 +663,8 @@ fn eval(text: &str, symbols: &[String]) -> Result<Lin, AsmError> {
 }
 
 pub(crate) fn const_expr(text: &str) -> Result<i64, AsmError> {
-    let lin = eval(text, &[])?;
+    let mut symbols = Vec::new();
+    let lin = eval(text, &mut symbols)?;
     wrap_i64(constant_of(&lin)?)
 }
 
@@ -679,7 +693,7 @@ fn strip_segment(text: &str) -> Option<(u8, &str)> {
     Some((seg, rest.trim_start()))
 }
 
-fn parse_mem(inner: &str, outer: &str, size: Option<u8>, segment: Option<u8>, symbols: &[String]) -> Result<Arg, AsmError> {
+fn parse_mem(inner: &str, outer: &str, size: Option<u8>, segment: Option<u8>, symbols: &mut Vec<String>) -> Result<Arg, AsmError> {
     let text = if outer.trim().is_empty() {
         inner.to_string()
     } else {
@@ -794,7 +808,7 @@ fn strip_braces(text: &str) -> Result<(&str, Decor), AsmError> {
     Ok((rest, decor))
 }
 
-fn parse_arg(text: &str, symbols: &[String]) -> Result<(Arg, Decor), AsmError> {
+fn parse_arg(text: &str, symbols: &mut Vec<String>) -> Result<(Arg, Decor), AsmError> {
     let (trimmed, decor) = strip_braces(text.trim())?;
     let lower = trimmed.to_ascii_lowercase();
     let sizes = [
@@ -837,7 +851,10 @@ fn parse_arg(text: &str, symbols: &[String]) -> Result<(Arg, Decor), AsmError> {
         if close < open || !rest[close + 1..].trim().is_empty() {
             return Err(AsmError::Syntax(format!("operand {text}")));
         }
-        return Ok((parse_mem(&original[open + 1..close], &rest[..open], size, segment, symbols)?, decor));
+        return Ok((
+            parse_mem(&original[open + 1..close], &original[..open], size, segment, symbols)?,
+            decor,
+        ));
     }
     if let Some(seg) = segment {
         let lin = eval(original, symbols)?;
@@ -2658,6 +2675,42 @@ fn integer(asm: &mut Asm, mnemonic: &str, args: &[Arg], line: &str) -> Result<()
                 asm.imm(sized_imm(*value, 4, line)?, 4);
             }
         }
+        ("call", [Arg::Reg(gpr, 8)]) => asm.legacy(Legacy {
+            osize: false,
+            mandatory: None,
+            w: false,
+            opcode: &[0xff],
+            reg: 2,
+            rm: Rm::Reg(*gpr),
+            force_rex: false,
+        })?,
+        ("call", [Arg::Mem(mem, None | Some(8))]) => asm.legacy(Legacy {
+            osize: false,
+            mandatory: None,
+            w: false,
+            opcode: &[0xff],
+            reg: 2,
+            rm: Rm::Mem(*mem),
+            force_rex: false,
+        })?,
+        ("jmp", [Arg::Reg(gpr, 8)]) => asm.legacy(Legacy {
+            osize: false,
+            mandatory: None,
+            w: false,
+            opcode: &[0xff],
+            reg: 4,
+            rm: Rm::Reg(*gpr),
+            force_rex: false,
+        })?,
+        ("jmp", [Arg::Mem(mem, None | Some(8))]) => asm.legacy(Legacy {
+            osize: false,
+            mandatory: None,
+            w: false,
+            opcode: &[0xff],
+            reg: 4,
+            rm: Rm::Mem(*mem),
+            force_rex: false,
+        })?,
         _ => return Err(unsupported()),
     }
     Ok(())
@@ -2674,7 +2727,15 @@ fn jump(asm: &mut Asm, mnemonic: &str, rest: &str) -> Result<bool, AsmError> {
         return Ok(false);
     };
     let label: String = rest.chars().filter(|c| !c.is_whitespace()).collect();
-    if label.is_empty() || crate::gpr_by_name(&label.to_ascii_lowercase()).is_some() || label.contains('[') {
+    if label.is_empty() {
+        return Err(AsmError::Unsupported(format!("indirect {mnemonic} {rest}")));
+    }
+    let stripped = label.strip_prefix('*').unwrap_or(&label);
+    let indirect = label.starts_with('*') || crate::gpr_by_name(&stripped.to_ascii_lowercase()).is_some() || stripped.contains('[');
+    if indirect {
+        if matches!(mnemonic, "call" | "jmp") {
+            return Ok(false);
+        }
         return Err(AsmError::Unsupported(format!("indirect {mnemonic} {rest}")));
     }
     let start = asm.out.len();
@@ -2750,8 +2811,13 @@ fn instruction(asm: &mut Asm, line: &str) -> Result<(), AsmError> {
     if jump(asm, &mnemonic, &rest)? {
         return Ok(());
     }
-    let symbols = std::mem::take(&mut asm.symbols);
-    let parsed: Result<Vec<(Arg, Decor)>, AsmError> = split_args(&rest).iter().map(|arg| parse_arg(arg, &symbols)).collect();
+    let rest_args = if matches!(mnemonic.as_str(), "call" | "jmp") {
+        rest.trim_start().strip_prefix('*').map_or(rest.as_str(), str::trim_start)
+    } else {
+        rest.as_str()
+    };
+    let mut symbols = std::mem::take(&mut asm.symbols);
+    let parsed: Result<Vec<(Arg, Decor)>, AsmError> = split_args(rest_args).iter().map(|arg| parse_arg(arg, &mut symbols)).collect();
     asm.symbols = symbols;
     let pairs = parsed?;
     let args: Vec<Arg> = pairs.iter().map(|(arg, _)| *arg).collect();
@@ -2929,7 +2995,12 @@ fn att_to_intel(line: &str) -> Result<String, AsmError> {
     let (mnemonic, mem_ptr) = att_strip_suffix(first);
     let mut args: Vec<String> = Vec::new();
     for arg in split_args(rest) {
-        let arg = arg.trim();
+        let raw = arg.trim();
+        let arg = if matches!(mnemonic, "call" | "jmp") {
+            raw.strip_prefix('*').map_or(raw, str::trim_start)
+        } else {
+            raw
+        };
         if let Some(imm) = arg.strip_prefix('$') {
             args.push(imm.to_string());
         } else if let Some(mem) = att_mem_to_intel(arg)? {
@@ -3102,7 +3173,28 @@ fn finish_x86(asm: Asm, allow_extern_jumps: bool) -> Result<(Vec<u8>, Vec<Reloc>
         let relative = i32::try_from(relative).map_err(|_| AsmError::Unsupported("jump too far".to_string()))?;
         out[fixup.at..fixup.at + 4].copy_from_slice(&relative.to_le_bytes());
     }
-    Ok((out, relocs))
+    let mut final_relocs = Vec::with_capacity(relocs.len());
+    for reloc in relocs {
+        if reloc.kind == RelocKind::X86Pc32 {
+            let probe = Fixup {
+                at: reloc.offset,
+                start: reloc.offset,
+                label: reloc.symbol.clone(),
+            };
+            if let Some(target) = resolve(&labels, &probe) {
+                assert!(reloc.offset + 4 <= out.len());
+                let relative = target as i64 - reloc.offset as i64 + reloc.addend;
+                let relative = i32::try_from(relative).map_err(|_| AsmError::Unsupported("rip target too far".to_string()))?;
+                out[reloc.offset..reloc.offset + 4].copy_from_slice(&relative.to_le_bytes());
+                continue;
+            }
+            if is_numeric_local_ref(&reloc.symbol) {
+                return Err(AsmError::Unsupported(format!("rip reference to {}", reloc.symbol)));
+            }
+        }
+        final_relocs.push(reloc);
+    }
+    Ok((out, final_relocs))
 }
 
 pub fn sample_forms() -> Vec<(&'static str, char, char, char)> {

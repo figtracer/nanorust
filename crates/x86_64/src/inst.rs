@@ -530,6 +530,12 @@ pub enum Inst {
         dst: Xmm,
         src: Xmm,
     },
+    RoundFloat {
+        precision: Precision,
+        dst: Xmm,
+        src: Xmm,
+        mode: u8,
+    },
     SseRM {
         op: SseOp,
         precision: Precision,

@@ -251,6 +251,33 @@ pub enum Fused {
         off_b: i32,
         bytes: u8,
     },
+    Rbit8 {
+        src: Value,
+    },
+    WidenZero {
+        src: Value,
+        arr: crate::neon::Arr,
+    },
+    Umull {
+        a: Value,
+        b: Value,
+        arr: crate::neon::Arr,
+    },
+    Umlal {
+        acc: Value,
+        a: Value,
+        b: Value,
+        arr: crate::neon::Arr,
+    },
+    Shrn {
+        src: Value,
+        arr: crate::neon::Arr,
+        amount: u8,
+    },
+    CombineParams64 {
+        lo: Value,
+        hi: Value,
+    },
 }
 
 #[derive(Default)]
@@ -281,7 +308,7 @@ pub struct Scratch {
     fused_slot: Vec<u32>,
     fused_pool: Vec<Fused>,
     forward: Vec<Block>,
-    reachable: Vec<bool>,
+    pub(crate) reachable: Vec<bool>,
     pinned: Vec<bool>,
     def_block: Vec<u32>,
 }
@@ -345,9 +372,10 @@ pub struct Lower<'a> {
     fused_pool: Vec<Fused>,
     has_aliases: bool,
     forward: Vec<Block>,
-    reachable: Vec<bool>,
+    pub(crate) reachable: Vec<bool>,
     pinned: Vec<bool>,
     def_block: Vec<u32>,
+    pub vector_param_fp: std::collections::BTreeMap<Value, VReg>,
 }
 
 impl<'a> Lower<'a> {
@@ -462,6 +490,7 @@ impl<'a> Lower<'a> {
             reachable: reset(&mut spare.reachable, body.blocks.len(), false),
             pinned: Vec::new(),
             def_block: Vec::new(),
+            vector_param_fp: std::collections::BTreeMap::new(),
         };
         lower.slots.extend(body.slots.iter().map(|slot| (slot.size, slot.align)));
         lower.forward.extend((0..body.blocks.len()).map(Block::new));
@@ -572,6 +601,40 @@ impl<'a> Lower<'a> {
         let mut pinned = reset(&mut spare.pinned, body.insts.len(), false);
         let mut def_block = reset(&mut spare.def_block, body.insts.len(), u32::MAX);
         let planted_shared_add = nanorust_sim_core::armed(nanorust_sim_core::Canary::Aarch64AbsorbsSharedAdd);
+        let mut vec_i64_params: std::collections::BTreeSet<Value> = std::collections::BTreeSet::new();
+        if lower.sig.variadic.is_none()
+            && lower
+                .sig
+                .params
+                .iter()
+                .any(|p| p.kind == nanorust_ir::ParamKind::Vector && p.ty == Type::I64)
+        {
+            let mut plocs = Vec::new();
+            if classify_params_for(lower.abi, lower.sig.call_conv, &lower.sig.params, None, &mut plocs).is_ok() {
+                let eparams = body.block_params(entry);
+                for ((&param, pinfo), loc) in eparams.iter().zip(lower.sig.params.iter()).zip(plocs.iter()) {
+                    if pinfo.ty == Type::I64 && matches!(loc, ArgLoc::Float(_)) {
+                        vec_i64_params.insert(param);
+                    }
+                }
+            }
+        }
+        let mut vec_i64_ret_indices: Vec<usize> = Vec::new();
+        if lower
+            .sig
+            .returns
+            .iter()
+            .any(|r| r.kind == nanorust_ir::ParamKind::Vector && r.ty == Type::I64)
+        {
+            let mut rlocs = Vec::new();
+            if classify_returns_for(lower.abi, &lower.sig.returns, &mut rlocs).is_ok() {
+                for (idx, (rinfo, loc)) in lower.sig.returns.iter().zip(rlocs.iter()).enumerate() {
+                    if rinfo.ty == Type::I64 && matches!(loc, ArgLoc::Float(_)) {
+                        vec_i64_ret_indices.push(idx);
+                    }
+                }
+            }
+        }
         for block in &body.layout {
             if !lower.reachable[block.index()] {
                 continue;
@@ -1233,11 +1296,28 @@ impl<'a> Lower<'a> {
                             if !fused_load && !lower.is_absorbed_value(src) {
                                 lower.absorbed[splat_inst.index()] = true;
                                 lower.set_fused(inst, Fused::GprToLowZeroHi { src });
+                                if vec_i64_params.contains(&resolved_src) {
+                                    lower.use_counts[resolved_src.index()] = lower.use_counts[resolved_src.index()].saturating_sub(1);
+                                }
                                 lower.vector = true;
                             }
                             continue;
                         }
                         let resolved_hi = resolve_val(args[1]);
+                        if vec_i64_params.contains(&resolved_src) && vec_i64_params.contains(&resolved_hi) {
+                            lower.absorbed[splat_inst.index()] = true;
+                            lower.use_counts[resolved_src.index()] = lower.use_counts[resolved_src.index()].saturating_sub(1);
+                            lower.use_counts[resolved_hi.index()] = lower.use_counts[resolved_hi.index()].saturating_sub(1);
+                            lower.set_fused(
+                                inst,
+                                Fused::CombineParams64 {
+                                    lo: resolved_src,
+                                    hi: resolved_hi,
+                                },
+                            );
+                            lower.vector = true;
+                            continue;
+                        }
                         if resolved_src != resolved_hi
                             && let Some((lo_load, lo_addr, lo_off)) = load_of(&lower, resolved_src)
                             && let Some((hi_load, hi_addr, hi_off)) = load_of(&lower, resolved_hi)
@@ -1297,6 +1377,352 @@ impl<'a> Lower<'a> {
                             );
                         }
                         lower.vector = true;
+                    }
+                    continue;
+                }
+                if let InstData::Return { args: ret_args } = body.insts[inst.index()] {
+                    if !vec_i64_ret_indices.is_empty() {
+                        let list = body.list(ret_args);
+                        for &idx in &vec_i64_ret_indices {
+                            if let Some(&rval) = list.get(idx) {
+                                let resolved = lower.resolve(rval);
+                                if vec_i64_params.contains(&resolved) {
+                                    lower.use_counts[resolved.index()] = lower.use_counts[resolved.index()].saturating_sub(1);
+                                } else if let Some(prod) = can_absorb(&lower, rval)
+                                    && let InstData::ExtractLane {
+                                        lanes: nanorust_ir::Lanes::I64x2,
+                                        arg: vec,
+                                        ..
+                                    } = body.insts[prod.index()]
+                                    && !lower.is_absorbed_value(vec)
+                                {
+                                    lower.absorbed[prod.index()] = true;
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if let InstData::Shuffle { args: sargs, mask } = body.insts[inst.index()] {
+                    let bytes = body.shuffles[mask as usize];
+                    let is_zero_vec = |val: Value| -> bool {
+                        let rv = lower.resolve(val);
+                        let ValueDef::Result(prod, 0) = body.values[rv.index()].def else {
+                            return false;
+                        };
+                        match body.insts[prod.index()] {
+                            InstData::Splat { arg, .. } => lower.const_of(arg) == Some(0),
+                            _ => false,
+                        }
+                    };
+                    let match_widen = |b: &[u8; 16], base: u8, zero_lo: u8, zero_hi: u8| -> Option<crate::neon::Arr> {
+                        if (0..8).all(|i| b[2 * i] == base + i as u8 && b[2 * i + 1] >= zero_lo && b[2 * i + 1] < zero_hi) {
+                            return Some(crate::neon::Arr::B8);
+                        }
+                        if (0..4).all(|i| {
+                            b[4 * i] == base + (2 * i) as u8
+                                && b[4 * i + 1] == base + (2 * i + 1) as u8
+                                && b[4 * i + 2] >= zero_lo
+                                && b[4 * i + 2] < zero_hi
+                                && b[4 * i + 3] >= zero_lo
+                                && b[4 * i + 3] < zero_hi
+                        }) {
+                            return Some(crate::neon::Arr::H4);
+                        }
+                        if (0..2).all(|i| {
+                            (0..4).all(|j| b[8 * i + j] == base + (4 * i + j) as u8)
+                                && (4..8).all(|j| b[8 * i + j] >= zero_lo && b[8 * i + j] < zero_hi)
+                        }) {
+                            return Some(crate::neon::Arr::S2);
+                        }
+                        None
+                    };
+                    let widen_match = if is_zero_vec(sargs[1]) {
+                        match_widen(&bytes, 0, 16, 32).map(|arr| (sargs[0], sargs[1], arr))
+                    } else if is_zero_vec(sargs[0]) {
+                        match_widen(&bytes, 16, 0, 16).map(|arr| (sargs[1], sargs[0], arr))
+                    } else {
+                        None
+                    };
+                    if let Some((src_vec, zero_vec, arr)) = widen_match {
+                        if !lower.is_absorbed_value(src_vec) {
+                            let mut actual_src = src_vec;
+                            let rsrc = lower.resolve(src_vec);
+                            if lower.use_counts[rsrc.index()] == 1
+                                && let ValueDef::Result(prod, 0) = body.values[rsrc.index()].def
+                                && def_block[prod.index()] == bid
+                                && !pinned[prod.index()]
+                                && !lower.absorbed[prod.index()]
+                                && let Some(Fused::GprToLowZeroHi { src: param }) = lower.fused_of(prod)
+                                && vec_i64_params.contains(&lower.resolve(param))
+                            {
+                                lower.absorbed[prod.index()] = true;
+                                actual_src = param;
+                            }
+                            if let Some(zprod) = can_absorb(&lower, zero_vec) {
+                                lower.absorbed[zprod.index()] = true;
+                            }
+                            lower.set_fused(inst, Fused::WidenZero { src: actual_src, arr });
+                            lower.vector = true;
+                            continue;
+                        }
+                    }
+                    let shuf_res = body.inst_results(*inst)[0];
+                    if lower.use_counts[shuf_res.index()] == 1 {
+                        let used_low64_only = body.blocks[block.index()].insts.iter().any(|&u| match body.insts[u.index()] {
+                            InstData::ExtractLane {
+                                lanes: nanorust_ir::Lanes::I64x2,
+                                lane: 0,
+                                arg,
+                            } => lower.resolve(arg) == shuf_res,
+                            _ => false,
+                        });
+                        if used_low64_only && lower.resolve(sargs[0]) == lower.resolve(sargs[1]) {
+                            let shrn_arr = if bytes[0..8] == [0, 2, 4, 6, 8, 10, 12, 14] {
+                                Some((crate::neon::Arr::B8, nanorust_ir::Lanes::I16x8, 8u8))
+                            } else if bytes[0..8] == [0, 1, 4, 5, 8, 9, 12, 13] {
+                                Some((crate::neon::Arr::H4, nanorust_ir::Lanes::I32x4, 16u8))
+                            } else if bytes[0..8] == [0, 1, 2, 3, 8, 9, 10, 11] {
+                                Some((crate::neon::Arr::S2, nanorust_ir::Lanes::I64x2, 32u8))
+                            } else {
+                                None
+                            };
+                            let sh_src = lower.resolve(sargs[0]);
+                            let sh_prod = if lower.use_counts[sh_src.index()] == 2
+                                && let ValueDef::Result(prod, 0) = body.values[sh_src.index()].def
+                                && def_block[prod.index()] == bid
+                                && !pinned[prod.index()]
+                                && !lower.absorbed[prod.index()]
+                                && !lower.has_fused[prod.index()]
+                            {
+                                Some(prod)
+                            } else {
+                                None
+                            };
+                            if let Some((arr, expect_lanes, max_shift)) = shrn_arr
+                                && let Some(prod) = sh_prod
+                                && let InstData::VectorShift {
+                                    op: nanorust_ir::VectorShiftOp::ShrU | nanorust_ir::VectorShiftOp::ShrS,
+                                    lanes: slanes,
+                                    args: vsargs,
+                                } = body.insts[prod.index()]
+                                && slanes == expect_lanes
+                                && let Some(amt) = lower.const_of(vsargs[1])
+                                && amt >= 1
+                                && amt <= u128::from(max_shift)
+                                && !lower.is_absorbed_value(vsargs[0])
+                            {
+                                lower.absorbed[prod.index()] = true;
+                                lower.set_fused(
+                                    inst,
+                                    Fused::Shrn {
+                                        src: vsargs[0],
+                                        arr,
+                                        amount: amt as u8,
+                                    },
+                                );
+                                lower.vector = true;
+                                continue;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if let InstData::Vector {
+                    op: vop,
+                    lanes: vlanes,
+                    args: vargs,
+                } = body.insts[inst.index()]
+                {
+                    let absorb_fused = |lower: &Lower, val: Value| -> Option<IrInst> {
+                        let rv = lower.resolve(val);
+                        if lower.use_counts[rv.index()] != 1 {
+                            return None;
+                        }
+                        let ValueDef::Result(prod, 0) = body.values[rv.index()].def else {
+                            return None;
+                        };
+                        if def_block[prod.index()] != bid || pinned[prod.index()] || lower.absorbed[prod.index()] {
+                            return None;
+                        }
+                        Some(prod)
+                    };
+                    if vop == nanorust_ir::VectorOp::Mul {
+                        let expect_arr = match vlanes {
+                            nanorust_ir::Lanes::I16x8 => Some(crate::neon::Arr::B8),
+                            nanorust_ir::Lanes::I32x4 => Some(crate::neon::Arr::H4),
+                            nanorust_ir::Lanes::I64x2 => Some(crate::neon::Arr::S2),
+                            _ => None,
+                        };
+                        if let Some(arr) = expect_arr
+                            && let Some(p0) = absorb_fused(&lower, vargs[0])
+                            && let Some(p1) = absorb_fused(&lower, vargs[1])
+                            && p0 != p1
+                            && let Some(Fused::WidenZero { src: a_src, arr: a_arr }) = lower.fused_of(p0)
+                            && let Some(Fused::WidenZero { src: b_src, arr: b_arr }) = lower.fused_of(p1)
+                            && a_arr == arr
+                            && b_arr == arr
+                        {
+                            lower.absorbed[p0.index()] = true;
+                            lower.absorbed[p1.index()] = true;
+                            lower.set_fused(inst, Fused::Umull { a: a_src, b: b_src, arr });
+                            lower.vector = true;
+                            continue;
+                        }
+                    }
+                    if vop == nanorust_ir::VectorOp::Add
+                        && matches!(
+                            vlanes,
+                            nanorust_ir::Lanes::I16x8 | nanorust_ir::Lanes::I32x4 | nanorust_ir::Lanes::I64x2
+                        )
+                    {
+                        for (mul_arg, acc_arg) in [(vargs[0], vargs[1]), (vargs[1], vargs[0])] {
+                            if !lower.is_absorbed_value(acc_arg)
+                                && let Some(mp) = absorb_fused(&lower, mul_arg)
+                                && let Some(Fused::Umull { a, b, arr }) = lower.fused_of(mp)
+                            {
+                                lower.absorbed[mp.index()] = true;
+                                lower.set_fused(inst, Fused::Umlal { acc: acc_arg, a, b, arr });
+                                lower.vector = true;
+                                break;
+                            }
+                        }
+                        if lower.has_fused[inst.index()] {
+                            continue;
+                        }
+                    }
+                    if vop == nanorust_ir::VectorOp::Or {
+                        let splat_byte_of = |val: Value| -> Option<(u8, IrInst)> {
+                            let rv = lower.resolve(val);
+                            let ValueDef::Result(prod, 0) = body.values[rv.index()].def else {
+                                return None;
+                            };
+                            match body.insts[prod.index()] {
+                                InstData::Splat {
+                                    lanes: nanorust_ir::Lanes::I8x16,
+                                    arg,
+                                } => lower.const_of(arg).map(|c| (c as u8, prod)),
+                                _ => None,
+                            }
+                        };
+                        let match_stage_body = |args: [Value; 2], shift: u128, mask_byte: u8| -> Option<(Value, [IrInst; 4], Value)> {
+                            for (a_side, b_side) in [(args[0], args[1]), (args[1], args[0])] {
+                                let Some(and_r) = can_absorb(&lower, a_side) else { continue };
+                                let InstData::Vector {
+                                    op: nanorust_ir::VectorOp::And,
+                                    args: ar_args,
+                                    ..
+                                } = body.insts[and_r.index()]
+                                else {
+                                    continue;
+                                };
+                                let (shr_val, mask_val_r) = if splat_byte_of(ar_args[1]).is_some_and(|(b, _)| b == mask_byte) {
+                                    (ar_args[0], ar_args[1])
+                                } else if splat_byte_of(ar_args[0]).is_some_and(|(b, _)| b == mask_byte) {
+                                    (ar_args[1], ar_args[0])
+                                } else {
+                                    continue;
+                                };
+                                let Some(shr_inst) = can_absorb(&lower, shr_val) else { continue };
+                                let InstData::VectorShift {
+                                    op: nanorust_ir::VectorShiftOp::ShrU,
+                                    lanes: nanorust_ir::Lanes::I16x8 | nanorust_ir::Lanes::I8x16,
+                                    args: shr_args,
+                                } = body.insts[shr_inst.index()]
+                                else {
+                                    continue;
+                                };
+                                if lower.const_of(shr_args[1]) != Some(shift) {
+                                    continue;
+                                }
+                                let src = lower.resolve(shr_args[0]);
+                                let Some(shl_inst) = can_absorb(&lower, b_side) else { continue };
+                                let InstData::VectorShift {
+                                    op: nanorust_ir::VectorShiftOp::Shl,
+                                    lanes: nanorust_ir::Lanes::I16x8 | nanorust_ir::Lanes::I8x16,
+                                    args: shl_args,
+                                } = body.insts[shl_inst.index()]
+                                else {
+                                    continue;
+                                };
+                                if lower.const_of(shl_args[1]) != Some(shift) {
+                                    continue;
+                                }
+                                let Some(and_l) = can_absorb(&lower, shl_args[0]) else { continue };
+                                let InstData::Vector {
+                                    op: nanorust_ir::VectorOp::And,
+                                    args: al_args,
+                                    ..
+                                } = body.insts[and_l.index()]
+                                else {
+                                    continue;
+                                };
+                                let mask_val_l = if lower.resolve(al_args[0]) == src
+                                    && splat_byte_of(al_args[1]).is_some_and(|(b, _)| b == mask_byte)
+                                {
+                                    al_args[1]
+                                } else if lower.resolve(al_args[1]) == src && splat_byte_of(al_args[0]).is_some_and(|(b, _)| b == mask_byte)
+                                {
+                                    al_args[0]
+                                } else {
+                                    continue;
+                                };
+                                if lower.resolve(mask_val_r) == lower.resolve(mask_val_l) {
+                                    return Some((src, [and_r, shr_inst, shl_inst, and_l], lower.resolve(mask_val_r)));
+                                }
+                            }
+                            None
+                        };
+                        let match_mid_stage = |val: Value, shift: u128, mask_byte: u8| -> Option<(Value, IrInst, [IrInst; 4], Value)> {
+                            let rv = lower.resolve(val);
+                            if lower.use_counts[rv.index()] != 2 {
+                                return None;
+                            }
+                            let ValueDef::Result(or_inst, 0) = body.values[rv.index()].def else {
+                                return None;
+                            };
+                            if def_block[or_inst.index()] != bid
+                                || pinned[or_inst.index()]
+                                || lower.absorbed[or_inst.index()]
+                                || lower.has_fused[or_inst.index()]
+                            {
+                                return None;
+                            }
+                            let InstData::Vector {
+                                op: nanorust_ir::VectorOp::Or,
+                                args: oargs,
+                                ..
+                            } = body.insts[or_inst.index()]
+                            else {
+                                return None;
+                            };
+                            let (src, inner, mval) = match_stage_body(oargs, shift, mask_byte)?;
+                            Some((src, or_inst, inner, mval))
+                        };
+                        if let Some((mid2, s3, m3)) = match_stage_body(vargs, 4, 0x0f)
+                            && let Some((mid1, or2, s2, m2)) = match_mid_stage(mid2, 2, 0x33)
+                            && let Some((root_src, or1, s1, m1)) = match_mid_stage(mid1, 1, 0x55)
+                            && !lower.is_absorbed_value(root_src)
+                        {
+                            lower.absorbed[or2.index()] = true;
+                            lower.absorbed[or1.index()] = true;
+                            for dead in s3.into_iter().chain(s2).chain(s1) {
+                                lower.absorbed[dead.index()] = true;
+                            }
+                            for mv in [m3, m2, m1] {
+                                lower.use_counts[mv.index()] = lower.use_counts[mv.index()].saturating_sub(2);
+                                if lower.use_counts[mv.index()] == 0
+                                    && let ValueDef::Result(mp, 0) = body.values[mv.index()].def
+                                    && def_block[mp.index()] == bid
+                                    && !pinned[mp.index()]
+                                {
+                                    lower.absorbed[mp.index()] = true;
+                                }
+                            }
+                            lower.set_fused(inst, Fused::Rbit8 { src: root_src });
+                            lower.vector = true;
+                            continue;
+                        }
                     }
                     continue;
                 }
@@ -2300,7 +2726,7 @@ impl<'a> Lower<'a> {
             Some(InstData::Binary {
                 op: nanorust_ir::BinaryOp::Ushr,
                 args,
-            }) => self.const_of(args[1]).is_some_and(|shift| (shift & 127) >= 64),
+            }) => self.const_of(args[1]).is_some_and(|shift| (shift & 127) >= 64) || self.wide_high_is_zero(args[0], depth + 1),
             Some(InstData::Binary {
                 op: nanorust_ir::BinaryOp::Urem,
                 args,
@@ -2824,7 +3250,24 @@ impl<'a> Lower<'a> {
                     });
                 }
                 (ArgLoc::Float(number), Vals::One(dst)) if self.func.vreg_class(dst) == RegClass::Int => {
-                    self.int_from_vector_reg(dst, number)
+                    let bits = self.float();
+                    self.push(MInst::Copy {
+                        class: RegClass::Float,
+                        dst: Reg::Virtual(bits),
+                        src: float_reg(number),
+                    });
+                    self.vector_param_fp.insert(*param, bits);
+                    if self.use_counts[param.index()] > 0 {
+                        self.op(
+                            Inst::FmovToGpr {
+                                ty: Fp::D,
+                                size: Size::X,
+                                rd: x(0),
+                                rn: v(1),
+                            },
+                            &[def(dst), use_(bits)],
+                        );
+                    }
                 }
                 (ArgLoc::Float(number), Vals::One(dst)) => self.push(MInst::Copy {
                     class: RegClass::Float,
@@ -3587,9 +4030,47 @@ impl<'a> Lower<'a> {
         let mut moves = std::mem::take(&mut self.moves);
         moves.clear();
         for (index, (arg, loc)) in args.iter().zip(returns.iter()).enumerate() {
-            let vals = self.get(*arg)?;
             let kind = self.sig.returns[index].kind;
             let ty = self.sig.returns[index].ty;
+            if let ArgLoc::Float(number) = *loc
+                && ty == Type::I64
+            {
+                let resolved = self.resolve(*arg);
+                if let Some(fp) = self.vector_param_fp.get(&resolved).copied() {
+                    moves.push((float_reg(number), fp, RegClass::Float));
+                    uses.insert(float_preg(number));
+                    continue;
+                }
+                if let ValueDef::Result(prod, 0) = self.body.values[resolved.index()].def
+                    && let InstData::ExtractLane {
+                        lanes: nanorust_ir::Lanes::I64x2,
+                        lane,
+                        arg: vec,
+                    } = self.body.insts[prod.index()]
+                    && !self.is_absorbed_value(vec)
+                {
+                    let vec_reg = self.get_one(vec)?;
+                    let out = if lane == 0 {
+                        vec_reg
+                    } else {
+                        let tmp = self.float();
+                        self.neon(
+                            crate::neon::Neon::DupScalar {
+                                elem: crate::neon::Elem::D,
+                                rd: v(0),
+                                rn: v(1),
+                                index: lane,
+                            },
+                            &[def(tmp), use_(vec_reg)],
+                        );
+                        tmp
+                    };
+                    moves.push((float_reg(number), out, RegClass::Float));
+                    uses.insert(float_preg(number));
+                    continue;
+                }
+            }
+            let vals = self.get(*arg)?;
             match (*loc, vals) {
                 (ArgLoc::Int(number), Vals::One(reg)) => {
                     let reg = self.extend_for_abi(kind, ty, reg, *arg);

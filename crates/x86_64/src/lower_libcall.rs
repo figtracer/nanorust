@@ -1201,6 +1201,62 @@ impl Lower<'_> {
 
     pub fn rotate_wide(&mut self, op: BinaryOp, lo: VReg, hi: VReg, value: Value, amount: Value) -> Lowered<()> {
         let (src_lo, src_hi) = self.get_two(value)?;
+        if let Some(c) = self.const_of(amount) {
+            let k = (c % 128) as u8;
+            if k == 0 {
+                self.copy(RegClass::Int, lo, src_lo);
+                self.copy(RegClass::Int, hi, src_hi);
+                return Ok(());
+            }
+            if k == 64 {
+                self.copy(RegClass::Int, lo, src_hi);
+                self.copy(RegClass::Int, hi, src_lo);
+                return Ok(());
+            }
+            let (left, shift) = match (op, k < 64) {
+                (BinaryOp::Rotl, true) => (true, k),
+                (BinaryOp::Rotl, false) => (false, 128 - k),
+                (BinaryOp::Rotr, true) => (false, k),
+                (BinaryOp::Rotr, false) => (true, 128 - k),
+                _ => unreachable!(),
+            };
+            if left {
+                self.copy(RegClass::Int, hi, src_hi);
+                self.push(MInst::DoubleShift {
+                    op: DoubleShiftOp::Shld,
+                    width: Width::W64,
+                    dst: virt(hi),
+                    src: virt(src_lo),
+                    amount: shift,
+                });
+                self.copy(RegClass::Int, lo, src_lo);
+                self.push(MInst::DoubleShift {
+                    op: DoubleShiftOp::Shld,
+                    width: Width::W64,
+                    dst: virt(lo),
+                    src: virt(src_hi),
+                    amount: shift,
+                });
+            } else {
+                self.copy(RegClass::Int, lo, src_lo);
+                self.push(MInst::DoubleShift {
+                    op: DoubleShiftOp::Shrd,
+                    width: Width::W64,
+                    dst: virt(lo),
+                    src: virt(src_hi),
+                    amount: shift,
+                });
+                self.copy(RegClass::Int, hi, src_hi);
+                self.push(MInst::DoubleShift {
+                    op: DoubleShiftOp::Shrd,
+                    width: Width::W64,
+                    dst: virt(hi),
+                    src: virt(src_lo),
+                    amount: shift,
+                });
+            }
+            return Ok(());
+        }
         let amount_ty = self.value_type(amount);
         let raw = if amount_ty == Type::I128 {
             self.get_two(amount)?.0

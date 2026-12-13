@@ -427,6 +427,12 @@ pub enum MInst {
         dst: Reg,
         src: Reg,
     },
+    FloatRound {
+        precision: Precision,
+        dst: Reg,
+        src: Reg,
+        mode: u8,
+    },
     Logic {
         op: LogicOp,
         precision: Precision,
@@ -607,6 +613,7 @@ impl MInst {
             | MInst::CvtIntToFloat { dst, src, .. }
             | MInst::CvtFloatToInt { dst, src, .. }
             | MInst::CvtFloatToFloat { dst, src, .. }
+            | MInst::FloatRound { dst, src, .. }
             | MInst::ImulImm { dst, src, .. } => {
                 f(src, Use);
                 f(dst, Def);
@@ -782,6 +789,7 @@ impl MInst {
             | MInst::CvtIntToFloat { .. }
             | MInst::CvtFloatToInt { .. }
             | MInst::CvtFloatToFloat { .. }
+            | MInst::FloatRound { .. }
             | MInst::Sse { .. }
             | MInst::Logic { .. }
             | MInst::CmpScalar { .. }
@@ -831,6 +839,7 @@ impl MInst {
             | MInst::CvtIntToFloat { dst, src, .. }
             | MInst::CvtFloatToInt { dst, src, .. }
             | MInst::CvtFloatToFloat { dst, src, .. }
+            | MInst::FloatRound { dst, src, .. }
             | MInst::ImulImm { dst, src, .. }
             | MInst::BitScan { dst, src, .. }
             | MInst::Pextrw { dst, src, .. }
@@ -920,6 +929,7 @@ impl MInst {
             | MInst::CvtIntToFloat { .. }
             | MInst::CvtFloatToInt { .. }
             | MInst::CvtFloatToFloat { .. }
+            | MInst::FloatRound { .. }
             | MInst::ImulImm { .. }
             | MInst::BitScan { .. }
             | MInst::Pextrw { .. }
@@ -1015,6 +1025,7 @@ impl MachInst for MInst {
             | MInst::CvtIntToFloat { dst, src, .. }
             | MInst::CvtFloatToInt { dst, src, .. }
             | MInst::CvtFloatToFloat { dst, src, .. }
+            | MInst::FloatRound { dst, src, .. }
             | MInst::ImulImm { dst, src, .. }
             | MInst::BitScan { dst, src, .. }
             | MInst::Pextrw { dst, src, .. }

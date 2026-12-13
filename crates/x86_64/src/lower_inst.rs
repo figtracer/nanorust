@@ -427,6 +427,64 @@ impl Lower<'_> {
                 .or_else(|| self.const_of(args[0]).map(|c| (args[1], c)));
             if let Some((candidate, cmp_c)) = band_candidate {
                 let resolved = self.body.resolve(candidate);
+                if cmp_c == 1
+                    && let nanorust_ir::ValueDef::Result(first_inst, 0) = self.body.values[resolved.index()].def
+                    && self.is_absorbed(first_inst)
+                {
+                    let pop_arg = match self.body.insts[first_inst.index()] {
+                        InstData::Unary {
+                            op: nanorust_ir::UnaryOp::Popcnt,
+                            arg,
+                        } => Some(arg),
+                        InstData::Cast {
+                            op: nanorust_ir::CastOp::Trunc | nanorust_ir::CastOp::Zext,
+                            arg,
+                            ..
+                        } => {
+                            let inner = self.body.resolve(arg);
+                            if let nanorust_ir::ValueDef::Result(p_inst, 0) = self.body.values[inner.index()].def
+                                && self.is_absorbed(p_inst)
+                                && let InstData::Unary {
+                                    op: nanorust_ir::UnaryOp::Popcnt,
+                                    arg: pop_arg,
+                                } = self.body.insts[p_inst.index()]
+                            {
+                                Some(pop_arg)
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    };
+                    if let Some(pop_arg) = pop_arg {
+                        let x_ty = self.value_type(pop_arg);
+                        let x_width = int_width(x_ty);
+                        let x = self.get_one(pop_arg)?;
+                        let minus_one = self.int();
+                        self.copy(RegClass::Int, minus_one, x);
+                        self.push(MInst::AluImm {
+                            op: AluOp::Sub,
+                            width: x_width,
+                            dst: virt(minus_one),
+                            imm: 1,
+                        });
+                        let diff = self.int();
+                        self.copy(RegClass::Int, diff, minus_one);
+                        self.push(MInst::Alu {
+                            op: AluOp::Xor,
+                            width: x_width,
+                            dst: virt(diff),
+                            src: virt(x),
+                        });
+                        self.push(MInst::Alu {
+                            op: AluOp::Cmp,
+                            width: x_width,
+                            dst: virt(minus_one),
+                            src: virt(diff),
+                        });
+                        return Ok(if cond == IntCC::Eq { Cond::B } else { Cond::Ae });
+                    }
+                }
                 if let nanorust_ir::ValueDef::Result(band_inst, 0) = self.body.values[resolved.index()].def
                     && self.is_absorbed(band_inst)
                     && let InstData::Binary {
@@ -446,6 +504,47 @@ impl Lower<'_> {
                     } else {
                         (band_args[0], band_args[1])
                     };
+                    if cmp_c == 0 && matches!(width, Width::W32 | Width::W64) {
+                        if self.const_of(rhs) == Some(1) {
+                            let lr = self.body.resolve(lhs);
+                            if let nanorust_ir::ValueDef::Result(sh_inst, 0) = self.body.values[lr.index()].def
+                                && self.is_absorbed(sh_inst)
+                                && let InstData::Binary {
+                                    op: nanorust_ir::BinaryOp::Ushr | nanorust_ir::BinaryOp::Sshr,
+                                    args: sh_args,
+                                } = self.body.insts[sh_inst.index()]
+                            {
+                                let left = self.get_one(sh_args[0])?;
+                                let bit = self.get_one(sh_args[1])?;
+                                self.push(MInst::Bt {
+                                    width,
+                                    left: virt(left),
+                                    bit: virt(bit),
+                                });
+                                return Ok(if eff_cond == IntCC::Ne { Cond::B } else { Cond::Ae });
+                            }
+                        }
+                        for (other, maybe_shl) in [(lhs, rhs), (rhs, lhs)] {
+                            let sr = self.body.resolve(maybe_shl);
+                            if let nanorust_ir::ValueDef::Result(sh_inst, 0) = self.body.values[sr.index()].def
+                                && self.is_absorbed(sh_inst)
+                                && let InstData::Binary {
+                                    op: nanorust_ir::BinaryOp::Ishl,
+                                    args: sh_args,
+                                } = self.body.insts[sh_inst.index()]
+                                && self.const_of(sh_args[0]) == Some(1)
+                            {
+                                let left = self.get_one(other)?;
+                                let bit = self.get_one(sh_args[1])?;
+                                self.push(MInst::Bt {
+                                    width,
+                                    left: virt(left),
+                                    bit: virt(bit),
+                                });
+                                return Ok(if eff_cond == IntCC::Ne { Cond::B } else { Cond::Ae });
+                            }
+                        }
+                    }
                     if let Some(imm) = self.imm32_of(rhs) {
                         if let Some((offset, addr)) = self.folded_load_of(lhs) {
                             let dst = self.amode(addr, offset)?;
@@ -3164,8 +3263,21 @@ impl Lower<'_> {
                     });
                     return Ok(());
                 }
-                let wide = self.widen(false, ty, src);
-                self.popcount64(dst, wide);
+                match ty {
+                    Type::I8 => {
+                        let wide = self.widen32(false, ty, src);
+                        self.popcount8(dst, wide);
+                    }
+                    Type::I16 => {
+                        let wide = self.widen32(false, ty, src);
+                        self.popcount16(dst, wide);
+                    }
+                    Type::I32 => self.popcount32(dst, src),
+                    _ => {
+                        let wide = self.widen(false, ty, src);
+                        self.popcount64(dst, wide);
+                    }
+                }
             }
             UnaryOp::Bswap => match bits {
                 8 => self.copy(RegClass::Int, dst, src),
@@ -3197,6 +3309,255 @@ impl Lower<'_> {
             _ => unreachable!("float unary operations are lowered elsewhere"),
         }
         Ok(())
+    }
+
+    fn popcount8(&mut self, dst: VReg, src: VReg) {
+        let x = self.int();
+        let t = self.int();
+        self.copy(RegClass::Int, x, src);
+        self.copy(RegClass::Int, t, src);
+        self.push(MInst::Shift {
+            op: ShiftOp::Shr,
+            width: Width::W32,
+            dst: virt(t),
+            amount: 1,
+        });
+        self.push(MInst::AluImm {
+            op: AluOp::And,
+            width: Width::W32,
+            dst: virt(t),
+            imm: 0x55,
+        });
+        self.push(MInst::Alu {
+            op: AluOp::Sub,
+            width: Width::W32,
+            dst: virt(x),
+            src: virt(t),
+        });
+        let u = self.int();
+        self.copy(RegClass::Int, u, x);
+        self.push(MInst::Shift {
+            op: ShiftOp::Shr,
+            width: Width::W32,
+            dst: virt(u),
+            amount: 2,
+        });
+        self.push(MInst::AluImm {
+            op: AluOp::And,
+            width: Width::W32,
+            dst: virt(x),
+            imm: 0x33,
+        });
+        self.push(MInst::AluImm {
+            op: AluOp::And,
+            width: Width::W32,
+            dst: virt(u),
+            imm: 0x33,
+        });
+        self.push(MInst::Alu {
+            op: AluOp::Add,
+            width: Width::W32,
+            dst: virt(x),
+            src: virt(u),
+        });
+        let v = self.int();
+        self.copy(RegClass::Int, v, x);
+        self.push(MInst::Shift {
+            op: ShiftOp::Shr,
+            width: Width::W32,
+            dst: virt(v),
+            amount: 4,
+        });
+        self.push(MInst::Alu {
+            op: AluOp::Add,
+            width: Width::W32,
+            dst: virt(x),
+            src: virt(v),
+        });
+        self.push(MInst::AluImm {
+            op: AluOp::And,
+            width: Width::W32,
+            dst: virt(x),
+            imm: 0x0f,
+        });
+        self.copy(RegClass::Int, dst, x);
+    }
+
+    fn popcount16(&mut self, dst: VReg, src: VReg) {
+        let x = self.int();
+        let t = self.int();
+        self.copy(RegClass::Int, x, src);
+        self.copy(RegClass::Int, t, src);
+        self.push(MInst::Shift {
+            op: ShiftOp::Shr,
+            width: Width::W32,
+            dst: virt(t),
+            amount: 1,
+        });
+        self.push(MInst::AluImm {
+            op: AluOp::And,
+            width: Width::W32,
+            dst: virt(t),
+            imm: 0x5555,
+        });
+        self.push(MInst::Alu {
+            op: AluOp::Sub,
+            width: Width::W32,
+            dst: virt(x),
+            src: virt(t),
+        });
+        let u = self.int();
+        self.copy(RegClass::Int, u, x);
+        self.push(MInst::Shift {
+            op: ShiftOp::Shr,
+            width: Width::W32,
+            dst: virt(u),
+            amount: 2,
+        });
+        self.push(MInst::AluImm {
+            op: AluOp::And,
+            width: Width::W32,
+            dst: virt(x),
+            imm: 0x3333,
+        });
+        self.push(MInst::AluImm {
+            op: AluOp::And,
+            width: Width::W32,
+            dst: virt(u),
+            imm: 0x3333,
+        });
+        self.push(MInst::Alu {
+            op: AluOp::Add,
+            width: Width::W32,
+            dst: virt(x),
+            src: virt(u),
+        });
+        let v = self.int();
+        self.copy(RegClass::Int, v, x);
+        self.push(MInst::Shift {
+            op: ShiftOp::Shr,
+            width: Width::W32,
+            dst: virt(v),
+            amount: 4,
+        });
+        self.push(MInst::Alu {
+            op: AluOp::Add,
+            width: Width::W32,
+            dst: virt(x),
+            src: virt(v),
+        });
+        self.push(MInst::AluImm {
+            op: AluOp::And,
+            width: Width::W32,
+            dst: virt(x),
+            imm: 0x0f0f,
+        });
+        let w = self.int();
+        self.copy(RegClass::Int, w, x);
+        self.push(MInst::Shift {
+            op: ShiftOp::Shr,
+            width: Width::W32,
+            dst: virt(w),
+            amount: 8,
+        });
+        self.push(MInst::Alu {
+            op: AluOp::Add,
+            width: Width::W32,
+            dst: virt(x),
+            src: virt(w),
+        });
+        self.push(MInst::AluImm {
+            op: AluOp::And,
+            width: Width::W32,
+            dst: virt(x),
+            imm: 0x1f,
+        });
+        self.copy(RegClass::Int, dst, x);
+    }
+
+    fn popcount32(&mut self, dst: VReg, src: VReg) {
+        let x = self.int();
+        let t = self.int();
+        self.copy(RegClass::Int, x, src);
+        self.copy(RegClass::Int, t, src);
+        self.push(MInst::Shift {
+            op: ShiftOp::Shr,
+            width: Width::W32,
+            dst: virt(t),
+            amount: 1,
+        });
+        self.push(MInst::AluImm {
+            op: AluOp::And,
+            width: Width::W32,
+            dst: virt(t),
+            imm: 0x5555_5555,
+        });
+        self.push(MInst::Alu {
+            op: AluOp::Sub,
+            width: Width::W32,
+            dst: virt(x),
+            src: virt(t),
+        });
+        let u = self.int();
+        self.copy(RegClass::Int, u, x);
+        self.push(MInst::Shift {
+            op: ShiftOp::Shr,
+            width: Width::W32,
+            dst: virt(u),
+            amount: 2,
+        });
+        self.push(MInst::AluImm {
+            op: AluOp::And,
+            width: Width::W32,
+            dst: virt(x),
+            imm: 0x3333_3333,
+        });
+        self.push(MInst::AluImm {
+            op: AluOp::And,
+            width: Width::W32,
+            dst: virt(u),
+            imm: 0x3333_3333,
+        });
+        self.push(MInst::Alu {
+            op: AluOp::Add,
+            width: Width::W32,
+            dst: virt(x),
+            src: virt(u),
+        });
+        let v = self.int();
+        self.copy(RegClass::Int, v, x);
+        self.push(MInst::Shift {
+            op: ShiftOp::Shr,
+            width: Width::W32,
+            dst: virt(v),
+            amount: 4,
+        });
+        self.push(MInst::Alu {
+            op: AluOp::Add,
+            width: Width::W32,
+            dst: virt(x),
+            src: virt(v),
+        });
+        self.push(MInst::AluImm {
+            op: AluOp::And,
+            width: Width::W32,
+            dst: virt(x),
+            imm: 0x0f0f_0f0f,
+        });
+        let prod = self.int();
+        self.push(MInst::ImulImm {
+            width: Width::W32,
+            dst: virt(prod),
+            src: virt(x),
+            imm: 0x0101_0101,
+        });
+        self.push(MInst::Shift {
+            op: ShiftOp::Shr,
+            width: Width::W32,
+            dst: virt(prod),
+            amount: 24,
+        });
+        self.copy(RegClass::Int, dst, prod);
     }
 
     pub fn popcount64(&mut self, dst: VReg, src: VReg) {

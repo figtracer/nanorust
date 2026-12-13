@@ -1302,9 +1302,98 @@ impl Lower<'_> {
                 }
                 let fused = self.deferred_condition(cond)?;
                 if fused.is_none() && (matches!(ty, Type::I32 | Type::I64 | Type::Ptr) || self.known_zext(cond)) {
-                    let rt = self.get_one(cond)?;
+                    let mut rt = self.get_one(cond)?;
+                    let mut cur_else = else_dest;
+                    if matches!(ty, Type::I32 | Type::I64) {
+                        let then_call = self.body.block_call(then_dest);
+                        let then_args: Vec<Value> = self.body.block_call_args(then_dest).iter().map(|&v| self.resolve(v)).collect();
+                        let mut steps = 0usize;
+                        while steps < 8 {
+                            let ec = self.body.block_call(cur_else);
+                            let next = ec.block;
+                            if !self.body.block_call_args(cur_else).is_empty()
+                                || !self.body.blocks[next.index()].params.is_empty()
+                                || self.body.blocks[next.index()].insts.len() != 1
+                            {
+                                break;
+                            }
+                            let next_inst = self.body.blocks[next.index()].insts[0];
+                            let InstData::Brif {
+                                cond: c2,
+                                then_dest: fail2,
+                                else_dest: next2,
+                            } = self.body.insts[next_inst.index()]
+                            else {
+                                break;
+                            };
+                            let f2 = self.body.block_call(fail2);
+                            if f2.block != then_call.block
+                                || self.value_type(c2) != ty
+                                || self.is_absorbed_value(c2)
+                                || self.deferred[self.resolve(c2).index()]
+                                || self.flag_conds[self.resolve(c2).index()].is_some()
+                            {
+                                break;
+                            }
+                            let f2_args: Vec<Value> = self.body.block_call_args(fail2).iter().map(|&v| self.resolve(v)).collect();
+                            if f2_args != then_args {
+                                break;
+                            }
+                            let r2 = self.get_one(c2)?;
+                            let dst = self.int();
+                            self.logic(LogicOp::Orr, size_of(ty), dst, rt, r2);
+                            let mut preds = 0u32;
+                            for &blk in &self.body.layout {
+                                if !self.reachable[blk.index()] {
+                                    continue;
+                                }
+                                let Some(t) = self.body.terminator(blk) else { continue };
+                                match self.body.insts[t.index()] {
+                                    InstData::Jump { dest } if self.body.block_call(dest).block == next => preds += 1,
+                                    InstData::Brif {
+                                        then_dest: td,
+                                        else_dest: ed,
+                                        ..
+                                    } => {
+                                        if self.body.block_call(td).block == next {
+                                            preds += 1;
+                                        }
+                                        if self.body.block_call(ed).block == next {
+                                            preds += 1;
+                                        }
+                                    }
+                                    InstData::Switch { table, .. } => {
+                                        let data = &self.body.jump_tables[table.index()];
+                                        if self.body.block_call(data.default).block == next {
+                                            preds += 1;
+                                        }
+                                        for &(_, d) in &data.cases {
+                                            if self.body.block_call(d).block == next {
+                                                preds += 1;
+                                            }
+                                        }
+                                    }
+                                    InstData::Invoke { normal, cleanup, .. } => {
+                                        if self.body.block_call(normal).block == next {
+                                            preds += 1;
+                                        }
+                                        if self.body.block_call(cleanup).block == next {
+                                            preds += 1;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            if preds == 1 {
+                                self.reachable[next.index()] = false;
+                            }
+                            rt = dst;
+                            cur_else = next2;
+                            steps += 1;
+                        }
+                    }
                     let taken = self.block_target(then_dest, false)?;
-                    let not_taken = self.block_target(else_dest, false)?;
+                    let not_taken = self.block_target(cur_else, false)?;
                     self.push(MInst::CbzJump {
                         nonzero: true,
                         size: size_of(ty),
@@ -2043,7 +2132,13 @@ impl Lower<'_> {
                 | Fused::CombineLanes64 { .. }
                 | Fused::InsertLaneFromVec { .. }
                 | Fused::DupLane { .. }
-                | Fused::WideSwap { .. } => unreachable!("handled outside scalar lower_binary"),
+                | Fused::WideSwap { .. }
+                | Fused::Rbit8 { .. }
+                | Fused::WidenZero { .. }
+                | Fused::Umull { .. }
+                | Fused::Umlal { .. }
+                | Fused::Shrn { .. }
+                | Fused::CombineParams64 { .. } => unreachable!("handled outside scalar lower_binary"),
             }
         }
         let args = if matches!(
@@ -2633,16 +2728,24 @@ impl Lower<'_> {
         );
     }
 
-    fn lower_wide_shift_const(&mut self, op: BinaryOp, alo: VReg, ahi: VReg, amount: u8, dlo: VReg, dhi: VReg) {
+    fn lower_wide_shift_const(&mut self, op: BinaryOp, alo: VReg, ahi: VReg, a_zero_hi: bool, amount: u8, dlo: VReg, dhi: VReg) {
         let n = amount & 127;
         match op {
             BinaryOp::Ishl => match n {
                 0 => {
                     self.copy(RegClass::Int, dlo, alo);
-                    self.copy(RegClass::Int, dhi, ahi);
+                    if a_zero_hi {
+                        self.mov_imm(dhi, 0, Size::X);
+                    } else {
+                        self.copy(RegClass::Int, dhi, ahi);
+                    }
                 }
                 1..=63 => {
-                    self.extr_x(dhi, ahi, alo, 64 - n);
+                    if a_zero_hi {
+                        self.lsr_imm(Size::X, dhi, alo, 64 - n);
+                    } else {
+                        self.extr_x(dhi, ahi, alo, 64 - n);
+                    }
                     self.lsl_imm(Size::X, dlo, alo, n);
                 }
                 64 => {
@@ -2657,18 +2760,35 @@ impl Lower<'_> {
             BinaryOp::Ushr => match n {
                 0 => {
                     self.copy(RegClass::Int, dlo, alo);
-                    self.copy(RegClass::Int, dhi, ahi);
+                    if a_zero_hi {
+                        self.mov_imm(dhi, 0, Size::X);
+                    } else {
+                        self.copy(RegClass::Int, dhi, ahi);
+                    }
                 }
                 1..=63 => {
-                    self.extr_x(dlo, ahi, alo, n);
-                    self.lsr_imm(Size::X, dhi, ahi, n);
+                    if a_zero_hi {
+                        self.lsr_imm(Size::X, dlo, alo, n);
+                        self.mov_imm(dhi, 0, Size::X);
+                    } else {
+                        self.extr_x(dlo, ahi, alo, n);
+                        self.lsr_imm(Size::X, dhi, ahi, n);
+                    }
                 }
                 64 => {
-                    self.copy(RegClass::Int, dlo, ahi);
+                    if a_zero_hi {
+                        self.mov_imm(dlo, 0, Size::X);
+                    } else {
+                        self.copy(RegClass::Int, dlo, ahi);
+                    }
                     self.mov_imm(dhi, 0, Size::X);
                 }
                 _ => {
-                    self.lsr_imm(Size::X, dlo, ahi, n - 64);
+                    if a_zero_hi {
+                        self.mov_imm(dlo, 0, Size::X);
+                    } else {
+                        self.lsr_imm(Size::X, dlo, ahi, n - 64);
+                    }
                     self.mov_imm(dhi, 0, Size::X);
                 }
             },
@@ -2838,8 +2958,9 @@ impl Lower<'_> {
         }
         if op.is_shift() {
             let (alo, ahi) = self.get_two(args[0])?;
+            let a_zero_hi = self.wide_high_is_zero(args[0], 0);
             if let Some(imm) = self.const_of(args[1]) {
-                self.lower_wide_shift_const(op, alo, ahi, (imm & 127) as u8, dlo, dhi);
+                self.lower_wide_shift_const(op, alo, ahi, a_zero_hi, (imm & 127) as u8, dlo, dhi);
                 return Ok(());
             }
             let amount = match self.get(args[1])? {

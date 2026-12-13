@@ -2464,6 +2464,21 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
                     ..source_info
                 };
                 let target = target.map(|bb| self.block(bb));
+                let fn_ty = self.monomorphize(func.ty(self.mir, self.tcx));
+                if let ty::FnDef(def_id, _) = *fn_ty.kind() {
+                    let item = self.tcx.item_name(def_id);
+                    let name = item.as_str();
+                    if (name == "simd_imax" || name == "simd_imin")
+                        && self.tcx.crate_name(def_id.krate).as_str() == "core"
+                        && crate::simd::lower_simd_imax_imin(self, name == "simd_imax", args, *destination)?
+                    {
+                        match target {
+                            Some(block) => self.b.jump(block, &[]),
+                            None => self.b.unreachable(),
+                        }
+                        return Ok(());
+                    }
+                }
                 crate::abi::lower_call(self, info, func, args, *destination, target)
             }
             TerminatorKind::TailCall { func, args, fn_span } => {

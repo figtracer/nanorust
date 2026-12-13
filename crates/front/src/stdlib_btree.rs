@@ -795,7 +795,7 @@ impl<'a> Lower<'a> {
         self.b.call(dealloc_fn, &[node, sz, al], &[]);
     }
 
-    fn btree_can_cmp_key(&mut self, k_ty: Ty, mut q_ty: Ty) -> R<bool> {
+    pub(super) fn btree_can_cmp_key(&mut self, k_ty: Ty, mut q_ty: Ty) -> R<bool> {
         while self.world.tys.kind(q_ty).is_ref() && self.world.tys.kind(self.world.tys.inner(q_ty)).is_ref() {
             q_ty = self.world.tys.inner(q_ty);
         }
@@ -855,6 +855,12 @@ impl<'a> Lower<'a> {
         if self.world.tys.kind(k_ty).is_ref() && self.world.tys.inner(k_ty) == q_inner {
             let kv = self.read(Place::Mem(k_ptr, None), k_ty)?;
             if let Some(ord_v) = self.try_inline_cmp((kv, k_ty), (qv, q_ty), ord_ty, expr)? {
+                return self.scalar(ord_v, ord_ty).map(Some);
+            }
+            if !matches!(self.world.tys.kind(q_inner), K::Slice | K::Str | K::Dyn) {
+                let kp = self.scalar(kv, k_ty)?;
+                let qp = self.scalar(qv, q_ty)?;
+                let ord_v = self.emit_value_cmp(Place::Mem(kp, None), Place::Mem(qp, None), q_inner, ord_ty, expr)?;
                 return self.scalar(ord_v, ord_ty).map(Some);
             }
             return Ok(None);
@@ -1164,7 +1170,15 @@ impl<'a> Lower<'a> {
         )))
     }
 
-    fn emit_btree_insert(&mut self, map_ptr: Value, bt: &BTreeLayout, k_val: V, v_val: V, ret_ty: Ty, expr: u32) -> R<Option<V>> {
+    pub(super) fn emit_btree_insert(
+        &mut self,
+        map_ptr: Value,
+        bt: &BTreeLayout,
+        k_val: V,
+        v_val: V,
+        ret_ty: Ty,
+        expr: u32,
+    ) -> R<Option<V>> {
         self.emit_btree_insert_raw(map_ptr, bt, k_val, v_val, Some(ret_ty), expr)
             .map(|o| o.and_then(|(v, _)| v))
     }
@@ -3162,6 +3176,11 @@ impl<'a> Lower<'a> {
         let supported =
             if self.btree_map_layout(inner_ty)?.is_some() || self.btree_set_layout(inner_ty)?.is_some() || self.is_hash_map(inner_ty)? {
                 true
+            } else if sk.is_ref() && self.world.tys.kind(self.world.tys.inner(inner_ty)) == K::Slice {
+                let sl = self.world.tys.inner(inner_ty);
+                !matches!(self.world.tys.kind(self.world.tys.inner(sl)), K::Slice | K::Str | K::Dyn)
+            } else if sk.is_int() || matches!(sk, K::Bool | K::F32 | K::F64) {
+                true
             } else if sk == K::Array {
                 !matches!(self.world.tys.kind(self.world.tys.inner(inner_ty)), K::Slice | K::Str | K::Dyn)
             } else if sk == K::Tuple {
@@ -3265,6 +3284,57 @@ impl<'a> Lower<'a> {
                 }
                 None => return Ok(None),
             }
+        }
+        Ok(Some(self.b.func_addr(thunk_id)))
+    }
+
+    pub(super) fn fmt_box_dyn_error_thunk(&mut self, inner_ty: Ty, is_debug: bool, _node: u32) -> R<Option<Value>> {
+        if self.world.tys.kind(inner_ty) != K::Adt || self.world.lang_def("owned_box") != Some(self.world.tys.a(inner_ty)) {
+            return Ok(None);
+        }
+        let Some(&box_inner) = self.world.tys.args_of(inner_ty).first() else {
+            return Ok(None);
+        };
+        if self.world.tys.kind(box_inner) != K::Dyn {
+            return Ok(None);
+        }
+        let Some((principal, _)) = self.world.dyn_principal_trait(self.world.tys.a(box_inner)) else {
+            return Ok(None);
+        };
+        if self.world.path(principal) != "core::error::Error" {
+            return Ok(None);
+        }
+        let Some(err_def) = self.world.path_def("core::fmt::Error") else {
+            return Ok(None);
+        };
+        let err_ty = self.world.tys.adt(err_def, &[]);
+        let Some(res_def) = self.world.prelude_def("Result", true) else {
+            return Ok(None);
+        };
+        let ret_ty = self.world.tys.adt(res_def, &[Tys::UNIT, err_ty]);
+        let ret_ir = match self.lay(ret_ty)?.repr {
+            Repr::Scalar(t) => ir_scalar(t),
+            _ => return Ok(None),
+        };
+        let tsig = Signature::new(&[Type::Ptr, Type::Ptr], &[ret_ir]);
+        let kind_tag = if is_debug { "dbg" } else { "disp" };
+        let name = format!("__front_fmt_box_err_{kind_tag}_{}", inner_ty.0);
+        let thunk_id = self
+            .ctx
+            .get_or_declare_func(self.module, &name, tsig.clone(), Linkage::Local, Visibility::Default);
+        if self.module.func(thunk_id).body.is_none() {
+            let saved_b = std::mem::replace(&mut self.b, FunctionBuilder::new(&tsig));
+            let entry = self.b.entry_block();
+            let ps = self.b.block_params(entry).to_vec();
+            let data_ptr = self.b.load(Type::Ptr, MemFlags::aligned(8), ps[0], 0);
+            let vtable_ptr = self.b.load(Type::Ptr, MemFlags::aligned(8), ps[0], 8);
+            let slot_off = if is_debug { 24 } else { 32 };
+            let fn_ptr = self.b.load(Type::Ptr, MemFlags::aligned(8), vtable_ptr, slot_off);
+            let call_sig = self.module.add_sig(tsig.clone());
+            let res = self.b.call_indirect(call_sig, fn_ptr, &[data_ptr, ps[1]], &[ret_ir])[0];
+            self.b.ret(&[res]);
+            let finished_b = std::mem::replace(&mut self.b, saved_b);
+            self.module.funcs[thunk_id.index()].body = Some(finished_b.finish());
         }
         Ok(Some(self.b.func_addr(thunk_id)))
     }

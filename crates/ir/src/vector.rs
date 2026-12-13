@@ -436,6 +436,32 @@ named_enum!(ArmOp {
     Fmaxnmp64 = "fmaxnmp64",
     Fminnmp32 = "fminnmp32",
     Fminnmp64 = "fminnmp64",
+    Frintn32 = "frintn32",
+    Frintn64 = "frintn64",
+    Fcvtns32 = "fcvtns32",
+    Fcvtns64 = "fcvtns64",
+    Fcvtnu32 = "fcvtnu32",
+    Fcvtnu64 = "fcvtnu64",
+    Fcvtps32 = "fcvtps32",
+    Fcvtps64 = "fcvtps64",
+    Fcvtpu32 = "fcvtpu32",
+    Fcvtpu64 = "fcvtpu64",
+    Fcvtms32 = "fcvtms32",
+    Fcvtms64 = "fcvtms64",
+    Fcvtmu32 = "fcvtmu32",
+    Fcvtmu64 = "fcvtmu64",
+    Fcvtzs32 = "fcvtzs32",
+    Fcvtzs64 = "fcvtzs64",
+    Fcvtzu32 = "fcvtzu32",
+    Fcvtzu64 = "fcvtzu64",
+    Fcvtas32 = "fcvtas32",
+    Fcvtas64 = "fcvtas64",
+    Fcvtau32 = "fcvtau32",
+    Fcvtau64 = "fcvtau64",
+    Frecpe32 = "frecpe32",
+    Frecpe64 = "frecpe64",
+    Frsqrte32 = "frsqrte32",
+    Frsqrte64 = "frsqrte64",
 });
 
 impl ArmOp {
@@ -489,7 +515,33 @@ impl ArmOp {
             | ArmOp::Fmaxnmv32
             | ArmOp::Fminnmv32
             | ArmOp::Fmaxv32
-            | ArmOp::Fminv32 => 1,
+            | ArmOp::Fminv32
+            | ArmOp::Frintn32
+            | ArmOp::Frintn64
+            | ArmOp::Fcvtns32
+            | ArmOp::Fcvtns64
+            | ArmOp::Fcvtnu32
+            | ArmOp::Fcvtnu64
+            | ArmOp::Fcvtps32
+            | ArmOp::Fcvtps64
+            | ArmOp::Fcvtpu32
+            | ArmOp::Fcvtpu64
+            | ArmOp::Fcvtms32
+            | ArmOp::Fcvtms64
+            | ArmOp::Fcvtmu32
+            | ArmOp::Fcvtmu64
+            | ArmOp::Fcvtzs32
+            | ArmOp::Fcvtzs64
+            | ArmOp::Fcvtzu32
+            | ArmOp::Fcvtzu64
+            | ArmOp::Fcvtas32
+            | ArmOp::Fcvtas64
+            | ArmOp::Fcvtau32
+            | ArmOp::Fcvtau64
+            | ArmOp::Frecpe32
+            | ArmOp::Frecpe64
+            | ArmOp::Frsqrte32
+            | ArmOp::Frsqrte64 => 1,
             ArmOp::Sha1c
             | ArmOp::Sha1p
             | ArmOp::Sha1m
@@ -1101,6 +1153,124 @@ impl ArmOp {
                         _ => arm_fmin_f64(x, y),
                     };
                     out = Lanes::F64x2.set(out, i, u128::from(r.to_bits()));
+                }
+                return out;
+            }
+            ArmOp::Frintn32 => {
+                let mut out = 0u128;
+                for i in 0..4u32 {
+                    let f = f32::from_bits(Lanes::F32x4.get(a, i) as u32);
+                    out = Lanes::F32x4.set(out, i, u128::from(f.round_ties_even().to_bits()));
+                }
+                return out;
+            }
+            ArmOp::Frintn64 => {
+                let mut out = 0u128;
+                for i in 0..2u32 {
+                    let f = f64::from_bits(Lanes::F64x2.get(a, i) as u64);
+                    out = Lanes::F64x2.set(out, i, u128::from(f.round_ties_even().to_bits()));
+                }
+                return out;
+            }
+            ArmOp::Fcvtns32
+            | ArmOp::Fcvtnu32
+            | ArmOp::Fcvtps32
+            | ArmOp::Fcvtpu32
+            | ArmOp::Fcvtms32
+            | ArmOp::Fcvtmu32
+            | ArmOp::Fcvtzs32
+            | ArmOp::Fcvtzu32
+            | ArmOp::Fcvtas32
+            | ArmOp::Fcvtau32 => {
+                let mut out = 0u128;
+                let signed = matches!(
+                    self,
+                    ArmOp::Fcvtns32 | ArmOp::Fcvtps32 | ArmOp::Fcvtms32 | ArmOp::Fcvtzs32 | ArmOp::Fcvtas32
+                );
+                for i in 0..4u32 {
+                    let f = f32::from_bits(Lanes::F32x4.get(a, i) as u32);
+                    let r = match self {
+                        ArmOp::Fcvtns32 | ArmOp::Fcvtnu32 => f.round_ties_even(),
+                        ArmOp::Fcvtps32 | ArmOp::Fcvtpu32 => f.ceil(),
+                        ArmOp::Fcvtms32 | ArmOp::Fcvtmu32 => f.floor(),
+                        ArmOp::Fcvtzs32 | ArmOp::Fcvtzu32 => f.trunc(),
+                        _ => f.round(),
+                    };
+                    let bits = if signed {
+                        if r.is_nan() { 0u32 } else { (r as i32) as u32 }
+                    } else if r.is_nan() {
+                        0u32
+                    } else {
+                        r as u32
+                    };
+                    out = Lanes::I32x4.set(out, i, u128::from(bits));
+                }
+                return out;
+            }
+            ArmOp::Fcvtns64
+            | ArmOp::Fcvtnu64
+            | ArmOp::Fcvtps64
+            | ArmOp::Fcvtpu64
+            | ArmOp::Fcvtms64
+            | ArmOp::Fcvtmu64
+            | ArmOp::Fcvtzs64
+            | ArmOp::Fcvtzu64
+            | ArmOp::Fcvtas64
+            | ArmOp::Fcvtau64 => {
+                let mut out = 0u128;
+                let signed = matches!(
+                    self,
+                    ArmOp::Fcvtns64 | ArmOp::Fcvtps64 | ArmOp::Fcvtms64 | ArmOp::Fcvtzs64 | ArmOp::Fcvtas64
+                );
+                for i in 0..2u32 {
+                    let f = f64::from_bits(Lanes::F64x2.get(a, i) as u64);
+                    let r = match self {
+                        ArmOp::Fcvtns64 | ArmOp::Fcvtnu64 => f.round_ties_even(),
+                        ArmOp::Fcvtps64 | ArmOp::Fcvtpu64 => f.ceil(),
+                        ArmOp::Fcvtms64 | ArmOp::Fcvtmu64 => f.floor(),
+                        ArmOp::Fcvtzs64 | ArmOp::Fcvtzu64 => f.trunc(),
+                        _ => f.round(),
+                    };
+                    let bits = if signed {
+                        if r.is_nan() { 0u64 } else { (r as i64) as u64 }
+                    } else if r.is_nan() {
+                        0u64
+                    } else {
+                        r as u64
+                    };
+                    out = Lanes::I64x2.set(out, i, u128::from(bits));
+                }
+                return out;
+            }
+            ArmOp::Frecpe32 => {
+                let mut out = 0u128;
+                for i in 0..4u32 {
+                    let f = f32::from_bits(Lanes::F32x4.get(a, i) as u32);
+                    out = Lanes::F32x4.set(out, i, u128::from((1.0f32 / f).to_bits()));
+                }
+                return out;
+            }
+            ArmOp::Frecpe64 => {
+                let mut out = 0u128;
+                for i in 0..2u32 {
+                    let f = f64::from_bits(Lanes::F64x2.get(a, i) as u64);
+                    out = Lanes::F64x2.set(out, i, u128::from((1.0f64 / f).to_bits()));
+                }
+                return out;
+            }
+            ArmOp::Frsqrte32 => {
+                let mut out = 0u128;
+                for i in 0..4u32 {
+                    let f = f32::from_bits(Lanes::F32x4.get(a, i) as u32);
+                    out = Lanes::F32x4.set(out, i, u128::from((1.0f32 / f.sqrt()).to_bits()));
+                }
+                return out;
+            }
+            ArmOp::Frsqrte64 => {
+                let mut out = 0u128;
+                for i in 0..2u32 {
+                    let f = f64::from_bits(Lanes::F64x2.get(a, i) as u64);
+                    out = Lanes::F64x2.set(out, i, u128::from((1.0f64 / f.sqrt()).to_bits()));
                 }
                 return out;
             }

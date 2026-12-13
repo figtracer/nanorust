@@ -4729,12 +4729,15 @@ impl<'a> Lower<'a> {
 
     fn can_inline_cmp_ty(&mut self, ty: Ty) -> R<bool> {
         let k = self.world.tys.kind(ty);
-        if (k.is_int() && !matches!(k, K::I128 | K::U128)) || matches!(k, K::Bool | K::Char) {
+        if k.is_int() || matches!(k, K::Bool | K::Char) {
             return Ok(true);
         }
         if k.is_ref() {
             let inner = self.world.tys.inner(ty);
             if inner == Tys::STR || (self.world.tys.kind(inner) == K::Slice && self.world.tys.inner(inner) == Tys::U8) {
+                return Ok(true);
+            }
+            if inner != ty && self.can_inline_cmp_ty(inner)? {
                 return Ok(true);
             }
         }
@@ -6534,6 +6537,134 @@ impl<'a> Lower<'a> {
                 self.drop_glue(iter_addr, recv_ty, pad)?;
             }
             return self.canonical_owned(vec_slot, ret_ty).map(Some);
+        }
+
+        if name == "collect"
+            && values.len() == 1
+            && let Some(bt) = self.btree_map_layout(ret_ty)?
+            && let Some(item_ty) = self.iter_item_ty(recv_ty)?
+            && self.world.tys.kind(item_ty) == K::Tuple
+            && self.world.tys.args_of(item_ty) == [bt.k_ty, bt.v_ty]
+            && self.alloc_import("__rust_alloc").is_some()
+            && {
+                let k_ref = self.world.tys.reference(bt.k_ty, false);
+                self.btree_can_cmp_key(bt.k_ty, k_ref)?
+            }
+            && let Some(opt_def) = self.world.prelude_def("Option", true)
+            && let Some(some_v) = self.adt_variant_by_name(opt_def, "Some")
+            && self.adt_variant_by_name(opt_def, "None").is_some()
+            && let Some(empty_map) = self.try_lower_btree_default(ret_ty, expr)?
+        {
+            let recv_lay = self.lay(recv_ty)?;
+            let iter_addr = if recv_lay.size == 0 {
+                self.slot(1, 1)?
+            } else {
+                let p = self.spill(values[0].0, recv_ty)?;
+                self.place_addr(p, recv_ty, expr)?
+            };
+            let map_place = self.spill(empty_map, ret_ty)?;
+            let map_ptr = self.place_addr(map_place, ret_ty, expr)?;
+            let opt_item_ty = self.world.tys.adt(opt_def, &[item_ty]);
+            let opt_v_ty = self.world.tys.adt(opt_def, &[bt.v_ty]);
+            let loop_bb = self.b.create_block();
+            let ins_bb = self.b.create_block();
+            let done_bb = self.b.create_block();
+            self.b.jump(loop_bb, &[]);
+            self.b.switch_to_block(loop_bb);
+            let next_opt = self
+                .emit_iter_next(iter_addr, recv_ty, opt_item_ty, expr)?
+                .ok_or(Error::Unsupported("collect btree map iter next", expr))?;
+            if !self.dead() {
+                let opt_place = self.spill(next_opt, opt_item_ty)?;
+                let is_some = self
+                    .variant_test(opt_place, opt_item_ty, some_v)?
+                    .ok_or(Error::Unsupported("Option::Some", expr))?;
+                self.b.brif(is_some, ins_bb, &[], done_bb, &[]);
+                self.b.switch_to_block(ins_bb);
+                let pair_p = self.project_field_any(opt_place, opt_item_ty, some_v, 0, expr)?;
+                let kp = self.project_field_any(pair_p, item_ty, NONE, 0, expr)?;
+                let vp = self.project_field_any(pair_p, item_ty, NONE, 1, expr)?;
+                let kv = self.read(kp, bt.k_ty)?;
+                let vv = self.read(vp, bt.v_ty)?;
+                let old = self
+                    .emit_btree_insert(map_ptr, &bt, kv, vv, opt_v_ty, expr)?
+                    .ok_or(Error::Unsupported("collect btree map insert", expr))?;
+                if !self.dead() {
+                    if self.needs_drop(opt_v_ty)? {
+                        let op = self.spill(old, opt_v_ty)?;
+                        let oa = self.place_addr(op, opt_v_ty, expr)?;
+                        let pad = self.cleanup_pad()?;
+                        self.drop_glue(oa, opt_v_ty, pad)?;
+                    }
+                    if !self.dead() {
+                        self.b.jump(loop_bb, &[]);
+                    }
+                }
+            }
+            self.b.switch_to_block(done_bb);
+            if self.needs_drop(recv_ty)? {
+                let pad = self.cleanup_pad()?;
+                self.drop_glue(iter_addr, recv_ty, pad)?;
+            }
+            return self.canonical_owned(map_ptr, ret_ty).map(Some);
+        }
+
+        if name == "collect"
+            && values.len() == 1
+            && let Some((map_off, _, bt)) = self.btree_set_layout(ret_ty)?
+            && self.iter_item_ty(recv_ty)? == Some(bt.k_ty)
+            && self.alloc_import("__rust_alloc").is_some()
+            && {
+                let k_ref = self.world.tys.reference(bt.k_ty, false);
+                self.btree_can_cmp_key(bt.k_ty, k_ref)?
+            }
+            && let Some(opt_def) = self.world.prelude_def("Option", true)
+            && let Some(some_v) = self.adt_variant_by_name(opt_def, "Some")
+            && self.adt_variant_by_name(opt_def, "None").is_some()
+            && let Some(empty_set) = self.try_lower_btree_default(ret_ty, expr)?
+        {
+            let recv_lay = self.lay(recv_ty)?;
+            let iter_addr = if recv_lay.size == 0 {
+                self.slot(1, 1)?
+            } else {
+                let p = self.spill(values[0].0, recv_ty)?;
+                self.place_addr(p, recv_ty, expr)?
+            };
+            let set_place = self.spill(empty_set, ret_ty)?;
+            let set_ptr = self.place_addr(set_place, ret_ty, expr)?;
+            let map_ptr = self.ptr_add(set_ptr, map_off);
+            let opt_k_ty = self.world.tys.adt(opt_def, &[bt.k_ty]);
+            let opt_unit_ty = self.world.tys.adt(opt_def, &[Tys::UNIT]);
+            let loop_bb = self.b.create_block();
+            let ins_bb = self.b.create_block();
+            let done_bb = self.b.create_block();
+            self.b.jump(loop_bb, &[]);
+            self.b.switch_to_block(loop_bb);
+            let next_opt = self
+                .emit_iter_next(iter_addr, recv_ty, opt_k_ty, expr)?
+                .ok_or(Error::Unsupported("collect btree set iter next", expr))?;
+            if !self.dead() {
+                let opt_place = self.spill(next_opt, opt_k_ty)?;
+                let is_some = self
+                    .variant_test(opt_place, opt_k_ty, some_v)?
+                    .ok_or(Error::Unsupported("Option::Some", expr))?;
+                self.b.brif(is_some, ins_bb, &[], done_bb, &[]);
+                self.b.switch_to_block(ins_bb);
+                let kp = self.project_field_any(opt_place, opt_k_ty, some_v, 0, expr)?;
+                let kv = self.read(kp, bt.k_ty)?;
+                let _ = self
+                    .emit_btree_insert(map_ptr, &bt, kv, V::Zst, opt_unit_ty, expr)?
+                    .ok_or(Error::Unsupported("collect btree set insert", expr))?;
+                if !self.dead() {
+                    self.b.jump(loop_bb, &[]);
+                }
+            }
+            self.b.switch_to_block(done_bb);
+            if self.needs_drop(recv_ty)? {
+                let pad = self.cleanup_pad()?;
+                self.drop_glue(iter_addr, recv_ty, pad)?;
+            }
+            return self.canonical_owned(set_ptr, ret_ty).map(Some);
         }
 
         if name == "write_fmt" && values.len() == 2 && rk == K::RefMut {

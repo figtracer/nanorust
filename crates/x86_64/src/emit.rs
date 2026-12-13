@@ -5,7 +5,7 @@ use crate::regs::{Cond, Gpr, Precision, Width, Xmm};
 use nanorust_codegen::reg::PREG_COUNT;
 use nanorust_codegen::regalloc::{EDIT_STAGE_EDGE, EDIT_STAGE_OPERAND};
 use nanorust_codegen::{Allocation, Location, MachFunction, MachInst, OperandKind, PReg, PRegSet, Reg, RegClass, is_remat_slot};
-use nanorust_object::unwind::{Cfi, X86_64_RBP};
+use nanorust_object::unwind::{Cfi, X86_64_RBP, X86_64_RSP};
 use nanorust_sim_core::{Canary, armed};
 
 pub const CALLEE_SAVED: [Gpr; 6] = [Gpr::Rbx, Gpr::Rbp, Gpr::R12, Gpr::R13, Gpr::R14, Gpr::R15];
@@ -820,6 +820,7 @@ impl Mirrors {
             | MInst::VectorLoad { dst: Reg::Physical(d), .. }
             | MInst::CvtIntToFloat { dst: Reg::Physical(d), .. }
             | MInst::CvtFloatToFloat { dst: Reg::Physical(d), .. }
+            | MInst::FloatRound { dst: Reg::Physical(d), .. }
             | MInst::MovToXmm { dst: Reg::Physical(d), .. }
             | MInst::Sse { dst: Reg::Physical(d), .. }
             | MInst::SseMem { dst: Reg::Physical(d), .. }
@@ -7125,6 +7126,7 @@ fn inst_preserves_flags(inst: &Inst) -> bool {
         inst,
         Inst::MovRR { .. }
             | Inst::MovRI { .. }
+            | Inst::RoundFloat { .. }
             | Inst::Load { .. }
             | Inst::Store { .. }
             | Inst::StoreI { .. }
@@ -7247,6 +7249,9 @@ pub struct Emitter<'a> {
     pub blocks: u32,
     pub tables: u32,
     pub encoder: &'a mut Encoder,
+    pub cfi: &'a mut Vec<(u32, Cfi)>,
+    pub cfa_offset: i64,
+    pub epilogue_needs_restore: bool,
     pub frame: &'a Frame,
     pub insts: &'a [MInst],
     pub calls: &'a mut Vec<(u32, u32, u32)>,
@@ -7339,7 +7344,26 @@ impl Emitter<'_> {
         }
     }
 
+    fn finish_epilogue_cfi(&mut self) {
+        if self.epilogue_needs_restore {
+            self.epilogue_needs_restore = false;
+            self.cfi.push((self.encoder.offset(), Cfi::RestoreState));
+        }
+    }
+
+    fn adjust_cfa(&mut self, delta: i64) {
+        if !self.stencil && !self.frame.frame_pointer {
+            self.cfa_offset += delta;
+            self.cfi.push((self.encoder.offset(), Cfi::DefCfaOffset(self.cfa_offset)));
+        }
+    }
+
+    fn has_epilogue_cfi(&self) -> bool {
+        !self.stencil && (self.frame.frame_pointer || self.frame.frame_bytes > 0 || !self.frame.saved.is_empty())
+    }
+
     fn put(&mut self, inst: Inst) {
+        self.finish_epilogue_cfi();
         if !inst_preserves_flags(&inst) {
             self.flags_touched = true;
         }
@@ -7355,6 +7379,7 @@ impl Emitter<'_> {
                 dst: Gpr::Rsp,
                 imm: bytes as i32,
             });
+            self.adjust_cfa(i64::from(bytes));
             return;
         }
         let pages = bytes / STACK_PROBE_PAGE_BYTES;
@@ -7366,6 +7391,7 @@ impl Emitter<'_> {
                 dst: Gpr::Rsp,
                 imm: STACK_PROBE_PAGE_BYTES as i32,
             });
+            self.adjust_cfa(i64::from(STACK_PROBE_PAGE_BYTES));
             self.put(Inst::StoreI {
                 width: Width::W64,
                 dst: Mem::base(Gpr::Rsp, 0),
@@ -7402,6 +7428,7 @@ impl Emitter<'_> {
                 cond: Cond::Ne,
                 target: loop_label,
             });
+            self.adjust_cfa(i64::from(pages * STACK_PROBE_PAGE_BYTES));
         }
         if rem > 0 {
             self.put(Inst::AluRI {
@@ -7410,6 +7437,7 @@ impl Emitter<'_> {
                 dst: Gpr::Rsp,
                 imm: rem as i32,
             });
+            self.adjust_cfa(i64::from(rem));
             self.put(Inst::StoreI {
                 width: Width::W64,
                 dst: Mem::base(Gpr::Rsp, 0),
@@ -7418,14 +7446,16 @@ impl Emitter<'_> {
         }
     }
 
-    pub fn prologue(&mut self, cfi: &mut Vec<(u32, Cfi)>) {
+    pub fn prologue(&mut self) {
+        self.cfa_offset = 8;
         if !self.frame.frame_pointer {
             for index in 0..self.frame.saved.len() {
                 let src = self.frame.saved[index];
                 self.put(Inst::Push { src });
                 let pushed = 8 * (index as i64 + 1);
-                cfi.push((self.encoder.offset(), Cfi::DefCfaOffset(8 + pushed)));
-                cfi.push((
+                self.cfa_offset = 8 + pushed;
+                self.cfi.push((self.encoder.offset(), Cfi::DefCfaOffset(self.cfa_offset)));
+                self.cfi.push((
                     self.encoder.offset(),
                     Cfi::Offset {
                         register: dwarf_register(src),
@@ -7435,8 +7465,7 @@ impl Emitter<'_> {
             }
             if self.frame.frame_bytes == 8 {
                 self.put(Inst::Push { src: Gpr::Rax });
-                let total = 8 + i64::from(self.frame.saved_bytes()) + 8;
-                cfi.push((self.encoder.offset(), Cfi::DefCfaOffset(total)));
+                self.adjust_cfa(8);
             } else if self.frame.frame_bytes == 128 {
                 self.put(Inst::AluRI {
                     op: AluOp::Add,
@@ -7444,12 +7473,9 @@ impl Emitter<'_> {
                     dst: Gpr::Rsp,
                     imm: -128,
                 });
-                let total = 8 + i64::from(self.frame.saved_bytes()) + 128;
-                cfi.push((self.encoder.offset(), Cfi::DefCfaOffset(total)));
+                self.adjust_cfa(128);
             } else if self.frame.frame_bytes > 0 {
                 self.sub_rsp_probed(self.frame.frame_bytes);
-                let total = 8 + i64::from(self.frame.saved_bytes()) + i64::from(self.frame.frame_bytes);
-                cfi.push((self.encoder.offset(), Cfi::DefCfaOffset(total)));
             }
             if let Some((anchor_reg, anchor)) = self.frame.base_anchor {
                 if anchor == 0 {
@@ -7494,8 +7520,9 @@ impl Emitter<'_> {
             return;
         }
         self.put(Inst::Push { src: Gpr::Rbp });
-        cfi.push((self.encoder.offset(), Cfi::DefCfaOffset(16)));
-        cfi.push((
+        self.cfa_offset = 16;
+        self.cfi.push((self.encoder.offset(), Cfi::DefCfaOffset(16)));
+        self.cfi.push((
             self.encoder.offset(),
             Cfi::Offset {
                 register: X86_64_RBP,
@@ -7507,12 +7534,12 @@ impl Emitter<'_> {
             dst: Gpr::Rbp,
             src: Gpr::Rsp,
         });
-        cfi.push((self.encoder.offset(), Cfi::DefCfaRegister(X86_64_RBP)));
+        self.cfi.push((self.encoder.offset(), Cfi::DefCfaRegister(X86_64_RBP)));
         for index in 0..self.frame.saved.len() {
             let src = self.frame.saved[index];
             self.put(Inst::Push { src });
             let cfa_offset = -16 - 8 * (index as i64 + 1);
-            cfi.push((
+            self.cfi.push((
                 self.encoder.offset(),
                 Cfi::Offset {
                     register: dwarf_register(src),
@@ -7604,7 +7631,9 @@ impl Emitter<'_> {
     }
 
     pub fn epilogue_body(&mut self) {
+        let emit_cfi = !self.stencil;
         if !self.frame.frame_pointer {
+            let mut cur_cfa = 8 + i64::from(self.frame.saved_bytes()) + i64::from(self.frame.frame_bytes);
             if self.frame.frame_bytes == 128 {
                 self.put(Inst::AluRI {
                     op: AluOp::Sub,
@@ -7612,6 +7641,10 @@ impl Emitter<'_> {
                     dst: Gpr::Rsp,
                     imm: -128,
                 });
+                cur_cfa -= 128;
+                if emit_cfi {
+                    self.cfi.push((self.encoder.offset(), Cfi::DefCfaOffset(cur_cfa)));
+                }
             } else if self.frame.frame_bytes > 0 {
                 self.put(Inst::AluRI {
                     op: AluOp::Add,
@@ -7619,10 +7652,19 @@ impl Emitter<'_> {
                     dst: Gpr::Rsp,
                     imm: self.frame.frame_bytes as i32,
                 });
+                cur_cfa -= i64::from(self.frame.frame_bytes);
+                if emit_cfi {
+                    self.cfi.push((self.encoder.offset(), Cfi::DefCfaOffset(cur_cfa)));
+                }
             }
             for index in (0..self.frame.saved.len()).rev() {
                 let dst = self.frame.saved[index];
                 self.put(Inst::Pop { dst });
+                cur_cfa -= 8;
+                if emit_cfi {
+                    self.cfi.push((self.encoder.offset(), Cfi::DefCfaOffset(cur_cfa)));
+                    self.cfi.push((self.encoder.offset(), Cfi::Restore(dwarf_register(dst))));
+                }
             }
             return;
         }
@@ -7642,23 +7684,57 @@ impl Emitter<'_> {
             for index in (0..self.frame.saved.len()).rev() {
                 let dst = self.frame.saved[index];
                 self.put(Inst::Pop { dst });
+                if emit_cfi {
+                    self.cfi.push((self.encoder.offset(), Cfi::Restore(dwarf_register(dst))));
+                }
             }
         }
         self.put(Inst::Pop { dst: Gpr::Rbp });
+        if emit_cfi {
+            self.cfi.push((
+                self.encoder.offset(),
+                Cfi::DefCfa {
+                    register: X86_64_RSP,
+                    offset: 8,
+                },
+            ));
+            self.cfi.push((self.encoder.offset(), Cfi::Restore(X86_64_RBP)));
+        }
     }
 
     pub fn epilogue(&mut self) {
+        let track_cfi = self.has_epilogue_cfi();
+        if track_cfi {
+            self.finish_epilogue_cfi();
+            self.cfi.push((self.encoder.offset(), Cfi::RememberState));
+        }
         if !self.frame.frame_pointer && self.frame.frame_bytes == 8 {
+            let mut cur_cfa = 8 + i64::from(self.frame.saved_bytes()) + 8;
             self.put(Inst::Pop { dst: Gpr::Rcx });
+            cur_cfa -= 8;
+            if track_cfi {
+                self.cfi.push((self.encoder.offset(), Cfi::DefCfaOffset(cur_cfa)));
+            }
             for index in (0..self.frame.saved.len()).rev() {
                 let dst = self.frame.saved[index];
                 self.put(Inst::Pop { dst });
+                cur_cfa -= 8;
+                if track_cfi {
+                    self.cfi.push((self.encoder.offset(), Cfi::DefCfaOffset(cur_cfa)));
+                    self.cfi.push((self.encoder.offset(), Cfi::Restore(dwarf_register(dst))));
+                }
             }
             self.put(Inst::Ret);
+            if track_cfi {
+                self.epilogue_needs_restore = true;
+            }
             return;
         }
         self.epilogue_body();
         self.put(Inst::Ret);
+        if track_cfi {
+            self.epilogue_needs_restore = true;
+        }
     }
 
     fn spill_mem_mirrored(&self, slot: u32, offset: u32, mirrors: &Mirrors) -> Mem {
@@ -7708,7 +7784,9 @@ impl Emitter<'_> {
                     let src = self.spill_mem_mirrored(from, 8 * word, mirrors);
                     let dst = self.spill_mem_mirrored(to, 8 * word, mirrors);
                     self.put(Inst::PushM { src });
+                    self.adjust_cfa(8);
                     self.put(Inst::PopM { dst });
+                    self.adjust_cfa(-8);
                 }
             }
             _ => self.location_move(class, from, to),
@@ -7932,6 +8010,7 @@ impl Emitter<'_> {
                         let src_mem = shift_rsp_mem(self.frame.slot_mem(slot, offset), 8);
                         let dst_mem = shift_rsp_mem(self.frame.spill_mem(dst_slot), 8);
                         self.put(Inst::Push { src: tmp });
+                        self.adjust_cfa(8);
                         self.put(Inst::Lea {
                             width: Width::W64,
                             dst: tmp,
@@ -7943,6 +8022,7 @@ impl Emitter<'_> {
                             src: tmp,
                         });
                         self.put(Inst::Pop { dst: tmp });
+                        self.adjust_cfa(-8);
                         if let Some(m) = mirrors {
                             m.forget_slot(dst_slot);
                         }
@@ -7988,6 +8068,7 @@ impl Emitter<'_> {
                         let src_mem = self.mem(&Amode::Symbol { symbol, addend, access });
                         let dst_mem = shift_rsp_mem(self.frame.spill_mem(dst_slot), 8);
                         self.put(Inst::Push { src: tmp });
+                        self.adjust_cfa(8);
                         self.put(Inst::Lea {
                             width: Width::W64,
                             dst: tmp,
@@ -7999,6 +8080,7 @@ impl Emitter<'_> {
                             src: tmp,
                         });
                         self.put(Inst::Pop { dst: tmp });
+                        self.adjust_cfa(-8);
                         if let Some(m) = mirrors {
                             m.forget_slot(dst_slot);
                         }
@@ -8126,7 +8208,9 @@ impl Emitter<'_> {
                     let src = self.frame.spill_mem_at(from, 8 * word);
                     let dst = self.frame.spill_mem_at(to, 8 * word);
                     self.put(Inst::PushM { src });
+                    self.adjust_cfa(8);
                     self.put(Inst::PopM { dst });
+                    self.adjust_cfa(-8);
                 }
             }
         }
@@ -8530,13 +8614,28 @@ impl Emitter<'_> {
             }
             MInst::TailCall { target, uses } => {
                 if !self.stencil {
+                    let track_cfi = self.has_epilogue_cfi();
+                    if track_cfi {
+                        self.finish_epilogue_cfi();
+                        self.cfi.push((self.encoder.offset(), Cfi::RememberState));
+                    }
                     let r10_live =
                         uses.contains(crate::minst::gpr_preg(Gpr::R10)) || matches!(target, CallTarget::Reg(reg) if gpr(reg) == Gpr::R10);
                     if !self.frame.frame_pointer && self.frame.frame_bytes == 8 && !r10_live {
+                        let mut cur_cfa = 8 + i64::from(self.frame.saved_bytes()) + 8;
                         self.put(Inst::Pop { dst: Gpr::R10 });
+                        cur_cfa -= 8;
+                        if track_cfi {
+                            self.cfi.push((self.encoder.offset(), Cfi::DefCfaOffset(cur_cfa)));
+                        }
                         for index in (0..self.frame.saved.len()).rev() {
                             let dst = self.frame.saved[index];
                             self.put(Inst::Pop { dst });
+                            cur_cfa -= 8;
+                            if track_cfi {
+                                self.cfi.push((self.encoder.offset(), Cfi::DefCfaOffset(cur_cfa)));
+                                self.cfi.push((self.encoder.offset(), Cfi::Restore(dwarf_register(dst))));
+                            }
                         }
                     } else {
                         self.epilogue_body();
@@ -8551,6 +8650,9 @@ impl Emitter<'_> {
                             },
                         }),
                         CallTarget::Reg(reg) => self.put(Inst::JmpR { target: gpr(reg) }),
+                    }
+                    if track_cfi {
+                        self.epilogue_needs_restore = true;
                     }
                 }
             }
@@ -8674,6 +8776,12 @@ impl Emitter<'_> {
                 from,
                 dst: xmm(dst),
                 src: xmm(src),
+            }),
+            MInst::FloatRound { precision, dst, src, mode } => self.put(Inst::RoundFloat {
+                precision,
+                dst: xmm(dst),
+                src: xmm(src),
+                mode,
             }),
             MInst::Logic { op, precision, dst, src } => self.put(Inst::Logic {
                 op,
@@ -9877,6 +9985,9 @@ pub fn emit_function(
         blocks: func.blocks.len() as u32,
         tables: tables.len() as u32,
         encoder,
+        cfi,
+        cfa_offset: 8,
+        epilogue_needs_restore: false,
         frame,
         insts: &func.insts,
         calls: &mut calls,
@@ -9895,7 +10006,7 @@ pub fn emit_function(
         emitter
             .encoder
             .labels_reserve(block_count as u32 + tables.len() as u32 + constants.len() as u32);
-        emitter.prologue(cfi);
+        emitter.prologue();
         let edits = &allocation.edits;
         let mut edit_cursor = 0usize;
         for block_index in 0..block_count {
@@ -9957,7 +10068,7 @@ pub fn emit_function(
     if func.blocks.len() == 1 {
         emitter.encoder.labels_reserve(base_extra_labels);
         if !scratch.stencil {
-            emitter.prologue(cfi);
+            emitter.prologue();
         }
         const ZERO_U32: [u32; 1] = [0];
         const ZERO_BOOL: [bool; 1] = [false];
@@ -10199,9 +10310,9 @@ pub fn emit_function(
         );
         emitter.bare_ret = false;
         emitter.encoder.bind(prologue_label);
-        emitter.prologue(cfi);
+        emitter.prologue();
     } else if !scratch.stencil {
-        emitter.prologue(cfi);
+        emitter.prologue();
     }
     if !scratch.stencil {
         let mut live_backedge = std::mem::take(&mut scratch.placed);

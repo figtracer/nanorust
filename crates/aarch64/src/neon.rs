@@ -462,9 +462,24 @@ pub enum Op2 {
     Fminnmv,
     Fmaxv,
     Fminv,
+    Frintn,
+    Fcvtns,
+    Fcvtnu,
+    Fcvtps,
+    Fcvtpu,
+    Fcvtms,
+    Fcvtmu,
+    Fcvtzs,
+    Fcvtzu,
+    Fcvtas,
+    Fcvtau,
+    Frecpe,
+    Frsqrte,
+    Ushll0,
+    Sshll0,
 }
 
-pub const OPS2: [Op2; 24] = [
+pub const OPS2: [Op2; 39] = [
     Op2::Not,
     Op2::Neg,
     Op2::CmltZero,
@@ -489,6 +504,21 @@ pub const OPS2: [Op2; 24] = [
     Op2::Fminnmv,
     Op2::Fmaxv,
     Op2::Fminv,
+    Op2::Frintn,
+    Op2::Fcvtns,
+    Op2::Fcvtnu,
+    Op2::Fcvtps,
+    Op2::Fcvtpu,
+    Op2::Fcvtms,
+    Op2::Fcvtmu,
+    Op2::Fcvtzs,
+    Op2::Fcvtzu,
+    Op2::Fcvtas,
+    Op2::Fcvtau,
+    Op2::Frecpe,
+    Op2::Frsqrte,
+    Op2::Ushll0,
+    Op2::Sshll0,
 ];
 
 impl Op2 {
@@ -501,6 +531,7 @@ impl Op2 {
         const NO_D: [Arr; 6] = [Arr::B8, Arr::B16, Arr::H4, Arr::H8, Arr::S2, Arr::S4];
         const FLOATS: [Arr; 3] = [Arr::S2, Arr::S4, Arr::D2];
         const F32X4: [Arr; 1] = [Arr::S4];
+        const WIDEN: [Arr; 3] = [Arr::B8, Arr::H4, Arr::S2];
         match self {
             Op2::Not | Op2::Rbit => &BYTES,
             Op2::Neg | Op2::CmltZero => &ARRANGEMENTS,
@@ -510,7 +541,21 @@ impl Op2 {
             Op2::Umaxv | Op2::Smaxv | Op2::Uminv | Op2::Sminv => &ACROSS_NO_B8,
             Op2::Uaddlv | Op2::Saddlv => &ACROSS,
             Op2::Clz | Op2::Uaddlp | Op2::Saddlp => &NO_D,
-            Op2::Fsqrt => &FLOATS,
+            Op2::Fsqrt
+            | Op2::Frintn
+            | Op2::Fcvtns
+            | Op2::Fcvtnu
+            | Op2::Fcvtps
+            | Op2::Fcvtpu
+            | Op2::Fcvtms
+            | Op2::Fcvtmu
+            | Op2::Fcvtzs
+            | Op2::Fcvtzu
+            | Op2::Fcvtas
+            | Op2::Fcvtau
+            | Op2::Frecpe
+            | Op2::Frsqrte => &FLOATS,
+            Op2::Ushll0 | Op2::Sshll0 => &WIDEN,
             Op2::Fmaxnmv | Op2::Fminnmv | Op2::Fmaxv | Op2::Fminv => &F32X4,
         }
     }
@@ -549,6 +594,35 @@ impl Op2 {
                 Op2::Fminnmv => 0x6eb0_c800,
                 Op2::Fmaxv => 0x6e30_f800,
                 Op2::Fminv => 0x6eb0_f800,
+                Op2::Frintn => arr.q() | (u32::from(arr.elem == Elem::D) << 22) | 0x0e21_8800,
+                Op2::Fcvtns => arr.q() | (u32::from(arr.elem == Elem::D) << 22) | 0x0e21_a800,
+                Op2::Fcvtnu => arr.q() | (u32::from(arr.elem == Elem::D) << 22) | 0x2e21_a800,
+                Op2::Fcvtps => arr.q() | (u32::from(arr.elem == Elem::D) << 22) | 0x0ea1_a800,
+                Op2::Fcvtpu => arr.q() | (u32::from(arr.elem == Elem::D) << 22) | 0x2ea1_a800,
+                Op2::Fcvtms => arr.q() | (u32::from(arr.elem == Elem::D) << 22) | 0x0e21_b800,
+                Op2::Fcvtmu => arr.q() | (u32::from(arr.elem == Elem::D) << 22) | 0x2e21_b800,
+                Op2::Fcvtzs => arr.q() | (u32::from(arr.elem == Elem::D) << 22) | 0x0ea1_b800,
+                Op2::Fcvtzu => arr.q() | (u32::from(arr.elem == Elem::D) << 22) | 0x2ea1_b800,
+                Op2::Fcvtas => arr.q() | (u32::from(arr.elem == Elem::D) << 22) | 0x0e21_c800,
+                Op2::Fcvtau => arr.q() | (u32::from(arr.elem == Elem::D) << 22) | 0x2e21_c800,
+                Op2::Frecpe => arr.q() | (u32::from(arr.elem == Elem::D) << 22) | 0x0ea1_d800,
+                Op2::Frsqrte => arr.q() | (u32::from(arr.elem == Elem::D) << 22) | 0x2ea1_d800,
+                Op2::Ushll0 => {
+                    let immh = match arr.elem {
+                        Elem::B => 1u32,
+                        Elem::H => 2u32,
+                        _ => 4u32,
+                    };
+                    0x2f00_a400 | (immh << 19)
+                }
+                Op2::Sshll0 => {
+                    let immh = match arr.elem {
+                        Elem::B => 1u32,
+                        Elem::H => 2u32,
+                        _ => 4u32,
+                    };
+                    0x0f00_a400 | (immh << 19)
+                }
             })
     }
 
@@ -610,6 +684,21 @@ impl Op2 {
             Op2::Fminnmv => format!("fminnmv {}, {n}.4s", rd.vector_name('s')),
             Op2::Fmaxv => format!("fmaxv {}, {n}.4s", rd.vector_name('s')),
             Op2::Fminv => format!("fminv {}, {n}.4s", rd.vector_name('s')),
+            Op2::Frintn => format!("frintn {d}.{a}, {n}.{a}"),
+            Op2::Fcvtns => format!("fcvtns {d}.{a}, {n}.{a}"),
+            Op2::Fcvtnu => format!("fcvtnu {d}.{a}, {n}.{a}"),
+            Op2::Fcvtps => format!("fcvtps {d}.{a}, {n}.{a}"),
+            Op2::Fcvtpu => format!("fcvtpu {d}.{a}, {n}.{a}"),
+            Op2::Fcvtms => format!("fcvtms {d}.{a}, {n}.{a}"),
+            Op2::Fcvtmu => format!("fcvtmu {d}.{a}, {n}.{a}"),
+            Op2::Fcvtzs => format!("fcvtzs {d}.{a}, {n}.{a}"),
+            Op2::Fcvtzu => format!("fcvtzu {d}.{a}, {n}.{a}"),
+            Op2::Fcvtas => format!("fcvtas {d}.{a}, {n}.{a}"),
+            Op2::Fcvtau => format!("fcvtau {d}.{a}, {n}.{a}"),
+            Op2::Frecpe => format!("frecpe {d}.{a}, {n}.{a}"),
+            Op2::Frsqrte => format!("frsqrte {d}.{a}, {n}.{a}"),
+            Op2::Ushll0 => format!("ushll {d}.{}, {n}.{a}, #0", arr.wide().name()),
+            Op2::Sshll0 => format!("sshll {d}.{}, {n}.{a}, #0", arr.wide().name()),
         }
     }
 }
@@ -752,6 +841,13 @@ pub enum Neon {
         rm: Reg,
     },
     Fmla {
+        arr: Arr,
+        rd: Reg,
+        rn: Reg,
+        rm: Reg,
+    },
+    Mlal {
+        unsigned: bool,
         arr: Arr,
         rd: Reg,
         rn: Reg,
@@ -1004,6 +1100,18 @@ impl Neon {
                     | (vr(rn, "first source")? << 5)
                     | vr(rd, "destination")?)
             }
+            Neon::Mlal { unsigned, arr, rd, rn, rm } => {
+                arr.not_1d()?;
+                let u = u32::from(unsigned);
+                let size = arr.elem.size() << 22;
+                Ok((u << 29)
+                    | arr.q()
+                    | size
+                    | 0x0e20_8000
+                    | (vr(rm, "second source")? << 16)
+                    | (vr(rn, "first source")? << 5)
+                    | vr(rd, "destination")?)
+            }
             Neon::Shrn { arr, rd, rn, amount } => {
                 arr.not_1d()?;
                 let bits = arr.elem.bits();
@@ -1216,6 +1324,18 @@ impl Neon {
                     rm.vector_name('v')
                 )
             }
+            Neon::Mlal { unsigned, arr, rd, rn, rm } => {
+                let name = if unsigned { "umlal" } else { "smlal" };
+                let suffix = if arr.q { "2" } else { "" };
+                let wide = arr.wide().name();
+                let a = arr.name();
+                format!(
+                    "{name}{suffix} {}.{wide}, {}.{a}, {}.{a}",
+                    rd.vector_name('v'),
+                    rn.vector_name('v'),
+                    rm.vector_name('v')
+                )
+            }
             Neon::Shrn { arr, rd, rn, amount } => {
                 let suffix = if arr.q { "2" } else { "" };
                 format!(
@@ -1364,6 +1484,13 @@ impl Neon {
                 rm: g(rm),
             },
             Neon::Fmla { arr, rd, rn, rm } => Neon::Fmla {
+                arr,
+                rd: g(rd),
+                rn: g(rn),
+                rm: g(rm),
+            },
+            Neon::Mlal { unsigned, arr, rd, rn, rm } => Neon::Mlal {
+                unsigned,
                 arr,
                 rd: g(rd),
                 rn: g(rn),

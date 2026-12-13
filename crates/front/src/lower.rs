@@ -2838,7 +2838,7 @@ impl<'a> Lower<'a> {
                     let v_lay_id = match lay_ref.variants.get(vidx) {
                         Some(&id) => id,
                         None if lay_ref.variant == vidx as u32 => lay_id,
-                        None => return unsupported("variant of a single-variant enum layout", NONE),
+                        None => return Ok(Place::Zst),
                     };
                     (variant, v_lay_id)
                 } else {
@@ -6114,19 +6114,16 @@ impl<'a> Lower<'a> {
                         Ok(V::Zst)
                     }
                     2 => {
-                        let def = self
-                            .world
-                            .path_def("alloc::fmt::format")
-                            .ok_or(Error::Unsupported("alloc::fmt::format", expr))?;
-                        let abi = match self.abi_for(def, Tys::UNIT, expr) {
-                            Ok(abi) => abi,
-                            Err(_) => {
-                                let inner = self
-                                    .world
-                                    .path_def("alloc::fmt::format::format_inner")
-                                    .ok_or(Error::Unsupported("alloc::fmt::format::format_inner", expr))?;
-                                self.abi_for(inner, Tys::UNIT, expr)?
-                            }
+                        let abi = if let Some(inner) = self.world.ext_def_by_path("alloc::fmt::format::format_inner")
+                            && let Ok(abi) = self.abi_for(inner, Tys::UNIT, expr)
+                        {
+                            abi
+                        } else {
+                            let def = self
+                                .world
+                                .path_def("alloc::fmt::format")
+                                .ok_or(Error::Unsupported("alloc::fmt::format", expr))?;
+                            self.abi_for(def, Tys::UNIT, expr)?
                         };
                         self.call_args(&abi, &[(arguments, args_ty)], ty)
                     }
@@ -6168,6 +6165,11 @@ impl<'a> Lower<'a> {
                         }
                         if tag != 11
                             && let Some(out) = self.try_lower_fmt_write_fmt(w_val, w_ty, w_inner, arguments, args_ty, ty, expr)?
+                        {
+                            return Ok(out);
+                        }
+                        if tag == 11
+                            && let Some(out) = self.try_lower_io_write_fmt(w_val, w_ty, w_inner, arguments, args_ty, ty, expr)?
                         {
                             return Ok(out);
                         }
@@ -6774,9 +6776,13 @@ impl<'a> Lower<'a> {
                 && let Some(fp) = self.fmt_cow_str_thunk(cur_inner, fmt_method, trait_def, arg_node)?
             {
                 fp
-            } else if trait_path == "core::fmt::Debug"
+            } else if matches!(trait_path, "core::fmt::Display" | "core::fmt::Debug")
                 && !matches!(cur_val, V::Pair(_, _))
-                && let Some(fp) = self.fmt_debug_thunk(cur_inner, arg_node)?
+                && let Some(fp) = self.fmt_box_dyn_error_thunk(cur_inner, trait_path == "core::fmt::Debug", arg_node)?
+            {
+                fp
+            } else if trait_path == "core::fmt::Debug"
+                && let Some(fp) = self.fmt_debug_thunk(if matches!(cur_val, V::Pair(_, _)) { cur_ty } else { cur_inner }, arg_node)?
             {
                 fp
             } else {

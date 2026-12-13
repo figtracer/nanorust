@@ -1387,6 +1387,27 @@ impl Lower<'_> {
         }
     }
 
+    fn wide_high_is_zero(&self, value: Value) -> bool {
+        if let Some(c) = self.const_of(value) {
+            return (c >> 64) == 0;
+        }
+        let resolved = self.body.resolve(value);
+        match self.body.values[resolved.index()].def {
+            nanorust_ir::ValueDef::Result(inst, 0) => match self.body.insts[inst.index()] {
+                InstData::Cast {
+                    op: nanorust_ir::CastOp::Zext,
+                    ..
+                } => true,
+                InstData::Binary { op: BinaryOp::Band, args } => self.wide_high_is_zero(args[0]) || self.wide_high_is_zero(args[1]),
+                InstData::Binary { op: BinaryOp::Ushr, args } => {
+                    self.const_of(args[1]).is_some_and(|n| (n & 127) >= 64) || self.wide_high_is_zero(args[0])
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
     fn lower_binary_wide(&mut self, inst: Inst, op: BinaryOp, args: [Value; 2]) -> Lowered<()> {
         let (lo, hi) = self.result(inst, 0).two();
         if op.is_shift() {
@@ -1448,6 +1469,8 @@ impl Lower<'_> {
             BinaryOp::Bor => (AluOp::Or, AluOp::Or),
             BinaryOp::Bxor => (AluOp::Xor, AluOp::Xor),
             BinaryOp::Imul => {
+                let left_hi_zero = self.wide_high_is_zero(args[0]);
+                let right_hi_zero = self.wide_high_is_zero(args[1]);
                 self.push(MInst::Copy {
                     class: RegClass::Int,
                     dst: gpr_reg(Gpr::Rax),
@@ -1457,20 +1480,6 @@ impl Lower<'_> {
                     op: XUnary::Mul,
                     width: Width::W64,
                     src: virt(right_lo),
-                });
-                let cross_a = self.int();
-                let cross_b = self.int();
-                self.copy(RegClass::Int, cross_a, left_hi);
-                self.push(MInst::Imul {
-                    width: Width::W64,
-                    dst: virt(cross_a),
-                    src: virt(right_lo),
-                });
-                self.copy(RegClass::Int, cross_b, left_lo);
-                self.push(MInst::Imul {
-                    width: Width::W64,
-                    dst: virt(cross_b),
-                    src: virt(right_hi),
                 });
                 self.push(MInst::Copy {
                     class: RegClass::Int,
@@ -1482,18 +1491,36 @@ impl Lower<'_> {
                     dst: virt(hi),
                     src: gpr_reg(Gpr::Rdx),
                 });
-                self.push(MInst::Alu {
-                    op: AluOp::Add,
-                    width: Width::W64,
-                    dst: virt(hi),
-                    src: virt(cross_a),
-                });
-                self.push(MInst::Alu {
-                    op: AluOp::Add,
-                    width: Width::W64,
-                    dst: virt(hi),
-                    src: virt(cross_b),
-                });
+                if !left_hi_zero {
+                    let cross_a = self.int();
+                    self.copy(RegClass::Int, cross_a, left_hi);
+                    self.push(MInst::Imul {
+                        width: Width::W64,
+                        dst: virt(cross_a),
+                        src: virt(right_lo),
+                    });
+                    self.push(MInst::Alu {
+                        op: AluOp::Add,
+                        width: Width::W64,
+                        dst: virt(hi),
+                        src: virt(cross_a),
+                    });
+                }
+                if !right_hi_zero {
+                    let cross_b = self.int();
+                    self.copy(RegClass::Int, cross_b, left_lo);
+                    self.push(MInst::Imul {
+                        width: Width::W64,
+                        dst: virt(cross_b),
+                        src: virt(right_hi),
+                    });
+                    self.push(MInst::Alu {
+                        op: AluOp::Add,
+                        width: Width::W64,
+                        dst: virt(hi),
+                        src: virt(cross_b),
+                    });
+                }
                 return Ok(());
             }
             other => return unsupported(format!("128-bit {other}")),

@@ -176,6 +176,7 @@ impl fmt::Display for Inst {
                 Width::W32 => write!(f, "mov {}, {}", gpr(dst, width), imm as u32),
                 _ => write!(f, "mov {}, {}", gpr(dst, width), imm_text(width, imm)),
             },
+
             Inst::Load { width, dst, src } => write!(f, "mov {}, {}", gpr(dst, width), mem(&src, width)),
             Inst::Store { width, dst, src } => write!(f, "mov {}, {}", mem(&dst, width), gpr(src, width)),
             Inst::StoreI { width, dst, imm } => write!(f, "mov {}, {}", mem(&dst, width), imm_text(width, imm as i64)),
@@ -347,6 +348,7 @@ fn fmt_rest(inst: &Inst, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 fn fmt_sse(inst: &Inst, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match *inst {
         Inst::SseRR { op, precision, dst, src } => write!(f, "{} {dst}, {src}", sse_name(op, precision)),
+        Inst::RoundFloat { precision, dst, src, mode } => write!(f, "round{} {dst}, {src}, {mode}", scalar_suffix(precision)),
         Inst::SseRM { op, precision, dst, src } => write!(f, "{} {dst}, {}", sse_name(op, precision), mem(&src, precision.width())),
         Inst::MovapsRR { dst, src } => write!(f, "movaps {dst}, {src}"),
         Inst::LoadScalar { precision, dst, src } => write!(f, "mov{} {dst}, {}", scalar_suffix(precision), mem(&src, precision.width())),
