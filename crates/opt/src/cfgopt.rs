@@ -1113,7 +1113,6 @@ fn run_with(module: Option<&nanorust_ir::Module>, body: &mut Body, noalias: &[Op
     let mut edges_valid = false;
     let mut incoming_valid = false;
     let mut cfg_cache: Option<crate::cfg::PooledCfg> = None;
-    let mut any_demoted = false;
     let rounds_max = if repair { THREAD_ROUNDS_MAX } else { ROUNDS_MAX };
     for round_idx in 0..rounds_max {
         let mut round = false;
@@ -1144,8 +1143,8 @@ fn run_with(module: Option<&nanorust_ir::Module>, body: &mut Body, noalias: &[Op
                     cfg_cache = None;
                     remove_unreachable(body);
                     if demoted_round {
-                        any_demoted = true;
                         crate::sroa::promote_slots_from(body, slots_before);
+                        crate::dce::run(body);
                     }
                 }
             }
@@ -1171,10 +1170,6 @@ fn run_with(module: Option<&nanorust_ir::Module>, body: &mut Body, noalias: &[Op
         remove_unreachable(body);
     }
     drop(cfg_cache);
-    if any_demoted {
-        crate::dce::run(body);
-        incoming_valid = false;
-    }
     if forward_params(body, &mut sc, &mut incoming_valid) {
         changed = true;
         edges_valid = false;
