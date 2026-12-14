@@ -1075,7 +1075,7 @@ fn cmd_compile_crate(args: &[String]) -> ExitCode {
                         && let Ok(mut parsed) = parse_file(&path_str, text.clone())
                     {
                         if text.contains("derive")
-                            && let Some(derived) = nanorust_front::derive::synthesize(&parsed.source, &parsed.file)
+                            && let Some(derived) = nanorust_front::derive::synthesize(&parsed.source, &parsed.file, Some(&cfg))
                         {
                             let mut reparsed = File::default();
                             if reparsed.parse(&derived, edition).is_none() {

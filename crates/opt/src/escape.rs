@@ -623,71 +623,103 @@ struct UseGraph {
     inst_loc: Vec<(Block, u32)>,
     incoming: Vec<Vec<BlockCall>>,
     slot_addrs: Vec<Vec<(Value, Block, u32)>>,
+    counts: Vec<u32>,
+    seen_val: Vec<u32>,
+    fill: Vec<u32>,
 }
 
 impl UseGraph {
-    fn build(body: &Body, cfg: &Cfg) -> UseGraph {
+    const fn empty() -> Self {
+        Self {
+            start: Vec::new(),
+            sites: Vec::new(),
+            inst_loc: Vec::new(),
+            incoming: Vec::new(),
+            slot_addrs: Vec::new(),
+            counts: Vec::new(),
+            seen_val: Vec::new(),
+            fill: Vec::new(),
+        }
+    }
+
+    fn rebuild(&mut self, body: &Body, cfg: &Cfg) {
         let vcount = body.values.len();
         let icount = body.insts.len();
         let bcount = body.blocks.len();
         let scount = body.slots.len();
-        let mut counts = vec![0u32; vcount];
-        let mut inst_loc = vec![(Block(u32::MAX), 0u32); icount];
-        let mut incoming: Vec<Vec<BlockCall>> = vec![Vec::new(); bcount];
-        let mut slot_addrs: Vec<Vec<(Value, Block, u32)>> = vec![Vec::new(); scount];
-        let mut seen_val: Vec<u32> = vec![0; vcount];
+        self.counts.clear();
+        self.counts.resize(vcount, 0);
+        self.inst_loc.clear();
+        self.inst_loc.resize(icount, (Block(u32::MAX), 0u32));
+        if self.incoming.len() < bcount {
+            self.incoming.resize_with(bcount, Vec::new);
+        }
+        for v in &mut self.incoming[..bcount] {
+            v.clear();
+        }
+        if self.slot_addrs.len() < scount {
+            self.slot_addrs.resize_with(scount, Vec::new);
+        }
+        for v in &mut self.slot_addrs[..scount] {
+            v.clear();
+        }
+        self.seen_val.clear();
+        self.seen_val.resize(vcount, 0);
         let mut stamp = 0u32;
         for &block in &cfg.rpo {
             let insts = &body.blocks[block.index()].insts;
             for (pos, &inst) in insts.iter().enumerate() {
-                inst_loc[inst.index()] = (block, pos as u32);
+                self.inst_loc[inst.index()] = (block, pos as u32);
                 let data = body.insts[inst.index()];
                 if let InstData::StackAddr { slot, .. } = data
                     && let Some(&res) = body.inst_results(inst).first()
                 {
-                    slot_addrs[slot.index()].push((res, block, pos as u32));
+                    self.slot_addrs[slot.index()].push((res, block, pos as u32));
                 }
                 stamp = stamp.wrapping_add(1);
                 if stamp == 0 {
-                    seen_val.fill(0);
+                    self.seen_val.fill(0);
                     stamp = 1;
                 }
                 body.for_each_arg(inst, |v| {
                     let vi = v.index();
-                    if seen_val[vi] != stamp {
-                        seen_val[vi] = stamp;
-                        counts[vi] += 1;
+                    if self.seen_val[vi] != stamp {
+                        self.seen_val[vi] = stamp;
+                        self.counts[vi] += 1;
                     }
                 });
                 if data.is_terminator() {
                     for_each_successor(body, inst, |call| {
                         let target = body.block_call(call).block;
-                        incoming[target.index()].push(call);
+                        self.incoming[target.index()].push(call);
                         for &v in body.block_call_args(call) {
                             let vi = v.index();
-                            if seen_val[vi] != stamp {
-                                seen_val[vi] = stamp;
-                                counts[vi] += 1;
+                            if self.seen_val[vi] != stamp {
+                                self.seen_val[vi] = stamp;
+                                self.counts[vi] += 1;
                             }
                         }
                     });
                 }
             }
         }
-        let mut start = vec![0u32; vcount + 1];
+        self.start.clear();
+        self.start.resize(vcount + 1, 0);
         for i in 0..vcount {
-            start[i + 1] = start[i] + counts[i];
+            self.start[i + 1] = self.start[i] + self.counts[i];
         }
-        let mut fill = start.clone();
-        let mut sites = vec![
+        self.fill.clear();
+        self.fill.extend_from_slice(&self.start);
+        self.sites.clear();
+        self.sites.resize(
+            self.start[vcount] as usize,
             UseSite {
                 inst: Inst(0),
                 block: Block(0),
                 pos: 0,
-            };
-            start[vcount] as usize
-        ];
-        seen_val.fill(0);
+            },
+        );
+        self.seen_val.fill(0);
         stamp = 0;
         for &block in &cfg.rpo {
             let insts = &body.blocks[block.index()].insts;
@@ -700,39 +732,32 @@ impl UseGraph {
                 };
                 stamp = stamp.wrapping_add(1);
                 if stamp == 0 {
-                    seen_val.fill(0);
+                    self.seen_val.fill(0);
                     stamp = 1;
                 }
                 body.for_each_arg(inst, |v| {
                     let vi = v.index();
-                    if seen_val[vi] != stamp {
-                        seen_val[vi] = stamp;
-                        let idx = fill[vi] as usize;
-                        sites[idx] = site;
-                        fill[vi] += 1;
+                    if self.seen_val[vi] != stamp {
+                        self.seen_val[vi] = stamp;
+                        let idx = self.fill[vi] as usize;
+                        self.sites[idx] = site;
+                        self.fill[vi] += 1;
                     }
                 });
                 if data.is_terminator() {
                     for_each_successor(body, inst, |call| {
                         for &v in body.block_call_args(call) {
                             let vi = v.index();
-                            if seen_val[vi] != stamp {
-                                seen_val[vi] = stamp;
-                                let idx = fill[vi] as usize;
-                                sites[idx] = site;
-                                fill[vi] += 1;
+                            if self.seen_val[vi] != stamp {
+                                self.seen_val[vi] = stamp;
+                                let idx = self.fill[vi] as usize;
+                                self.sites[idx] = site;
+                                self.fill[vi] += 1;
                             }
                         }
                     });
                 }
             }
-        }
-        UseGraph {
-            start,
-            sites,
-            inst_loc,
-            incoming,
-            slot_addrs,
         }
     }
 
@@ -1696,47 +1721,58 @@ pub fn run_with_facts(module: &Module, body: &mut Body, nocapture: &EscapeNocapt
     }
 
     let mut total_promoted_bytes: u32 = 0;
+    type EscapeBuf = (UseGraph, Vec<(Inst, Block, u32, AllocKind)>);
+    thread_local! {
+        static ESCAPE_GRAPH: std::cell::RefCell<EscapeBuf> = const {
+            std::cell::RefCell::new((UseGraph::empty(), Vec::new()))
+        };
+    }
     for _ in 0..ESCAPE_ROUNDS_MAX {
         remove_unreachable(body);
         let cfg = borrow_cfg(body);
-        let graph = UseGraph::build(body, &cfg);
-        let mut candidates: Vec<(Inst, Block, u32, AllocKind)> = Vec::new();
-        for &block in &cfg.rpo {
-            for (pos, &inst) in body.blocks[block.index()].insts.iter().enumerate() {
-                let callee = match body.insts[inst.index()] {
-                    InstData::Call {
-                        callee: Callee::Direct(f), ..
+        let plans = ESCAPE_GRAPH.with(|cell| {
+            let mut guard = cell.borrow_mut();
+            let (graph, candidates) = &mut *guard;
+            candidates.clear();
+            for &block in &cfg.rpo {
+                for (pos, &inst) in body.blocks[block.index()].insts.iter().enumerate() {
+                    let callee = match body.insts[inst.index()] {
+                        InstData::Call {
+                            callee: Callee::Direct(f), ..
+                        }
+                        | InstData::Invoke {
+                            callee: Callee::Direct(f), ..
+                        } => f,
+                        _ => continue,
+                    };
+                    if let Some(kind) = alloc_kind(module, callee) {
+                        candidates.push((inst, block, pos as u32, kind));
                     }
-                    | InstData::Invoke {
-                        callee: Callee::Direct(f), ..
-                    } => f,
-                    _ => continue,
-                };
-                if let Some(kind) = alloc_kind(module, callee) {
-                    candidates.push((inst, block, pos as u32, kind));
                 }
             }
-        }
-        if candidates.is_empty() {
-            break;
-        }
-        let mut plans: Vec<PromotionPlan> = Vec::new();
-        let mut used_deallocs: BTreeSet<Inst> = BTreeSet::new();
-        for (inst, block, pos, kind) in candidates {
-            if let Some(plan) = analyze_alloc(module, body, &cfg, &graph, nocapture, inst, block, pos, kind) {
-                if total_promoted_bytes.saturating_add(plan.size) > FUNC_PROMOTED_BYTES_MAX {
-                    continue;
-                }
-                if plan.dealloc_insts.iter().any(|d| used_deallocs.contains(d)) {
-                    continue;
-                }
-                for &d in &plan.dealloc_insts {
-                    used_deallocs.insert(d);
-                }
-                total_promoted_bytes += plan.size;
-                plans.push(plan);
+            if candidates.is_empty() {
+                return Vec::new();
             }
-        }
+            graph.rebuild(body, &cfg);
+            let mut plans: Vec<PromotionPlan> = Vec::new();
+            let mut used_deallocs: BTreeSet<Inst> = BTreeSet::new();
+            for &(inst, block, pos, kind) in candidates.iter() {
+                if let Some(plan) = analyze_alloc(module, body, &cfg, graph, nocapture, inst, block, pos, kind) {
+                    if total_promoted_bytes.saturating_add(plan.size) > FUNC_PROMOTED_BYTES_MAX {
+                        continue;
+                    }
+                    if plan.dealloc_insts.iter().any(|d| used_deallocs.contains(d)) {
+                        continue;
+                    }
+                    for &d in &plan.dealloc_insts {
+                        used_deallocs.insert(d);
+                    }
+                    total_promoted_bytes += plan.size;
+                    plans.push(plan);
+                }
+            }
+            plans
+        });
         drop(cfg);
         if plans.is_empty() {
             break;

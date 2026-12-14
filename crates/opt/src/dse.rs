@@ -1,4 +1,4 @@
-use crate::alias::{Loc, Memory, NO_OWNER, Root, call_may_unwind, root_of};
+use crate::alias::{Loc, Memory, NO_OWNER, Root, borrow_memory, call_may_unwind, root_of};
 use crate::util::iconst_of;
 use nanorust_ir::{Body, DataId, InstData, Module};
 use std::cell::RefCell;
@@ -273,7 +273,7 @@ pub fn run_with_nocapture(module: &Module, body: &mut Body, noalias: &[Option<u3
         return false;
     }
     let cfg = crate::cfg::borrow_cfg(body);
-    let memory = Memory::new_nc(module, body, &cfg, noalias, nocapture);
+    let memory = borrow_memory(module, body, &cfg, noalias, nocapture);
     let slot_count = body.slots.len();
     DSE_SCRATCH.with(|cell| {
         let mut sc = cell.borrow_mut();

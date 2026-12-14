@@ -1,6 +1,6 @@
-use crate::alias::{Loc, Memory, Root, root_of};
+use crate::alias::{Loc, Memory, Root, borrow_memory, root_of};
 use crate::cfg::Cfg;
-use crate::util::{Repl, iconst_of, is_pure, new_value, remove_unreachable, zero};
+use crate::util::{Repl, borrow_repl, iconst_of, is_pure, new_value, remove_unreachable, zero};
 use nanorust_ir::{
     BinaryOp, Block, Body, Callee, CastOp, DataId, Inst, InstData, IntCC, Lanes, MemFlags, Module, ParamKind, StackSlot, Type, Value,
 };
@@ -856,7 +856,7 @@ fn fold_select_stack_loads(body: &mut Body, rpo: &[Block]) -> bool {
         if !any_sel_rewrite && !has_null_cmp {
             return false;
         }
-        let mut repl = Repl::new(body);
+        let mut repl = borrow_repl(body);
         let mut changed = false;
         scratch.clear();
         for &block in rpo {
@@ -2501,7 +2501,7 @@ pub fn forward_slot_copies(module: &Module, body: &mut Body, noalias: &[Option<u
         return false;
     }
     let cfg = crate::cfg::borrow_cfg(body);
-    let memory = Memory::new_nc(module, body, &cfg, noalias, nocapture);
+    let memory = borrow_memory(module, body, &cfg, noalias, nocapture);
     struct SroaForwardScratch {
         single_pred: Vec<Option<Block>>,
         facts_out: Vec<Vec<CopyFact>>,

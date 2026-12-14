@@ -259,7 +259,7 @@ fn compute(world: &mut World, ty: Ty) -> R<Layout> {
             let def = world.tys.a(ty);
             let args = world.tys.args_small(ty);
             if world.ext.def_src.contains_key(&def) && !world.load_adt(def) {
-                let path = world.path(def);
+                let path = world.path_small(def);
                 if path == "std::env::SplitPaths" || path.starts_with("std::sys::env::") {
                     return Ok(Layout {
                         size: 24,

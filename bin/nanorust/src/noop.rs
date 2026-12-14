@@ -199,6 +199,54 @@ pub struct Plan {
 }
 
 impl Plan {
+    pub fn is_check(&self) -> bool {
+        matches!(subcommand(&self.args), Some("check" | "c"))
+    }
+
+    pub fn key_prefix(&self) -> &str {
+        self.path.file_name().and_then(|name| name.to_str()).unwrap_or("check")
+    }
+
+    pub fn companion_build_plans(&self) -> Vec<Plan> {
+        if !self.is_check() {
+            return Vec::new();
+        }
+        let Some(pos) = self.args.iter().position(|arg| !arg.starts_with('-') && !arg.starts_with('+')) else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(2);
+        for replacement in ["build", "b"] {
+            let mut args = self.args.clone();
+            args[pos] = replacement.to_string();
+            let mut hasher = Sha256::new();
+            hasher.field("cwd", self.cwd.as_os_str().as_encoded_bytes());
+            for arg in &args {
+                hasher.field("arg", arg.as_bytes());
+            }
+            hasher.field("llvm", &[u8::from(self.llvm), u8::from(self.no_store)]);
+            hasher.field("toolchain", self.toolchain.as_bytes());
+            hasher.field("environment", &self.environment.0);
+            let key = hasher.finish().hex();
+            let journal_dir = self
+                .path
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| nanorust_home().join("journal"));
+            out.push(Plan {
+                path: journal_dir.join(&key[..32]),
+                environment: self.environment,
+                movable_environment: self.movable_environment,
+                cwd: self.cwd.clone(),
+                args,
+                llvm: self.llvm,
+                no_store: self.no_store,
+                toolchain: self.toolchain.clone(),
+                worktree_cache: OnceLock::new(),
+            });
+        }
+        out
+    }
+
     pub fn target_root(&self, manifest: &Path) -> PathBuf {
         crate::worktree::target_root_for(manifest, &self.cwd, &self.args)
     }
@@ -308,7 +356,7 @@ pub fn plan_with_toolchain(args: &[String], llvm: bool, no_store: bool, selected
         return None;
     }
     let tests = matches!(subcommand(args), Some("test" | "t")) && args.iter().any(|arg| arg == "--no-run");
-    if !matches!(subcommand(args), Some("build" | "b")) && !tests {
+    if !matches!(subcommand(args), Some("build" | "b" | "check" | "c")) && !tests {
         return None;
     }
     if args
@@ -814,8 +862,9 @@ pub fn fresh_with_hint(plan: &Plan) -> Result<String, StaleInfo> {
         ));
     }
     component("journal", clock.elapsed().as_micros(), (count / threads) as u128 * STAT_US);
+    let verb = if plan.is_check() { "check" } else { "build" };
     Ok(format!(
-        "    Finished nanorust: {count} inputs and outputs unchanged since the last build ({:.1} ms)",
+        "    Finished nanorust: {count} inputs and outputs unchanged since the last {verb} ({:.1} ms)",
         clock.elapsed().as_secs_f64() * 1000.0
     ))
 }

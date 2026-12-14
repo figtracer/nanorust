@@ -5436,6 +5436,25 @@ fn emit_slp_node(body: &mut Body, out: &mut Vec<Inst>, lanes: Lanes, loaded: &BT
 }
 
 pub(crate) fn run_fp_slp(body: &mut Body, noalias: &[Option<u32>]) -> bool {
+    let mut any_fp_store = false;
+    'scan: for &block in &body.layout {
+        let block_insts = &body.blocks[block.index()].insts;
+        if block_insts.len() < 4 {
+            continue;
+        }
+        for &inst in block_insts {
+            if let InstData::Store { flags, args, .. } = body.insts[inst.index()]
+                && !flags.volatile
+                && matches!(body.value_type(body.resolve(args[0])), Type::F32 | Type::F64)
+            {
+                any_fp_store = true;
+                break 'scan;
+            }
+        }
+    }
+    if !any_fp_store {
+        return false;
+    }
     let mut changed = false;
     let mut inst_pos = vec![u32::MAX; body.insts.len()];
 

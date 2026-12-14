@@ -182,23 +182,27 @@ fn collect_edits(
     let mut edits = Vec::new();
     let ranges = only_fns.map(|set| selected_fn_ranges(source, file, set));
     let count = file.ast.kind.len();
+    let tok_len = file.tokens.kind.len();
+    let mut children_buf: Vec<u32> = Vec::new();
+    let mut arg_children_buf: Vec<u32> = Vec::new();
+    let mut attr_spans_buf: Vec<(usize, usize)> = Vec::new();
     for node in 0..count {
         let kind = file.ast.kind[node];
         if kind == N::StmtLet {
             if let Some(cfg_list) = cfg {
                 let slo = file.ast.lo[node] as usize;
                 let shi = file.ast.hi[node] as usize;
-                if slo < shi && shi <= file.tokens.kind.len() {
-                    let mut stmt_children = Vec::new();
-                    file.ast.children(node as u32, &mut stmt_children);
-                    let mut attr_spans: Vec<(usize, usize)> = Vec::new();
+                if slo < shi && shi <= tok_len && file.tokens.kind[slo] == T::Pound {
+                    children_buf.clear();
+                    file.ast.children(node as u32, &mut children_buf);
+                    attr_spans_buf.clear();
                     let mut cfg_disabled = false;
-                    for child in stmt_children {
+                    for &child in &children_buf {
                         let c = child as usize;
                         if file.ast.kind[c] == N::Attr {
                             let alo = file.ast.lo[c] as usize;
                             let ahi = file.ast.hi[c] as usize;
-                            if alo < ahi && ahi <= file.tokens.kind.len() {
+                            if alo < ahi && ahi <= tok_len {
                                 if alo + 4 < ahi
                                     && file.tokens.kind[alo] == T::Pound
                                     && file.tokens.kind[alo + 1] == T::OpenBracket
@@ -209,7 +213,7 @@ fn collect_edits(
                                 {
                                     cfg_disabled = true;
                                 }
-                                attr_spans.push((file.tokens.start[alo] as usize, file.tokens.end[ahi - 1] as usize));
+                                attr_spans_buf.push((file.tokens.start[alo] as usize, file.tokens.end[ahi - 1] as usize));
                             }
                         }
                     }
@@ -218,7 +222,7 @@ fn collect_edits(
                         let del_end = file.tokens.end[shi - 1] as usize;
                         edits.push((del_start, del_end, String::new()));
                     } else {
-                        for (s, e) in attr_spans {
+                        for &(s, e) in &attr_spans_buf {
                             edits.push((s, e, String::new()));
                         }
                     }
@@ -229,17 +233,17 @@ fn collect_edits(
         if kind == N::Param || kind == N::ClosureParam {
             let plo = file.ast.lo[node] as usize;
             let phi = file.ast.hi[node] as usize;
-            if plo < phi && phi <= file.tokens.kind.len() {
-                let mut attr_spans: Vec<(usize, usize)> = Vec::new();
+            if plo < phi && phi <= tok_len && file.tokens.kind[plo] == T::Pound {
+                attr_spans_buf.clear();
                 let mut cfg_disabled = false;
-                let mut param_children = Vec::new();
-                file.ast.children(node as u32, &mut param_children);
-                for child in param_children {
+                children_buf.clear();
+                file.ast.children(node as u32, &mut children_buf);
+                for &child in &children_buf {
                     let c = child as usize;
                     if file.ast.kind[c] == N::Attr {
                         let alo = file.ast.lo[c] as usize;
                         let ahi = file.ast.hi[c] as usize;
-                        if alo < ahi && ahi <= file.tokens.kind.len() {
+                        if alo < ahi && ahi <= tok_len {
                             if let Some(cfg_list) = cfg
                                 && alo + 4 < ahi
                                 && file.tokens.kind[alo] == T::Pound
@@ -251,21 +255,21 @@ fn collect_edits(
                             {
                                 cfg_disabled = true;
                             }
-                            attr_spans.push((file.tokens.start[alo] as usize, file.tokens.end[ahi - 1] as usize));
+                            attr_spans_buf.push((file.tokens.start[alo] as usize, file.tokens.end[ahi - 1] as usize));
                         }
                     }
                 }
                 if cfg_disabled {
                     let mut del_start = file.tokens.start[plo] as usize;
                     let mut del_end = file.tokens.end[phi - 1] as usize;
-                    if phi < file.tokens.kind.len() && file.tokens.kind[phi] == T::Comma {
+                    if phi < tok_len && file.tokens.kind[phi] == T::Comma {
                         del_end = file.tokens.end[phi] as usize;
                     } else if plo > 0 && file.tokens.kind[plo - 1] == T::Comma {
                         del_start = file.tokens.start[plo - 1] as usize;
                     }
                     edits.push((del_start, del_end, String::new()));
                 } else {
-                    for (s, e) in attr_spans {
+                    for &(s, e) in &attr_spans_buf {
                         edits.push((s, e, String::new()));
                     }
                 }
@@ -274,52 +278,55 @@ fn collect_edits(
         }
         if kind == N::ExprCall || kind == N::ExprMethod {
             if let Some(cfg_list) = cfg {
-                let mut call_children = Vec::new();
-                file.ast.children(node as u32, &mut call_children);
-                let mut arg_children = Vec::new();
-                for &arg in call_children.iter().skip(1) {
-                    let a = arg as usize;
-                    let alo_arg = file.ast.lo[a] as usize;
-                    let ahi_arg = file.ast.hi[a] as usize;
-                    if alo_arg >= ahi_arg || ahi_arg > file.tokens.kind.len() {
-                        continue;
-                    }
-                    arg_children.clear();
-                    file.ast.children(arg, &mut arg_children);
-                    let mut attr_spans: Vec<(usize, usize)> = Vec::new();
-                    let mut cfg_disabled = false;
-                    for &ac in &arg_children {
-                        let c = ac as usize;
-                        if file.ast.kind[c] == N::Attr {
-                            let alo = file.ast.lo[c] as usize;
-                            let ahi = file.ast.hi[c] as usize;
-                            if alo < ahi && ahi <= file.tokens.kind.len() {
-                                if alo + 4 < ahi
-                                    && file.tokens.kind[alo] == T::Pound
-                                    && file.tokens.kind[alo + 1] == T::OpenBracket
-                                    && slice_text(source, file, alo + 2, alo + 3) == "cfg"
-                                    && file.tokens.kind[alo + 3] == T::OpenParen
-                                    && let Some(close) = matching_close(&file.tokens.kind, alo + 3, ahi)
-                                    && eval_cfg_tokens(source, file, alo + 4, close, cfg_list) == Some(false)
-                                {
-                                    cfg_disabled = true;
+                let clo = file.ast.lo[node] as usize;
+                let chi = file.ast.hi[node] as usize;
+                if clo < chi && chi <= tok_len && file.tokens.kind[clo..chi].contains(&T::Pound) {
+                    children_buf.clear();
+                    file.ast.children(node as u32, &mut children_buf);
+                    for &arg in children_buf.iter().skip(1) {
+                        let a = arg as usize;
+                        let alo_arg = file.ast.lo[a] as usize;
+                        let ahi_arg = file.ast.hi[a] as usize;
+                        if alo_arg >= ahi_arg || ahi_arg > tok_len || file.tokens.kind[alo_arg] != T::Pound {
+                            continue;
+                        }
+                        arg_children_buf.clear();
+                        file.ast.children(arg, &mut arg_children_buf);
+                        attr_spans_buf.clear();
+                        let mut cfg_disabled = false;
+                        for &ac in &arg_children_buf {
+                            let c = ac as usize;
+                            if file.ast.kind[c] == N::Attr {
+                                let alo = file.ast.lo[c] as usize;
+                                let ahi = file.ast.hi[c] as usize;
+                                if alo < ahi && ahi <= tok_len {
+                                    if alo + 4 < ahi
+                                        && file.tokens.kind[alo] == T::Pound
+                                        && file.tokens.kind[alo + 1] == T::OpenBracket
+                                        && slice_text(source, file, alo + 2, alo + 3) == "cfg"
+                                        && file.tokens.kind[alo + 3] == T::OpenParen
+                                        && let Some(close) = matching_close(&file.tokens.kind, alo + 3, ahi)
+                                        && eval_cfg_tokens(source, file, alo + 4, close, cfg_list) == Some(false)
+                                    {
+                                        cfg_disabled = true;
+                                    }
+                                    attr_spans_buf.push((file.tokens.start[alo] as usize, file.tokens.end[ahi - 1] as usize));
                                 }
-                                attr_spans.push((file.tokens.start[alo] as usize, file.tokens.end[ahi - 1] as usize));
                             }
                         }
-                    }
-                    if cfg_disabled {
-                        let mut del_start = file.tokens.start[alo_arg] as usize;
-                        let mut del_end = file.tokens.end[ahi_arg - 1] as usize;
-                        if ahi_arg < file.tokens.kind.len() && file.tokens.kind[ahi_arg] == T::Comma {
-                            del_end = file.tokens.end[ahi_arg] as usize;
-                        } else if alo_arg > 0 && file.tokens.kind[alo_arg - 1] == T::Comma {
-                            del_start = file.tokens.start[alo_arg - 1] as usize;
-                        }
-                        edits.push((del_start, del_end, String::new()));
-                    } else {
-                        for (s, e) in attr_spans {
-                            edits.push((s, e, String::new()));
+                        if cfg_disabled {
+                            let mut del_start = file.tokens.start[alo_arg] as usize;
+                            let mut del_end = file.tokens.end[ahi_arg - 1] as usize;
+                            if ahi_arg < tok_len && file.tokens.kind[ahi_arg] == T::Comma {
+                                del_end = file.tokens.end[ahi_arg] as usize;
+                            } else if alo_arg > 0 && file.tokens.kind[alo_arg - 1] == T::Comma {
+                                del_start = file.tokens.start[alo_arg - 1] as usize;
+                            }
+                            edits.push((del_start, del_end, String::new()));
+                        } else {
+                            for &(s, e) in &attr_spans_buf {
+                                edits.push((s, e, String::new()));
+                            }
                         }
                     }
                 }

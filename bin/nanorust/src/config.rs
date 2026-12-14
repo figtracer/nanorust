@@ -46,6 +46,19 @@ pub fn installed_backend(home: &Path) -> Option<PathBuf> {
     path.is_file().then_some(path)
 }
 
+pub fn sibling_backend() -> Option<PathBuf> {
+    let exe = env::current_exe().ok()?;
+    if let Some(dir) = exe.parent() {
+        let candidate = dir.join(BACKEND_FILE);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    let resolved = std::fs::canonicalize(&exe).ok()?;
+    let candidate = resolved.parent()?.join(BACKEND_FILE);
+    candidate.is_file().then_some(candidate)
+}
+
 pub fn installed_commit(home: &Path) -> Option<String> {
     let pointer = home.join("backend").join("current");
     let text = std::fs::read_to_string(pointer).ok()?;
@@ -219,7 +232,10 @@ impl Config {
         };
         let (backend, backend_commit) = match env::var_os("NANORUST_BACKEND") {
             Some(path) if !path.is_empty() => (Some(PathBuf::from(path)), None),
-            _ => (installed_backend(&home), installed_commit(&home)),
+            _ => match installed_backend(&home) {
+                Some(path) => (Some(path), installed_commit(&home)),
+                None => (sibling_backend(), None),
+            },
         };
         let llvm_crates = env::var("NANORUST_LLVM_CRATES")
             .unwrap_or_default()

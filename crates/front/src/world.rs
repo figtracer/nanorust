@@ -2,6 +2,62 @@ use crate::ty::{K, Ty, Tys};
 use nanorust_ir::{FastMap, FastSet, Signature};
 
 pub const NONE: u32 = u32::MAX;
+const SMALL_PATH_CAP: usize = 192;
+
+pub struct SmallPath {
+    buf: [std::mem::MaybeUninit<u8>; SMALL_PATH_CAP],
+    len: u16,
+    heap: Option<String>,
+}
+
+impl SmallPath {
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        match &self.heap {
+            Some(s) => s.as_str(),
+            None => unsafe {
+                let bytes = std::slice::from_raw_parts(self.buf.as_ptr() as *const u8, self.len as usize);
+                std::str::from_utf8_unchecked(bytes)
+            },
+        }
+    }
+}
+
+impl std::ops::Deref for SmallPath {
+    type Target = str;
+
+    #[inline]
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl PartialEq<str> for SmallPath {
+    #[inline]
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == other
+    }
+}
+
+impl PartialEq<&str> for SmallPath {
+    #[inline]
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+impl AsRef<str> for SmallPath {
+    #[inline]
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl std::fmt::Display for SmallPath {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum DefKind {
@@ -391,6 +447,63 @@ impl World {
         let mut out = String::new();
         self.write_path(def, &mut out);
         out
+    }
+
+    #[inline]
+    pub fn path_small(&self, def: u32) -> SmallPath {
+        let mut stack = [""; 16];
+        let mut depth = 0usize;
+        let mut overflow = Vec::new();
+        let mut cursor = def;
+        while cursor != NONE {
+            let seg = self.name(cursor);
+            if depth < stack.len() {
+                stack[depth] = seg;
+                depth += 1;
+            } else {
+                if overflow.is_empty() {
+                    overflow.extend_from_slice(&stack);
+                }
+                overflow.push(seg);
+            }
+            cursor = self.def_parent[cursor as usize];
+        }
+        let segs: &[&str] = if overflow.is_empty() { &stack[..depth] } else { &overflow };
+        let total_bytes: usize = segs.iter().map(|s| s.len()).sum::<usize>() + segs.len().saturating_sub(1) * 2;
+        if total_bytes <= SMALL_PATH_CAP {
+            let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); SMALL_PATH_CAP];
+            let mut pos = 0usize;
+            for (i, seg) in segs.iter().rev().enumerate() {
+                if i > 0 {
+                    buf[pos].write(b':');
+                    buf[pos + 1].write(b':');
+                    pos += 2;
+                }
+                let bytes = seg.as_bytes();
+                unsafe {
+                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), (buf.as_mut_ptr() as *mut u8).add(pos), bytes.len());
+                }
+                pos += bytes.len();
+            }
+            SmallPath {
+                buf,
+                len: pos as u16,
+                heap: None,
+            }
+        } else {
+            let mut out = String::with_capacity(total_bytes);
+            for (i, seg) in segs.iter().rev().enumerate() {
+                if i > 0 {
+                    out.push_str("::");
+                }
+                out.push_str(seg);
+            }
+            SmallPath {
+                buf: [std::mem::MaybeUninit::<u8>::uninit(); SMALL_PATH_CAP],
+                len: 0,
+                heap: Some(out),
+            }
+        }
     }
 
     #[inline]

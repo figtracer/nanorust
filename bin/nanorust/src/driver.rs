@@ -1495,7 +1495,10 @@ pub fn cargo(args: &[String]) -> i32 {
     let allow_fast_shortcuts = parsed.toolchain_override.is_none()
         && parsed.cwd_override.is_none()
         && !workspace_wrapper_active
-        && matches!(parsed.subcommand.as_deref(), Some("build" | "b" | "test" | "t" | "run" | "r"));
+        && matches!(
+            parsed.subcommand.as_deref(),
+            Some("build" | "b" | "check" | "c" | "test" | "t" | "run" | "r")
+        );
 
     let subcommand_name = parsed.subcommand.clone().unwrap_or_default();
     let fast_mode = if llvm || Config::from_env().mode == nanorust::policy::Mode::Llvm {
@@ -1534,7 +1537,45 @@ pub fn cargo(args: &[String]) -> i32 {
         let hit = match crate::noop::fresh_with_hint(plan) {
             Ok(line) => Some(line),
             Err(info) => {
-                if info.changed_rs.is_some() && crate::direct::units_path(plan).is_file() {
+                let try_check_from_build = plan.is_check()
+                    && (info.changed_rs.is_none()
+                        || !crate::direct::units_path(plan).is_file()
+                        || crate::direct::companion_build_newer(plan));
+                if try_check_from_build {
+                    match crate::direct::check_from_build(plan) {
+                        crate::direct::Outcome::Built(line) => Some(line),
+                        crate::direct::Outcome::Failed(code) => {
+                            emit_telemetry(&TelemetryRecord {
+                                subcommand: subcommand_name,
+                                toolchain: selected_toolchain,
+                                mode: fast_mode,
+                                why_here: None,
+                                counts: BuildCounts {
+                                    failed: 1,
+                                    ..BuildCounts::default()
+                                },
+                                elapsed_ms: u64::try_from(clock.elapsed().as_millis()).unwrap_or(u64::MAX),
+                            });
+                            return code;
+                        }
+                        crate::direct::Outcome::Cargo(reason) => {
+                            if Config::from_env().debug {
+                                eprintln!("nanorust: debug: check-from-build: {reason}");
+                            }
+                            if info.changed_rs.is_some() && crate::direct::units_path(plan).is_file() {
+                                deferred_restore = true;
+                                stale_info = Some(info);
+                                None
+                            } else {
+                                let restored = crate::noop::restore_with_hint(plan, info.first_stale.as_deref());
+                                if restored.is_none() {
+                                    stale_info = Some(info);
+                                }
+                                restored
+                            }
+                        }
+                    }
+                } else if info.changed_rs.is_some() && crate::direct::units_path(plan).is_file() {
                     deferred_restore = true;
                     stale_info = Some(info);
                     None

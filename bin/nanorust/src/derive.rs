@@ -10,7 +10,7 @@ pub const NATIVE_FILES_MAX: usize = 4096;
 pub const NATIVE_DIRECTORY_BYTES_MAX: u64 = 2 * 1024 * 1024 * 1024;
 pub const OUT_DIR_PLACEHOLDER: &str = relocate::OUT_DIR_TOKEN;
 
-pub const DRIVER_VARIABLES: [&str; 64] = [
+pub const DRIVER_VARIABLES: [&str; 71] = [
     "NANORUST_FNCACHE",
     "NANORUST_FNCACHE_SALT",
     "NANORUST_FNCACHE_STATS",
@@ -75,6 +75,13 @@ pub const DRIVER_VARIABLES: [&str; 64] = [
     "NANORUST_MAX_THREADS",
     "NANORUST_ALLOW_THP",
     "NANORUST_FULL_DEBUG",
+    "NANORUST_CACHED_RUSTC",
+    "NANORUST_CACHED_SYSROOT",
+    "NANORUST_CACHED_VERSION",
+    "NANORUST_CACHED_BACKEND_PATH",
+    "NANORUST_CACHED_BACKEND_DIGEST",
+    "NANORUST_CACHED_LINKER_KEY",
+    "NANORUST_CACHED_LINKER_ID",
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -535,38 +542,56 @@ pub fn script_manifest(
 }
 
 fn rlib_rmeta_digest(path: &str) -> Option<Digest> {
-    let bytes = std::fs::read(path).ok()?;
-    if bytes.len() < 8 || &bytes[..8] != b"!<arch>\n" {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    if file_len < 8 {
         return None;
     }
-    let mut pos = 8usize;
-    while pos + 60 <= bytes.len() {
-        let header = &bytes[pos..pos + 60];
-        if &header[58..60] != b"`\n" {
+    let mut magic = [0u8; 8];
+    file.read_exact(&mut magic).ok()?;
+    if &magic != b"!<arch>\n" {
+        return None;
+    }
+    let mut pos = 8u64;
+    let mut hdr = [0u8; 60];
+    while pos + 60 <= file_len {
+        file.read_exact(&mut hdr).ok()?;
+        if &hdr[58..60] != b"`\n" {
             return None;
         }
-        let raw_name = std::str::from_utf8(&header[0..16]).ok()?.trim_end();
-        let size: usize = std::str::from_utf8(&header[48..58]).ok()?.trim().parse().ok()?;
+        let raw_name = std::str::from_utf8(&hdr[0..16]).ok()?.trim_end();
+        let size: u64 = std::str::from_utf8(&hdr[48..58]).ok()?.trim().parse().ok()?;
         let data_start = pos + 60;
         let data_end = data_start.checked_add(size)?;
-        if data_end > bytes.len() {
+        if data_end > file_len {
             return None;
         }
         let name = raw_name.trim_end_matches('/');
         if name == "lib.rmeta" {
-            return Some(crate::sha256::digest(&bytes[data_start..data_end]));
+            let mut buf = vec![0u8; usize::try_from(size).ok()?];
+            file.read_exact(&mut buf).ok()?;
+            return Some(crate::sha256::digest(&buf));
         }
         if let Some(ext_len_str) = raw_name.strip_prefix("#1/")
-            && let Ok(ext_len) = ext_len_str.trim().parse::<usize>()
+            && let Ok(ext_len) = ext_len_str.trim().parse::<u64>()
             && ext_len <= size
         {
-            let ext_name = std::str::from_utf8(&bytes[data_start..data_start + ext_len])
-                .ok()?
-                .trim_end_matches('\0');
+            let mut name_buf = vec![0u8; usize::try_from(ext_len).ok()?];
+            file.read_exact(&mut name_buf).ok()?;
+            let ext_name = std::str::from_utf8(&name_buf).ok()?.trim_end_matches('\0');
             if ext_name == "lib.rmeta" {
-                return Some(crate::sha256::digest(&bytes[data_start + ext_len..data_end]));
+                let mut buf = vec![0u8; usize::try_from(size - ext_len).ok()?];
+                file.read_exact(&mut buf).ok()?;
+                return Some(crate::sha256::digest(&buf));
             }
+            let rem = (size - ext_len) + (size & 1);
+            file.seek(SeekFrom::Current(i64::try_from(rem).ok()?)).ok()?;
+            pos = data_end + (size & 1);
+            continue;
         }
+        let step = size + (size & 1);
+        file.seek(SeekFrom::Current(i64::try_from(step).ok()?)).ok()?;
         pos = data_end + (size & 1);
     }
     None

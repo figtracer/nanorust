@@ -19,13 +19,20 @@ struct VariantSpec {
     is_default: bool,
 }
 
-pub fn synthesize(source: &str, file: &File) -> Option<String> {
+pub fn synthesize(source: &str, file: &File, cfg: Option<&[(String, Option<String>)]>) -> Option<String> {
+    if !source.contains("derive") {
+        return None;
+    }
     let ast = &file.ast;
     let toks = &file.tokens;
+    let src = crate::syn::Src { source, tokens: toks, ast };
     let mut insertions: Vec<(usize, String)> = Vec::new();
     for node in 0..ast.kind.len() {
         let kind = ast.kind[node];
         if kind != N::ItemStruct && kind != N::ItemEnum && kind != N::ItemUnion {
+            continue;
+        }
+        if crate::collect::cfg_off(&src, cfg, node as u32) {
             continue;
         }
         let traits = collect_derive_traits(source, file, node as u32);
@@ -59,14 +66,14 @@ pub fn synthesize(source: &str, file: &File) -> Option<String> {
         let name = tok_text(source, file, kw_tok + 1).to_string();
         let generics = parse_generics(source, file, node as u32);
         let has_copy = traits.iter().any(|t| t == "Copy");
-        let mut generated = String::new();
+        let mut generated = String::with_capacity(256);
         if kind == N::ItemStruct {
-            let fields = parse_struct_fields(source, file, node as u32);
+            let fields = parse_struct_fields(source, file, &src, cfg, node as u32);
             for tr in &traits {
                 emit_struct_derive(&mut generated, tr, &name, &generics, &fields, has_copy);
             }
         } else if kind == N::ItemEnum {
-            let variants = parse_enum_variants(source, file, node as u32);
+            let variants = parse_enum_variants(source, file, &src, cfg, node as u32);
             for tr in &traits {
                 emit_enum_derive(&mut generated, tr, &name, &generics, &variants, has_copy);
             }
@@ -226,12 +233,21 @@ fn parse_generics(source: &str, file: &File, node: u32) -> GenericSpec {
     }
 }
 
-fn parse_struct_fields(source: &str, file: &File, node: u32) -> FieldsShape {
+fn parse_struct_fields(
+    source: &str,
+    file: &File,
+    src: &crate::syn::Src,
+    cfg: Option<&[(String, Option<String>)]>,
+    node: u32,
+) -> FieldsShape {
     let mut named = Vec::new();
     let mut tuple_count = 0usize;
     for child in children_of(file, node) {
         match file.ast.kind[child as usize] {
             N::NamedField => {
+                if crate::collect::cfg_off(src, cfg, child) {
+                    continue;
+                }
                 let lo = file.ast.lo[child as usize] as usize;
                 let hi = file.ast.hi[child as usize] as usize;
                 if let Some(colon) = (lo..hi).find(|&t| file.tokens.kind[t] == T::Colon)
@@ -242,6 +258,9 @@ fn parse_struct_fields(source: &str, file: &File, node: u32) -> FieldsShape {
                 }
             }
             N::TupleField => {
+                if crate::collect::cfg_off(src, cfg, child) {
+                    continue;
+                }
                 tuple_count += 1;
             }
             _ => {}
@@ -256,10 +275,19 @@ fn parse_struct_fields(source: &str, file: &File, node: u32) -> FieldsShape {
     }
 }
 
-fn parse_enum_variants(source: &str, file: &File, node: u32) -> Vec<VariantSpec> {
+fn parse_enum_variants(
+    source: &str,
+    file: &File,
+    src: &crate::syn::Src,
+    cfg: Option<&[(String, Option<String>)]>,
+    node: u32,
+) -> Vec<VariantSpec> {
     let mut out = Vec::new();
     for child in children_of(file, node) {
         if file.ast.kind[child as usize] != N::Variant {
+            continue;
+        }
+        if crate::collect::cfg_off(src, cfg, child) {
             continue;
         }
         let mut is_default = false;
@@ -280,6 +308,9 @@ fn parse_enum_variants(source: &str, file: &File, node: u32) -> Vec<VariantSpec>
                     }
                 }
                 N::NamedField => {
+                    if crate::collect::cfg_off(src, cfg, vc) {
+                        continue;
+                    }
                     let lo = file.ast.lo[vc as usize] as usize;
                     let hi = file.ast.hi[vc as usize] as usize;
                     if let Some(colon) = (lo..hi).find(|&t| file.tokens.kind[t] == T::Colon)
@@ -290,6 +321,9 @@ fn parse_enum_variants(source: &str, file: &File, node: u32) -> Vec<VariantSpec>
                     }
                 }
                 N::TupleField => {
+                    if crate::collect::cfg_off(src, cfg, vc) {
+                        continue;
+                    }
                     tuple_count += 1;
                 }
                 _ => {}

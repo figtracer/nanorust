@@ -115,7 +115,7 @@ impl Ctx {
 
 pub fn cold_fn_symbol(crate_name: &str, world: &World, def: u32, args: &[Ty]) -> String {
     use std::fmt::Write as _;
-    let path = world.path(def);
+    let path = world.path_small(def);
     let mut out = String::with_capacity(path.len() + crate_name.len() + args.len() * 16 + 24);
     if let Some(rest) = path.strip_prefix("crate::") {
         if !crate_name.is_empty() {
@@ -327,6 +327,10 @@ pub struct LowerScratch {
     scopes: ScopeArena,
     temps: Vec<Owned>,
     pad_scratch: Vec<Owned>,
+    deferred_wilds: Vec<Owned>,
+    drop_pads: Vec<Option<Block>>,
+    entry_params: Vec<Value>,
+    param_nodes: Vec<u32>,
     flags: Vec<Option<StackSlot>>,
     moves: FastMap<u32, u8>,
     partial_locals: FastSet<u32>,
@@ -364,6 +368,9 @@ pub struct Lower<'a> {
     drop_wild_in_pat: bool,
     defer_wild_drops: bool,
     deferred_wilds: Vec<Owned>,
+    drop_pads: Vec<Option<Block>>,
+    entry_params: Vec<Value>,
+    param_nodes: Vec<u32>,
     pat_test_only: bool,
     skip_variant_test: bool,
     moves: FastMap<u32, u8>,
@@ -594,6 +601,10 @@ impl<'a> Lower<'a> {
         scratch.scopes.push_empty();
         scratch.temps.clear();
         scratch.pad_scratch.clear();
+        scratch.deferred_wilds.clear();
+        scratch.drop_pads.clear();
+        scratch.entry_params.clear();
+        scratch.param_nodes.clear();
         scratch.flags.clear();
         scratch.flags.resize(t.locals.len(), None);
         scratch.moves.clear();
@@ -629,7 +640,10 @@ impl<'a> Lower<'a> {
             allow_pat_move: false,
             drop_wild_in_pat: false,
             defer_wild_drops: false,
-            deferred_wilds: Vec::new(),
+            deferred_wilds: scratch.deferred_wilds,
+            drop_pads: scratch.drop_pads,
+            entry_params: scratch.entry_params,
+            param_nodes: scratch.param_nodes,
             pat_test_only: false,
             skip_variant_test: false,
             moves: scratch.moves,
@@ -659,6 +673,10 @@ impl<'a> Lower<'a> {
             scopes: self.scopes,
             temps: self.temps,
             pad_scratch: self.pad_scratch,
+            deferred_wilds: self.deferred_wilds,
+            drop_pads: self.drop_pads,
+            entry_params: self.entry_params,
+            param_nodes: self.param_nodes,
             flags: self.flags,
             moves: self.moves,
             partial_locals: self.partial_locals,
@@ -1150,19 +1168,21 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         let ignore_moves = nanorust_sim_core::armed(nanorust_sim_core::Canary::FrontDropIgnoresMoves);
-        let mut pads = vec![None; list.len()];
+        let start = self.drop_pads.len();
+        self.drop_pads.resize(start + list.len(), None);
         let mut next: Option<Block> = None;
         for index in (0..list.len()).rev() {
-            pads[index] = self.pad_entry_for(next);
+            self.drop_pads[start + index] = self.pad_entry_for(next);
             next = self.pad_step_owned(list[index], next, ignore_moves)?;
         }
         for (index, owned) in list.iter().enumerate() {
-            let pad = pads[index];
+            let pad = self.drop_pads[start + index];
             match *owned {
                 Owned::Temp { addr, ty } => self.drop_glue(addr, ty, pad)?,
                 Owned::Local { addr, flag, ty, local } => self.drop_local(addr, flag, ty, local, pad)?,
             }
         }
+        self.drop_pads.truncate(start);
         Ok(())
     }
 
@@ -1546,6 +1566,10 @@ impl<'a> Lower<'a> {
                     scopes: self.scopes,
                     temps: self.temps,
                     pad_scratch: self.pad_scratch,
+                    deferred_wilds: self.deferred_wilds,
+                    drop_pads: self.drop_pads,
+                    entry_params: self.entry_params,
+                    param_nodes: self.param_nodes,
                     flags: self.flags,
                     moves: self.moves,
                     partial_locals: self.partial_locals,
@@ -1570,32 +1594,36 @@ impl<'a> Lower<'a> {
         self.scan_addr_taken();
         self.check_drops()?;
         let abi = self.abi.clone();
-        let params: Vec<Value> = self.b.block_params(self.b.entry_block()).to_vec();
+        self.entry_params.clear();
+        self.entry_params.extend_from_slice(self.b.block_params(self.b.entry_block()));
         let mut next = 0;
         if self.ret_pass == Pass::Indirect {
-            self.sret = Some(params[0]);
+            self.sret = Some(self.entry_params[0]);
             next = 1;
         }
-        let param_nodes = self.t.params.clone();
-        for (index, node) in param_nodes.iter().enumerate() {
-            let ty = self.node_ty(*node);
+        self.param_nodes.clear();
+        self.param_nodes.extend_from_slice(&self.t.params);
+        let param_count = self.param_nodes.len();
+        for index in 0..param_count {
+            let node = self.param_nodes[index];
+            let ty = self.node_ty(node);
             let value = match abi.args[index] {
                 Pass::Ignore => V::Zst,
                 Pass::Direct => {
                     next += 1;
-                    V::Scalar(params[next - 1])
+                    V::Scalar(self.entry_params[next - 1])
                 }
                 Pass::Pair => {
                     next += 2;
-                    V::Pair(params[next - 2], params[next - 1])
+                    V::Pair(self.entry_params[next - 2], self.entry_params[next - 1])
                 }
                 Pass::Indirect | Pass::IndirectOnStack => {
                     next += 1;
-                    V::Mem(params[next - 1])
+                    V::Mem(self.entry_params[next - 1])
                 }
                 Pass::Cast => {
                     let parts = abi.arg_casts[index].clone();
-                    let values: Vec<Value> = params[next..next + parts.len()].to_vec();
+                    let values: Vec<Value> = self.entry_params[next..next + parts.len()].to_vec();
                     next += parts.len();
                     let addr = self.cast_slot(ty, &parts)?;
                     for ((offset, _), value) in parts.iter().zip(values) {
@@ -1603,15 +1631,15 @@ impl<'a> Lower<'a> {
                     }
                     V::Mem(addr)
                 }
-                Pass::Unsupported => return unsupported("parameter passing mode", *node),
+                Pass::Unsupported => return unsupported("parameter passing mode", node),
             };
-            if self.src.kind(*node) == N::SelfParam {
-                let Res::Local(local) = self.t.res(*node) else {
-                    return unsupported("self parameter", *node);
+            if self.src.kind(node) == N::SelfParam {
+                let Res::Local(local) = self.t.res(node) else {
+                    return unsupported("self parameter", node);
                 };
                 self.bind_local(local, value, ty, true)?;
             } else {
-                self.bind_irrefutable(*node, value, ty)?;
+                self.bind_irrefutable(node, value, ty)?;
             }
         }
         let body = self.t.body;
@@ -2889,7 +2917,12 @@ impl<'a> Lower<'a> {
         let lay_id = layout(self.world, ty)?;
         let (offset, field_ty) = match self.world.tys.kind(ty) {
             K::Tuple => {
-                let offset = self.world.layouts[lay_id as usize].offsets[index as usize];
+                let lay_ref = &self.world.layouts[lay_id as usize];
+                let offset = match lay_ref.offsets.get(index as usize).copied() {
+                    Some(off) => off,
+                    None if lay_ref.size == 0 => 0,
+                    None => return unsupported("tuple field offset missing from layout", node),
+                };
                 let field_ty = self.world.tys.arg(ty, index as usize);
                 (offset, field_ty)
             }
@@ -2910,7 +2943,17 @@ impl<'a> Lower<'a> {
                 } else {
                     (def, lay_id)
                 };
-                let offset = self.world.layouts[variant_lay_id as usize].offsets[index as usize];
+                let offset = if self.world.kind(fields_def) == DefKind::Union {
+                    0
+                } else {
+                    let lay_ref = &self.world.layouts[variant_lay_id as usize];
+                    match lay_ref.offsets.get(index as usize).copied() {
+                        Some(off) => off,
+                        None if lay_ref.size == 0 => 0,
+                        None if self.world.def_fields[fields_def as usize].len() == 1 && index == 0 => 0,
+                        None => return unsupported("field offset missing from layout", node),
+                    }
+                };
                 let raw_field_ty = self.world.def_fields[fields_def as usize][index as usize].ty;
                 let field_ty = if !self.world.tys.has_param(raw_field_ty) {
                     raw_field_ty
@@ -2978,11 +3021,38 @@ impl<'a> Lower<'a> {
                     }
                     DefKind::Struct | DefKind::Variant if !self.world.def_ctor_fn[def as usize] => self.construct(ty, def, &[]),
                     DefKind::Const | DefKind::AssocConst => {
-                        if let Some(val) = self.world.const_values.get(&def).cloned() {
+                        let resolved_def = if self.world.kind(def) == DefKind::AssocConst {
+                            let parent = self.world.def_parent[def as usize];
+                            if parent != NONE && self.world.kind(parent) == DefKind::Trait {
+                                let nargs = self.node_args(expr);
+                                if !nargs.is_none() && !self.world.tys.args_of(nargs).is_empty() {
+                                    let cself = self.world.tys.arg(nargs, 0);
+                                    let cname = self.world.def_name[def as usize];
+                                    let mut picked: Option<(u32, u32)> = None;
+                                    for &imp in &*self.world.trait_impls_for_owned(parent, cself) {
+                                        if self.world.impl_self.get(&imp).copied() == Some(cself)
+                                            && let Some(&item) = self.world.impl_items.get(&(imp, cname))
+                                            && self.world.kind(item) == DefKind::AssocConst
+                                            && picked.is_none_or(|(bimp, _)| imp < bimp)
+                                        {
+                                            picked = Some((imp, item));
+                                        }
+                                    }
+                                    picked.map(|(_, item)| item).unwrap_or(def)
+                                } else {
+                                    def
+                                }
+                            } else {
+                                def
+                            }
+                        } else {
+                            def
+                        };
+                        if let Some(val) = self.world.const_values.get(&resolved_def).cloned() {
                             self.const_val(&val, ty, expr)
-                        } else if let Some(val) = crate::collect::eval_ext_std_const(self.world, def) {
+                        } else if let Some(val) = crate::collect::eval_ext_std_const(self.world, resolved_def) {
                             self.const_val(&val, ty, expr)
-                        } else if let Some((rec_id, mc_row)) = self.world.ext_const_mir(def) {
+                        } else if let Some((rec_id, mc_row)) = self.world.ext_const_mir(resolved_def) {
                             self.lower_ext_mir_const(rec_id, mc_row, ty, expr)
                         } else {
                             unsupported("path value kind (constants need const eval)", expr)
@@ -3678,8 +3748,18 @@ impl<'a> Lower<'a> {
             NONE
         };
         let (variant_lay, fields) = self.field_layout(ty, variant)?;
+        let is_union = self.world.tys.kind(ty) == K::Adt && self.world.kind(self.world.tys.a(ty)) == DefKind::Union;
         for (index, value) in values.iter().enumerate() {
-            let offset = variant_lay.offsets[index];
+            let offset = if is_union {
+                0
+            } else {
+                match variant_lay.offsets.get(index).copied() {
+                    Some(off) => off,
+                    None if variant_lay.size == 0 => 0,
+                    None if fields.len() == 1 && index == 0 => 0,
+                    None => return unsupported("field offset missing from layout", NONE),
+                }
+            };
             let field_ty = fields[index];
             let at = if offset == 0 {
                 addr
@@ -5739,11 +5819,26 @@ impl<'a> Lower<'a> {
     }
 
     pub(super) fn call_args_with_pad(&mut self, abi: &FnAbi, arg_values: &[(V, Ty)], ret_ty: Ty, pad: Option<Block>) -> R<V> {
-        let mut args = Vec::new();
+        let mut args_buf = [Value::new(0); 16];
+        let mut args_len = 0usize;
+        let mut args_heap: Option<Vec<Value>> = None;
+        let push_arg = |val: Value, buf: &mut [Value; 16], len: &mut usize, heap: &mut Option<Vec<Value>>| {
+            if let Some(v) = heap.as_mut() {
+                v.push(val);
+            } else if *len < buf.len() {
+                buf[*len] = val;
+                *len += 1;
+            } else {
+                let mut v = Vec::with_capacity(32);
+                v.extend_from_slice(buf);
+                v.push(val);
+                *heap = Some(v);
+            }
+        };
         let ret_lay = self.lay(ret_ty)?;
         let sret = if abi.ret == Pass::Indirect {
             let addr = self.slot(ret_lay.size, ret_lay.align)?;
-            args.push(addr);
+            push_arg(addr, &mut args_buf, &mut args_len, &mut args_heap);
             Some(addr)
         } else {
             None
@@ -5772,7 +5867,7 @@ impl<'a> Lower<'a> {
                         }
                     }
                     sig_idx += 1;
-                    args.push(scalar);
+                    push_arg(scalar, &mut args_buf, &mut args_len, &mut args_heap);
                 }
                 Pass::Pair => {
                     let (mut a, mut b) = self.pair(*value, *ty)?;
@@ -5799,8 +5894,8 @@ impl<'a> Lower<'a> {
                         }
                     }
                     sig_idx += 2;
-                    args.push(a);
-                    args.push(b);
+                    push_arg(a, &mut args_buf, &mut args_len, &mut args_heap);
+                    push_arg(b, &mut args_buf, &mut args_len, &mut args_heap);
                 }
                 Pass::Indirect | Pass::IndirectOnStack => {
                     let place = match value {
@@ -5811,18 +5906,30 @@ impl<'a> Lower<'a> {
                         },
                     };
                     sig_idx += 1;
-                    args.push(place);
+                    push_arg(place, &mut args_buf, &mut args_len, &mut args_heap);
                 }
                 Pass::Cast => {
                     let parts = abi.arg_casts[args_index].clone();
                     let values = self.cast_parts(*value, *ty, &parts)?;
                     sig_idx += values.len();
-                    args.extend(values);
+                    for v in values {
+                        push_arg(v, &mut args_buf, &mut args_len, &mut args_heap);
+                    }
                 }
                 Pass::Unsupported => return unsupported("argument passing mode", NONE),
             }
         }
-        let returns = abi.sig.return_types();
+        let mut ret_buf = [Type::I64; 4];
+        let ret_heap: Option<Vec<Type>>;
+        let returns: &[Type] = if abi.sig.returns.len() <= ret_buf.len() {
+            for (i, r) in abi.sig.returns.iter().enumerate() {
+                ret_buf[i] = r.ty;
+            }
+            &ret_buf[..abi.sig.returns.len()]
+        } else {
+            ret_heap = Some(abi.sig.return_types());
+            ret_heap.as_deref().expect("ret_heap")
+        };
         let results = if let Some(fixed_ir_params) = abi.sig.variadic {
             let mut full_params = abi.sig.params.clone();
             for &(value, ty) in &arg_values[abi.args.len()..] {
@@ -5847,14 +5954,14 @@ impl<'a> Lower<'a> {
                             other => other,
                         };
                         full_params.push(AbiParam::new(pushed_ty));
-                        args.push(sv);
+                        push_arg(sv, &mut args_buf, &mut args_len, &mut args_heap);
                     }
                     (Pass::Pair, Repr::Pair(a, b)) => {
                         let (va, vb) = self.pair(value, ty)?;
                         full_params.push(AbiParam::new(ir_scalar(a)));
                         full_params.push(AbiParam::new(ir_scalar(b)));
-                        args.push(va);
-                        args.push(vb);
+                        push_arg(va, &mut args_buf, &mut args_len, &mut args_heap);
+                        push_arg(vb, &mut args_buf, &mut args_len, &mut args_heap);
                     }
                     _ => {
                         let place = match value {
@@ -5865,10 +5972,14 @@ impl<'a> Lower<'a> {
                             },
                         };
                         full_params.push(AbiParam::new(Type::Ptr));
-                        args.push(place);
+                        push_arg(place, &mut args_buf, &mut args_len, &mut args_heap);
                     }
                 }
             }
+            let args_slice: &[Value] = match args_heap.as_deref() {
+                Some(v) => v,
+                None => &args_buf[..args_len],
+            };
             let call_sig = Signature {
                 call_conv: abi.sig.call_conv,
                 params: full_params,
@@ -5879,29 +5990,33 @@ impl<'a> Lower<'a> {
             let callee_ptr = self.b.func_addr(abi.func);
             match pad {
                 Some(pad) => {
-                    let mut all = Vec::with_capacity(args.len() + 1);
+                    let mut all = Vec::with_capacity(args_slice.len() + 1);
                     all.push(callee_ptr);
-                    all.extend_from_slice(&args);
+                    all.extend_from_slice(args_slice);
                     let next = self.b.create_block();
                     let results = self
                         .b
-                        .invoke(nanorust_ir::Callee::Indirect(sig_id), &all, &returns, (next, &[]), (pad, &[]));
+                        .invoke(nanorust_ir::Callee::Indirect(sig_id), &all, returns, (next, &[]), (pad, &[]));
                     self.b.switch_to_block(next);
                     results
                 }
-                None => self.b.call_indirect(sig_id, callee_ptr, &args, &returns),
+                None => self.b.call_indirect(sig_id, callee_ptr, args_slice, returns),
             }
         } else {
+            let args_slice: &[Value] = match args_heap.as_deref() {
+                Some(v) => v,
+                None => &args_buf[..args_len],
+            };
             match pad {
                 Some(pad) => {
                     let next = self.b.create_block();
                     let results = self
                         .b
-                        .invoke(nanorust_ir::Callee::Direct(abi.func), &args, &returns, (next, &[]), (pad, &[]));
+                        .invoke(nanorust_ir::Callee::Direct(abi.func), args_slice, returns, (next, &[]), (pad, &[]));
                     self.b.switch_to_block(next);
                     results
                 }
-                None => self.b.call(abi.func, &args, &returns),
+                None => self.b.call(abi.func, args_slice, returns),
             }
         };
         if self.world.tys.kind(ret_ty) == K::Never || ret_lay.repr == Repr::Uninhabited {
@@ -5929,7 +6044,9 @@ impl<'a> Lower<'a> {
         let callee = children[0];
         match self.t.res(expr) {
             Res::Def(def) => {
-                let mut values = Vec::new();
+                let mut vbuf = [(V::Zst, Ty::NONE); 8];
+                let mut vlen = 0usize;
+                let mut vheap: Option<Vec<(V, Ty)>> = None;
                 let mut held = Vec::new();
                 for arg in &children[1..] {
                     let arg_ty = self.adjusted_ty(*arg);
@@ -5939,14 +6056,28 @@ impl<'a> Lower<'a> {
                         return Ok(V::Zst);
                     }
                     let value = self.hold_arg(value, arg_ty, &mut held)?;
-                    values.push((value, arg_ty));
+                    if let Some(v) = vheap.as_mut() {
+                        v.push((value, arg_ty));
+                    } else if vlen < vbuf.len() {
+                        vbuf[vlen] = (value, arg_ty);
+                        vlen += 1;
+                    } else {
+                        let mut v = Vec::with_capacity(16);
+                        v.extend_from_slice(&vbuf);
+                        v.push((value, arg_ty));
+                        vheap = Some(v);
+                    }
                 }
                 self.release_held(&held);
                 let args = self.node_args(callee);
-                if let Some(val) = self.try_lower_std_call(def, &values, ty, expr)? {
+                let values: &[(V, Ty)] = match vheap.as_deref() {
+                    Some(v) => v,
+                    None => &vbuf[..vlen],
+                };
+                if let Some(val) = self.try_lower_std_call(def, values, ty, expr)? {
                     return Ok(val);
                 }
-                if let Some(val) = self.try_vec_or_string_ctor(def, &values, ty, expr)? {
+                if let Some(val) = self.try_vec_or_string_ctor(def, values, ty, expr)? {
                     return Ok(val);
                 }
                 if values.len() == 1 && self.is_clone_trait_method(def) && self.world.tys.kind(values[0].1).is_ref() {
@@ -5964,31 +6095,70 @@ impl<'a> Lower<'a> {
                     return self.lower_default_value(ty, def, expr);
                 }
                 let abi = self.abi_for(def, args, expr)?;
-                if abi.sig.variadic.is_none() && abi.args.len() == values.len() + 1 {
+                let cur_len = match vheap.as_ref() {
+                    Some(v) => v.len(),
+                    None => vlen,
+                };
+                if abi.sig.variadic.is_none() && abi.args.len() == cur_len + 1 {
                     let location = self.location(expr)?;
                     let location_ty = self.world.tys.ptr(Tys::UNIT, false);
-                    values.push((V::Scalar(location), location_ty));
+                    if let Some(v) = vheap.as_mut() {
+                        v.push((V::Scalar(location), location_ty));
+                    } else if vlen < vbuf.len() {
+                        vbuf[vlen] = (V::Scalar(location), location_ty);
+                        vlen += 1;
+                    } else {
+                        let mut v = Vec::with_capacity(16);
+                        v.extend_from_slice(&vbuf);
+                        v.push((V::Scalar(location), location_ty));
+                        vheap = Some(v);
+                    }
                 } else if abi.sig.variadic.is_none()
-                    && values.len() > abi.args.len()
-                    && (self.world.path(def).starts_with("core::arch::") || self.world.path(def).starts_with("core::core_arch::"))
+                    && cur_len > abi.args.len()
+                    && (self.world.path_small(def).starts_with("core::arch::")
+                        || self.world.path_small(def).starts_with("core::core_arch::"))
                 {
-                    values.truncate(abi.args.len());
+                    if let Some(v) = vheap.as_mut() {
+                        v.truncate(abi.args.len());
+                    } else {
+                        vlen = abi.args.len();
+                    }
                 }
-                self.call_args(&abi, &values, ty)
+                let final_values: &[(V, Ty)] = match vheap.as_deref() {
+                    Some(v) => v,
+                    None => &vbuf[..vlen],
+                };
+                self.call_args(&abi, final_values, ty)
             }
             Res::Builtin => {
                 let Res::Def(ctor) = self.t.res(callee) else {
                     return unsupported("constructor call", expr);
                 };
-                let mut values = Vec::new();
+                let mut vbuf = [V::Zst; 8];
+                let mut vlen = 0usize;
+                let mut vheap: Option<Vec<V>> = None;
                 for arg in &children[1..] {
                     let value = self.operand(*arg)?;
                     if self.dead() {
                         return Ok(V::Zst);
                     }
-                    values.push(value);
+                    if let Some(v) = vheap.as_mut() {
+                        v.push(value);
+                    } else if vlen < vbuf.len() {
+                        vbuf[vlen] = value;
+                        vlen += 1;
+                    } else {
+                        let mut v = Vec::with_capacity(16);
+                        v.extend_from_slice(&vbuf);
+                        v.push(value);
+                        vheap = Some(v);
+                    }
                 }
-                self.construct(ty, ctor, &values)
+                let slice = match vheap.as_deref() {
+                    Some(v) => v,
+                    None => &vbuf[..vlen],
+                };
+                self.construct(ty, ctor, slice)
             }
             Res::PrimBytes(which) => {
                 let arg_ty = self.adjusted_ty(children[1]);
@@ -6866,7 +7036,7 @@ impl<'a> Lower<'a> {
                 fp
             } else if matches!(trait_path, "core::fmt::Display" | "core::fmt::Debug")
                 && self.world.tys.kind(cur_inner) == K::Adt
-                && self.world.path(self.world.tys.a(cur_inner)) == "alloc::borrow::Cow"
+                && self.world.path_small(self.world.tys.a(cur_inner)) == "alloc::borrow::Cow"
                 && let Some(fp) = self.fmt_cow_str_thunk(cur_inner, fmt_method, trait_def, arg_node)?
             {
                 fp
@@ -7042,7 +7212,7 @@ impl<'a> Lower<'a> {
                         continue;
                     }
                 }
-                if self.world.path(*method_def) == "core::any::Any::type_id" {
+                if self.world.path_eq(*method_def, "core::any::Any::type_id") {
                     let tid_fn = self.ensure_any_type_id_fn(concrete_ty);
                     relocs.push(Reloc {
                         offset: ((3 + slot) * 8) as u32,
@@ -7051,9 +7221,29 @@ impl<'a> Lower<'a> {
                     });
                     continue;
                 }
+                if self.world.path_eq(*method_def, "core::fmt::Debug::fmt") {
+                    let need_thunk = match self.world.resolve_trait_call(*method_def, &[concrete_ty]) {
+                        Some((impl_fn, rlist)) => {
+                            let rargs = self.world.tys.tuple(&rlist);
+                            self.world.ext.def_src.contains_key(&impl_fn) && self.world.ext_mono(impl_fn, rargs).is_none()
+                        }
+                        None => true,
+                    };
+                    if need_thunk && let Some(tid) = self.fmt_debug_thunk_fn(concrete_ty, node)? {
+                        relocs.push(Reloc {
+                            offset: ((3 + slot) * 8) as u32,
+                            target: SymbolRef::Func(tid),
+                            addend: 0,
+                        });
+                        continue;
+                    }
+                }
                 if self.world.tys.kind(concrete_ty) == K::Adt
-                    && self.world.path(self.world.tys.a(concrete_ty)) == "alloc::io::buffered::bufwriter::BufWriter"
-                    && matches!(self.world.path(trait_def).as_str(), "std::io::Write" | "core::io::write::Write")
+                    && self.world.path_small(self.world.tys.a(concrete_ty)) == "alloc::io::buffered::bufwriter::BufWriter"
+                    && matches!(
+                        self.world.path_small(trait_def).as_str(),
+                        "std::io::Write" | "core::io::write::Write"
+                    )
                     && let Some((inner_off, inner_ty)) = self.field_offset_by_name(concrete_ty, "inner")?
                 {
                     let mname = self.world.name(*method_def).to_string();
@@ -11905,7 +12095,7 @@ impl<'a> Lower<'a> {
             if self.world.prelude_def("Vec", true) == Some(adt) {
                 break;
             }
-            let apath = self.world.path(adt);
+            let apath = self.world.path_small(adt);
             let fname = if self.world.prelude_def("String", true) == Some(adt) {
                 "vec"
             } else if matches!(
@@ -11999,7 +12189,7 @@ impl<'a> Lower<'a> {
             return Ok(None);
         }
         let adt = self.world.tys.a(ty);
-        if self.world.path(adt) != "alloc::collections::vec_deque::VecDeque" {
+        if self.world.path_small(adt) != "alloc::collections::vec_deque::VecDeque" {
             return Ok(None);
         }
         let Some(&elem_ty) = self.world.tys.args_of(ty).first() else {
@@ -12098,7 +12288,7 @@ impl<'a> Lower<'a> {
         }
         if matches!(target_kind, K::Slice | K::Str)
             && self.world.tys.kind(cur_ty) == K::Adt
-            && self.world.path(self.world.tys.a(cur_ty)) == "alloc::borrow::Cow"
+            && self.world.path_small(self.world.tys.a(cur_ty)) == "alloc::borrow::Cow"
         {
             let cow_ref_ty = self.world.tys.reference(cur_ty, false);
             if let Some((ptr, len, _)) = self.extract_slice_pair(V::Scalar(addr), cow_ref_ty, cur_ty)? {
@@ -13676,12 +13866,14 @@ impl<'a> Lower<'a> {
         }
     }
 
-    fn arm_parts(&self, arm: u32) -> Vec<u32> {
-        self.src
-            .children(arm)
-            .into_iter()
-            .filter(|&c| self.src.kind(c) != N::Attr)
-            .collect()
+    fn arm_parts(&self, arm: u32) -> crate::syn::SmallChildren {
+        let mut out = crate::syn::SmallChildren::new();
+        for c in self.src.children(arm) {
+            if self.src.kind(c) != N::Attr {
+                out.push(c);
+            }
+        }
+        out
     }
 
     fn try_lower_match_switch(&mut self, arms: &[u32], place: Place, scrut_ty: Ty, ty: Ty, match_scope: usize) -> R<Option<V>> {

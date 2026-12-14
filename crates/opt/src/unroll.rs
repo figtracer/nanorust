@@ -66,254 +66,268 @@ struct RuntimePlan {
     latch_args: Vec<Value>,
 }
 
+type UnrollBuf = (Vec<u32>, Vec<bool>, Vec<Block>, Vec<Block>);
+
+thread_local! {
+    static UNROLL_SCRATCH: std::cell::RefCell<UnrollBuf> = const {
+        std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new(), Vec::new()))
+    };
+}
+
 fn runtime_unroll(body: &mut Body, cfg: &Cfg) -> bool {
-    let mut plans: Vec<RuntimePlan> = Vec::new();
-    let mut defined_in: Vec<u32> = vec![u32::MAX; body.values.len()];
-    for &block in &body.layout {
-        for &param in &body.blocks[block.index()].params {
-            defined_in[param.index()] = block.0;
-        }
-        for &inst in &body.blocks[block.index()].insts {
-            for &res in body.inst_results(inst) {
-                defined_in[res.index()] = block.0;
+    UNROLL_SCRATCH.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let (defined_in, used_outside, _, _) = &mut *guard;
+        let mut plans: Vec<RuntimePlan> = Vec::new();
+        defined_in.clear();
+        defined_in.resize(body.values.len(), u32::MAX);
+        for &block in &body.layout {
+            for &param in &body.blocks[block.index()].params {
+                defined_in[param.index()] = block.0;
             }
-        }
-    }
-    let mut used_outside = vec![false; body.blocks.len()];
-    for &header in &cfg.rpo {
-        if plans.len() >= RUNTIME_LOOPS_MAX {
-            break;
-        }
-        if header == body.entry()
-            || body.blocks[header.index()].catch
-            || body.blocks[header.index()].cold
-            || cfg.edges_in[header.index()] != 2
-        {
-            continue;
-        }
-        let preds = cfg.preds(header);
-        if preds.len() != 2 {
-            continue;
-        }
-        let (pre, latch) = match (cfg.dominates(header, preds[0]), cfg.dominates(header, preds[1])) {
-            (false, true) => (preds[0], preds[1]),
-            (true, false) => (preds[1], preds[0]),
-            _ => continue,
-        };
-        if latch == header
-            || body.blocks[latch.index()].catch
-            || body.blocks[latch.index()].cold
-            || cfg.edges_in[latch.index()] != 1
-            || !body.blocks[latch.index()].params.is_empty()
-        {
-            continue;
-        }
-        let Some(pre_term) = body.terminator(pre) else {
-            continue;
-        };
-        if matches!(body.insts[pre_term.index()], InstData::Invoke { .. }) {
-            continue;
-        }
-        let mut entry_call = None;
-        let mut entry_count = 0usize;
-        crate::cfg::for_each_successor(body, pre_term, |call| {
-            if body.block_call(call).block == header {
-                entry_call = Some(call);
-                entry_count += 1;
-            }
-        });
-        let Some(entry_call) = entry_call else {
-            continue;
-        };
-        if entry_count != 1 {
-            continue;
-        }
-        let Some(latch_term) = body.terminator(latch) else {
-            continue;
-        };
-        let InstData::Jump { dest: latch_dest } = body.insts[latch_term.index()] else {
-            continue;
-        };
-        if body.block_call(latch_dest).block != header {
-            continue;
-        }
-        let latch_insts = &body.blocks[latch.index()].insts;
-        if latch_insts.len() < 2 || latch_insts.len() - 1 > RUNTIME_BODY_INSTS_MAX {
-            continue;
-        }
-        let body_ok = latch_insts[..latch_insts.len() - 1].iter().all(|&inst| {
-            !matches!(
-                body.insts[inst.index()],
-                InstData::Call { .. }
-                    | InstData::TailCall { .. }
-                    | InstData::Invoke { .. }
-                    | InstData::AtomicLoad { .. }
-                    | InstData::AtomicStore { .. }
-                    | InstData::AtomicRmw { .. }
-                    | InstData::AtomicCas { .. }
-                    | InstData::Fence { .. }
-                    | InstData::Trap
-                    | InstData::Unreachable
-                    | InstData::Memcpy { .. }
-                    | InstData::Memmove { .. }
-                    | InstData::Memset { .. }
-                    | InstData::Arm { .. }
-                    | InstData::X86 { .. }
-            )
-        });
-        if !body_ok {
-            continue;
-        }
-        let Some(hdr_term) = body.terminator(header) else {
-            continue;
-        };
-        let InstData::Brif {
-            cond,
-            then_dest,
-            else_dest,
-        } = body.insts[hdr_term.index()]
-        else {
-            continue;
-        };
-        let (enter_on_true, exit_call) = if body.block_call(then_dest).block == latch && body.block_call(else_dest).block != latch {
-            (true, else_dest)
-        } else if body.block_call(else_dest).block == latch && body.block_call(then_dest).block != latch {
-            (false, then_dest)
-        } else {
-            continue;
-        };
-        let exit_block = body.block_call(exit_call).block;
-        if exit_block == header || exit_block == latch {
-            continue;
-        }
-        let Some(InstData::Icmp { cond: cc, args }) = def_data(body, cond) else {
-            continue;
-        };
-        let enter_cc = if enter_on_true { cc } else { invert_cc(cc) };
-        let hdr_params = &body.blocks[header.index()].params;
-        let latch_args = body.block_call_args(latch_dest).to_vec();
-        if hdr_params.len() != latch_args.len() {
-            continue;
-        }
-        let (iv, limit, is_ne) = match enter_cc {
-            IntCC::Ult => (args[0], args[1], false),
-            IntCC::Ugt => (args[1], args[0], false),
-            IntCC::Ne => {
-                if hdr_params.contains(&args[0]) {
-                    (args[0], args[1], true)
-                } else if hdr_params.contains(&args[1]) {
-                    (args[1], args[0], true)
-                } else {
-                    continue;
+            for &inst in &body.blocks[block.index()].insts {
+                for &res in body.inst_results(inst) {
+                    defined_in[res.index()] = block.0;
                 }
             }
-            _ => continue,
-        };
-        let Some(iv_index) = hdr_params.iter().position(|&p| p == iv) else {
-            continue;
-        };
-        let iv_ty = body.value_type(iv);
-        if !matches!(iv_ty, Type::I32 | Type::I64 | Type::Ptr) {
-            continue;
         }
-        let limit_blk = defined_in.get(limit.index()).copied().unwrap_or(u32::MAX);
-        if limit_blk == header.0 || limit_blk == latch.0 {
-            continue;
-        }
-        if limit_blk != u32::MAX && !cfg.dominates(Block(limit_blk), header) {
-            continue;
-        }
-        let step = match def_data(body, latch_args[iv_index]) {
-            Some(InstData::Binary {
-                op: BinaryOp::Iadd,
-                args: [a, b],
-            }) => {
-                if a == iv {
-                    iconst_of(body, b)
-                } else if b == iv {
-                    iconst_of(body, a)
-                } else {
-                    None
-                }
+        used_outside.clear();
+        used_outside.resize(body.blocks.len(), false);
+        for &header in &cfg.rpo {
+            if plans.len() >= RUNTIME_LOOPS_MAX {
+                break;
             }
-            _ => None,
-        };
-        let Some(step) = step.filter(|&s| (1..=64).contains(&s)) else {
-            continue;
-        };
-        let factor = if latch_insts.len() - 1 <= RUNTIME_BODY_INSTS_X4_MAX {
-            RUNTIME_UNROLL_FACTOR
-        } else {
-            2
-        };
-        let span = (factor as u128).saturating_mul(step);
-        if let Some(lim) = iconst_of(body, limit)
-            && lim < span
-        {
-            continue;
-        }
-        let hdr_insts = &body.blocks[header.index()].insts;
-        if !hdr_insts[..hdr_insts.len() - 1]
-            .iter()
-            .all(|&i| crate::util::is_pure(&body.insts[i.index()]))
-        {
-            continue;
-        }
-        let mut hdr_inst_res_used = false;
-        for &inst in latch_insts {
-            body.for_each_arg(inst, |v| {
-                if defined_in.get(v.index()).copied() == Some(header.0) && !hdr_params.contains(&v) {
-                    hdr_inst_res_used = true;
-                }
-            });
-        }
-        for &v in body.block_call_args(exit_call) {
-            if defined_in.get(v.index()).copied() == Some(header.0) && !hdr_params.contains(&v) {
-                hdr_inst_res_used = true;
-            }
-        }
-        if hdr_inst_res_used {
-            continue;
-        }
-        let mut escapes_loop = false;
-        for &other in &body.layout {
-            if other == header || other == latch {
+            if header == body.entry()
+                || body.blocks[header.index()].catch
+                || body.blocks[header.index()].cold
+                || cfg.edges_in[header.index()] != 2
+            {
                 continue;
             }
-            for &inst in &body.blocks[other.index()].insts {
+            let preds = cfg.preds(header);
+            if preds.len() != 2 {
+                continue;
+            }
+            let (pre, latch) = match (cfg.dominates(header, preds[0]), cfg.dominates(header, preds[1])) {
+                (false, true) => (preds[0], preds[1]),
+                (true, false) => (preds[1], preds[0]),
+                _ => continue,
+            };
+            if latch == header
+                || body.blocks[latch.index()].catch
+                || body.blocks[latch.index()].cold
+                || cfg.edges_in[latch.index()] != 1
+                || !body.blocks[latch.index()].params.is_empty()
+            {
+                continue;
+            }
+            let Some(pre_term) = body.terminator(pre) else {
+                continue;
+            };
+            if matches!(body.insts[pre_term.index()], InstData::Invoke { .. }) {
+                continue;
+            }
+            let mut entry_call = None;
+            let mut entry_count = 0usize;
+            crate::cfg::for_each_successor(body, pre_term, |call| {
+                if body.block_call(call).block == header {
+                    entry_call = Some(call);
+                    entry_count += 1;
+                }
+            });
+            let Some(entry_call) = entry_call else {
+                continue;
+            };
+            if entry_count != 1 {
+                continue;
+            }
+            let Some(latch_term) = body.terminator(latch) else {
+                continue;
+            };
+            let InstData::Jump { dest: latch_dest } = body.insts[latch_term.index()] else {
+                continue;
+            };
+            if body.block_call(latch_dest).block != header {
+                continue;
+            }
+            let latch_insts = &body.blocks[latch.index()].insts;
+            if latch_insts.len() < 2 || latch_insts.len() - 1 > RUNTIME_BODY_INSTS_MAX {
+                continue;
+            }
+            let body_ok = latch_insts[..latch_insts.len() - 1].iter().all(|&inst| {
+                !matches!(
+                    body.insts[inst.index()],
+                    InstData::Call { .. }
+                        | InstData::TailCall { .. }
+                        | InstData::Invoke { .. }
+                        | InstData::AtomicLoad { .. }
+                        | InstData::AtomicStore { .. }
+                        | InstData::AtomicRmw { .. }
+                        | InstData::AtomicCas { .. }
+                        | InstData::Fence { .. }
+                        | InstData::Trap
+                        | InstData::Unreachable
+                        | InstData::Memcpy { .. }
+                        | InstData::Memmove { .. }
+                        | InstData::Memset { .. }
+                        | InstData::Arm { .. }
+                        | InstData::X86 { .. }
+                )
+            });
+            if !body_ok {
+                continue;
+            }
+            let Some(hdr_term) = body.terminator(header) else {
+                continue;
+            };
+            let InstData::Brif {
+                cond,
+                then_dest,
+                else_dest,
+            } = body.insts[hdr_term.index()]
+            else {
+                continue;
+            };
+            let (enter_on_true, exit_call) = if body.block_call(then_dest).block == latch && body.block_call(else_dest).block != latch {
+                (true, else_dest)
+            } else if body.block_call(else_dest).block == latch && body.block_call(then_dest).block != latch {
+                (false, then_dest)
+            } else {
+                continue;
+            };
+            let exit_block = body.block_call(exit_call).block;
+            if exit_block == header || exit_block == latch {
+                continue;
+            }
+            let Some(InstData::Icmp { cond: cc, args }) = def_data(body, cond) else {
+                continue;
+            };
+            let enter_cc = if enter_on_true { cc } else { invert_cc(cc) };
+            let hdr_params = &body.blocks[header.index()].params;
+            let latch_args = body.block_call_args(latch_dest).to_vec();
+            if hdr_params.len() != latch_args.len() {
+                continue;
+            }
+            let (iv, limit, is_ne) = match enter_cc {
+                IntCC::Ult => (args[0], args[1], false),
+                IntCC::Ugt => (args[1], args[0], false),
+                IntCC::Ne => {
+                    if hdr_params.contains(&args[0]) {
+                        (args[0], args[1], true)
+                    } else if hdr_params.contains(&args[1]) {
+                        (args[1], args[0], true)
+                    } else {
+                        continue;
+                    }
+                }
+                _ => continue,
+            };
+            let Some(iv_index) = hdr_params.iter().position(|&p| p == iv) else {
+                continue;
+            };
+            let iv_ty = body.value_type(iv);
+            if !matches!(iv_ty, Type::I32 | Type::I64 | Type::Ptr) {
+                continue;
+            }
+            let limit_blk = defined_in.get(limit.index()).copied().unwrap_or(u32::MAX);
+            if limit_blk == header.0 || limit_blk == latch.0 {
+                continue;
+            }
+            if limit_blk != u32::MAX && !cfg.dominates(Block(limit_blk), header) {
+                continue;
+            }
+            let step = match def_data(body, latch_args[iv_index]) {
+                Some(InstData::Binary {
+                    op: BinaryOp::Iadd,
+                    args: [a, b],
+                }) => {
+                    if a == iv {
+                        iconst_of(body, b)
+                    } else if b == iv {
+                        iconst_of(body, a)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            let Some(step) = step.filter(|&s| (1..=64).contains(&s)) else {
+                continue;
+            };
+            let factor = if latch_insts.len() - 1 <= RUNTIME_BODY_INSTS_X4_MAX {
+                RUNTIME_UNROLL_FACTOR
+            } else {
+                2
+            };
+            let span = (factor as u128).saturating_mul(step);
+            if let Some(lim) = iconst_of(body, limit)
+                && lim < span
+            {
+                continue;
+            }
+            let hdr_insts = &body.blocks[header.index()].insts;
+            if !hdr_insts[..hdr_insts.len() - 1]
+                .iter()
+                .all(|&i| crate::util::is_pure(&body.insts[i.index()]))
+            {
+                continue;
+            }
+            let mut hdr_inst_res_used = false;
+            for &inst in latch_insts {
                 body.for_each_arg(inst, |v| {
-                    let d = defined_in.get(v.index()).copied().unwrap_or(u32::MAX);
-                    if d == header.0 || d == latch.0 {
-                        escapes_loop = true;
+                    if defined_in.get(v.index()).copied() == Some(header.0) && !hdr_params.contains(&v) {
+                        hdr_inst_res_used = true;
                     }
                 });
             }
+            for &v in body.block_call_args(exit_call) {
+                if defined_in.get(v.index()).copied() == Some(header.0) && !hdr_params.contains(&v) {
+                    hdr_inst_res_used = true;
+                }
+            }
+            if hdr_inst_res_used {
+                continue;
+            }
+            let mut escapes_loop = false;
+            for &other in &body.layout {
+                if other == header || other == latch {
+                    continue;
+                }
+                for &inst in &body.blocks[other.index()].insts {
+                    body.for_each_arg(inst, |v| {
+                        let d = defined_in.get(v.index()).copied().unwrap_or(u32::MAX);
+                        if d == header.0 || d == latch.0 {
+                            escapes_loop = true;
+                        }
+                    });
+                }
+            }
+            if escapes_loop || used_outside[header.index()] {
+                continue;
+            }
+            used_outside[header.index()] = true;
+            plans.push(RuntimePlan {
+                header,
+                body_blk: latch,
+                entry_call,
+                exit_call,
+                iv_index,
+                iv_ty,
+                limit,
+                step,
+                is_ne,
+                factor,
+                latch_args,
+            });
         }
-        if escapes_loop || used_outside[header.index()] {
-            continue;
+        if plans.is_empty() {
+            return false;
         }
-        used_outside[header.index()] = true;
-        plans.push(RuntimePlan {
-            header,
-            body_blk: latch,
-            entry_call,
-            exit_call,
-            iv_index,
-            iv_ty,
-            limit,
-            step,
-            is_ne,
-            factor,
-            latch_args,
-        });
-    }
-    if plans.is_empty() {
-        return false;
-    }
-    for plan in &plans {
-        apply_runtime(body, plan);
-    }
-    true
+        for plan in &plans {
+            apply_runtime(body, plan);
+        }
+        true
+    })
 }
 
 fn invert_cc(cc: IntCC) -> IntCC {
@@ -475,47 +489,64 @@ fn apply_runtime(body: &mut Body, plan: &RuntimePlan) {
 }
 
 fn find(body: &Body, cfg: &Cfg) -> Option<Plan> {
-    let mut plans: Vec<Plan> = Vec::new();
-    for header in &cfg.rpo {
-        let latches: Vec<Block> = cfg
-            .preds(*header)
-            .iter()
-            .copied()
-            .filter(|pred| cfg.dominates(*header, *pred))
-            .collect();
-        if latches.is_empty() || body.blocks[header.index()].catch {
-            continue;
-        }
-        let mut in_loop = vec![false; body.blocks.len()];
-        in_loop[header.index()] = true;
-        let mut blocks = vec![*header];
-        let mut work = latches.clone();
-        while let Some(block) = work.pop() {
-            if in_loop[block.index()] {
+    UNROLL_SCRATCH.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let (_, in_loop, latches, work) = &mut *guard;
+        let mut plans: Vec<Plan> = Vec::new();
+        in_loop.clear();
+        in_loop.resize(body.blocks.len(), false);
+        for &header in &cfg.rpo {
+            if body.blocks[header.index()].catch {
                 continue;
             }
-            in_loop[block.index()] = true;
-            blocks.push(block);
-            work.extend(cfg.preds(block).iter().copied().filter(|pred| !in_loop[pred.index()]));
-        }
-        let size: usize = blocks.iter().map(|block| body.blocks[block.index()].insts.len()).sum();
-        if size > UNROLLED_INSTS_MAX {
-            continue;
-        }
-        if let Some(plan) = plan_loop(body, cfg, *header, &latches, blocks, &in_loop) {
-            let limit = if has_iv_branch(body, &plan) {
-                UNROLLED_INSTS_MAX * 2
-            } else {
-                UNROLLED_INSTS_MAX
-            };
-            let unrolled = size * plan.trips as usize;
-            if unrolled <= limit {
-                plans.push(plan);
+            latches.clear();
+            for &pred in cfg.preds(header) {
+                if cfg.dominates(header, pred) {
+                    latches.push(pred);
+                }
+            }
+            if latches.is_empty() {
+                continue;
+            }
+            in_loop[header.index()] = true;
+            let mut blocks = vec![header];
+            work.clear();
+            work.extend_from_slice(latches);
+            while let Some(block) = work.pop() {
+                if in_loop[block.index()] {
+                    continue;
+                }
+                in_loop[block.index()] = true;
+                blocks.push(block);
+                for &pred in cfg.preds(block) {
+                    if !in_loop[pred.index()] {
+                        work.push(pred);
+                    }
+                }
+            }
+            let size: usize = blocks.iter().map(|block| body.blocks[block.index()].insts.len()).sum();
+            let mut plan_opt = None;
+            if size <= UNROLLED_INSTS_MAX {
+                plan_opt = plan_loop(body, cfg, header, latches, blocks.clone(), in_loop);
+            }
+            for &b in &blocks {
+                in_loop[b.index()] = false;
+            }
+            if let Some(plan) = plan_opt {
+                let limit = if has_iv_branch(body, &plan) {
+                    UNROLLED_INSTS_MAX * 2
+                } else {
+                    UNROLLED_INSTS_MAX
+                };
+                let unrolled = size * plan.trips as usize;
+                if unrolled <= limit {
+                    plans.push(plan);
+                }
             }
         }
-    }
-    plans.sort_by_key(|plan| plan.blocks.len());
-    plans.into_iter().next()
+        plans.sort_by_key(|plan| plan.blocks.len());
+        plans.into_iter().next()
+    })
 }
 
 fn dead_end(body: &Body, block: Block) -> bool {
@@ -826,7 +857,7 @@ fn split_shared_tail(body: &mut Body) -> bool {
         orig_extra.push(v);
         clone_extra.push(value_map.get(v.index()).copied().flatten().unwrap_or(v));
     }
-    let mut repl = crate::util::Repl::new(body);
+    let mut repl = crate::util::borrow_repl(body);
     for (old, fresh) in pairs {
         repl.set(old, fresh);
     }
@@ -848,7 +879,7 @@ fn split_shared_tail(body: &mut Body) -> bool {
             orig_exit_extra.push(v);
             clone_exit_extra.push(value_map.get(v.index()).copied().flatten().unwrap_or(v));
         }
-        let mut exit_repl = crate::util::Repl::new(body);
+        let mut exit_repl = crate::util::borrow_repl(body);
         for (old, fresh) in exit_pairs {
             exit_repl.set(old, fresh);
         }
@@ -1154,7 +1185,7 @@ fn apply(body: &mut Body, plan: &Plan) {
         let term = body.terminator(plan.header).expect("header terminator");
         body.insts[term.index()] = InstData::Jump { dest: plan.exit_call };
     } else {
-        let mut repl = crate::util::Repl::new(body);
+        let mut repl = crate::util::borrow_repl(body);
         for (from, to) in last_values.iter().enumerate() {
             if let Some(to) = to
                 && from != to.index()

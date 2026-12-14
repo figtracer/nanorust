@@ -1654,17 +1654,29 @@ fn tag_u64(bytes: &[u8]) -> u64 {
 }
 
 #[cfg(target_os = "linux")]
+enum RelocatedWork {
+    Raw {
+        _src_file: fs::File,
+        dst_file: std::sync::Mutex<Option<fs::File>>,
+        src_fd: i32,
+        dst_fd: i32,
+        extents: Vec<(i64, i64)>,
+    },
+    Lz4 {
+        src_file: std::sync::Mutex<Option<fs::File>>,
+        disk_len: u64,
+        expected_len: u64,
+    },
+}
+
+#[cfg(target_os = "linux")]
 struct RelocatedFileJob<'a> {
     spec_idx: usize,
-    _src_file: fs::File,
-    dst_file: std::sync::Mutex<Option<fs::File>>,
-    src_fd: i32,
-    dst_fd: i32,
     staging: PathBuf,
     offsets: &'a [u64],
-    extents: Vec<(i64, i64)>,
     mode: u32,
     done_ok: AtomicBool,
+    work: RelocatedWork,
 }
 
 #[cfg(target_os = "linux")]
@@ -1703,33 +1715,71 @@ impl<'a> RelocatedBatch<'a> {
             let Some(job) = self.files.get(idx) else {
                 return;
             };
-            let stopped = AtomicBool::new(false);
-            let failed = AtomicBool::new(false);
-            for &(start, end) in &job.extents {
-                if abort.load(Ordering::Relaxed) || stopped.load(Ordering::Relaxed) || failed.load(Ordering::Relaxed) {
-                    break;
+            match &job.work {
+                RelocatedWork::Raw {
+                    dst_file,
+                    src_fd,
+                    dst_fd,
+                    extents,
+                    ..
+                } => {
+                    let stopped = AtomicBool::new(false);
+                    let failed = AtomicBool::new(false);
+                    for &(start, end) in extents {
+                        if abort.load(Ordering::Relaxed) || stopped.load(Ordering::Relaxed) || failed.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        copy_extent_linux(*src_fd, *dst_fd, start, end, Some(abort), &stopped, &failed);
+                    }
+                    if !abort.load(Ordering::Relaxed)
+                        && !stopped.load(Ordering::Relaxed)
+                        && !failed.load(Ordering::Relaxed)
+                        && let Ok(mut guard) = dst_file.lock()
+                        && let Some(mut file) = guard.take()
+                    {
+                        let ok = patch_file_offsets(&mut file, job.offsets, &self.sentinel_bytes, &self.alias_bytes).is_ok()
+                            && file.set_permissions(fs::Permissions::from_mode(job.mode)).is_ok();
+                        if ok {
+                            job.done_ok.store(true, Ordering::Release);
+                        } else {
+                            drop(file);
+                            let _ = fs::remove_file(&job.staging);
+                        }
+                    } else {
+                        if let Ok(mut guard) = dst_file.lock() {
+                            let _ = guard.take();
+                        }
+                        let _ = fs::remove_file(&job.staging);
+                    }
                 }
-                copy_extent_linux(job.src_fd, job.dst_fd, start, end, Some(abort), &stopped, &failed);
-            }
-            if !abort.load(Ordering::Relaxed)
-                && !stopped.load(Ordering::Relaxed)
-                && !failed.load(Ordering::Relaxed)
-                && let Ok(mut guard) = job.dst_file.lock()
-                && let Some(mut dst_file) = guard.take()
-            {
-                let ok = patch_file_offsets(&mut dst_file, job.offsets, &self.sentinel_bytes, &self.alias_bytes).is_ok()
-                    && dst_file.set_permissions(fs::Permissions::from_mode(job.mode)).is_ok();
-                if ok {
-                    job.done_ok.store(true, Ordering::Release);
-                } else {
-                    drop(dst_file);
-                    let _ = fs::remove_file(&job.staging);
+                RelocatedWork::Lz4 {
+                    src_file,
+                    disk_len,
+                    expected_len,
+                } => {
+                    let mut ok = false;
+                    if !abort.load(Ordering::Relaxed)
+                        && let Ok(mut guard) = src_file.lock()
+                        && let Some(mut file) = guard.take()
+                    {
+                        let mut frame = Vec::with_capacity(usize::try_from(*disk_len).unwrap_or(0));
+                        if file.read_to_end(&mut frame).is_ok()
+                            && !abort.load(Ordering::Relaxed)
+                            && let Ok(mut decoded) = nanorust::lz4::decompress_frame(&frame)
+                            && (decoded.len() as u64 == *expected_len || *disk_len == *expected_len)
+                            && !abort.load(Ordering::Relaxed)
+                            && patch_in_memory(&mut decoded, job.offsets, &self.sentinel_bytes, &self.alias_bytes).is_ok()
+                            && let Ok(mut dst) = fs::OpenOptions::new().create_new(true).write(true).open(&job.staging)
+                        {
+                            ok = dst.write_all(&decoded).is_ok() && dst.set_permissions(fs::Permissions::from_mode(job.mode)).is_ok();
+                        }
+                    }
+                    if ok && !abort.load(Ordering::Relaxed) {
+                        job.done_ok.store(true, Ordering::Release);
+                    } else {
+                        let _ = fs::remove_file(&job.staging);
+                    }
                 }
-            } else {
-                if let Ok(mut guard) = job.dst_file.lock() {
-                    let _ = guard.take();
-                }
-                let _ = fs::remove_file(&job.staging);
             }
         }
     }
@@ -1739,7 +1789,9 @@ impl<'a> RelocatedBatch<'a> {
             if !aborted && job.done_ok.load(Ordering::Acquire) {
                 self.ready_aliases[job.spec_idx] = Some(self.alias_path.clone());
             } else {
-                if let Ok(mut guard) = job.dst_file.lock() {
+                if let RelocatedWork::Raw { dst_file, .. } = &job.work
+                    && let Ok(mut guard) = dst_file.lock()
+                {
                     let _ = guard.take();
                 }
                 let _ = fs::remove_file(&job.staging);
@@ -2703,21 +2755,19 @@ impl Store {
             let src_meta = src_file.metadata().ok()?;
             let size = src_meta.len();
             if file_starts_with_lz4(&mut src_file).ok()? {
-                let mut frame = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
-                src_file.read_to_end(&mut frame).ok()?;
-                let mut decoded = nanorust::lz4::decompress_frame(&frame).ok()?;
-                if decoded.len() as u64 != *expected_len && size != *expected_len {
-                    return None;
-                }
-                patch_in_memory(&mut decoded, offsets, &sentinel_bytes, &alias_bytes).ok()?;
                 let mode = if *executable { 0o755 } else { 0o644 };
-                let mut dst_file = fs::OpenOptions::new().create_new(true).write(true).open(staging).ok()?;
-                if dst_file.write_all(&decoded).is_err() || dst_file.set_permissions(fs::Permissions::from_mode(mode)).is_err() {
-                    drop(dst_file);
-                    let _ = fs::remove_file(staging);
-                    return None;
-                }
-                return Some(PrepItem::Ready(spec_idx));
+                return Some(PrepItem::Job(RelocatedFileJob {
+                    spec_idx,
+                    staging: staging.clone(),
+                    offsets,
+                    mode,
+                    done_ok: AtomicBool::new(false),
+                    work: RelocatedWork::Lz4 {
+                        src_file: std::sync::Mutex::new(Some(src_file)),
+                        disk_len: size,
+                        expected_len: *expected_len,
+                    },
+                }));
             }
             if size != *expected_len {
                 return None;
@@ -2783,18 +2833,20 @@ impl Store {
             }
             Some(PrepItem::Job(RelocatedFileJob {
                 spec_idx,
-                _src_file: src_file,
-                dst_file: std::sync::Mutex::new(Some(dst_file)),
-                src_fd,
-                dst_fd,
                 staging: staging.clone(),
                 offsets,
-                extents,
                 mode,
                 done_ok: AtomicBool::new(false),
+                work: RelocatedWork::Raw {
+                    _src_file: src_file,
+                    dst_file: std::sync::Mutex::new(Some(dst_file)),
+                    src_fd,
+                    dst_fd,
+                    extents,
+                },
             }))
         };
-        let prepped: Vec<Option<PrepItem<'a>>> = if order.len() <= 2 {
+        let prepped: Vec<Option<PrepItem<'a>>> = if order.len() <= 1 {
             order.iter().map(|&idx| prep_one(idx)).collect()
         } else {
             let workers = crate::noop::max_workers().min(order.len());
@@ -3143,31 +3195,33 @@ impl Store {
                                 if !st.is_file() {
                                     continue;
                                 }
-                                if st.size != view.size(index) {
-                                    let blob_path = self.layout.blob(&digest);
-                                    if peek_blob_uncompressed_len(&blob_path).ok() != Some(view.size(index)) {
-                                        continue;
+                                let blob_path = self.layout.blob(&digest);
+                                let maybe_lz4 = st.size != view.size(index)
+                                    || fs::File::open(&blob_path)
+                                        .ok()
+                                        .and_then(|mut file| file_starts_with_lz4(&mut file).ok())
+                                        .unwrap_or(false);
+                                if !maybe_lz4 {
+                                    if executable && (st.mode & 0o111) == 0 {
+                                        let _ = bfd.chmod_cstr(&blob_rel, 0o555);
                                     }
-                                }
-                                if executable && (st.mode & 0o111) == 0 {
-                                    let _ = bfd.chmod_cstr(&blob_rel, 0o555);
-                                }
-                                let rel = view.path(index);
-                                let (dst_dir, dst_rel) = match rel.iter().rposition(|&b| b == b'/') {
-                                    Some(pos) => match parent_fds_ref.binary_search_by_key(&&rel[..pos], |entry| entry.0) {
-                                        Ok(pidx) => (&parent_fds_ref[pidx].1, &rel[pos + 1..]),
-                                        Err(_) => (tfd, rel),
-                                    },
-                                    None => (tfd, rel),
-                                };
-                                if DirFd::prep_cstr(dst_rel, &mut cbuf) {
-                                    match dst_dir.link_from_cstr(bfd, &blob_rel, &cbuf) {
-                                        Ok(()) => {
-                                            local_hydrated += 1;
-                                            continue;
+                                    let rel = view.path(index);
+                                    let (dst_dir, dst_rel) = match rel.iter().rposition(|&b| b == b'/') {
+                                        Some(pos) => match parent_fds_ref.binary_search_by_key(&&rel[..pos], |entry| entry.0) {
+                                            Ok(pidx) => (&parent_fds_ref[pidx].1, &rel[pos + 1..]),
+                                            Err(_) => (tfd, rel),
+                                        },
+                                        None => (tfd, rel),
+                                    };
+                                    if DirFd::prep_cstr(dst_rel, &mut cbuf) {
+                                        match dst_dir.link_from_cstr(bfd, &blob_rel, &cbuf) {
+                                            Ok(()) => {
+                                                local_hydrated += 1;
+                                                continue;
+                                            }
+                                            Err(EEXIST) => continue,
+                                            Err(_) => {}
                                         }
-                                        Err(EEXIST) => continue,
-                                        Err(_) => {}
                                     }
                                 }
                             }

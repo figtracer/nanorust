@@ -2,6 +2,7 @@ use crate::cfg::Cfg;
 use crate::util::{def_data, iconst_of};
 use nanorust_ir::{BinaryOp, Block, Body, Callee, CastOp, FuncId, InstData, Linkage, Module, Type, Value};
 use nanorust_sim_core::{Canary, armed};
+use std::cell::RefCell;
 
 pub const ROOT_CHAIN_MAX: u32 = 16;
 pub const NO_OWNER: u32 = u32::MAX;
@@ -164,8 +165,57 @@ pub struct Memory {
     data_entries: Vec<(u32, u32, bool)>,
 }
 
-fn resolve_body_datas(module: &Module, body: &Body, cfg: &Cfg) -> Vec<(u32, u32, bool)> {
-    let mut entries: Vec<(u32, u32, bool)> = Vec::new();
+struct AliasScratch {
+    alloc_vals: Vec<(Value, u32)>,
+    captured: Vec<bool>,
+}
+
+impl AliasScratch {
+    const fn new() -> Self {
+        Self {
+            alloc_vals: Vec::new(),
+            captured: Vec::new(),
+        }
+    }
+}
+
+pub struct PooledMemory {
+    memory: Option<Memory>,
+}
+
+impl std::ops::Deref for PooledMemory {
+    type Target = Memory;
+    fn deref(&self) -> &Memory {
+        self.memory.as_ref().expect("pooled memory")
+    }
+}
+
+impl Drop for PooledMemory {
+    fn drop(&mut self) {
+        if let Some(memory) = self.memory.take() {
+            let _ = MEMORY_POOL.try_with(|pool| {
+                let mut pool = pool.borrow_mut();
+                if pool.len() < 4 {
+                    pool.push(memory);
+                }
+            });
+        }
+    }
+}
+
+thread_local! {
+    static MEMORY_POOL: RefCell<Vec<Memory>> = const { RefCell::new(Vec::new()) };
+    static ALIAS_SCRATCH: RefCell<AliasScratch> = const { RefCell::new(AliasScratch::new()) };
+}
+
+pub fn borrow_memory(module: &Module, body: &Body, cfg: &Cfg, noalias: &[Option<u32>], nocapture: &[u64]) -> PooledMemory {
+    let mut memory = MEMORY_POOL.with(|pool| pool.borrow_mut().pop()).unwrap_or_else(Memory::empty);
+    memory.analyze_into(module, body, cfg, noalias, nocapture);
+    PooledMemory { memory: Some(memory) }
+}
+
+fn resolve_body_datas_into(module: &Module, body: &Body, cfg: &Cfg, entries: &mut Vec<(u32, u32, bool)>) {
+    entries.clear();
     for &block in &cfg.rpo {
         for &inst in &body.blocks[block.index()].insts {
             if let InstData::DataAddr { data, .. } = body.insts[inst.index()] {
@@ -185,7 +235,7 @@ fn resolve_body_datas(module: &Module, body: &Body, cfg: &Cfg) -> Vec<(u32, u32,
     if entries.len() > 8 {
         entries.sort_unstable_by_key(|&(id, _, _)| id);
         entries.dedup_by_key(|e| e.0);
-        for entry in &mut entries {
+        for entry in entries.iter_mut() {
             if entry.1 == 0 && !entry.2 {
                 let resolved = module.resolve_data_alias(nanorust_ir::DataId(entry.0));
                 entry.1 = resolved.0;
@@ -193,7 +243,6 @@ fn resolve_body_datas(module: &Module, body: &Body, cfg: &Cfg) -> Vec<(u32, u32,
             }
         }
     }
-    entries
 }
 
 pub(crate) struct LoopMemoryBase {
@@ -211,64 +260,89 @@ pub(crate) struct LoopMemoryBase {
 }
 
 impl LoopMemoryBase {
-    pub(crate) fn new(
+    pub(crate) const fn empty() -> Self {
+        Self {
+            slot_owner: Vec::new(),
+            alloc_owner: Vec::new(),
+            alloc_escaped: Vec::new(),
+            entry_param: Vec::new(),
+            entry_noalias: Vec::new(),
+            data_entries: Vec::new(),
+            noalias_owner_base: Vec::new(),
+            noalias_base_captured: 0,
+            noalias_block_captured: Vec::new(),
+            noalias_block_call_arg: Vec::new(),
+            noalias_wide: false,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn rebuild(
+        &mut self,
         module: &Module,
         body: &Body,
         cfg: &Cfg,
         noalias: &[Option<u32>],
         nocapture: &[u64],
-        slot_owner: Vec<u32>,
+        slot_owner: &[u32],
         has_any_escape: bool,
-    ) -> LoopMemoryBase {
-        let (alloc_owner, alloc_escaped) = alloc_owners(module, body, cfg);
-        let has_allocs = !alloc_owner.is_empty();
+    ) {
+        self.slot_owner.clear();
+        self.slot_owner.extend_from_slice(slot_owner);
+        alloc_owners_into(module, body, cfg, &mut self.alloc_owner, &mut self.alloc_escaped);
+        let has_allocs = !self.alloc_owner.is_empty();
         let has_noalias = noalias.iter().any(|x| x.is_some());
-        let (entry_param, entry_noalias) = if has_noalias || has_any_escape || has_allocs {
-            entry_param_owners(body, cfg, noalias, has_allocs)
+        if has_noalias || has_any_escape || has_allocs {
+            entry_param_owners_into(body, cfg, noalias, has_allocs, &mut self.entry_param, &mut self.entry_noalias);
         } else {
-            (Vec::new(), Vec::new())
-        };
-        let data_entries = resolve_body_datas(module, body, cfg);
+            self.entry_param.clear();
+            self.entry_noalias.clear();
+        }
+        resolve_body_datas_into(module, body, cfg, &mut self.data_entries);
         let entry = body.entry();
         let param_count = body.blocks[entry.index()].params.len();
-        let (noalias_owner_base, noalias_base_captured, noalias_block_captured, noalias_block_call_arg, noalias_wide) = if !has_noalias {
-            (Vec::new(), 0, Vec::new(), Vec::new(), false)
+        if !has_noalias {
+            self.noalias_owner_base.clear();
+            self.noalias_base_captured = 0;
+            self.noalias_block_captured.clear();
+            self.noalias_block_call_arg.clear();
+            self.noalias_wide = false;
         } else if param_count > 64 {
-            (Vec::new(), 0, Vec::new(), Vec::new(), true)
+            self.noalias_owner_base.clear();
+            self.noalias_base_captured = 0;
+            self.noalias_block_captured.clear();
+            self.noalias_block_call_arg.clear();
+            self.noalias_wide = true;
         } else {
-            let (base, base_cap, block_cap, block_call) = noalias_owners_precomputed(body, cfg, noalias, nocapture);
-            (base, base_cap, block_cap, block_call, false)
-        };
-        LoopMemoryBase {
-            slot_owner,
-            alloc_owner,
-            alloc_escaped,
-            entry_param,
-            entry_noalias,
-            data_entries,
-            noalias_owner_base,
-            noalias_base_captured,
-            noalias_block_captured,
-            noalias_block_call_arg,
-            noalias_wide,
+            self.noalias_base_captured = noalias_owners_precomputed_into(
+                body,
+                cfg,
+                noalias,
+                nocapture,
+                &mut self.noalias_owner_base,
+                &mut self.noalias_block_captured,
+                &mut self.noalias_block_call_arg,
+            );
+            self.noalias_wide = false;
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn for_loop(
+    pub(crate) fn for_loop_into(
         &self,
-        escaped: Vec<bool>,
+        escaped: &[bool],
         reaches: &[bool],
         in_loop: &[bool],
         body: &Body,
         cfg: &Cfg,
         noalias: &[Option<u32>],
         nocapture: &[u64],
-    ) -> Memory {
-        let owner = if self.noalias_wide {
-            noalias_owners_scoped(body, cfg, noalias, Some(reaches), Some(in_loop), nocapture)
+        out: &mut Memory,
+    ) {
+        if self.noalias_wide {
+            noalias_owners_scoped_into(body, cfg, noalias, Some(reaches), Some(in_loop), nocapture, &mut out.owner);
         } else if self.noalias_owner_base.is_empty() {
-            Vec::new()
+            out.owner.clear();
         } else {
             let mut captured = self.noalias_base_captured;
             if !armed(Canary::OptNoAlias) {
@@ -284,99 +358,83 @@ impl LoopMemoryBase {
             } else {
                 captured = 0;
             }
+            out.owner.clear();
             if captured == 0 {
-                self.noalias_owner_base.clone()
+                out.owner.extend_from_slice(&self.noalias_owner_base);
             } else {
-                self.noalias_owner_base
-                    .iter()
-                    .map(|&idx| {
-                        if idx != NO_OWNER && ((captured >> idx) & 1) != 0 {
-                            NO_OWNER
-                        } else {
-                            idx
-                        }
-                    })
-                    .collect()
+                out.owner.extend(self.noalias_owner_base.iter().map(|&idx| {
+                    if idx != NO_OWNER && ((captured >> idx) & 1) != 0 {
+                        NO_OWNER
+                    } else {
+                        idx
+                    }
+                }));
             }
-        };
-        Memory {
-            escaped,
-            slot_owner: self.slot_owner.clone(),
-            owner,
-            alloc_owner: self.alloc_owner.clone(),
-            alloc_escaped: self.alloc_escaped.clone(),
-            entry_param: self.entry_param.clone(),
-            entry_noalias: self.entry_noalias.clone(),
-            data_entries: self.data_entries.clone(),
         }
+        out.escaped.clear();
+        out.escaped.extend_from_slice(escaped);
+        out.slot_owner.clear();
+        out.slot_owner.extend_from_slice(&self.slot_owner);
+        out.alloc_owner.clear();
+        out.alloc_owner.extend_from_slice(&self.alloc_owner);
+        out.alloc_escaped.clear();
+        out.alloc_escaped.extend_from_slice(&self.alloc_escaped);
+        out.entry_param.clear();
+        out.entry_param.extend_from_slice(&self.entry_param);
+        out.entry_noalias.clear();
+        out.entry_noalias.extend_from_slice(&self.entry_noalias);
+        out.data_entries.clear();
+        out.data_entries.extend_from_slice(&self.data_entries);
     }
 }
 
 impl Memory {
-    pub fn new_nc(module: &Module, body: &Body, cfg: &Cfg, noalias: &[Option<u32>], nocapture: &[u64]) -> Memory {
-        let (slot_owner, escaped) = escapes_with_owners_nc(body, cfg, nocapture, &mut |_, _| {}, &mut |_, _| {});
-        let (alloc_owner, alloc_escaped) = alloc_owners(module, body, cfg);
-        let has_allocs = !alloc_owner.is_empty();
-        let has_noalias = noalias.iter().any(|x| x.is_some());
-        let has_escaped = escaped.iter().any(|&e| e);
-        let (entry_param, entry_noalias) = if has_noalias || has_escaped || has_allocs {
-            entry_param_owners(body, cfg, noalias, has_allocs)
-        } else {
-            (Vec::new(), Vec::new())
-        };
-        let data_entries = resolve_body_datas(module, body, cfg);
-        let owner = if has_noalias {
-            noalias_owners(body, cfg, noalias)
-        } else {
-            Vec::new()
-        };
+    pub const fn empty() -> Memory {
         Memory {
-            escaped,
-            slot_owner,
-            owner,
-            alloc_owner,
-            alloc_escaped,
-            entry_param,
-            entry_noalias,
-            data_entries,
+            escaped: Vec::new(),
+            slot_owner: Vec::new(),
+            owner: Vec::new(),
+            alloc_owner: Vec::new(),
+            alloc_escaped: Vec::new(),
+            entry_param: Vec::new(),
+            entry_noalias: Vec::new(),
+            data_entries: Vec::new(),
+        }
+    }
+
+    pub fn analyze_into(&mut self, module: &Module, body: &Body, cfg: &Cfg, noalias: &[Option<u32>], nocapture: &[u64]) {
+        escapes_with_owners_nc_into(
+            body,
+            cfg,
+            nocapture,
+            &mut |_, _| {},
+            &mut |_, _| {},
+            &mut self.slot_owner,
+            &mut self.escaped,
+        );
+        alloc_owners_into(module, body, cfg, &mut self.alloc_owner, &mut self.alloc_escaped);
+        let has_allocs = !self.alloc_owner.is_empty();
+        let has_noalias = noalias.iter().any(|x| x.is_some());
+        let has_escaped = self.escaped.iter().any(|&e| e);
+        if has_noalias || has_escaped || has_allocs {
+            entry_param_owners_into(body, cfg, noalias, has_allocs, &mut self.entry_param, &mut self.entry_noalias);
+        } else {
+            self.entry_param.clear();
+            self.entry_noalias.clear();
+        }
+        resolve_body_datas_into(module, body, cfg, &mut self.data_entries);
+        if has_noalias {
+            noalias_owners_scoped_into(body, cfg, noalias, None, None, &[], &mut self.owner);
+        } else {
+            self.owner.clear();
         }
     }
 
     #[allow(dead_code)]
-    pub fn with_loop_scope(
-        escaped: Vec<bool>,
-        reaches: &[bool],
-        module: &Module,
-        body: &Body,
-        cfg: &Cfg,
-        noalias: &[Option<u32>],
-    ) -> Memory {
-        let (slot_owner, _) = slot_owners(body, cfg);
-        let (alloc_owner, alloc_escaped) = alloc_owners(module, body, cfg);
-        let has_allocs = !alloc_owner.is_empty();
-        let has_noalias = noalias.iter().any(|x| x.is_some());
-        let has_escaped = escaped.iter().any(|&e| e);
-        let (entry_param, entry_noalias) = if has_noalias || has_escaped || has_allocs {
-            entry_param_owners(body, cfg, noalias, has_allocs)
-        } else {
-            (Vec::new(), Vec::new())
-        };
-        let data_entries = resolve_body_datas(module, body, cfg);
-        let owner = if has_noalias {
-            noalias_owners_scoped(body, cfg, noalias, Some(reaches), None, &[])
-        } else {
-            Vec::new()
-        };
-        Memory {
-            escaped,
-            slot_owner,
-            owner,
-            alloc_owner,
-            alloc_escaped,
-            entry_param,
-            entry_noalias,
-            data_entries,
-        }
+    pub fn new_nc(module: &Module, body: &Body, cfg: &Cfg, noalias: &[Option<u32>], nocapture: &[u64]) -> Memory {
+        let mut memory = Memory::empty();
+        memory.analyze_into(module, body, cfg, noalias, nocapture);
+        memory
     }
 
     #[inline]
@@ -568,8 +626,9 @@ fn add_sub_owner(a: u32, b: u32, is_add: bool) -> u32 {
     }
 }
 
-fn init_owner_lattice(body: &Body, cfg: &Cfg) -> Vec<u32> {
-    let mut owner = vec![NONE; body.values.len()];
+fn init_owner_lattice_into(body: &Body, cfg: &Cfg, owner: &mut Vec<u32>) {
+    owner.clear();
+    owner.resize(body.values.len(), NONE);
     let entry = body.entry();
     for &block in &cfg.rpo {
         if block == entry {
@@ -579,15 +638,17 @@ fn init_owner_lattice(body: &Body, cfg: &Cfg) -> Vec<u32> {
             owner[param.index()] = UNSET;
         }
     }
-    owner
 }
 
-fn slot_owners(body: &Body, cfg: &Cfg) -> (Vec<u32>, Vec<bool>) {
+fn slot_owners_into(body: &Body, cfg: &Cfg, owner: &mut Vec<u32>, escaped: &mut Vec<bool>) {
     if body.slots.is_empty() {
-        return (Vec::new(), Vec::new());
+        owner.clear();
+        escaped.clear();
+        return;
     }
-    let mut owner = init_owner_lattice(body, cfg);
-    let mut escaped = vec![false; body.slots.len()];
+    init_owner_lattice_into(body, cfg, owner);
+    escaped.clear();
+    escaped.resize(body.slots.len(), false);
     let mut converged = false;
     for _ in 0..16 {
         let mut need_rerun = false;
@@ -680,48 +741,56 @@ fn slot_owners(body: &Body, cfg: &Cfg) -> (Vec<u32>, Vec<bool>) {
     if !converged {
         escaped.fill(true);
         owner.fill(NO_OWNER);
-        return (owner, escaped);
+        return;
     }
     for slot in owner.iter_mut() {
         if *slot >= NONE {
             *slot = NO_OWNER;
         }
     }
-    (owner, escaped)
 }
 
-fn alloc_owners(module: &Module, body: &Body, cfg: &Cfg) -> (Vec<u32>, Vec<bool>) {
-    let mut alloc_count = 0u32;
-    let mut alloc_vals: Vec<(Value, u32)> = Vec::new();
-    for &block in &cfg.rpo {
-        for &inst in &body.blocks[block.index()].insts {
-            let callee = match body.insts[inst.index()] {
-                InstData::Call {
-                    callee: Callee::Direct(f), ..
+fn alloc_owners_into(module: &Module, body: &Body, cfg: &Cfg, owner: &mut Vec<u32>, escaped: &mut Vec<bool>) {
+    ALIAS_SCRATCH.with(|cell| {
+        let mut sc = cell.borrow_mut();
+        sc.alloc_vals.clear();
+        let mut alloc_count = 0u32;
+        for &block in &cfg.rpo {
+            for &inst in &body.blocks[block.index()].insts {
+                let callee = match body.insts[inst.index()] {
+                    InstData::Call {
+                        callee: Callee::Direct(f), ..
+                    }
+                    | InstData::Invoke {
+                        callee: Callee::Direct(f), ..
+                    } => f,
+                    _ => continue,
+                };
+                if alloc_kind(module, callee).is_none() {
+                    continue;
                 }
-                | InstData::Invoke {
-                    callee: Callee::Direct(f), ..
-                } => f,
-                _ => continue,
-            };
-            if alloc_kind(module, callee).is_none() {
-                continue;
-            }
-            let results = body.inst_results(inst);
-            if results.len() == 1 && body.value_type(results[0]) == Type::Ptr {
-                alloc_vals.push((results[0], alloc_count));
-                alloc_count += 1;
+                let results = body.inst_results(inst);
+                if results.len() == 1 && body.value_type(results[0]) == Type::Ptr {
+                    sc.alloc_vals.push((results[0], alloc_count));
+                    alloc_count += 1;
+                }
             }
         }
+        if alloc_count == 0 {
+            owner.clear();
+            escaped.clear();
+            return;
+        }
+        init_owner_lattice_into(body, cfg, owner);
+        for &(val, id) in &sc.alloc_vals {
+            owner[val.index()] = id;
+        }
+        escaped.clear();
+        escaped.resize(alloc_count as usize, false);
+    });
+    if escaped.is_empty() {
+        return;
     }
-    if alloc_count == 0 {
-        return (Vec::new(), Vec::new());
-    }
-    let mut owner = init_owner_lattice(body, cfg);
-    for &(val, id) in &alloc_vals {
-        owner[val.index()] = id;
-    }
-    let mut escaped = vec![false; alloc_count as usize];
     let mut converged = false;
     for _ in 0..16 {
         let mut need_rerun = false;
@@ -820,7 +889,7 @@ fn alloc_owners(module: &Module, body: &Body, cfg: &Cfg) -> (Vec<u32>, Vec<bool>
     if !converged {
         escaped.fill(true);
         owner.fill(NO_OWNER);
-        return (owner, escaped);
+        return;
     }
     for entry in owner.iter_mut() {
         if *entry >= NONE {
@@ -934,13 +1003,20 @@ fn alloc_owners(module: &Module, body: &Body, cfg: &Cfg) -> (Vec<u32>, Vec<bool>
             }
         }
     }
-    (owner, escaped)
 }
 
-fn entry_param_owners(body: &Body, cfg: &Cfg, noalias: &[Option<u32>], has_allocs: bool) -> (Vec<u32>, Vec<bool>) {
+fn entry_param_owners_into(
+    body: &Body,
+    cfg: &Cfg,
+    noalias: &[Option<u32>],
+    has_allocs: bool,
+    entry_param: &mut Vec<u32>,
+    entry_noalias: &mut Vec<bool>,
+) {
     let entry = body.entry();
     let params = &body.blocks[entry.index()].params;
-    let mut entry_noalias = vec![false; params.len()];
+    entry_noalias.clear();
+    entry_noalias.resize(params.len(), false);
     let mut has_any = false;
     let mut has_ptr = false;
     for (index, param) in params.iter().enumerate() {
@@ -953,9 +1029,10 @@ fn entry_param_owners(body: &Body, cfg: &Cfg, noalias: &[Option<u32>], has_alloc
         }
     }
     if !has_ptr || (!has_any && body.slots.is_empty() && !has_allocs) {
-        return (Vec::new(), entry_noalias);
+        entry_param.clear();
+        return;
     }
-    let mut entry_param = init_owner_lattice(body, cfg);
+    init_owner_lattice_into(body, cfg, entry_param);
     for (index, param) in params.iter().enumerate() {
         if body.value_type(*param) == Type::Ptr {
             entry_param[param.index()] = index as u32;
@@ -1030,14 +1107,13 @@ fn entry_param_owners(body: &Body, cfg: &Cfg, noalias: &[Option<u32>], has_alloc
     }
     if !converged {
         entry_param.fill(NO_OWNER);
-        return (entry_param, entry_noalias);
+        return;
     }
     for slot in entry_param.iter_mut() {
         if *slot >= NONE {
             *slot = NO_OWNER;
         }
     }
-    (entry_param, entry_noalias)
 }
 
 pub fn escaped_slots(body: &Body, cfg: &Cfg) -> Vec<bool> {
@@ -1063,6 +1139,7 @@ fn escapes_with_owners(body: &Body, cfg: &Cfg, seen: &mut dyn FnMut(u32, Block))
     escapes_with_owners_nc(body, cfg, &[], seen, &mut |_, _| {})
 }
 
+#[allow(dead_code)]
 pub(crate) fn escapes_with_owners_nc(
     body: &Body,
     cfg: &Cfg,
@@ -1070,10 +1147,27 @@ pub(crate) fn escapes_with_owners_nc(
     seen: &mut dyn FnMut(u32, Block),
     call_arg: &mut dyn FnMut(u32, Block),
 ) -> (Vec<u32>, Vec<bool>) {
+    let mut addr = Vec::new();
+    let mut escaped = Vec::new();
+    escapes_with_owners_nc_into(body, cfg, nocapture, seen, call_arg, &mut addr, &mut escaped);
+    (addr, escaped)
+}
+
+pub(crate) fn escapes_with_owners_nc_into(
+    body: &Body,
+    cfg: &Cfg,
+    nocapture: &[u64],
+    seen: &mut dyn FnMut(u32, Block),
+    call_arg: &mut dyn FnMut(u32, Block),
+    addr: &mut Vec<u32>,
+    escaped: &mut Vec<bool>,
+) {
     if body.slots.is_empty() {
-        return (Vec::new(), Vec::new());
+        addr.clear();
+        escaped.clear();
+        return;
     }
-    let (addr, mut escaped) = slot_owners(body, cfg);
+    slot_owners_into(body, cfg, addr, escaped);
     for (slot, &esc) in escaped.iter().enumerate() {
         if esc {
             seen(slot as u32, body.entry());
@@ -1251,39 +1345,118 @@ pub(crate) fn escapes_with_owners_nc(
             }
         }
     }
-    (addr, escaped)
 }
 
-fn noalias_owners(body: &Body, cfg: &Cfg, noalias: &[Option<u32>]) -> Vec<u32> {
-    noalias_owners_scoped(body, cfg, noalias, None, None, &[])
-}
-
-fn noalias_owners_scoped(
+fn noalias_owners_scoped_into(
     body: &Body,
     cfg: &Cfg,
     noalias: &[Option<u32>],
     reaches: Option<&[bool]>,
     in_loop: Option<&[bool]>,
     nocapture: &[u64],
-) -> Vec<u32> {
+    owner: &mut Vec<u32>,
+) {
     let entry = body.entry();
     let params = &body.blocks[entry.index()].params;
     if !(0..params.len()).any(|index| noalias.get(index).copied().flatten().is_some()) {
-        return Vec::new();
+        owner.clear();
+        return;
     }
     let planted = armed(Canary::OptNoAlias);
-    let mut owner = init_owner_lattice(body, cfg);
+    init_owner_lattice_into(body, cfg, owner);
     for (index, param) in params.iter().enumerate() {
         if body.value_type(*param) == Type::Ptr && noalias.get(index).copied().flatten().is_some() {
             owner[param.index()] = index as u32;
         }
     }
-    let mut captured = vec![false; params.len()];
-    let mut converged = false;
-    for _ in 0..16 {
-        let mut need_rerun = false;
+    ALIAS_SCRATCH.with(|cell| {
+        let mut sc = cell.borrow_mut();
+        sc.captured.clear();
+        sc.captured.resize(params.len(), false);
+        let captured = sc.captured.as_mut_slice();
+        let mut converged = false;
+        for _ in 0..16 {
+            let mut need_rerun = false;
+            for &block in &cfg.rpo {
+                let block_ord = cfg.order[block.index()];
+                for &inst in &body.blocks[block.index()].insts {
+                    let data = body.insts[inst.index()];
+                    match data {
+                        InstData::Binary {
+                            op: BinaryOp::Iadd | BinaryOp::Isub,
+                            args,
+                        } => {
+                            let (a, b) = (owner[args[0].index()], owner[args[1].index()]);
+                            owner[body.inst_results(inst)[0].index()] =
+                                add_sub_owner(a, b, matches!(data, InstData::Binary { op: BinaryOp::Iadd, .. }));
+                        }
+                        InstData::Cast {
+                            op: CastOp::Bitcast,
+                            to: Type::Ptr,
+                            arg,
+                        } if body.value_type(arg) == Type::Ptr => {
+                            owner[body.inst_results(inst)[0].index()] = owner[arg.index()];
+                        }
+                        InstData::Select { args } => {
+                            owner[body.inst_results(inst)[0].index()] = join_owner(owner[args[1].index()], owner[args[2].index()]);
+                        }
+                        _ => {}
+                    }
+                    if data.is_terminator() {
+                        crate::cfg::for_each_successor(body, inst, |call| {
+                            let target = body.block_call(call).block;
+                            let target_params = &body.blocks[target.index()].params;
+                            if target_params.is_empty() {
+                                return;
+                            }
+                            let is_back = cfg.order[target.index()] <= block_ord;
+                            for (&arg, &param) in body.block_call_args(call).iter().zip(target_params) {
+                                let src = owner[arg.index()];
+                                let dst = owner[param.index()];
+                                let next = join_owner(dst, src);
+                                if next == MIXED {
+                                    if src < NONE {
+                                        captured[src as usize] = true;
+                                    }
+                                    if dst < NONE {
+                                        captured[dst as usize] = true;
+                                    }
+                                }
+                                if owner[param.index()] != next {
+                                    owner[param.index()] = next;
+                                    if is_back {
+                                        need_rerun = true;
+                                    }
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+            if !need_rerun {
+                converged = true;
+                break;
+            }
+        }
+        if !converged {
+            owner.clear();
+            return;
+        }
+        for slot in owner.iter_mut() {
+            if *slot >= NONE {
+                *slot = NO_OWNER;
+            }
+        }
+        let capture = |owner: &[u32], value: Value, captured: &mut [bool]| {
+            let index = owner[value.index()];
+            if index < NONE {
+                captured[index as usize] = true;
+            }
+        };
         for &block in &cfg.rpo {
-            let block_ord = cfg.order[block.index()];
+            if reaches.is_some_and(|r| !r[block.index()]) {
+                continue;
+            }
             for &inst in &body.blocks[block.index()].insts {
                 let data = body.insts[inst.index()];
                 match data {
@@ -1292,194 +1465,128 @@ fn noalias_owners_scoped(
                         args,
                     } => {
                         let (a, b) = (owner[args[0].index()], owner[args[1].index()]);
-                        owner[body.inst_results(inst)[0].index()] =
-                            add_sub_owner(a, b, matches!(data, InstData::Binary { op: BinaryOp::Iadd, .. }));
+                        if a != NO_OWNER && b != NO_OWNER {
+                            capture(owner, args[0], captured);
+                            capture(owner, args[1], captured);
+                        } else if matches!(data, InstData::Binary { op: BinaryOp::Isub, .. }) && b != NO_OWNER {
+                            capture(owner, args[1], captured);
+                        }
                     }
                     InstData::Cast {
                         op: CastOp::Bitcast,
                         to: Type::Ptr,
                         arg,
-                    } if body.value_type(arg) == Type::Ptr => {
-                        owner[body.inst_results(inst)[0].index()] = owner[arg.index()];
+                    } if body.value_type(arg) == Type::Ptr => {}
+                    InstData::Load { .. } | InstData::Icmp { .. } => {}
+                    InstData::Memcpy { args } | InstData::Memmove { args } => capture(owner, args[2], captured),
+                    InstData::Memset { args } => {
+                        capture(owner, args[1], captured);
+                        capture(owner, args[2], captured);
                     }
+                    InstData::Store { args, .. } => capture(owner, args[0], captured),
                     InstData::Select { args } => {
-                        owner[body.inst_results(inst)[0].index()] = join_owner(owner[args[1].index()], owner[args[2].index()]);
-                    }
-                    _ => {}
-                }
-                if data.is_terminator() {
-                    crate::cfg::for_each_successor(body, inst, |call| {
-                        let target = body.block_call(call).block;
-                        let target_params = &body.blocks[target.index()].params;
-                        if target_params.is_empty() {
-                            return;
+                        capture(owner, args[0], captured);
+                        if owner[args[1].index()] != owner[args[2].index()] {
+                            capture(owner, args[1], captured);
+                            capture(owner, args[2], captured);
                         }
-                        let is_back = cfg.order[target.index()] <= block_ord;
-                        for (&arg, &param) in body.block_call_args(call).iter().zip(target_params) {
-                            let src = owner[arg.index()];
-                            let dst = owner[param.index()];
-                            let next = join_owner(dst, src);
-                            if next == MIXED {
-                                if src < NONE {
+                    }
+                    InstData::Return { .. } => {}
+                    InstData::Jump { .. } | InstData::Brif { .. } | InstData::Switch { .. } => {
+                        match data {
+                            InstData::Brif { cond, .. } => capture(owner, cond, captured),
+                            InstData::Switch { arg, .. } => capture(owner, arg, captured),
+                            _ => {}
+                        }
+                        crate::cfg::for_each_successor(body, inst, |call| {
+                            let target = body.block_call(call).block;
+                            let target_params = &body.blocks[target.index()].params;
+                            for (&arg, &param) in body.block_call_args(call).iter().zip(target_params) {
+                                let src = owner[arg.index()];
+                                if src < MIXED && owner[param.index()] != src {
                                     captured[src as usize] = true;
                                 }
-                                if dst < NONE {
-                                    captured[dst as usize] = true;
-                                }
-                            }
-                            if owner[param.index()] != next {
-                                owner[param.index()] = next;
-                                if is_back {
-                                    need_rerun = true;
-                                }
-                            }
-                        }
-                    });
-                }
-            }
-        }
-        if !need_rerun {
-            converged = true;
-            break;
-        }
-    }
-    if !converged {
-        return Vec::new();
-    }
-    for slot in owner.iter_mut() {
-        if *slot >= NONE {
-            *slot = NO_OWNER;
-        }
-    }
-    let capture = |owner: &[u32], value: Value, captured: &mut [bool]| {
-        let index = owner[value.index()];
-        if index < NONE {
-            captured[index as usize] = true;
-        }
-    };
-    for &block in &cfg.rpo {
-        if reaches.is_some_and(|r| !r[block.index()]) {
-            continue;
-        }
-        for &inst in &body.blocks[block.index()].insts {
-            let data = body.insts[inst.index()];
-            match data {
-                InstData::Binary {
-                    op: BinaryOp::Iadd | BinaryOp::Isub,
-                    args,
-                } => {
-                    let (a, b) = (owner[args[0].index()], owner[args[1].index()]);
-                    if a != NO_OWNER && b != NO_OWNER {
-                        capture(&owner, args[0], &mut captured);
-                        capture(&owner, args[1], &mut captured);
-                    } else if matches!(data, InstData::Binary { op: BinaryOp::Isub, .. }) && b != NO_OWNER {
-                        capture(&owner, args[1], &mut captured);
-                    }
-                }
-                InstData::Cast {
-                    op: CastOp::Bitcast,
-                    to: Type::Ptr,
-                    arg,
-                } if body.value_type(arg) == Type::Ptr => {}
-                InstData::Load { .. } | InstData::Icmp { .. } => {}
-                InstData::Memcpy { args } | InstData::Memmove { args } => capture(&owner, args[2], &mut captured),
-                InstData::Memset { args } => {
-                    capture(&owner, args[1], &mut captured);
-                    capture(&owner, args[2], &mut captured);
-                }
-                InstData::Store { args, .. } => capture(&owner, args[0], &mut captured),
-                InstData::Select { args } => {
-                    capture(&owner, args[0], &mut captured);
-                    if owner[args[1].index()] != owner[args[2].index()] {
-                        capture(&owner, args[1], &mut captured);
-                        capture(&owner, args[2], &mut captured);
-                    }
-                }
-                InstData::Return { .. } => {}
-                InstData::Jump { .. } | InstData::Brif { .. } | InstData::Switch { .. } => {
-                    match data {
-                        InstData::Brif { cond, .. } => capture(&owner, cond, &mut captured),
-                        InstData::Switch { arg, .. } => capture(&owner, arg, &mut captured),
-                        _ => {}
-                    }
-                    crate::cfg::for_each_successor(body, inst, |call| {
-                        let target = body.block_call(call).block;
-                        let target_params = &body.blocks[target.index()].params;
-                        for (&arg, &param) in body.block_call_args(call).iter().zip(target_params) {
-                            let src = owner[arg.index()];
-                            if src < MIXED && owner[param.index()] != src {
-                                captured[src as usize] = true;
-                            }
-                        }
-                    });
-                }
-                InstData::Call { callee, args } | InstData::TailCall { callee, args } => {
-                    let nc_mask = match callee {
-                        nanorust_ir::Callee::Direct(func) => nocapture.get(func.index()).copied().unwrap_or(0),
-                        nanorust_ir::Callee::Indirect(_) => 0,
-                    };
-                    let block_in_loop = in_loop.is_none_or(|il| il[block.index()]);
-                    for (arg_idx, &arg) in body.list(args).iter().enumerate() {
-                        let is_nc = arg_idx < 64 && ((nc_mask >> arg_idx) & 1) != 0;
-                        if !is_nc || block_in_loop {
-                            capture(&owner, arg, &mut captured);
-                        }
-                    }
-                }
-                InstData::Invoke { callee, args, .. } => {
-                    let nc_mask = match callee {
-                        nanorust_ir::Callee::Direct(func) => nocapture.get(func.index()).copied().unwrap_or(0),
-                        nanorust_ir::Callee::Indirect(_) => 0,
-                    };
-                    let block_in_loop = in_loop.is_none_or(|il| il[block.index()]);
-                    for (arg_idx, &arg) in body.list(args).iter().enumerate() {
-                        let is_nc = arg_idx < 64 && ((nc_mask >> arg_idx) & 1) != 0;
-                        if !is_nc || block_in_loop {
-                            capture(&owner, arg, &mut captured);
-                        }
-                    }
-                    crate::cfg::for_each_successor(body, inst, |call| {
-                        let target = body.block_call(call).block;
-                        let target_params = &body.blocks[target.index()].params;
-                        for (&arg, &param) in body.block_call_args(call).iter().zip(target_params) {
-                            let src = owner[arg.index()];
-                            if src < MIXED && owner[param.index()] != src {
-                                captured[src as usize] = true;
-                            }
-                        }
-                    });
-                }
-                _ => {
-                    body.for_each_arg(inst, |value| capture(&owner, value, &mut captured));
-                    if data.is_terminator() {
-                        crate::cfg::for_each_successor(body, inst, |call| {
-                            for value in body.block_call_args(call) {
-                                capture(&owner, *value, &mut captured);
                             }
                         });
                     }
+                    InstData::Call { callee, args } | InstData::TailCall { callee, args } => {
+                        let nc_mask = match callee {
+                            nanorust_ir::Callee::Direct(func) => nocapture.get(func.index()).copied().unwrap_or(0),
+                            nanorust_ir::Callee::Indirect(_) => 0,
+                        };
+                        let block_in_loop = in_loop.is_none_or(|il| il[block.index()]);
+                        for (arg_idx, &arg) in body.list(args).iter().enumerate() {
+                            let is_nc = arg_idx < 64 && ((nc_mask >> arg_idx) & 1) != 0;
+                            if !is_nc || block_in_loop {
+                                capture(owner, arg, captured);
+                            }
+                        }
+                    }
+                    InstData::Invoke { callee, args, .. } => {
+                        let nc_mask = match callee {
+                            nanorust_ir::Callee::Direct(func) => nocapture.get(func.index()).copied().unwrap_or(0),
+                            nanorust_ir::Callee::Indirect(_) => 0,
+                        };
+                        let block_in_loop = in_loop.is_none_or(|il| il[block.index()]);
+                        for (arg_idx, &arg) in body.list(args).iter().enumerate() {
+                            let is_nc = arg_idx < 64 && ((nc_mask >> arg_idx) & 1) != 0;
+                            if !is_nc || block_in_loop {
+                                capture(owner, arg, captured);
+                            }
+                        }
+                        crate::cfg::for_each_successor(body, inst, |call| {
+                            let target = body.block_call(call).block;
+                            let target_params = &body.blocks[target.index()].params;
+                            for (&arg, &param) in body.block_call_args(call).iter().zip(target_params) {
+                                let src = owner[arg.index()];
+                                if src < MIXED && owner[param.index()] != src {
+                                    captured[src as usize] = true;
+                                }
+                            }
+                        });
+                    }
+                    _ => {
+                        body.for_each_arg(inst, |value| capture(owner, value, captured));
+                        if data.is_terminator() {
+                            crate::cfg::for_each_successor(body, inst, |call| {
+                                for value in body.block_call_args(call) {
+                                    capture(owner, *value, captured);
+                                }
+                            });
+                        }
+                    }
                 }
             }
         }
-    }
-    if planted {
-        captured.iter_mut().for_each(|flag| *flag = false);
-    }
-    for index in owner.iter_mut() {
-        if *index == MIXED || (*index != NO_OWNER && captured[*index as usize]) {
-            *index = NO_OWNER;
+        if planted {
+            captured.iter_mut().for_each(|flag| *flag = false);
         }
-    }
-    owner
+        for index in owner.iter_mut() {
+            if *index == MIXED || (*index != NO_OWNER && captured[*index as usize]) {
+                *index = NO_OWNER;
+            }
+        }
+    });
 }
 
-fn noalias_owners_precomputed(body: &Body, cfg: &Cfg, noalias: &[Option<u32>], nocapture: &[u64]) -> (Vec<u32>, u64, Vec<u64>, Vec<u64>) {
+fn noalias_owners_precomputed_into(
+    body: &Body,
+    cfg: &Cfg,
+    noalias: &[Option<u32>],
+    nocapture: &[u64],
+    owner: &mut Vec<u32>,
+    block_captured: &mut Vec<u64>,
+    block_call_arg: &mut Vec<u64>,
+) -> u64 {
     let entry = body.entry();
     let params = &body.blocks[entry.index()].params;
     if !(0..params.len()).any(|index| noalias.get(index).copied().flatten().is_some()) {
-        return (Vec::new(), 0, Vec::new(), Vec::new());
+        owner.clear();
+        block_captured.clear();
+        block_call_arg.clear();
+        return 0;
     }
-    let mut owner = init_owner_lattice(body, cfg);
+    init_owner_lattice_into(body, cfg, owner);
     for (index, param) in params.iter().enumerate() {
         if body.value_type(*param) == Type::Ptr && noalias.get(index).copied().flatten().is_some() {
             owner[param.index()] = index as u32;
@@ -1551,15 +1658,20 @@ fn noalias_owners_precomputed(body: &Body, cfg: &Cfg, noalias: &[Option<u32>], n
         }
     }
     if !converged {
-        return (Vec::new(), 0, Vec::new(), Vec::new());
+        owner.clear();
+        block_captured.clear();
+        block_call_arg.clear();
+        return 0;
     }
     for slot in owner.iter_mut() {
         if *slot >= NONE {
             *slot = NO_OWNER;
         }
     }
-    let mut block_captured = vec![0u64; body.blocks.len()];
-    let mut block_call_arg = vec![0u64; body.blocks.len()];
+    block_captured.clear();
+    block_captured.resize(body.blocks.len(), 0);
+    block_call_arg.clear();
+    block_call_arg.resize(body.blocks.len(), 0);
     let capture_bit = |owner: &[u32], value: Value, mask: &mut u64| {
         let index = owner[value.index()];
         if index < NONE {
@@ -1578,10 +1690,10 @@ fn noalias_owners_precomputed(body: &Body, cfg: &Cfg, noalias: &[Option<u32>], n
                 } => {
                     let (a, b) = (owner[args[0].index()], owner[args[1].index()]);
                     if a != NO_OWNER && b != NO_OWNER {
-                        capture_bit(&owner, args[0], &mut mask);
-                        capture_bit(&owner, args[1], &mut mask);
+                        capture_bit(owner, args[0], &mut mask);
+                        capture_bit(owner, args[1], &mut mask);
                     } else if matches!(data, InstData::Binary { op: BinaryOp::Isub, .. }) && b != NO_OWNER {
-                        capture_bit(&owner, args[1], &mut mask);
+                        capture_bit(owner, args[1], &mut mask);
                     }
                 }
                 InstData::Cast {
@@ -1590,24 +1702,24 @@ fn noalias_owners_precomputed(body: &Body, cfg: &Cfg, noalias: &[Option<u32>], n
                     arg,
                 } if body.value_type(arg) == Type::Ptr => {}
                 InstData::Load { .. } | InstData::Icmp { .. } => {}
-                InstData::Memcpy { args } | InstData::Memmove { args } => capture_bit(&owner, args[2], &mut mask),
+                InstData::Memcpy { args } | InstData::Memmove { args } => capture_bit(owner, args[2], &mut mask),
                 InstData::Memset { args } => {
-                    capture_bit(&owner, args[1], &mut mask);
-                    capture_bit(&owner, args[2], &mut mask);
+                    capture_bit(owner, args[1], &mut mask);
+                    capture_bit(owner, args[2], &mut mask);
                 }
-                InstData::Store { args, .. } => capture_bit(&owner, args[0], &mut mask),
+                InstData::Store { args, .. } => capture_bit(owner, args[0], &mut mask),
                 InstData::Select { args } => {
-                    capture_bit(&owner, args[0], &mut mask);
+                    capture_bit(owner, args[0], &mut mask);
                     if owner[args[1].index()] != owner[args[2].index()] {
-                        capture_bit(&owner, args[1], &mut mask);
-                        capture_bit(&owner, args[2], &mut mask);
+                        capture_bit(owner, args[1], &mut mask);
+                        capture_bit(owner, args[2], &mut mask);
                     }
                 }
                 InstData::Return { .. } => {}
                 InstData::Jump { .. } | InstData::Brif { .. } | InstData::Switch { .. } => {
                     match data {
-                        InstData::Brif { cond, .. } => capture_bit(&owner, cond, &mut mask),
-                        InstData::Switch { arg, .. } => capture_bit(&owner, arg, &mut mask),
+                        InstData::Brif { cond, .. } => capture_bit(owner, cond, &mut mask),
+                        InstData::Switch { arg, .. } => capture_bit(owner, arg, &mut mask),
                         _ => {}
                     }
                     crate::cfg::for_each_successor(body, inst, |call| {
@@ -1628,9 +1740,9 @@ fn noalias_owners_precomputed(body: &Body, cfg: &Cfg, noalias: &[Option<u32>], n
                     };
                     for (arg_idx, &arg) in body.list(args).iter().enumerate() {
                         if arg_idx < 64 && ((nc_mask >> arg_idx) & 1) != 0 {
-                            capture_bit(&owner, arg, &mut call_arg_mask);
+                            capture_bit(owner, arg, &mut call_arg_mask);
                         } else {
-                            capture_bit(&owner, arg, &mut mask);
+                            capture_bit(owner, arg, &mut mask);
                         }
                     }
                 }
@@ -1641,9 +1753,9 @@ fn noalias_owners_precomputed(body: &Body, cfg: &Cfg, noalias: &[Option<u32>], n
                     };
                     for (arg_idx, &arg) in body.list(args).iter().enumerate() {
                         if arg_idx < 64 && ((nc_mask >> arg_idx) & 1) != 0 {
-                            capture_bit(&owner, arg, &mut call_arg_mask);
+                            capture_bit(owner, arg, &mut call_arg_mask);
                         } else {
-                            capture_bit(&owner, arg, &mut mask);
+                            capture_bit(owner, arg, &mut mask);
                         }
                     }
                     crate::cfg::for_each_successor(body, inst, |call| {
@@ -1658,11 +1770,11 @@ fn noalias_owners_precomputed(body: &Body, cfg: &Cfg, noalias: &[Option<u32>], n
                     });
                 }
                 _ => {
-                    body.for_each_arg(inst, |value| capture_bit(&owner, value, &mut mask));
+                    body.for_each_arg(inst, |value| capture_bit(owner, value, &mut mask));
                     if data.is_terminator() {
                         crate::cfg::for_each_successor(body, inst, |call| {
                             for value in body.block_call_args(call) {
-                                capture_bit(&owner, *value, &mut mask);
+                                capture_bit(owner, *value, &mut mask);
                             }
                         });
                     }
@@ -1672,7 +1784,7 @@ fn noalias_owners_precomputed(body: &Body, cfg: &Cfg, noalias: &[Option<u32>], n
         block_captured[block.index()] = mask;
         block_call_arg[block.index()] = call_arg_mask;
     }
-    (owner, base_captured, block_captured, block_call_arg)
+    base_captured
 }
 
 pub fn is_readonly_import(name: &str) -> bool {

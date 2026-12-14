@@ -239,7 +239,7 @@ impl<'a> Lower<'a> {
             return Ok(None);
         }
         let adt = self.world.tys.a(ty);
-        if self.world.path(adt) != "alloc::collections::btree::map::BTreeMap" {
+        if self.world.path_small(adt) != "alloc::collections::btree::map::BTreeMap" {
             return Ok(None);
         }
         let args = self.world.tys.args_of(ty).to_vec();
@@ -283,7 +283,7 @@ impl<'a> Lower<'a> {
             return Ok(None);
         }
         let adt = self.world.tys.a(ty);
-        if self.world.path(adt) != "alloc::collections::btree::set::BTreeSet" {
+        if self.world.path_small(adt) != "alloc::collections::btree::set::BTreeSet" {
             return Ok(None);
         }
         let Some((map_off, map_ty)) = self.field_offset_by_name(ty, "map")? else {
@@ -300,7 +300,7 @@ impl<'a> Lower<'a> {
             return Ok(None);
         }
         let def = self.world.tys.a(ty);
-        if self.world.path(def) != "alloc::collections::btree::map::entry::Entry" {
+        if self.world.path_small(def) != "alloc::collections::btree::map::entry::Entry" {
             return Ok(None);
         }
         self.world.load_adt(def);
@@ -410,7 +410,7 @@ impl<'a> Lower<'a> {
             return Ok(None);
         }
         let def = self.world.tys.a(ty);
-        if self.world.path(def) != "alloc::collections::btree::map::entry::OccupiedEntry" {
+        if self.world.path_small(def) != "alloc::collections::btree::map::entry::OccupiedEntry" {
             return Ok(None);
         }
         self.world.load_adt(def);
@@ -450,7 +450,7 @@ impl<'a> Lower<'a> {
             return Ok(None);
         }
         let def = self.world.tys.a(ty);
-        if self.world.path(def) != "alloc::collections::btree::map::entry::VacantEntry" {
+        if self.world.path_small(def) != "alloc::collections::btree::map::entry::VacantEntry" {
             return Ok(None);
         }
         self.world.load_adt(def);
@@ -503,7 +503,7 @@ impl<'a> Lower<'a> {
             return Ok(None);
         }
         let def = self.world.tys.a(ty);
-        let p = self.world.path(def);
+        let p = self.world.path_small(def);
         let (core_ty, base_off, kind) = match p.as_str() {
             "alloc::collections::btree::map::Iter" => (ty, 0u64, BTreeIterKind::MapRef),
             "alloc::collections::btree::map::IterMut" => (ty, 0u64, BTreeIterKind::MapMut),
@@ -653,7 +653,7 @@ impl<'a> Lower<'a> {
             return Ok(None);
         }
         let adt = self.world.tys.a(ty);
-        let path = self.world.path(adt);
+        let path = self.world.path_small(adt);
         if !matches!(
             path.as_str(),
             "alloc::collections::btree::map::Range" | "alloc::collections::btree::map::RangeMut"
@@ -3245,6 +3245,10 @@ impl<'a> Lower<'a> {
     }
 
     pub(super) fn fmt_debug_thunk(&mut self, inner_ty: Ty, node: u32) -> R<Option<Value>> {
+        Ok(self.fmt_debug_thunk_fn(inner_ty, node)?.map(|id| self.b.func_addr(id)))
+    }
+
+    pub(super) fn fmt_debug_thunk_fn(&mut self, inner_ty: Ty, node: u32) -> R<Option<FuncId>> {
         let sk = self.world.tys.kind(inner_ty);
         let supported =
             if self.btree_map_layout(inner_ty)?.is_some() || self.btree_set_layout(inner_ty)?.is_some() || self.is_hash_map(inner_ty)? {
@@ -3270,6 +3274,10 @@ impl<'a> Lower<'a> {
                 } else if self.world.prelude_def("Result", true) == Some(adt) && self.world.tys.args_of(inner_ty).len() == 2 {
                     !matches!(self.world.tys.kind(self.world.tys.arg(inner_ty, 0)), K::Slice | K::Str | K::Dyn)
                         && !matches!(self.world.tys.kind(self.world.tys.arg(inner_ty, 1)), K::Slice | K::Str | K::Dyn)
+                } else if self.world.path_eq(adt, "core::cell::Cell") && self.world.tys.args_of(inner_ty).len() == 1 {
+                    let inner_t = self.world.tys.arg(inner_ty, 0);
+                    let ik = self.world.tys.kind(inner_t);
+                    ik.is_int() || matches!(ik, K::Bool | K::F32 | K::F64)
                 } else if self.world.prelude_def("String", true) != Some(adt)
                     && let Some((_, _, _, elem_ty)) = self.vec_field_offsets(inner_ty)?
                 {
@@ -3361,7 +3369,7 @@ impl<'a> Lower<'a> {
                 None => return Ok(None),
             }
         }
-        Ok(Some(self.b.func_addr(thunk_id)))
+        Ok(Some(thunk_id))
     }
 
     pub(super) fn fmt_box_dyn_error_thunk(&mut self, inner_ty: Ty, is_debug: bool, _node: u32) -> R<Option<Value>> {
@@ -3377,7 +3385,7 @@ impl<'a> Lower<'a> {
         let Some((principal, _)) = self.world.dyn_principal_trait(self.world.tys.a(box_inner)) else {
             return Ok(None);
         };
-        if self.world.path(principal) != "core::error::Error" {
+        if self.world.path_small(principal) != "core::error::Error" {
             return Ok(None);
         }
         let Some(err_def) = self.world.path_def("core::fmt::Error") else {

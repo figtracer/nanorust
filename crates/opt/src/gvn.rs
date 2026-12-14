@@ -1,6 +1,6 @@
-use crate::alias::{Loc, Memory, is_readonly_call, root_of};
+use crate::alias::{Loc, Memory, borrow_memory, is_readonly_call, root_of};
 use crate::cfg::Cfg;
-use crate::util::{Repl, can_trap, iconst_of, is_pure, remove_unreachable, set_call};
+use crate::util::{borrow_repl, can_trap, iconst_of, is_pure, remove_unreachable, set_call};
 use nanorust_ir::{BinaryOp, Block, Body, CastOp, Inst, InstData, MemFlags, Module, Type, Value, ValueDef};
 use nanorust_sim_core::{Canary, armed};
 use std::cell::RefCell;
@@ -162,6 +162,9 @@ struct GvnScratch {
     mod_stores: Vec<Loc>,
     mod_any_calls: bool,
     mod_any_unknown: bool,
+    inst_block: Vec<u32>,
+    inst_block_built: bool,
+    constants: Vec<Inst>,
 }
 
 impl GvnScratch {
@@ -195,6 +198,9 @@ impl GvnScratch {
             mod_stores: Vec::new(),
             mod_any_calls: false,
             mod_any_unknown: false,
+            inst_block: Vec::new(),
+            inst_block_built: false,
+            constants: Vec::new(),
         }
     }
 
@@ -225,6 +231,8 @@ impl GvnScratch {
         self.work.clear();
         self.region.clear();
         self.mod_built = false;
+        self.inst_block_built = false;
+        self.constants.clear();
     }
 
     fn ensure_mod_table(&mut self, module: &Module, body: &Body, memory: &Memory, readonly: &[bool]) {
@@ -510,11 +518,13 @@ pub fn run_with_facts(module: &Module, body: &mut Body, noalias: &[Option<u32>],
         return false;
     }
     remove_unreachable(body);
-    hoist_constants(body);
+    GVN_SCRATCH.with(|cell| {
+        let mut st = cell.borrow_mut();
+        hoist_constants(body, &mut st.constants);
+    });
     let cfg = crate::cfg::borrow_cfg(body);
-    let memory = Memory::new_nc(module, body, &cfg, noalias, nocapture);
-    let mut repl = Repl::new(body);
-    let mut inst_block: Option<Vec<u32>> = None;
+    let memory = borrow_memory(module, body, &cfg, noalias, nocapture);
+    let mut repl = borrow_repl(body);
     let mut changed = false;
     GVN_SCRATCH.with(|cell| {
         let mut st = cell.borrow_mut();
@@ -617,7 +627,10 @@ pub fn run_with_facts(module: &Module, body: &mut Body, noalias: &[Option<u32>],
                                 .copied()
                             {
                                 let old = body.inst_results(inst)[0];
-                                repl.set(old, repl.get(entry.value));
+                                {
+                                    let v = repl.get(entry.value);
+                                    repl.set(old, v);
+                                }
                                 changed = true;
                                 continue;
                             }
@@ -643,7 +656,10 @@ pub fn run_with_facts(module: &Module, body: &mut Body, noalias: &[Option<u32>],
                             .copied();
                         if let Some(entry) = found {
                             let result = body.inst_results(inst)[0];
-                            repl.set(result, repl.get(entry.value));
+                            {
+                                let v = repl.get(entry.value);
+                                repl.set(result, v);
+                            }
                             changed = true;
                             continue;
                         }
@@ -688,16 +704,17 @@ pub fn run_with_facts(module: &Module, body: &mut Body, noalias: &[Option<u32>],
                                 };
                                 if let Some(hf) = safe_edge {
                                     hoist_flags = hf;
-                                    let ib = inst_block.get_or_insert_with(|| {
-                                        let mut map = vec![u32::MAX; body.insts.len()];
+                                    if !st.inst_block_built {
+                                        st.inst_block.clear();
+                                        st.inst_block.resize(body.insts.len(), u32::MAX);
                                         for &b in &cfg.rpo {
                                             for &i in &body.blocks[b.index()].insts {
-                                                map[i.index()] = b.0;
+                                                st.inst_block[i.index()] = b.0;
                                             }
                                         }
-                                        map
-                                    });
-                                    value_def_block(body, ib, addr).is_some_and(|db| cfg.dominates(db, mp))
+                                        st.inst_block_built = true;
+                                    }
+                                    value_def_block(body, &st.inst_block, addr).is_some_and(|db| cfg.dominates(db, mp))
                                 } else {
                                     false
                                 }
@@ -719,11 +736,11 @@ pub fn run_with_facts(module: &Module, body: &mut Body, noalias: &[Option<u32>],
                                         &[ty],
                                     );
                                     let loaded = body.inst_results(load_inst)[0];
-                                    if let Some(ib) = inst_block.as_mut() {
-                                        if load_inst.index() >= ib.len() {
-                                            ib.resize(load_inst.index() + 1, u32::MAX);
+                                    if st.inst_block_built {
+                                        if load_inst.index() >= st.inst_block.len() {
+                                            st.inst_block.resize(load_inst.index() + 1, u32::MAX);
                                         }
-                                        ib[load_inst.index()] = cold_p.0;
+                                        st.inst_block[load_inst.index()] = cold_p.0;
                                     }
                                     body.blocks[cold_p.index()].insts.push(jmp);
                                     pred_vals[mi] = loaded;
@@ -1235,10 +1252,11 @@ fn is_hoistable_const(data: &InstData) -> bool {
     matches!(data, InstData::Iconst { ty, .. } if *ty != Type::V128) || matches!(data, InstData::Fconst { .. })
 }
 
-fn hoist_constants(body: &mut Body) {
+fn hoist_constants(body: &mut Body, constants: &mut Vec<Inst>) {
     let entry = body.entry();
-    let mut constants: Vec<Inst> = Vec::new();
-    for block in body.layout.clone() {
+    constants.clear();
+    for li in 0..body.layout.len() {
+        let block = body.layout[li];
         if block == entry {
             continue;
         }
@@ -1257,6 +1275,8 @@ fn hoist_constants(body: &mut Body) {
         return;
     }
     let insts = &mut body.blocks[entry.index()].insts;
-    constants.extend(insts.iter().copied());
-    *insts = constants;
+    let add = constants.len();
+    insts.reserve(add);
+    insts.extend_from_slice(constants);
+    insts.rotate_right(add);
 }

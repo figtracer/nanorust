@@ -3,7 +3,9 @@ use nanorust_ir::{Block, BlockCall, Body, Inst, InstData, Type, Value, ValueDef}
 pub const REPL_CHAIN_MAX: usize = 1 << 20;
 
 pub struct Repl {
-    map: Vec<Value>,
+    stamp: Vec<u32>,
+    vals: Vec<Value>,
+    epoch: u32,
     capacity: usize,
     pub changed: bool,
 }
@@ -11,7 +13,9 @@ pub struct Repl {
 impl Repl {
     pub const fn empty() -> Repl {
         Repl {
-            map: Vec::new(),
+            stamp: Vec::new(),
+            vals: Vec::new(),
+            epoch: 1,
             capacity: 0,
             changed: false,
         }
@@ -19,14 +23,20 @@ impl Repl {
 
     pub fn new(body: &Body) -> Repl {
         Repl {
-            map: Vec::new(),
+            stamp: Vec::new(),
+            vals: Vec::new(),
+            epoch: 1,
             capacity: body.values.len(),
             changed: false,
         }
     }
 
     pub fn reset(&mut self, body: &Body) {
-        self.map.clear();
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.stamp.fill(0);
+            self.epoch = 1;
+        }
         self.capacity = body.values.len();
         self.changed = false;
     }
@@ -34,8 +44,8 @@ impl Repl {
     #[inline(always)]
     pub fn get(&self, mut value: Value) -> Value {
         let mut steps: usize = 0;
-        while value.index() < self.map.len() && self.map[value.index()] != value {
-            value = self.map[value.index()];
+        while value.index() < self.stamp.len() && self.stamp[value.index()] == self.epoch {
+            value = self.vals[value.index()];
             steps += 1;
             assert!(steps <= REPL_CHAIN_MAX, "replacement cycle");
         }
@@ -45,13 +55,15 @@ impl Repl {
     pub fn set(&mut self, from: Value, to: Value) {
         let to = self.get(to);
         assert!(from != to, "value replaced by itself");
-        if from.index() >= self.map.len() {
-            let start = self.map.len();
-            let end = self.capacity.max(from.index() + 1);
-            self.map.extend((start..end).map(Value::new));
+        let idx = from.index();
+        if idx >= self.stamp.len() {
+            let end = self.capacity.max(idx + 1);
+            self.stamp.resize(end, 0);
+            self.vals.resize(end, Value(0));
         }
-        assert!(self.map[from.index()] == from, "value replaced twice");
-        self.map[from.index()] = to;
+        assert!(self.stamp[idx] != self.epoch, "value replaced twice");
+        self.stamp[idx] = self.epoch;
+        self.vals[idx] = to;
         self.changed = true;
     }
 
@@ -351,9 +363,46 @@ impl UnreachScratch {
     }
 }
 
+pub struct PooledRepl {
+    repl: Option<Repl>,
+}
+
+impl std::ops::Deref for PooledRepl {
+    type Target = Repl;
+    fn deref(&self) -> &Repl {
+        self.repl.as_ref().expect("pooled repl")
+    }
+}
+
+impl std::ops::DerefMut for PooledRepl {
+    fn deref_mut(&mut self) -> &mut Repl {
+        self.repl.as_mut().expect("pooled repl")
+    }
+}
+
+impl Drop for PooledRepl {
+    fn drop(&mut self) {
+        if let Some(repl) = self.repl.take() {
+            let _ = REPL_POOL.try_with(|pool| {
+                let mut pool = pool.borrow_mut();
+                if pool.len() < 4 {
+                    pool.push(repl);
+                }
+            });
+        }
+    }
+}
+
+pub fn borrow_repl(body: &Body) -> PooledRepl {
+    let mut repl = REPL_POOL.with(|pool| pool.borrow_mut().pop()).unwrap_or_else(Repl::empty);
+    repl.reset(body);
+    PooledRepl { repl: Some(repl) }
+}
+
 thread_local! {
     static INCOMING_POOL: std::cell::RefCell<Vec<Incoming>> = const { std::cell::RefCell::new(Vec::new()) };
     static UNREACH_SCRATCH: std::cell::RefCell<UnreachScratch> = const { std::cell::RefCell::new(UnreachScratch::new()) };
+    static REPL_POOL: std::cell::RefCell<Vec<Repl>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 pub fn incoming_edges(body: &Body) -> PooledIncoming {

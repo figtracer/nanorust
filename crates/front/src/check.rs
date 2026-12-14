@@ -2180,6 +2180,14 @@ impl<'a> Cx<'a> {
             }
             N::TyPath => {
                 let path = self.src.children(node)[0];
+                if self
+                    .src
+                    .children(path)
+                    .first()
+                    .is_some_and(|&c| self.src.kind(c).category() == nanorust_syntax::Category::Ty)
+                {
+                    return self.tycx.lower_ty(self.world, node);
+                }
                 let segs = segments(&self.src, path);
                 let last = *segs.last().expect("segment");
                 let Some(generic) = seg_generic_args(&self.src, last) else {
@@ -2946,7 +2954,13 @@ impl<'a> Cx<'a> {
                     if let Some(def) = crate::collect::member(self.world, self.items, parent, name, true, 0) {
                         return Ok(ValueRes::TypeDef(def));
                     }
-                    return unsupported("unresolved path member", path);
+                    if prefix.len() == 1
+                        && let Some(kind) = K::from_prim_name(prefix_text)
+                    {
+                        Tys::prim(kind)
+                    } else {
+                        return unsupported("unresolved path member", path);
+                    }
                 }
                 DefKind::Enum => {
                     if let Some(def) = crate::collect::member(self.world, self.items, parent, name, false, 0) {
@@ -3070,6 +3084,21 @@ impl<'a> Cx<'a> {
                 "from_be_bytes" => return Ok(ValueRes::PrimBytes(self_kind, 4)),
                 "from_ne_bytes" => return Ok(ValueRes::PrimBytes(self_kind, 5)),
                 _ => {}
+            }
+        }
+        {
+            let mut local_const: Option<(u32, u32)> = None;
+            for (&imp, &imp_self) in self.world.impl_self.iter() {
+                if imp_self == self_ty
+                    && let Some(&item) = self.world.impl_items.get(&(imp, name))
+                    && self.world.kind(item) == DefKind::AssocConst
+                    && local_const.is_none_or(|(bimp, _)| imp < bimp)
+                {
+                    local_const = Some((imp, item));
+                }
+            }
+            if let Some((_, item)) = local_const {
+                return Ok(ValueRes::Def(item, *last));
             }
         }
         if !self.world.ext.recs.is_empty() {
@@ -4738,6 +4767,16 @@ impl<'a> Cx<'a> {
             }
             ValueRes::TypeDef(_) => unsupported("type used as a value", expr),
             ValueRes::Assoc(def, impl_self, self_ty) if impl_self.is_none() => {
+                if self.world.kind(def) == DefKind::AssocConst {
+                    let cty = self.world.ext_def_ty(def);
+                    if cty.is_none() {
+                        return unsupported("trait const whose type did not import", expr);
+                    }
+                    self.set_res(expr, Res::Def(def));
+                    let args_tuple = self.world.tys.tuple(&[self_ty]);
+                    self.set_args(expr, args_tuple);
+                    return Ok(cty);
+                }
                 let sig = self.world.ext_def_ty(def);
                 if sig.is_none() {
                     return unsupported("trait fn whose signature did not import", expr);
@@ -5077,7 +5116,8 @@ impl<'a> Cx<'a> {
                         }
                     }
                 } else if args.len() > inputs.len()
-                    && (self.world.path(def).starts_with("core::arch::") || self.world.path(def).starts_with("core::core_arch::"))
+                    && (self.world.path_small(def).starts_with("core::arch::")
+                        || self.world.path_small(def).starts_with("core::core_arch::"))
                     && let Some(pkinds) = self.world.param_kinds(def)
                     && pkinds.iter().filter(|&&k| k == 2).count() == args.len() - inputs.len()
                 {

@@ -34,6 +34,90 @@ pub const INLINE_BIG_CALLER_COST_MAX: u32 = 96;
 pub const INLINE_BIG_CALLER_HOT_MAX: usize = 48;
 pub const INLINE_BIG_CALLER_GROWTH: usize = 1_600;
 pub const INLINE_LARGE_WRAPPER_HOT_MAX: usize = 200;
+pub const INLINE_CASCADE_DEPTH_MAX: u8 = 4;
+pub const INLINE_CASCADE_BLOCKS_MAX: usize = 512;
+pub const INLINE_TINY_FEATURE_LEAF_MAX: usize = 24;
+pub const INLINE_TINY_FEATURE_LEAF_SIZE_MAX: usize = 12;
+
+fn is_tiny_feature_leaf(
+    callee_function: &nanorust_ir::Function,
+    callee_has_loop: bool,
+    callee_has_hot_call: bool,
+    callee_hot: usize,
+    cost: u32,
+    callee_slots: u32,
+    profile: crate::OptProfile,
+) -> bool {
+    let has_isa = (callee_function.target_features & !nanorust_ir::features::NO_CX16) != 0;
+    if !has_isa || callee_has_loop || callee_has_hot_call || callee_slots > 64 {
+        return false;
+    }
+    let max_insts = if profile.is_size() {
+        INLINE_TINY_FEATURE_LEAF_SIZE_MAX
+    } else {
+        INLINE_TINY_FEATURE_LEAF_MAX
+    };
+    callee_hot <= max_insts && cost <= max_insts as u32
+}
+
+fn block_has_cascade_call(
+    module: &Module,
+    source: &impl Source,
+    caller: FuncId,
+    caller_feats: u64,
+    unlocked_features: bool,
+    body: &Body,
+    block: Block,
+) -> bool {
+    for &inst in &body.blocks[block.index()].insts {
+        let inner = match body.insts[inst.index()] {
+            InstData::Call {
+                callee: Callee::Direct(func),
+                ..
+            }
+            | InstData::Invoke {
+                callee: Callee::Direct(func),
+                ..
+            } => func,
+            _ => continue,
+        };
+        if inner == caller {
+            continue;
+        }
+        let inner_fn = module.func(inner);
+        if inner_fn.inline == nanorust_ir::InlineHint::Never {
+            continue;
+        }
+        if inner_fn.target_features & !caller_feats != 0 {
+            continue;
+        }
+        if unlocked_features {
+            return true;
+        }
+        if inner_fn.inline == nanorust_ir::InlineHint::Always {
+            return true;
+        }
+        let inner_cost = source.cost(inner);
+        let inner_has_isa = (inner_fn.target_features & !nanorust_ir::features::NO_CX16) != 0;
+        if inner_has_isa && inner_cost <= INLINE_TINY_FEATURE_LEAF_MAX as u32 {
+            return true;
+        }
+        if inner_cost <= 16 {
+            return true;
+        }
+        let args = body.inst_args(inst);
+        if args.iter().any(|&a| {
+            caller_const_of(body, a).is_some()
+                || matches!(
+                    crate::util::def_data(body, a),
+                    Some(InstData::StackAddr { .. } | InstData::FuncAddr { .. })
+                )
+        }) {
+            return true;
+        }
+    }
+    false
+}
 
 fn expand_features(mut f: u64) -> u64 {
     use nanorust_ir::features::*;
@@ -2267,6 +2351,7 @@ fn inline_into(
             reachable,
             reach_stack,
             loop_sizes,
+            callee_loop_sizes,
             loop_visited,
             loop_members,
             loop_work,
@@ -2275,30 +2360,34 @@ fn inline_into(
             layout_start,
             layout_end,
             layout_touched,
+            old_layout,
             cold_roots,
             layout_stack,
+            cascade_buf,
             clone: csc,
         } = &mut *sc;
         fill_reachable_blocks(body, reachable, reach_stack);
         fill_loop_block_sizes(body, true, loop_sizes, loop_visited, loop_members, loop_work);
         let mut scc_inlined = 0usize;
+        let mut cascade_pushed = 0usize;
+        let caller_feats = expand_features(module.func(caller).target_features);
         work.clear();
         for &b in body.layout.iter().rev() {
             if body.blocks[b.index()].cold {
-                work.push(b);
+                work.push((b, 0));
             }
         }
         for &b in body.layout.iter().rev() {
             if !body.blocks[b.index()].cold && loop_sizes.get(b.index()).copied().unwrap_or(0) == 0 {
-                work.push(b);
+                work.push((b, 0));
             }
         }
         for &b in body.layout.iter().rev() {
             if !body.blocks[b.index()].cold && loop_sizes.get(b.index()).copied().unwrap_or(0) > 0 {
-                work.push(b);
+                work.push((b, 0));
             }
         }
-        while let Some(block) = work.pop() {
+        while let Some((block, depth)) = work.pop() {
             if !reachable.get(block.index()).copied().unwrap_or(false) {
                 continue;
             }
@@ -2417,7 +2506,16 @@ fn inline_into(
                 };
                 let const_folded_tiny = !callee_is_loop && eff_if_const.is_some_and(|eff| eff <= 8);
                 let const_folded_callee = !profile.is_size() && eff_if_const.is_some_and(|eff| eff <= INLINE_BIG_CALLER_HOT_MAX);
-                let cap = if callee_hint == nanorust_ir::InlineHint::Always || tiny_callee || const_folded_tiny {
+                let tiny_feature_leaf = is_tiny_feature_leaf(
+                    module.func(callee),
+                    callee_is_loop,
+                    callee_hot_calls > 0,
+                    added_hot,
+                    callee_cost,
+                    slot_bytes(callee_body),
+                    profile,
+                );
+                let cap = if callee_hint == nanorust_ir::InlineHint::Always || tiny_callee || tiny_feature_leaf || const_folded_tiny {
                     CALLER_ALWAYS_INSTS_MAX
                 } else if profile.is_size() && single_local && added_hot <= 200 && slot_bytes(callee_body) <= 192 {
                     (original + 320).min(2_200)
@@ -2457,27 +2555,105 @@ fn inline_into(
                 }
                 layout_start[block.index()] = child_start;
                 layout_end[block.index()] = child_end;
+                let need_len = body.blocks.len();
+                if reachable.len() < need_len {
+                    reachable.resize(need_len, false);
+                }
+                if loop_sizes.len() < need_len {
+                    loop_sizes.resize(need_len, 0);
+                }
+                let inherited_loop_size = if block_loop_size > 0 {
+                    block_loop_size.saturating_add(added_hot as u32)
+                } else {
+                    0
+                };
                 if cont_reachable {
-                    if cont.index() >= reachable.len() {
-                        reachable.resize(cont.index() + 1, false);
-                    }
                     reachable[cont.index()] = true;
-                    if cont.index() >= loop_sizes.len() {
-                        loop_sizes.resize(cont.index() + 1, 0);
+                    loop_sizes[cont.index()] = inherited_loop_size;
+                }
+                cascade_buf.clear();
+                let cs = child_start as usize;
+                let ce = child_end as usize;
+                assert!(ce > cs && layout_children[ce - 1] == cont, "inline_site ends with cont");
+                if !same_scc
+                    && depth < INLINE_CASCADE_DEPTH_MAX
+                    && cascade_pushed < INLINE_CASCADE_BLOCKS_MAX
+                    && cs + 1 < ce
+                    && has_direct_call(callee_body)
+                {
+                    let callee_feats = expand_features(module.func(callee).target_features);
+                    let unlocked_features = (caller_feats & !callee_feats) != 0;
+                    for &child in &layout_children[cs..ce - 1] {
+                        if cascade_pushed + cascade_buf.len() >= INLINE_CASCADE_BLOCKS_MAX {
+                            break;
+                        }
+                        if block_has_cascade_call(module, source, caller, caller_feats, unlocked_features, body, child) {
+                            cascade_buf.push(child);
+                        }
                     }
-                    loop_sizes[cont.index()] = if block_loop_size > 0 {
-                        block_loop_size.saturating_add(added_hot as u32)
-                    } else {
-                        0
-                    };
-                    work.push(cont);
+                    if !cascade_buf.is_empty() {
+                        if block_loop_size == 0 && callee_is_loop {
+                            fill_loop_block_sizes(callee_body, false, callee_loop_sizes, loop_visited, loop_members, loop_work);
+                            for &src_block in &callee_body.layout {
+                                if csc.callee_reach[src_block.index()] {
+                                    let dst_block = csc.blocks[src_block.index()];
+                                    loop_sizes[dst_block.index()] = callee_loop_sizes[src_block.index()];
+                                }
+                            }
+                            let mut cur_loop = 0u32;
+                            for &child in &layout_children[cs..ce - 1] {
+                                let ls = loop_sizes[child.index()];
+                                if ls > 0 {
+                                    cur_loop = ls;
+                                } else if cur_loop > 0 && !csc.new_blocks.contains(&child) {
+                                    loop_sizes[child.index()] = cur_loop;
+                                }
+                            }
+                        } else {
+                            for &child in cascade_buf.iter() {
+                                loop_sizes[child.index()] = inherited_loop_size;
+                            }
+                        }
+                        for &child in cascade_buf.iter() {
+                            reachable[child.index()] = true;
+                        }
+                        cascade_pushed += cascade_buf.len();
+                    }
+                }
+                let next_depth = depth + 1;
+                for &child in cascade_buf.iter().rev() {
+                    if body.blocks[child.index()].cold {
+                        work.push((child, next_depth));
+                    }
+                }
+                if cont_reachable && body.blocks[cont.index()].cold {
+                    work.push((cont, depth));
+                }
+                for &child in cascade_buf.iter().rev() {
+                    if !body.blocks[child.index()].cold && loop_sizes[child.index()] == 0 {
+                        work.push((child, next_depth));
+                    }
+                }
+                if cont_reachable && !body.blocks[cont.index()].cold && loop_sizes[cont.index()] == 0 {
+                    work.push((cont, depth));
+                }
+                if cont_reachable && !body.blocks[cont.index()].cold && loop_sizes[cont.index()] > 0 {
+                    work.push((cont, depth));
+                }
+                for &child in cascade_buf.iter().rev() {
+                    if !body.blocks[child.index()].cold && loop_sizes[child.index()] > 0 {
+                        work.push((child, next_depth));
+                    }
                 }
                 break;
             }
         }
         if did_inline {
-            let old_layout = std::mem::take(&mut body.layout);
-            let mut new_layout: Vec<Block> = Vec::with_capacity(body.blocks.len());
+            old_layout.clear();
+            old_layout.extend_from_slice(&body.layout);
+            body.layout.clear();
+            body.layout.reserve(body.blocks.len().saturating_sub(body.layout.capacity()));
+            let new_layout = &mut body.layout;
             cold_roots.clear();
             layout_stack.clear();
             for &root in old_layout.iter().rev() {
@@ -2523,7 +2699,6 @@ fn inline_into(
                     }
                 }
             }
-            body.layout = new_layout;
         }
         (did_inline, inlined_devirt)
     })
@@ -2701,6 +2876,17 @@ fn should_inline(
             .first()
             .is_some_and(|&a| matches!(crate::alias::root_of(caller_body, a, 0).0, crate::alias::Root::Slot(_)));
     let callee_has_loop = has_loop(callee_body);
+    if is_tiny_feature_leaf(
+        callee_function,
+        callee_has_loop,
+        callee_has_hot_call,
+        callee_hot,
+        cost,
+        callee_slots,
+        profile,
+    ) {
+        return true;
+    }
     if callee_function.inline != nanorust_ir::InlineHint::Always {
         let thin_sret_wrapper =
             single && has_sret_slot_arg && callee_hot <= INLINE_LARGE_WRAPPER_HOT_MAX && !callee_has_loop && !recursive_caller;
@@ -3172,16 +3358,19 @@ struct InlineScratch {
     reachable: Vec<bool>,
     reach_stack: Vec<Block>,
     loop_sizes: Vec<u32>,
+    callee_loop_sizes: Vec<u32>,
     loop_visited: Vec<bool>,
     loop_members: Vec<Block>,
     loop_work: Vec<Block>,
-    work: Vec<Block>,
+    work: Vec<(Block, u8)>,
     layout_children: Vec<Block>,
     layout_start: Vec<u32>,
     layout_end: Vec<u32>,
     layout_touched: Vec<usize>,
+    old_layout: Vec<Block>,
     cold_roots: Vec<Block>,
     layout_stack: Vec<Block>,
+    cascade_buf: Vec<Block>,
     clone: CloneScratch,
 }
 
@@ -3191,6 +3380,7 @@ impl InlineScratch {
             reachable: Vec::new(),
             reach_stack: Vec::new(),
             loop_sizes: Vec::new(),
+            callee_loop_sizes: Vec::new(),
             loop_visited: Vec::new(),
             loop_members: Vec::new(),
             loop_work: Vec::new(),
@@ -3199,8 +3389,10 @@ impl InlineScratch {
             layout_start: Vec::new(),
             layout_end: Vec::new(),
             layout_touched: Vec::new(),
+            old_layout: Vec::new(),
             cold_roots: Vec::new(),
             layout_stack: Vec::new(),
+            cascade_buf: Vec::new(),
             clone: CloneScratch::new(),
         }
     }

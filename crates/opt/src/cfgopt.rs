@@ -1,5 +1,5 @@
 use crate::cfg::Cfg;
-use crate::util::{Repl, iconst_of, remove_unreachable, set_call};
+use crate::util::{iconst_of, remove_unreachable, set_call};
 use nanorust_ir::{BinaryOp, Block, BlockCall, Body, CastOp, InstData, IntCC, StackSlot, Type, Value, ValueDef};
 use nanorust_sim_core::{Canary, armed};
 
@@ -924,6 +924,18 @@ struct CfgOptScratch {
     read_targets: Vec<bool>,
     trap_flags: Vec<u8>,
     trap_remap: Vec<Option<Block>>,
+    fp_params: Vec<Value>,
+    fp_keep: Vec<bool>,
+    fp_args: Vec<Value>,
+    decisions: Vec<Decision>,
+    orig_insts: Vec<nanorust_ir::Inst>,
+    orig_ranges: Vec<(usize, usize)>,
+    apply_edge_args: Vec<Value>,
+    apply_target_args: Vec<Value>,
+    apply_map: Vec<(Value, Value)>,
+    apply_types: Vec<Type>,
+    apply_mapped: Vec<Value>,
+    apply_params: Vec<Value>,
 }
 
 impl CfgOptScratch {
@@ -942,6 +954,18 @@ impl CfgOptScratch {
             read_targets: Vec::new(),
             trap_flags: Vec::new(),
             trap_remap: Vec::new(),
+            fp_params: Vec::new(),
+            fp_keep: Vec::new(),
+            fp_args: Vec::new(),
+            decisions: Vec::new(),
+            orig_insts: Vec::new(),
+            orig_ranges: Vec::new(),
+            apply_edge_args: Vec::new(),
+            apply_target_args: Vec::new(),
+            apply_map: Vec::new(),
+            apply_types: Vec::new(),
+            apply_mapped: Vec::new(),
+            apply_params: Vec::new(),
         }
     }
 }
@@ -1386,24 +1410,37 @@ fn block_has_spec_barrier(body: &Body, blk: Block) -> bool {
         .any(|&inst| is_spec_barrier(body.insts[inst.index()]))
 }
 
+thread_local! {
+    static SPEC_BARRIER_SCRATCH: std::cell::RefCell<(Vec<Block>, Vec<Block>)> = const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+}
+
 pub(crate) fn paths_have_spec_barrier(body: &Body, cfg: &Cfg, dom: Block, preds: impl Iterator<Item = Block>) -> bool {
-    let mut visited = Vec::new();
-    let mut stack: Vec<_> = preds.filter(|&b| b != dom).collect();
-    while let Some(b) = stack.pop() {
-        if visited.contains(&b) {
-            continue;
-        }
-        if visited.len() >= SPEC_PATH_BLOCKS_MAX || block_has_spec_barrier(body, b) {
-            return true;
-        }
-        visited.push(b);
-        for &p in cfg.preds(b) {
-            if p != dom && !visited.contains(&p) {
-                stack.push(p);
+    SPEC_BARRIER_SCRATCH.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let (visited, stack) = &mut *guard;
+        visited.clear();
+        stack.clear();
+        for b in preds {
+            if b != dom {
+                stack.push(b);
             }
         }
-    }
-    false
+        while let Some(b) = stack.pop() {
+            if visited.contains(&b) {
+                continue;
+            }
+            if visited.len() >= SPEC_PATH_BLOCKS_MAX || block_has_spec_barrier(body, b) {
+                return true;
+            }
+            visited.push(b);
+            for &p in cfg.preds(b) {
+                if p != dom && !visited.contains(&p) {
+                    stack.push(p);
+                }
+            }
+        }
+        false
+    })
 }
 
 fn dom_known_nonzero(body: &Body, cfg: &Cfg, value: Value, pred: Block) -> bool {
@@ -2725,15 +2762,6 @@ fn param_index(body: &Body, block: Block, value: Value) -> Option<usize> {
     }
 }
 
-fn substitute(body: &Body, block: Block, args: &[Value], incoming: &[Value]) -> Vec<Value> {
-    args.iter()
-        .map(|value| match param_index(body, block, *value) {
-            Some(index) => incoming[index],
-            None => *value,
-        })
-        .collect()
-}
-
 fn values_used_elsewhere_into(body: &Body, blocks: &[Block], used: &mut Vec<bool>, owner: &mut Vec<u32>) {
     used.clear();
     used.resize(body.blocks.len(), false);
@@ -3249,6 +3277,7 @@ fn incoming(
     }
 }
 
+#[derive(Clone, Copy)]
 struct Decision {
     block: Block,
     call: BlockCall,
@@ -3265,7 +3294,7 @@ fn thread_mode(
 ) -> bool {
     sc.incoming.rebuild(body);
     let entry = body.entry();
-    let mut decisions: Vec<Decision> = Vec::new();
+    sc.decisions.clear();
     for &block in &body.layout {
         if block == entry || body.blocks[block.index()].catch {
             continue;
@@ -3284,7 +3313,7 @@ fn thread_mode(
         }
         let data = body.insts[term.index()];
         for edge in &sc.incoming[block.index()] {
-            if edge.invoke || edge.from == block || decisions.len() >= THREAD_COPIES_MAX {
+            if edge.invoke || edge.from == block || sc.decisions.len() >= THREAD_COPIES_MAX {
                 continue;
             }
             let edge_args = body.block_call_args(edge.call);
@@ -3325,39 +3354,40 @@ fn thread_mode(
             if body.block_call(target).block == block {
                 continue;
             }
-            decisions.push(Decision {
+            sc.decisions.push(Decision {
                 block,
                 call: edge.call,
                 target,
             });
         }
     }
-    if decisions.is_empty() {
+    if sc.decisions.is_empty() {
         return false;
     }
     sc.threaded.clear();
-    sc.threaded.extend(decisions.iter().map(|decision| decision.block));
+    sc.threaded.extend(sc.decisions.iter().map(|decision| decision.block));
     sc.threaded.sort_unstable();
     sc.threaded.dedup();
     values_used_elsewhere_into(body, &sc.threaded, &mut sc.used_elsewhere, &mut sc.val_owner);
-    decisions.retain(|decision| {
+    sc.decisions.retain(|decision| {
         let block = decision.block;
         let insts = &body.blocks[block.index()].insts;
         let jump_only = insts.len() == 1 && matches!(body.insts[insts[0].index()], InstData::Jump { .. });
         !sc.used_elsewhere[block.index()] || (repair && !jump_only)
     });
-    if let Some(first) = decisions
+    if let Some(first) = sc
+        .decisions
         .iter()
         .find(|decision| sc.used_elsewhere[decision.block.index()])
         .map(|decision| decision.block)
     {
-        decisions.retain(|decision| decision.block == first);
+        sc.decisions.retain(|decision| decision.block == first);
     }
     sc.mutated_calls.clear();
     sc.mutated_calls.resize(body.block_calls.len(), false);
     sc.read_targets.clear();
     sc.read_targets.resize(body.block_calls.len(), false);
-    decisions.retain(|decision| {
+    sc.decisions.retain(|decision| {
         let call = decision.call.index();
         let target = decision.target.index();
         if call == target || sc.mutated_calls[call] || sc.mutated_calls[target] || sc.read_targets[call] {
@@ -3367,26 +3397,43 @@ fn thread_mode(
         sc.read_targets[target] = true;
         true
     });
-    let changed = !decisions.is_empty();
+    let changed = !sc.decisions.is_empty();
     let mut demoted: Vec<(Block, Vec<(Value, StackSlot)>)> = Vec::new();
-    for decision in &decisions {
-        if sc.used_elsewhere[decision.block.index()] && !demoted.iter().any(|(block, _)| *block == decision.block) {
-            let slots = demote(body, decision.block);
-            demoted.push((decision.block, slots));
+    for di in 0..sc.decisions.len() {
+        let dblock = sc.decisions[di].block;
+        if sc.used_elsewhere[dblock.index()] && !demoted.iter().any(|(block, _)| *block == dblock) {
+            let slots = demote(body, dblock);
+            demoted.push((dblock, slots));
         }
     }
-    let original: Vec<(Block, Vec<nanorust_ir::Inst>)> = decisions
-        .iter()
-        .map(|decision| decision.block)
-        .map(|block| (block, body.blocks[block.index()].insts.clone()))
-        .collect();
-    for (decision, (_, insts)) in decisions.iter().zip(&original) {
+    sc.orig_insts.clear();
+    sc.orig_ranges.clear();
+    for di in 0..sc.decisions.len() {
+        let block = sc.decisions[di].block;
+        let start = sc.orig_insts.len();
+        sc.orig_insts.extend_from_slice(&body.blocks[block.index()].insts);
+        sc.orig_ranges.push((start, sc.orig_insts.len()));
+    }
+    for di in 0..sc.decisions.len() {
+        let decision = sc.decisions[di];
+        let (s, e) = sc.orig_ranges[di];
         let slots = demoted
             .iter()
             .find(|(block, _)| *block == decision.block)
             .map(|(_, slots)| slots.as_slice())
             .unwrap_or(&[]);
-        apply(body, decision, insts, slots);
+        apply_with_scratch(
+            body,
+            &decision,
+            &sc.orig_insts[s..e],
+            slots,
+            &mut sc.apply_edge_args,
+            &mut sc.apply_target_args,
+            &mut sc.apply_map,
+            &mut sc.apply_types,
+            &mut sc.apply_mapped,
+            &mut sc.apply_params,
+        );
     }
     *demoted_any |= !demoted.is_empty();
     changed
@@ -3520,43 +3567,67 @@ fn demote(body: &mut Body, block: Block) -> Vec<(Value, StackSlot)> {
     slots
 }
 
-fn apply(body: &mut Body, decision: &Decision, insts: &[nanorust_ir::Inst], slots: &[(Value, StackSlot)]) {
+#[allow(clippy::too_many_arguments)]
+fn apply_with_scratch(
+    body: &mut Body,
+    decision: &Decision,
+    insts: &[nanorust_ir::Inst],
+    slots: &[(Value, StackSlot)],
+    edge_args: &mut Vec<Value>,
+    args: &mut Vec<Value>,
+    map: &mut Vec<(Value, Value)>,
+    types: &mut Vec<Type>,
+    mapped: &mut Vec<Value>,
+    params_buf: &mut Vec<Value>,
+) {
     let block = decision.block;
-    let edge_args = body.block_call_args(decision.call).to_vec();
+    edge_args.clear();
+    edge_args.extend_from_slice(body.block_call_args(decision.call));
     let target = body.block_call(decision.target);
-    let args = body.list(target.args).to_vec();
-    let rest: Vec<nanorust_ir::Inst> = insts[..insts.len() - 1].to_vec();
-    let rest = rest.as_slice();
+    args.clear();
+    args.extend_from_slice(body.list(target.args));
+    let rest = &insts[..insts.len() - 1];
     let needs_copy = args.iter().any(|value| local_result(body, block, *value)) || !slots.is_empty();
     if !needs_copy {
-        let new_args = substitute(body, block, &args, &edge_args);
-        set_call(body, decision.call, target.block, &new_args);
+        mapped.clear();
+        let block_params = &body.blocks[block.index()].params;
+        for &arg in args.iter() {
+            let replaced = block_params.iter().position(|&p| p == arg).map_or(arg, |pos| edge_args[pos]);
+            mapped.push(replaced);
+        }
+        set_call(body, decision.call, target.block, mapped);
         return;
     }
     let copy = body.make_block();
     body.blocks[copy.index()].cold = body.blocks[block.index()].cold;
-    let mut map: Vec<(Value, Value)> = Vec::new();
-    for (param, arg) in body.blocks[block.index()].params.clone().iter().zip(&edge_args) {
-        map.push((*param, *arg));
+    map.clear();
+    params_buf.clear();
+    params_buf.extend_from_slice(&body.blocks[block.index()].params);
+    for (&param, &arg) in params_buf.iter().zip(edge_args.iter()) {
+        map.push((param, arg));
     }
-    for inst in rest {
+    for &inst in rest {
         let mut data = body.insts[inst.index()];
         Body::map_direct_args(&mut data, |value| {
             map.iter().find(|(from, _)| *from == value).map_or(value, |(_, to)| *to)
         });
-        let types: Vec<nanorust_ir::Type> = body.inst_results(*inst).iter().map(|value| body.value_type(*value)).collect();
-        let fresh = body.append_inst(copy, data, &types);
-        let olds = body.inst_results(*inst).to_vec();
-        let news = body.inst_results(fresh).to_vec();
-        for (old, new) in olds.into_iter().zip(news) {
+        types.clear();
+        for &value in body.inst_results(inst) {
+            types.push(body.value_type(value));
+        }
+        let fresh = body.append_inst(copy, data, types);
+        let rlen = body.inst_results(inst).len();
+        for ri in 0..rlen {
+            let old = body.inst_results(inst)[ri];
+            let new = body.inst_results(fresh)[ri];
             map.push((old, new));
         }
     }
-    let mapped: Vec<Value> = args
-        .iter()
-        .map(|value| map.iter().find(|(from, _)| *from == *value).map_or(*value, |(_, to)| *to))
-        .collect();
-    let dest = body.make_block_call(target.block, &mapped);
+    mapped.clear();
+    for &value in args.iter() {
+        mapped.push(map.iter().find(|(from, _)| *from == value).map_or(value, |(_, to)| *to));
+    }
+    let dest = body.make_block_call(target.block, mapped);
     body.append_inst(copy, InstData::Jump { dest }, &[]);
     set_call(body, decision.call, copy, &[]);
     let at = body
@@ -3589,7 +3660,7 @@ fn merge(body: &mut Body, sc: &mut CfgOptScratch, edges_valid: &mut bool) -> boo
     if !has_mergeable {
         return false;
     }
-    let mut repl = Repl::new(body);
+    let mut repl = crate::util::borrow_repl(body);
     let mut changed = false;
     sc.consumed.clear();
     sc.consumed.resize(body.blocks.len(), false);
@@ -3653,7 +3724,7 @@ fn forward_params(body: &mut Body, sc: &mut CfgOptScratch) -> bool {
         return false;
     }
     sc.incoming.rebuild(body);
-    let mut repl = Repl::new(body);
+    let mut repl = crate::util::borrow_repl(body);
     let mut changed = false;
     sc.layout_buf.clear();
     sc.layout_buf.extend_from_slice(&body.layout);
@@ -3663,14 +3734,16 @@ fn forward_params(body: &mut Body, sc: &mut CfgOptScratch) -> bool {
         if block == entry || edges.is_empty() || edges.iter().any(|edge| edge.cleanup) || body.blocks[block.index()].params.is_empty() {
             continue;
         }
-        let params = body.blocks[block.index()].params.clone();
-        let mut keep = vec![true; params.len()];
-        for (index, param) in params.iter().enumerate() {
+        sc.fp_params.clear();
+        sc.fp_params.extend_from_slice(&body.blocks[block.index()].params);
+        sc.fp_keep.clear();
+        sc.fp_keep.resize(sc.fp_params.len(), true);
+        for (index, &param) in sc.fp_params.iter().enumerate() {
             let mut unique: Option<Value> = None;
             let mut single = true;
             for edge in edges {
                 let arg = repl.get(body.block_call_args(edge.call)[index]);
-                if arg == *param {
+                if arg == param {
                     continue;
                 }
                 match unique {
@@ -3683,20 +3756,20 @@ fn forward_params(body: &mut Body, sc: &mut CfgOptScratch) -> bool {
                 }
             }
             if let (true, Some(value)) = (single, unique) {
-                repl.set(*param, value);
-                keep[index] = false;
+                repl.set(param, value);
+                sc.fp_keep[index] = false;
             }
         }
-        if params.len() <= DEDUP_PARAMS_MAX {
-            for later in 0..params.len() {
-                if !keep[later] {
+        if sc.fp_params.len() <= DEDUP_PARAMS_MAX {
+            for later in 0..sc.fp_params.len() {
+                if !sc.fp_keep[later] {
                     continue;
                 }
                 for earlier in 0..later {
-                    if !keep[earlier] || body.value_type(params[earlier]) != body.value_type(params[later]) {
+                    if !sc.fp_keep[earlier] || body.value_type(sc.fp_params[earlier]) != body.value_type(sc.fp_params[later]) {
                         continue;
                     }
-                    let pair = [params[earlier], params[later]];
+                    let pair = [sc.fp_params[earlier], sc.fp_params[later]];
                     let same = edges.iter().all(|edge| {
                         let args = body.block_call_args(edge.call);
                         let first = repl.get(args[earlier]);
@@ -3704,29 +3777,28 @@ fn forward_params(body: &mut Body, sc: &mut CfgOptScratch) -> bool {
                         first == second || (pair.contains(&first) && pair.contains(&second))
                     });
                     if same {
-                        repl.set(params[later], params[earlier]);
-                        keep[later] = false;
+                        repl.set(sc.fp_params[later], sc.fp_params[earlier]);
+                        sc.fp_keep[later] = false;
                         break;
                     }
                 }
             }
         }
-        if keep.iter().all(|flag| *flag) {
+        if sc.fp_keep.iter().all(|flag| *flag) {
             continue;
         }
         changed = true;
         for edge in edges {
-            let args: Vec<Value> = body
-                .block_call_args(edge.call)
-                .iter()
-                .zip(&keep)
-                .filter(|(_, keep)| **keep)
-                .map(|(value, _)| *value)
-                .collect();
-            let list = body.make_list(&args);
+            sc.fp_args.clear();
+            for (&value, &k) in body.block_call_args(edge.call).iter().zip(&sc.fp_keep) {
+                if k {
+                    sc.fp_args.push(value);
+                }
+            }
+            let list = body.make_list(&sc.fp_args);
             body.block_calls[edge.call.index()].args = list;
         }
-        crate::util::remove_params(body, block, &keep);
+        crate::util::remove_params(body, block, &sc.fp_keep);
     }
     if changed {
         repl.apply(body);

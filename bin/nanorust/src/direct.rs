@@ -701,9 +701,17 @@ fn run_unit(
     target: Option<&Path>,
     on_metadata: &dyn Fn(),
 ) -> Option<i32> {
+    for out in &unit.outputs {
+        if let Ok(meta) = fs::metadata(out)
+            && meta.nlink() > 1
+        {
+            let _ = fs::remove_file(out);
+        }
+    }
     let mut cold_tried = false;
     if unit.argv.len() >= 2
         && let Ok(invocation) = nanorust::invocation::parse(&unit.argv[1..])
+        && invocation.generates_code()
     {
         let mut config = crate::config::Config::from_env();
         config.build_log = Some(log.to_path_buf());
@@ -834,15 +842,44 @@ pub fn rebuild_with_hint(plan: &Plan, hint: Option<&crate::noop::StaleInfo>, def
         }
     };
     let missing_output_units: Vec<usize> = if changes.is_empty() {
-        units
-            .units
-            .iter()
-            .enumerate()
-            .filter(|(_, unit)| {
-                unit.outputs.iter().any(|out| !Path::new(out).exists()) || unit.uplifts.iter().any(|(_, to)| !Path::new(to).exists())
-            })
-            .map(|(index, _)| index)
-            .collect()
+        if units.units.len() < 16 {
+            units
+                .units
+                .iter()
+                .enumerate()
+                .filter(|(_, unit)| {
+                    unit.outputs.iter().any(|out| !Path::new(out).exists()) || unit.uplifts.iter().any(|(_, to)| !Path::new(to).exists())
+                })
+                .map(|(index, _)| index)
+                .collect()
+        } else {
+            let unit_count = units.units.len();
+            let threads = crate::noop::max_workers().min(unit_count.div_ceil(8)).max(1);
+            let chunk = unit_count.div_ceil(threads);
+            let parts: Vec<Vec<usize>> = std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(threads);
+                for (part, slice) in units.units.chunks(chunk).enumerate() {
+                    let base = part * chunk;
+                    handles.push(scope.spawn(move || {
+                        let mut local = Vec::new();
+                        for (offset, unit) in slice.iter().enumerate() {
+                            if unit.outputs.iter().any(|out| !Path::new(out).exists())
+                                || unit.uplifts.iter().any(|(_, to)| !Path::new(to).exists())
+                            {
+                                local.push(base + offset);
+                            }
+                        }
+                        local
+                    }));
+                }
+                handles.into_iter().map(|h| h.join().unwrap_or_default()).collect()
+            });
+            let mut merged = Vec::new();
+            for part in parts {
+                merged.extend(part);
+            }
+            merged
+        }
     } else {
         Vec::new()
     };
@@ -944,6 +981,12 @@ pub fn rebuild_with_hint(plan: &Plan, hint: Option<&crate::noop::StaleInfo>, def
         }
         readers
     };
+    let producer: std::collections::HashMap<&str, usize> = units
+        .units
+        .iter()
+        .enumerate()
+        .flat_map(|(index, unit)| unit.outputs.iter().map(move |output| (output.as_str(), index)))
+        .collect();
     let mut root_dirty: BTreeSet<usize> = missing_output_units.into_iter().collect();
     let dep_infos: BTreeSet<&str> = units.units.iter().filter_map(|unit| unit.dep_info().map(String::as_str)).collect();
     for path in &changes {
@@ -953,16 +996,16 @@ pub fn rebuild_with_hint(plan: &Plan, hint: Option<&crate::noop::StaleInfo>, def
         let artifact = path.ends_with(".rlib") || path.ends_with(".rmeta") || path.ends_with(".so") || path.ends_with(".dylib");
         match readers.get(path) {
             Some(list) if !artifact => root_dirty.extend(list.iter().copied()),
-            _ => return Outcome::Cargo(format!("{path} is not a source of any unit")),
+            _ => {
+                if let Some(&owner) = producer.get(path.as_str()) {
+                    root_dirty.insert(owner);
+                } else {
+                    return Outcome::Cargo(format!("{path} is not a source of any unit"));
+                }
+            }
         }
     }
     let mut dirty = root_dirty.clone();
-    let producer: std::collections::HashMap<&str, usize> = units
-        .units
-        .iter()
-        .enumerate()
-        .flat_map(|(index, unit)| unit.outputs.iter().map(move |output| (output.as_str(), index)))
-        .collect();
     let deps: Vec<Vec<usize>> = units
         .units
         .iter()
@@ -987,9 +1030,18 @@ pub fn rebuild_with_hint(plan: &Plan, hint: Option<&crate::noop::StaleInfo>, def
     if dirty.iter().any(|index| units.units[*index].build_script()) {
         return Outcome::Cargo("a build script changed".to_string());
     }
+    if plan.is_check()
+        && dirty.iter().any(|index| {
+            units.units[*index].argv.len() >= 2
+                && nanorust::invocation::parse(&units.units[*index].argv[1..]).is_ok_and(|inv| inv.is_proc_macro())
+        })
+    {
+        return Outcome::Cargo("a proc-macro changed".to_string());
+    }
     let target = infer_target_dir(&units);
     let live_sidecar = plan.path.with_extension("live");
-    let live_dirty = if only_rs_changed
+    let live_dirty = if !plan.is_check()
+        && only_rs_changed
         && !nanorust_sim_core::armed(nanorust_sim_core::Canary::DirectSkipsDependents)
         && root_dirty.len() <= 4
         && root_dirty
@@ -1009,7 +1061,8 @@ pub fn rebuild_with_hint(plan: &Plan, hint: Option<&crate::noop::StaleInfo>, def
     } else {
         dirty.clone()
     };
-    if !nanorust_sim_core::armed(nanorust_sim_core::Canary::DirectSkipsDependents)
+    if !plan.is_check()
+        && !nanorust_sim_core::armed(nanorust_sim_core::Canary::DirectSkipsDependents)
         && let Some(target_dir) = target.as_deref()
         && let Some((report, is_lib_edit)) = crate::fastpath::try_live_patch(&units, &deps, &root_dirty, &live_dirty, &changes, target_dir)
     {
@@ -2308,4 +2361,768 @@ fn update_journals(plan: &Plan, units: &Units, dirty: &BTreeSet<usize>, changes:
         }
         let _ = crate::store::write_atomic(&neutral_file, &crate::neutral::encode_journal(&digests), 0o644);
     }
+}
+
+const CHECK_UNITS_MAX: usize = 4096;
+
+pub fn companion_build_newer(plan: &Plan) -> bool {
+    let check_mtime = modified(&plan.path);
+    plan.companion_build_plans()
+        .iter()
+        .any(|build_plan| build_plan.path.is_file() && modified(&build_plan.path) > check_mtime)
+}
+
+enum CheckUnitRole {
+    BuildScript,
+    ProcMacro {
+        dst_lib: PathBuf,
+    },
+    CheckTarget {
+        invocation: Box<nanorust::invocation::Invocation>,
+        check_out_dir: PathBuf,
+        check_rmeta: PathBuf,
+        check_dep: PathBuf,
+        build_rmeta: Option<String>,
+        build_dep: Option<String>,
+    },
+}
+
+struct VerifiedCheckUnit {
+    crate_name: String,
+    backend_name: &'static str,
+    unit_id: Option<String>,
+    elapsed_ms: u128,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+fn rewrite_unit_for_check(
+    unit: &Unit,
+    check_out_dir: &Path,
+    check_deps: &Path,
+    check_inc: &Path,
+    extern_remap: &BTreeMap<String, String>,
+    replaced_dep_dirs: &BTreeSet<String>,
+    outputs: Vec<String>,
+) -> Unit {
+    let mut new_argv: Vec<String> = Vec::with_capacity(unit.argv.len() + 2);
+    if let Some(rustc) = unit.argv.first() {
+        new_argv.push(rustc.clone());
+    }
+    let check_out_str = check_out_dir.to_string_lossy().into_owned();
+    let check_deps_str = check_deps.to_string_lossy().into_owned();
+    let check_inc_str = check_inc.to_string_lossy().into_owned();
+    let mut seen_externs: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut added_dep_dir = false;
+    let mut i = 1usize;
+    while i < unit.argv.len() {
+        let arg = unit.argv[i].as_str();
+        if arg == "--emit" && i + 1 < unit.argv.len() {
+            new_argv.push("--emit=dep-info,metadata".to_string());
+            i += 2;
+            continue;
+        }
+        if arg.starts_with("--emit=") {
+            new_argv.push("--emit=dep-info,metadata".to_string());
+            i += 1;
+            continue;
+        }
+        if arg == "--out-dir" && i + 1 < unit.argv.len() {
+            new_argv.push("--out-dir".to_string());
+            new_argv.push(check_out_str.clone());
+            i += 2;
+            continue;
+        }
+        if arg.starts_with("--out-dir=") {
+            new_argv.push(format!("--out-dir={check_out_str}"));
+            i += 1;
+            continue;
+        }
+        if arg == "-Z" && i + 1 < unit.argv.len() && unit.argv[i + 1].starts_with("embed-metadata") {
+            i += 2;
+            continue;
+        }
+        if arg.starts_with("-Zembed-metadata") {
+            i += 1;
+            continue;
+        }
+        if arg == "-C" && i + 1 < unit.argv.len() && unit.argv[i + 1].starts_with("incremental=") {
+            new_argv.push("-C".to_string());
+            new_argv.push(format!("incremental={check_inc_str}"));
+            i += 2;
+            continue;
+        }
+        if arg.starts_with("-Cincremental=") {
+            new_argv.push(format!("-Cincremental={check_inc_str}"));
+            i += 1;
+            continue;
+        }
+        if arg == "-L" && i + 1 < unit.argv.len() {
+            if let Some(dir) = unit.argv[i + 1].strip_prefix("dependency=") {
+                let abs = resolve(dir, &unit.cwd);
+                if replaced_dep_dirs.contains(&abs) {
+                    if !added_dep_dir {
+                        new_argv.push("-L".to_string());
+                        new_argv.push(format!("dependency={check_deps_str}"));
+                        added_dep_dir = true;
+                    }
+                    i += 2;
+                    continue;
+                }
+            }
+            new_argv.push(unit.argv[i].clone());
+            new_argv.push(unit.argv[i + 1].clone());
+            i += 2;
+            continue;
+        }
+        if let Some(dir) = arg.strip_prefix("-Ldependency=") {
+            let abs = resolve(dir, &unit.cwd);
+            if replaced_dep_dirs.contains(&abs) {
+                if !added_dep_dir {
+                    new_argv.push("-L".to_string());
+                    new_argv.push(format!("dependency={check_deps_str}"));
+                    added_dep_dir = true;
+                }
+                i += 1;
+                continue;
+            }
+        }
+        if arg == "--extern" && i + 1 < unit.argv.len() {
+            let spec = unit.argv[i + 1].as_str();
+            let (mods, rest) = spec
+                .split_once(':')
+                .filter(|(m, _)| !m.contains('='))
+                .map_or(("", spec), |(m, r)| (m, r));
+            if let Some((name, path)) = rest.split_once('=') {
+                let abs = resolve(path, &unit.cwd);
+                if let Some(mapped) = extern_remap.get(&abs) {
+                    if seen_externs.insert((mods.to_string(), name.to_string())) {
+                        new_argv.push("--extern".to_string());
+                        if mods.is_empty() {
+                            new_argv.push(format!("{name}={mapped}"));
+                        } else {
+                            new_argv.push(format!("{mods}:{name}={mapped}"));
+                        }
+                    }
+                    i += 2;
+                    continue;
+                }
+            }
+            new_argv.push(unit.argv[i].clone());
+            new_argv.push(unit.argv[i + 1].clone());
+            i += 2;
+            continue;
+        }
+        if let Some(spec) = arg.strip_prefix("--extern=") {
+            let (mods, rest) = spec
+                .split_once(':')
+                .filter(|(m, _)| !m.contains('='))
+                .map_or(("", spec), |(m, r)| (m, r));
+            if let Some((name, path)) = rest.split_once('=') {
+                let abs = resolve(path, &unit.cwd);
+                if let Some(mapped) = extern_remap.get(&abs) {
+                    if seen_externs.insert((mods.to_string(), name.to_string())) {
+                        if mods.is_empty() {
+                            new_argv.push(format!("--extern={name}={mapped}"));
+                        } else {
+                            new_argv.push(format!("--extern={mods}:{name}={mapped}"));
+                        }
+                    }
+                    i += 1;
+                    continue;
+                }
+            }
+        }
+        new_argv.push(unit.argv[i].clone());
+        i += 1;
+    }
+    if !added_dep_dir {
+        new_argv.push("-L".to_string());
+        new_argv.push(format!("dependency={check_deps_str}"));
+    }
+    Unit {
+        cwd: unit.cwd.clone(),
+        argv: new_argv,
+        env: unit.env.clone(),
+        outputs,
+        uplifts: Vec::new(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_and_materialize_check_unit(
+    store: &crate::store::Store,
+    toolchain: &crate::toolchain::Toolchain,
+    unit: &Unit,
+    invocation: &nanorust::invocation::Invocation,
+    base_env: &BTreeMap<String, String>,
+    cached_backend: Option<(&str, nanorust::sha256::Digest)>,
+    check_out_dir: &Path,
+    check_rmeta: &Path,
+    check_dep: &Path,
+    build_rmeta: Option<&str>,
+) -> Result<VerifiedCheckUnit, String> {
+    use nanorust::derive::{self, Facts};
+    let unit_clock = Instant::now();
+    let roots = crate::wrapper::discover_roots_with_env(invocation, toolchain, &unit.cwd, base_env, &unit.env)?;
+    let machine = crate::wrapper::EnvMachine::for_roots(store, &roots, base_env, &unit.env, cached_backend);
+    let check_key = derive::check_reuse_key(invocation, &roots, &unit.cwd, &toolchain.version, &machine)?;
+    let index_text = fs::read_to_string(crate::wrapper::check_index_path(store, &check_key))
+        .map_err(|_| format!("no check index for {}", invocation.crate_name))?;
+    let entry = nanorust::key::CheckIndexEntry::decode(&index_text).map_err(|error| format!("check index: {error:?}"))?;
+    let manifest_path = store.layout.manifest(&entry.pre_key, &entry.manifest);
+    let manifest = store.read_manifest(&manifest_path).map_err(|error| error.to_string())?;
+    if manifest.digest() != entry.manifest {
+        return Err(format!("check manifest digest mismatch for {}", invocation.crate_name));
+    }
+    let matched = if derive::matches(&manifest, &roots, &unit.cwd, &machine) {
+        true
+    } else {
+        let root_file = nanorust_syntax::crate_table::normalize(&derive::absolute(&unit.cwd, &invocation.source));
+        let neutral = match roots.get(nanorust::roots::Root::Ws) {
+            Some(ws) if derive::under(&root_file, ws) => {
+                crate::neutral::analyze(&root_file, crate::neutral::edition_of(&invocation.args), ws).eligible
+            }
+            _ => BTreeSet::new(),
+        };
+        if neutral.is_empty() {
+            false
+        } else {
+            let facts = crate::neutral::Neutral::new(&machine, &neutral);
+            derive::matches(&manifest, &roots, &unit.cwd, &facts)
+        }
+    };
+    if !matched {
+        return Err(format!("check manifest stale for {}", invocation.crate_name));
+    }
+    let Some(action) = store.read_action(&entry.action_key).map_err(|error| error.to_string())? else {
+        return Err(format!("check action missing for {}", invocation.crate_name));
+    };
+    let stored_rmeta = action.outputs.iter().find(|output| output.name.ends_with(".rmeta"));
+    let bin_mode = stored_rmeta.is_none();
+    if let Some(stored) = stored_rmeta {
+        if !store.has_blob(&stored.digest) {
+            return Err(format!("rmeta blob {} missing", stored.digest));
+        }
+    } else if !crate::wrapper::is_pure_bin(invocation) || action.outputs.is_empty() {
+        return Err(format!("action lacks rmeta for {}", invocation.crate_name));
+    }
+    let Some(dep_digest) = &action.dep_info else {
+        return Err(format!("action lacks dep-info for {}", invocation.crate_name));
+    };
+    if !store.has_blob(dep_digest) {
+        return Err(format!("dep-info blob {dep_digest} missing"));
+    }
+    fs::create_dir_all(check_out_dir).map_err(|error| format!("{}: {error}", check_out_dir.display()))?;
+    if let Some(stored) = stored_rmeta {
+        let linked = build_rmeta
+            .filter(|src| Path::new(src).is_file() && machine.digest(src).ok() == Some(stored.digest))
+            .is_some_and(|src| {
+                let _ = fs::remove_file(check_rmeta);
+                fs::hard_link(src, check_rmeta).is_ok()
+            });
+        if !linked {
+            store
+                .restore_blob_for_ws(
+                    &stored.digest,
+                    stored.bytes,
+                    check_rmeta,
+                    stored.executable,
+                    roots.get(nanorust::roots::Root::Ws),
+                )
+                .map_err(|error| error.to_string())?;
+        }
+    } else {
+        crate::store::write_atomic(check_rmeta, b"", 0o644).map_err(|error| error.to_string())?;
+    }
+    let build_out_dir = roots
+        .expand(&entry.build_out_dir)
+        .map_err(|root| format!("check-index out-dir names {root}"))?;
+    let check_out_str = check_out_dir.to_string_lossy().into_owned();
+    let check_stem = invocation.stem();
+    let check_rmeta_name = format!("lib{check_stem}.rmeta");
+    let raw_dep = String::from_utf8(store.read_blob(dep_digest).map_err(|error| error.to_string())?)
+        .map_err(|_| "dep-info is not UTF-8".to_string())?;
+    let expanded_dep = roots.expand(&raw_dep).map_err(|root| format!("dep-info names {root}"))?;
+    let rewritten_dep = crate::wrapper::rewrite_check_dep_info(
+        &expanded_dep,
+        &build_out_dir,
+        &check_out_str,
+        &entry.build_stem,
+        &check_stem,
+        &check_rmeta_name,
+        bin_mode,
+    );
+    crate::store::write_atomic(check_dep, rewritten_dep.as_bytes(), 0o644).map_err(|error| error.to_string())?;
+    let build_dep_path = format!("{build_out_dir}/{}.d", entry.build_stem);
+    let check_dep_path = format!("{check_out_str}/{check_stem}.d");
+    let build_rmeta_path = format!("{build_out_dir}/lib{}.rmeta", entry.build_stem);
+    let check_rmeta_path = format!("{check_out_str}/{check_rmeta_name}");
+    let raw_stdout = std::str::from_utf8(&action.stdout).map_err(|_| "stored stdout is not UTF-8".to_string())?;
+    let expanded_stdout = roots.expand(raw_stdout).map_err(|root| format!("stdout names {root}"))?;
+    let stdout = expanded_stdout
+        .replace(&build_dep_path, &check_dep_path)
+        .replace(&build_rmeta_path, &check_rmeta_path)
+        .into_bytes();
+    let raw_stderr = std::str::from_utf8(&action.stderr).map_err(|_| "stored stderr is not UTF-8".to_string())?;
+    let expanded_stderr = roots.expand(raw_stderr).map_err(|root| format!("stderr names {root}"))?;
+    let stderr = crate::wrapper::rewrite_check_stderr(
+        &expanded_stderr,
+        &build_out_dir,
+        &check_out_str,
+        &entry.build_stem,
+        &check_stem,
+        &check_rmeta_name,
+        bin_mode,
+    )
+    .into_bytes();
+    store.touch_action(&entry.action_key);
+    Ok(VerifiedCheckUnit {
+        crate_name: invocation.crate_name.clone(),
+        backend_name: action.backend.name(),
+        unit_id: crate::wrapper::unit_id(invocation),
+        elapsed_ms: unit_clock.elapsed().as_millis(),
+        stdout,
+        stderr,
+    })
+}
+
+pub fn check_from_build(plan: &Plan) -> Outcome {
+    if !plan.is_check() {
+        return Outcome::Cargo("not a check plan".to_string());
+    }
+    let clock = Instant::now();
+    let mut candidates: Vec<(i128, Plan)> = plan
+        .companion_build_plans()
+        .into_iter()
+        .filter(|bp| bp.path.is_file() && units_path(bp).is_file())
+        .map(|bp| (modified(&bp.path), bp))
+        .collect();
+    candidates.sort_by_key(|(ts, _)| std::cmp::Reverse(*ts));
+    let Some((_, build_plan)) = candidates.into_iter().next() else {
+        return Outcome::Cargo("no companion build record".to_string());
+    };
+    let build_stale = match crate::noop::fresh_with_hint(&build_plan) {
+        Ok(_) => None,
+        Err(info) => {
+            if info.changed_rs.is_some() && !units_path(plan).is_file() {
+                Some(info)
+            } else {
+                return Outcome::Cargo("companion build journal stale".to_string());
+            }
+        }
+    };
+    let build_u_path = units_path(&build_plan);
+    let Ok(unit_bytes) = fs::read(&build_u_path) else {
+        return Outcome::Cargo("companion unit record unreadable".to_string());
+    };
+    let Some(build_units) = decode_bytes(&unit_bytes) else {
+        return Outcome::Cargo("companion unit record corrupt".to_string());
+    };
+    if build_units.units.is_empty() || build_units.units.len() > CHECK_UNITS_MAX {
+        return Outcome::Cargo("companion unit count out of bounds".to_string());
+    }
+    let config = crate::config::Config::from_env();
+    let Some(store_root) = &config.store else {
+        return Outcome::Cargo("no store configured".to_string());
+    };
+    let Ok(store) = crate::store::Store::open_existing(store_root) else {
+        return Outcome::Cargo("store unavailable".to_string());
+    };
+    let Some(rustc_path) = build_units
+        .driver_env
+        .iter()
+        .find(|(name, _)| name == "RUSTC")
+        .map(|(_, value)| value.as_str())
+        .or_else(|| build_units.units.first().and_then(|u| u.argv.first().map(String::as_str)))
+    else {
+        return Outcome::Cargo("no rustc recorded".to_string());
+    };
+    let Ok(toolchain) = crate::toolchain::identify(&config.home, Path::new(rustc_path)) else {
+        return Outcome::Cargo("toolchain unavailable".to_string());
+    };
+    let Some(target) = infer_target_dir(&build_units) else {
+        return Outcome::Cargo("target directory unknown".to_string());
+    };
+    let check_root = target.join("nanorust-check").join(plan.key_prefix());
+    let check_deps = check_root.join("deps");
+    let check_inc = check_root.join("incremental");
+    if fs::create_dir_all(&check_deps).is_err() {
+        return Outcome::Cargo("cannot create check deps directory".to_string());
+    }
+
+    let mut roles: Vec<CheckUnitRole> = Vec::with_capacity(build_units.units.len());
+    let mut extern_remap: BTreeMap<String, String> = BTreeMap::new();
+    let mut replaced_dep_dirs: BTreeSet<String> = BTreeSet::new();
+    let mut used_lib_stems: BTreeSet<String> = BTreeSet::new();
+    let mut build_only_outputs: BTreeSet<String> = BTreeSet::new();
+    let mut proc_macro_pairs: Vec<(String, PathBuf)> = Vec::new();
+    let mut check_indices: Vec<usize> = Vec::new();
+
+    for (index, unit) in build_units.units.iter().enumerate() {
+        if unit.build_script() {
+            if unit.dep_info().is_none() {
+                return Outcome::Cargo("build script lacks dep-info".to_string());
+            }
+            roles.push(CheckUnitRole::BuildScript);
+            continue;
+        }
+        if unit.argv.len() < 2 {
+            return Outcome::Cargo("unit argv too short".to_string());
+        }
+        let Ok(invocation) = nanorust::invocation::parse(&unit.argv[1..]) else {
+            return Outcome::Cargo("unit invocation unparsable".to_string());
+        };
+        if invocation.uncacheable.is_some() || nanorust::policy::untracked_proc_macro(&invocation).is_some() {
+            return Outcome::Cargo("unit not cacheable".to_string());
+        }
+        let old_out_dir = nanorust::derive::absolute(&unit.cwd, &invocation.out_dir);
+        if invocation.is_proc_macro() {
+            let Some(src_lib) = unit
+                .outputs
+                .iter()
+                .find(|out| out.ends_with(".so") || out.ends_with(".dylib"))
+                .cloned()
+            else {
+                return Outcome::Cargo("proc-macro lacks shared library".to_string());
+            };
+            let Some(fname) = Path::new(&src_lib).file_name().and_then(|n| n.to_str()) else {
+                return Outcome::Cargo("proc-macro filename invalid".to_string());
+            };
+            let dst_lib = check_deps.join(fname);
+            replaced_dep_dirs.insert(old_out_dir);
+            extern_remap.insert(resolve(&src_lib, &unit.cwd), dst_lib.to_string_lossy().into_owned());
+            proc_macro_pairs.push((src_lib.clone(), dst_lib.clone()));
+            roles.push(CheckUnitRole::ProcMacro { dst_lib });
+            continue;
+        }
+        if !crate::wrapper::check_index_eligible(&invocation) {
+            return Outcome::Cargo("unit not check-index eligible".to_string());
+        }
+        let supported_types = !invocation.crate_types.is_empty()
+            && invocation.crate_types.iter().all(|kind| {
+                matches!(
+                    kind,
+                    nanorust::invocation::CrateType::Lib | nanorust::invocation::CrateType::Rlib | nanorust::invocation::CrateType::Bin
+                )
+            });
+        if !supported_types {
+            return Outcome::Cargo("unsupported crate-type for direct check".to_string());
+        }
+        let stem = invocation.stem();
+        let is_bin = crate::wrapper::is_pure_bin(&invocation);
+        let check_out_dir = if is_bin {
+            check_root.join("bins").join(format!("u{index}"))
+        } else if used_lib_stems.insert(stem.clone()) {
+            check_deps.clone()
+        } else {
+            return Outcome::Cargo("duplicate library stem".to_string());
+        };
+        let check_rmeta = check_out_dir.join(format!("lib{stem}.rmeta"));
+        let check_dep = check_out_dir.join(format!("{stem}.d"));
+        let check_rmeta_str = check_rmeta.to_string_lossy().into_owned();
+        replaced_dep_dirs.insert(old_out_dir);
+        for out in &unit.outputs {
+            build_only_outputs.insert(out.clone());
+            if out.ends_with(".rlib") || out.ends_with(".rmeta") {
+                extern_remap.insert(resolve(out, &unit.cwd), check_rmeta_str.clone());
+            }
+        }
+        for (_, to) in &unit.uplifts {
+            build_only_outputs.insert(to.clone());
+        }
+        let build_rmeta = unit.outputs.iter().find(|out| out.ends_with(".rmeta")).cloned();
+        let build_dep = unit.dep_info().cloned();
+        check_indices.push(index);
+        roles.push(CheckUnitRole::CheckTarget {
+            invocation: Box::new(invocation),
+            check_out_dir,
+            check_rmeta,
+            check_dep,
+            build_rmeta,
+            build_dep,
+        });
+    }
+
+    if check_indices.is_empty() {
+        return Outcome::Cargo("no check target units".to_string());
+    }
+
+    let mut dirty_set: BTreeSet<usize> = BTreeSet::new();
+    if let Some(info) = &build_stale {
+        let Some(rs_list) = &info.changed_rs else {
+            return Outcome::Cargo("non-source change".to_string());
+        };
+        let changes: Vec<String> = rs_list.iter().map(|(_, path, _, _)| path.clone()).collect();
+        let Some(readers) = lookup_index(&build_u_path, &changes, true) else {
+            return Outcome::Cargo("no companion unit index".to_string());
+        };
+        for path in &changes {
+            match readers.get(path) {
+                Some(list) => dirty_set.extend(list.iter().copied()),
+                None => return Outcome::Cargo(format!("{path} is not a source of any unit")),
+            }
+        }
+        let producer: std::collections::HashMap<&str, usize> = build_units
+            .units
+            .iter()
+            .enumerate()
+            .flat_map(|(idx, unit)| unit.outputs.iter().map(move |out| (out.as_str(), idx)))
+            .collect();
+        let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); build_units.units.len()];
+        for (idx, unit) in build_units.units.iter().enumerate() {
+            for ext in unit.externs() {
+                if let Some(&dep) = producer.get(ext) {
+                    dependents[dep].push(idx);
+                }
+            }
+        }
+        let mut queue: Vec<usize> = dirty_set.iter().copied().collect();
+        while let Some(node) = queue.pop() {
+            for &next in &dependents[node] {
+                if dirty_set.insert(next) {
+                    queue.push(next);
+                }
+            }
+        }
+        for &idx in &dirty_set {
+            if !matches!(roles[idx], CheckUnitRole::CheckTarget { .. }) {
+                return Outcome::Cargo("dirty build script or proc-macro".to_string());
+            }
+        }
+    }
+
+    for (src_lib, dst_lib) in &proc_macro_pairs {
+        let _ = fs::remove_file(dst_lib);
+        if fs::hard_link(src_lib, dst_lib).is_err() && fs::copy(src_lib, dst_lib).is_err() {
+            return Outcome::Cargo(format!("cannot place proc-macro {}", dst_lib.display()));
+        }
+    }
+
+    let mut base_env: BTreeMap<String, String> = std::env::vars().collect();
+    for (k, v) in &build_units.driver_env {
+        if !DROPPED.contains(&k.as_str()) {
+            base_env.insert(k.clone(), v.clone());
+        }
+    }
+
+    let cached_backend_owned: Option<(String, nanorust::sha256::Digest)> = config.backend.as_deref().and_then(|path| {
+        let text = path.to_str()?.to_string();
+        let digest = store.file_digest(path).ok()?;
+        Some((text, digest))
+    });
+    let cached_backend = cached_backend_owned.as_ref().map(|(p, d)| (p.as_str(), *d));
+    let clean_targets: Vec<usize> = check_indices.iter().copied().filter(|idx| !dirty_set.contains(idx)).collect();
+    let mut verified: Vec<Option<Result<VerifiedCheckUnit, String>>> = (0..build_units.units.len()).map(|_| None).collect();
+    let aborted = std::sync::atomic::AtomicBool::new(false);
+    let next_slot = std::sync::atomic::AtomicUsize::new(0);
+    let threads = crate::noop::max_workers().min(clean_targets.len()).max(1);
+    let worker_results: Vec<Vec<(usize, Result<VerifiedCheckUnit, String>)>> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(threads);
+        for _ in 0..threads {
+            let (store_ref, tc_ref, units_ref, roles_ref, base_env_ref, targets_ref, next_ref, abort_ref) = (
+                &store,
+                &toolchain,
+                &build_units.units,
+                &roles,
+                &base_env,
+                &clean_targets,
+                &next_slot,
+                &aborted,
+            );
+            handles.push(scope.spawn(move || {
+                let mut local = Vec::new();
+                loop {
+                    if abort_ref.load(std::sync::atomic::Ordering::Relaxed) {
+                        return local;
+                    }
+                    let pos = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(&unit_idx) = targets_ref.get(pos) else {
+                        return local;
+                    };
+                    if let CheckUnitRole::CheckTarget {
+                        invocation,
+                        check_out_dir,
+                        check_rmeta,
+                        check_dep,
+                        build_rmeta,
+                        ..
+                    } = &roles_ref[unit_idx]
+                    {
+                        let res = verify_and_materialize_check_unit(
+                            store_ref,
+                            tc_ref,
+                            &units_ref[unit_idx],
+                            invocation,
+                            base_env_ref,
+                            cached_backend,
+                            check_out_dir,
+                            check_rmeta,
+                            check_dep,
+                            build_rmeta.as_deref(),
+                        );
+                        if res.is_err() {
+                            abort_ref.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        local.push((unit_idx, res));
+                    }
+                }
+            }));
+        }
+        handles.into_iter().map(|h| h.join().unwrap_or_default()).collect()
+    });
+    for part in worker_results {
+        for (unit_idx, res) in part {
+            verified[unit_idx] = Some(res);
+        }
+    }
+    for &unit_idx in &clean_targets {
+        match verified[unit_idx].as_ref() {
+            Some(Ok(_)) => {}
+            Some(Err(reason)) => return Outcome::Cargo(reason.clone()),
+            None => return Outcome::Cargo("check verification aborted".to_string()),
+        }
+    }
+
+    for &unit_idx in &dirty_set {
+        if let CheckUnitRole::CheckTarget {
+            check_out_dir,
+            check_dep,
+            build_dep,
+            ..
+        } = &roles[unit_idx]
+        {
+            if fs::create_dir_all(check_out_dir).is_err() {
+                return Outcome::Cargo("cannot create dirty check dir".to_string());
+            }
+            if let Some(src_dep) = build_dep
+                && let Ok(dep_bytes) = fs::read(src_dep)
+            {
+                let _ = crate::store::write_atomic(check_dep, &dep_bytes, 0o644);
+            }
+        }
+    }
+
+    let mut projected_units: Vec<Unit> = Vec::with_capacity(build_units.units.len());
+    let mut check_output_paths: Vec<String> = Vec::new();
+    for (index, unit) in build_units.units.iter().enumerate() {
+        match &roles[index] {
+            CheckUnitRole::BuildScript => {
+                projected_units.push(unit.clone());
+            }
+            CheckUnitRole::ProcMacro { dst_lib, .. } => {
+                let dst_str = dst_lib.to_string_lossy().into_owned();
+                check_output_paths.push(dst_str.clone());
+                let mut cloned = unit.clone();
+                cloned.outputs.push(dst_str);
+                projected_units.push(cloned);
+            }
+            CheckUnitRole::CheckTarget {
+                check_out_dir,
+                check_rmeta,
+                check_dep,
+                ..
+            } => {
+                let rmeta_str = check_rmeta.to_string_lossy().into_owned();
+                let dep_str = check_dep.to_string_lossy().into_owned();
+                if !dirty_set.contains(&index) {
+                    check_output_paths.push(rmeta_str.clone());
+                    check_output_paths.push(dep_str.clone());
+                }
+                let projected = rewrite_unit_for_check(
+                    unit,
+                    check_out_dir,
+                    &check_deps,
+                    &check_inc,
+                    &extern_remap,
+                    &replaced_dep_dirs,
+                    vec![rmeta_str, dep_str],
+                );
+                projected_units.push(projected);
+            }
+        }
+    }
+
+    let check_units = Units {
+        driver_env: build_units.driver_env,
+        units: projected_units,
+    };
+    let check_u_path = units_path(plan);
+    std::thread::scope(|scope| {
+        let units_handle = scope.spawn(|| {
+            if crate::store::write_atomic(&check_u_path, &encode_bytes(&check_units), 0o644).is_ok() {
+                write_index(&check_u_path, &check_units);
+            }
+        });
+        let neutral_handle = scope.spawn(|| {
+            let build_neutral = crate::noop::neutral_path(&build_plan);
+            let check_neutral = crate::noop::neutral_path(plan);
+            if let Ok(neutral_bytes) = fs::read(&build_neutral) {
+                let _ = crate::store::write_atomic(&check_neutral, &neutral_bytes, 0o644);
+            }
+        });
+        if let Ok(build_journal_bytes) = fs::read(&build_plan.path)
+            && let Some((data, env_trailer)) = crate::noop::check_env(&build_journal_bytes)
+            && let Some(view) = View::open(data)
+        {
+            let mut entries: BTreeMap<String, Stamp> = BTreeMap::new();
+            for index in 0..view.len() {
+                let Ok(path_str) = std::str::from_utf8(view.path(index)) else {
+                    continue;
+                };
+                if build_only_outputs.contains(path_str) {
+                    continue;
+                }
+                entries.insert(path_str.to_string(), view.stamp(index));
+            }
+            for out_path in &check_output_paths {
+                let mut s = stamp(Path::new(out_path));
+                if s != Stamp::ABSENT {
+                    s.ctime = journal::CTIME_ANY;
+                    if out_path.ends_with(".d") {
+                        s.mtime = journal::MTIME_ANY;
+                    }
+                }
+                entries.insert(out_path.clone(), s);
+            }
+            let sorted: Vec<(String, Stamp)> = entries.into_iter().collect();
+            let mut encoded = journal::encode(&plan.environment, &sorted);
+            crate::noop::append_env(&mut encoded, env_trailer);
+            let _ = crate::store::write_atomic(&plan.path, &encoded, 0o644);
+        }
+        let _ = units_handle.join();
+        let _ = neutral_handle.join();
+    });
+
+    if !dirty_set.is_empty() {
+        return rebuild_with_hint(plan, None, false);
+    }
+
+    for &unit_idx in &clean_targets {
+        if let Some(Ok(v)) = verified[unit_idx].as_ref() {
+            if !v.stdout.is_empty() {
+                let _ = std::io::stdout().write_all(&v.stdout);
+            }
+            if !v.stderr.is_empty() {
+                render_stderr(&v.stderr);
+            }
+            if config.debug {
+                match &v.unit_id {
+                    Some(uid) => eprintln!(
+                        "nanorust: debug: hit {} {} {} check-reuse unit={uid}",
+                        v.crate_name, v.backend_name, v.elapsed_ms
+                    ),
+                    None => eprintln!(
+                        "nanorust: debug: hit {} {} {} check-reuse",
+                        v.crate_name, v.backend_name, v.elapsed_ms
+                    ),
+                }
+            }
+        }
+    }
+    Outcome::Built(format!(
+        "    Finished nanorust: {} units checked from store without cargo ({:.1} ms)",
+        clean_targets.len(),
+        clock.elapsed().as_secs_f64() * 1000.0
+    ))
 }

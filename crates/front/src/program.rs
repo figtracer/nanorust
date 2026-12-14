@@ -30,7 +30,7 @@ fn ast_body_weight(world: &World, items: &Items, def: u32) -> usize {
     src.hi(node).saturating_sub(src.lo(node)) as usize
 }
 
-fn parallel_ensure_dep_derives(workspace_deps: Vec<WorkspaceDep>) -> Vec<WorkspaceDep> {
+fn parallel_ensure_dep_derives(workspace_deps: Vec<WorkspaceDep>, cfg: Option<&[(String, Option<String>)]>) -> Vec<WorkspaceDep> {
     let total_files: usize = workspace_deps.iter().map(|d| 1 + d.files.len()).sum();
     let max_workers = max_threads();
     if total_files < 4 || max_workers < 2 {
@@ -38,8 +38,8 @@ fn parallel_ensure_dep_derives(workspace_deps: Vec<WorkspaceDep>) -> Vec<Workspa
             .into_iter()
             .map(|dep| WorkspaceDep {
                 name: dep.name,
-                root: ensure_dep_derives(dep.root),
-                files: dep.files.into_iter().map(|(k, v)| (k, ensure_dep_derives(v))).collect(),
+                root: ensure_dep_derives(dep.root, cfg),
+                files: dep.files.into_iter().map(|(k, v)| (k, ensure_dep_derives(v, cfg))).collect(),
             })
             .collect();
     }
@@ -77,7 +77,7 @@ fn parallel_ensure_dep_derives(workspace_deps: Vec<WorkspaceDep>) -> Vec<Workspa
             let Some((slot_idx, dep_idx, path, sf)) = inputs_ref[pos].lock().expect("dep derive lock").take() else {
                 continue;
             };
-            let sf = ensure_dep_derives(sf);
+            let sf = ensure_dep_derives(sf, cfg);
             local.push((slot_idx, dep_idx, path, sf));
         }
     });
@@ -279,7 +279,7 @@ pub fn expand_file_with_library(
         }
     }
     if source.contains("derive")
-        && let Some(derived) = crate::derive::synthesize(&source, &file)
+        && let Some(derived) = crate::derive::synthesize(&source, &file, cfg)
     {
         let mut reparsed = nanorust_syntax::File::default();
         if reparsed.parse(&derived, edition).is_none() {
@@ -516,7 +516,7 @@ fn build_crate_with_deps_impl(
     let collect_err: Option<Error>;
     let mut sig_err: Option<Error> = None;
     let mut impls_index: Option<ImplsBySelfIndex> = None;
-    let workspace_deps = parallel_ensure_dep_derives(config.workspace_deps);
+    let workspace_deps = parallel_ensure_dep_derives(config.workspace_deps, items.cfg.as_deref());
     {
         let mut idx_tasks: Vec<u8> = Vec::with_capacity(3);
         if has_ext {
@@ -3824,11 +3824,11 @@ fn bridge_external_rlib_crates(
     }
 }
 
-fn ensure_dep_derives(sf: SourceFile) -> SourceFile {
+fn ensure_dep_derives(sf: SourceFile, cfg: Option<&[(String, Option<String>)]>) -> SourceFile {
     if !sf.source.contains("derive") {
         return sf;
     }
-    let Some(derived) = crate::derive::synthesize(&sf.source, &sf.file) else {
+    let Some(derived) = crate::derive::synthesize(&sf.source, &sf.file, cfg) else {
         return sf;
     };
     let path = sf.path.clone();

@@ -1,4 +1,4 @@
-use crate::util::{Repl, def_data, iconst, iconst_of};
+use crate::util::{PooledRepl, borrow_repl, def_data, iconst, iconst_of};
 use nanorust_ir::{
     BinaryOp, Body, CastOp, DataInit, FloatCC, Inst, InstData, IntCC, Lanes, MemFlags, Module, OverflowOp, Type, UnaryOp, Value, VectorOp,
 };
@@ -766,7 +766,7 @@ fn emit_sdiv_const(body: &mut Body, out: &mut Vec<Inst>, ty: Type, bits: u32, a:
 
 struct Folder<'a> {
     module: &'a Module,
-    repl: Repl,
+    repl: PooledRepl,
     changed: bool,
     cur_term: Option<Inst>,
 }
@@ -778,7 +778,7 @@ thread_local! {
 pub fn run(module: &Module, body: &mut Body) -> bool {
     let mut folder = Folder {
         module,
-        repl: Repl::new(body),
+        repl: borrow_repl(body),
         changed: false,
         cur_term: None,
     };

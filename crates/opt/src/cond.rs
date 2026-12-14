@@ -2231,54 +2231,62 @@ fn learn_common_edge_facts(body: &Body, cfg: &Cfg, inst_block: &[u32], repl: &Re
     if preds.len() < 2 || preds.len() > 8 {
         return;
     }
-    let mut calls: Vec<nanorust_ir::BlockCall> = Vec::with_capacity(preds.len());
-    let mut cmps: Vec<Vec<(Value, Value, IntCC)>> = Vec::with_capacity(preds.len());
-    for &pred in preds {
+    let np = preds.len();
+    let mut calls = [nanorust_ir::BlockCall(0); 8];
+    let mut cmps_flat: [(Value, Value, IntCC); 64] = [(Value(0), Value(0), IntCC::Eq); 64];
+    let mut cmps_start = [0usize; 9];
+    let mut cmps_len = 0usize;
+    for (p_i, &pred) in preds.iter().enumerate() {
         let Some(call) = unique_edge(body, pred, block) else {
             return;
         };
-        calls.push(call);
-        cmps.push(
-            edge_icmps(body, cfg, pred, block)
-                .into_iter()
-                .map(|(a, b, cc)| (repl.get(a), repl.get(b), cc))
-                .collect(),
-        );
-    }
-    let mut param_vals: Vec<Vec<Value>> = Vec::with_capacity(params.len());
-    for idx in 0..params.len() {
-        let vals: Vec<Value> = calls.iter().map(|&c| repl.get(body.block_call_args(c)[idx])).collect();
-        param_vals.push(vals);
+        calls[p_i] = call;
+        cmps_start[p_i] = cmps_len;
+        for (a, b, cc) in edge_icmps(body, cfg, pred, block) {
+            if cmps_len < 64 {
+                cmps_flat[cmps_len] = (repl.get(a), repl.get(b), cc);
+                cmps_len += 1;
+            }
+        }
+        cmps_start[p_i + 1] = cmps_len;
     }
     for (idx, &param) in params.iter().enumerate() {
         let ty = body.value_type(param);
         if !ty.is_int() || ty == Type::Ptr {
             continue;
         }
-        let vals = &param_vals[idx];
+        let mut vals = [Value(0); 8];
+        for p_i in 0..np {
+            vals[p_i] = repl.get(body.block_call_args(calls[p_i])[idx]);
+        }
         let mut common: Option<(IntCC, Value)> = None;
         let mut ok = true;
-        let mut deferred: Vec<usize> = Vec::new();
+        let mut deferred = [0usize; 8];
+        let mut def_len = 0usize;
         let mut has_entry = false;
-        for (p_i, &v) in vals.iter().enumerate() {
+        for p_i in 0..np {
+            let v = vals[p_i];
+            let p_cmps = &cmps_flat[cmps_start[p_i]..cmps_start[p_i + 1]];
             let is_back = cfg.dominates(block, preds[p_i]);
             if !is_back {
                 has_entry = true;
             }
             if is_back && v == param {
-                deferred.push(p_i);
+                deferred[def_len] = p_i;
+                def_len += 1;
                 continue;
             }
             if is_back
-                && cmps[p_i]
+                && p_cmps
                     .iter()
                     .any(|&cmp| edge_rel_for(body, cmp, v).is_some_and(|(_, rhs)| rhs == param))
             {
-                deferred.push(p_i);
+                deferred[def_len] = p_i;
+                def_len += 1;
                 continue;
             }
             if let Some((prev_cc, prev_rhs)) = common {
-                let matched = cmps[p_i].iter().find_map(|&cmp| {
+                let matched = p_cmps.iter().find_map(|&cmp| {
                     let (cc, rhs) = edge_rel_for(body, cmp, v)?;
                     let same_rhs =
                         prev_rhs == rhs || (iconst_of(body, prev_rhs).is_some() && iconst_of(body, prev_rhs) == iconst_of(body, rhs));
@@ -2287,19 +2295,21 @@ fn learn_common_edge_facts(body: &Body, cfg: &Cfg, inst_block: &[u32], repl: &Re
                 if let Some(merged) = matched {
                     common = Some((merged, prev_rhs));
                 } else if cfg.dominates(preds[p_i], block) {
-                    deferred.push(p_i);
+                    deferred[def_len] = p_i;
+                    def_len += 1;
                 } else {
                     ok = false;
                     break;
                 }
             } else {
-                let first = cmps[p_i]
+                let first = p_cmps
                     .iter()
                     .find_map(|&cmp| edge_rel_for(body, cmp, v).filter(|&(_, rhs)| !is_back || rhs != param));
                 if let Some((cc, rhs)) = first {
                     common = Some((cc, rhs));
                 } else if cfg.dominates(preds[p_i], block) {
-                    deferred.push(p_i);
+                    deferred[def_len] = p_i;
+                    def_len += 1;
                 } else {
                     ok = false;
                     break;
@@ -2309,15 +2319,16 @@ fn learn_common_edge_facts(body: &Body, cfg: &Cfg, inst_block: &[u32], repl: &Re
         if ok && !has_entry {
             ok = false;
         }
-        if ok && !deferred.is_empty() {
+        if ok && def_len > 0 {
             if let Some((mut cc, rhs)) = common {
-                for p_i in deferred {
+                for &p_i in &deferred[..def_len] {
                     let v = vals[p_i];
+                    let p_cmps = &cmps_flat[cmps_start[p_i]..cmps_start[p_i + 1]];
                     if cfg.dominates(block, preds[p_i]) {
                         let preserves = if v == param {
                             true
                         } else {
-                            cmps[p_i].iter().any(|&cmp| {
+                            p_cmps.iter().any(|&cmp| {
                                 edge_rel_for(body, cmp, v).is_some_and(|(back_cc, back_rhs)| {
                                     back_rhs == param
                                         && match cc {
@@ -2423,8 +2434,10 @@ fn learn_common_edge_facts(body: &Body, cfg: &Cfg, inst_block: &[u32], repl: &Re
                 }
                 let mut step_opt: Option<u128> = None;
                 let mut all_match = true;
-                for p_i in 0..preds.len() {
-                    let Some(s) = edge_add_step(body, param_vals[ia][p_i], param_vals[ib][p_i], mask) else {
+                for &call in &calls[..np] {
+                    let va = repl.get(body.block_call_args(call)[ia]);
+                    let vb = repl.get(body.block_call_args(call)[ib]);
+                    let Some(s) = edge_add_step(body, va, vb, mask) else {
                         all_match = false;
                         break;
                     };
@@ -2444,7 +2457,8 @@ fn learn_common_edge_facts(body: &Body, cfg: &Cfg, inst_block: &[u32], repl: &Re
                     let rb = facts.eval_range(body, pb, 0);
                     if rb.is_valid() && rb.hi <= mask.saturating_sub(step) && rb.hi >= step {
                         let mut a_bounded = true;
-                        for &va in &param_vals[ia] {
+                        for &call in &calls[..np] {
+                            let va = repl.get(body.block_call_args(call)[ia]);
                             if va == pb {
                                 continue;
                             }
@@ -3300,6 +3314,7 @@ struct CondScratch {
     scratch: Vec<Inst>,
     stack: Vec<(Block, bool)>,
     phi_calls: Vec<BlockCall>,
+    eq_peers: Vec<Value>,
 }
 
 impl CondScratch {
@@ -3311,6 +3326,7 @@ impl CondScratch {
             scratch: Vec::new(),
             stack: Vec::new(),
             phi_calls: Vec::new(),
+            eq_peers: Vec::new(),
         }
     }
 }
@@ -3322,7 +3338,7 @@ thread_local! {
 pub fn run_with_noalias(body: &mut Body, noalias: &[Option<u32>]) -> bool {
     remove_unreachable(body);
     let cfg = crate::cfg::borrow_cfg(body);
-    let mut repl = Repl::new(body);
+    let mut repl = crate::util::borrow_repl(body);
     let mut changed = false;
     COND_SCRATCH.with(|cell| {
         let mut st = cell.borrow_mut();
@@ -3350,6 +3366,7 @@ pub fn run_with_noalias(body: &mut Body, noalias: &[Option<u32>]) -> bool {
             scratch,
             stack,
             phi_calls,
+            eq_peers,
         } = &mut *st;
         while let Some((block, leaving)) = stack.pop() {
             if leaving {
@@ -3392,7 +3409,7 @@ pub fn run_with_noalias(body: &mut Body, noalias: &[Option<u32>]) -> bool {
                     if cur_key != 0 {
                         facts.mark_nonzero(cur);
                     }
-                    let mut eq_peers: Vec<Value> = Vec::new();
+                    eq_peers.clear();
                     for fact in &facts.list {
                         if fact.cond == IntCC::Eq {
                             if fact.a == cur && fact.b != cur {
@@ -3402,7 +3419,7 @@ pub fn run_with_noalias(body: &mut Body, noalias: &[Option<u32>]) -> bool {
                             }
                         }
                     }
-                    for peer in eq_peers {
+                    for &peer in eq_peers.iter() {
                         if body.value_type(peer) == body.value_type(cur) {
                             facts.narrow(body, peer, Range { lo: cur_key, hi: cur_key });
                             if cur_key != 0 {

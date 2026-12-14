@@ -291,8 +291,7 @@ fn copy_match_slice(dst: &mut [u8], op: usize, offset: usize, match_len: usize) 
     }
 }
 
-pub fn decompress_block_into(input: &[u8], expected_len: usize, out: &mut Vec<u8>) -> Result<(), Lz4Error> {
-    let start_len = out.len();
+fn decompress_block_at(input: &[u8], expected_len: usize, start_len: usize, out: &mut Vec<u8>) -> Result<(), Lz4Error> {
     let corrupt_canary = armed(Canary::StoreLz4CorruptLength);
     let limit_len = if corrupt_canary {
         FRAME_UNCOMPRESSED_BYTES_MAX
@@ -301,92 +300,171 @@ pub fn decompress_block_into(input: &[u8], expected_len: usize, out: &mut Vec<u8
     };
     let max_possible = input.len().saturating_mul(256).saturating_add(256);
     let initial_alloc = limit_len.min(max_possible);
-    out.resize(start_len + initial_alloc, 0);
+    if out.len() < start_len + initial_alloc {
+        out.resize(start_len + initial_alloc, 0);
+    }
 
     let mut op = 0usize;
     let mut ip = 0usize;
-    let res = (|| -> Result<(), Lz4Error> {
-        while ip < input.len() {
-            let token = input[ip];
-            ip += 1;
-            let mut lit_len = usize::from(token >> 4);
-            if lit_len == 15 {
-                loop {
-                    if ip >= input.len() {
-                        return Err(Lz4Error::Truncated);
-                    }
-                    let add = usize::from(input[ip]);
-                    ip += 1;
-                    lit_len = lit_len.checked_add(add).ok_or(Lz4Error::OutputOverflow)?;
-                    if add != 255 {
-                        break;
-                    }
-                }
-            }
-            let lit_end = ip.checked_add(lit_len).ok_or(Lz4Error::Truncated)?;
-            if lit_end > input.len() {
-                return Err(Lz4Error::Truncated);
-            }
-            let next_op = op.checked_add(lit_len).ok_or(Lz4Error::OutputOverflow)?;
-            if next_op > limit_len {
-                return Err(Lz4Error::OutputOverflow);
-            }
-            if start_len + next_op > out.len() {
-                let grow = (next_op.saturating_mul(2)).min(limit_len);
-                out.resize(start_len + grow, 0);
-            }
-            let dst = &mut out[start_len..];
-            if lit_len <= 16 {
-                copy_wild_8(dst, op, input, ip, lit_len);
-            } else {
-                dst[op..next_op].copy_from_slice(&input[ip..lit_end]);
-            }
-            op = next_op;
-            ip = lit_end;
-            if ip == input.len() {
-                break;
-            }
-            if ip + 2 > input.len() {
-                return Err(Lz4Error::Truncated);
-            }
-            let offset = usize::from(u16::from_le_bytes([input[ip], input[ip + 1]]));
-            ip += 2;
-            if offset == 0 || offset > op {
-                return Err(Lz4Error::InvalidOffset);
-            }
-            let mut match_len = usize::from(token & 0x0f) + MIN_MATCH_BYTES;
-            if (token & 0x0f) == 15 {
-                loop {
-                    if ip >= input.len() {
-                        return Err(Lz4Error::Truncated);
-                    }
-                    let add = usize::from(input[ip]);
-                    ip += 1;
-                    match_len = match_len.checked_add(add).ok_or(Lz4Error::OutputOverflow)?;
-                    if add != 255 {
-                        break;
+    let res = if !corrupt_canary && initial_alloc == limit_len {
+        let dst = &mut out[start_len..start_len + limit_len];
+        (|| -> Result<(), Lz4Error> {
+            while ip < input.len() {
+                let token = input[ip];
+                ip += 1;
+                let mut lit_len = usize::from(token >> 4);
+                if lit_len == 15 {
+                    loop {
+                        if ip >= input.len() {
+                            return Err(Lz4Error::Truncated);
+                        }
+                        let add = usize::from(input[ip]);
+                        ip += 1;
+                        lit_len = lit_len.checked_add(add).ok_or(Lz4Error::OutputOverflow)?;
+                        if add != 255 {
+                            break;
+                        }
                     }
                 }
+                let lit_end = ip.checked_add(lit_len).ok_or(Lz4Error::Truncated)?;
+                if lit_end > input.len() {
+                    return Err(Lz4Error::Truncated);
+                }
+                let next_op = op.checked_add(lit_len).ok_or(Lz4Error::OutputOverflow)?;
+                if next_op > limit_len {
+                    return Err(Lz4Error::OutputOverflow);
+                }
+                if lit_len <= 16 {
+                    copy_wild_8(dst, op, input, ip, lit_len);
+                } else {
+                    dst[op..next_op].copy_from_slice(&input[ip..lit_end]);
+                }
+                op = next_op;
+                ip = lit_end;
+                if ip == input.len() {
+                    break;
+                }
+                if ip + 2 > input.len() {
+                    return Err(Lz4Error::Truncated);
+                }
+                let offset = usize::from(u16::from_le_bytes([input[ip], input[ip + 1]]));
+                ip += 2;
+                if offset == 0 || offset > op {
+                    return Err(Lz4Error::InvalidOffset);
+                }
+                let mut match_len = usize::from(token & 0x0f) + MIN_MATCH_BYTES;
+                if (token & 0x0f) == 15 {
+                    loop {
+                        if ip >= input.len() {
+                            return Err(Lz4Error::Truncated);
+                        }
+                        let add = usize::from(input[ip]);
+                        ip += 1;
+                        match_len = match_len.checked_add(add).ok_or(Lz4Error::OutputOverflow)?;
+                        if add != 255 {
+                            break;
+                        }
+                    }
+                }
+                let next_op = op.checked_add(match_len).ok_or(Lz4Error::OutputOverflow)?;
+                if next_op > limit_len {
+                    return Err(Lz4Error::OutputOverflow);
+                }
+                copy_match_slice(dst, op, offset, match_len);
+                op = next_op;
             }
-            let next_op = op.checked_add(match_len).ok_or(Lz4Error::OutputOverflow)?;
-            if next_op > limit_len {
-                return Err(Lz4Error::OutputOverflow);
+            if op != expected_len {
+                return Err(Lz4Error::LengthMismatch {
+                    expected: expected_len,
+                    actual: op,
+                });
             }
-            if start_len + next_op > out.len() {
-                let grow = (next_op.saturating_mul(2)).min(limit_len);
-                out.resize(start_len + grow, 0);
+            Ok(())
+        })()
+    } else {
+        (|| -> Result<(), Lz4Error> {
+            while ip < input.len() {
+                let token = input[ip];
+                ip += 1;
+                let mut lit_len = usize::from(token >> 4);
+                if lit_len == 15 {
+                    loop {
+                        if ip >= input.len() {
+                            return Err(Lz4Error::Truncated);
+                        }
+                        let add = usize::from(input[ip]);
+                        ip += 1;
+                        lit_len = lit_len.checked_add(add).ok_or(Lz4Error::OutputOverflow)?;
+                        if add != 255 {
+                            break;
+                        }
+                    }
+                }
+                let lit_end = ip.checked_add(lit_len).ok_or(Lz4Error::Truncated)?;
+                if lit_end > input.len() {
+                    return Err(Lz4Error::Truncated);
+                }
+                let next_op = op.checked_add(lit_len).ok_or(Lz4Error::OutputOverflow)?;
+                if next_op > limit_len {
+                    return Err(Lz4Error::OutputOverflow);
+                }
+                if start_len + next_op > out.len() {
+                    let grow = (next_op.saturating_mul(2)).min(limit_len);
+                    out.resize(start_len + grow, 0);
+                }
+                let dst = &mut out[start_len..];
+                if lit_len <= 16 {
+                    copy_wild_8(dst, op, input, ip, lit_len);
+                } else {
+                    dst[op..next_op].copy_from_slice(&input[ip..lit_end]);
+                }
+                op = next_op;
+                ip = lit_end;
+                if ip == input.len() {
+                    break;
+                }
+                if ip + 2 > input.len() {
+                    return Err(Lz4Error::Truncated);
+                }
+                let offset = usize::from(u16::from_le_bytes([input[ip], input[ip + 1]]));
+                ip += 2;
+                if offset == 0 || offset > op {
+                    return Err(Lz4Error::InvalidOffset);
+                }
+                let mut match_len = usize::from(token & 0x0f) + MIN_MATCH_BYTES;
+                if (token & 0x0f) == 15 {
+                    loop {
+                        if ip >= input.len() {
+                            return Err(Lz4Error::Truncated);
+                        }
+                        let add = usize::from(input[ip]);
+                        ip += 1;
+                        match_len = match_len.checked_add(add).ok_or(Lz4Error::OutputOverflow)?;
+                        if add != 255 {
+                            break;
+                        }
+                    }
+                }
+                let next_op = op.checked_add(match_len).ok_or(Lz4Error::OutputOverflow)?;
+                if next_op > limit_len {
+                    return Err(Lz4Error::OutputOverflow);
+                }
+                if start_len + next_op > out.len() {
+                    let grow = (next_op.saturating_mul(2)).min(limit_len);
+                    out.resize(start_len + grow, 0);
+                }
+                copy_match_slice(&mut out[start_len..], op, offset, match_len);
+                op = next_op;
             }
-            copy_match_slice(&mut out[start_len..], op, offset, match_len);
-            op = next_op;
-        }
-        if op != expected_len && !corrupt_canary {
-            return Err(Lz4Error::LengthMismatch {
-                expected: expected_len,
-                actual: op,
-            });
-        }
-        Ok(())
-    })();
+            if op != expected_len && !corrupt_canary {
+                return Err(Lz4Error::LengthMismatch {
+                    expected: expected_len,
+                    actual: op,
+                });
+            }
+            Ok(())
+        })()
+    };
 
     if res.is_err() {
         out.truncate(start_len);
@@ -396,13 +474,18 @@ pub fn decompress_block_into(input: &[u8], expected_len: usize, out: &mut Vec<u8
     Ok(())
 }
 
+pub fn decompress_block_into(input: &[u8], expected_len: usize, out: &mut Vec<u8>) -> Result<(), Lz4Error> {
+    let start_len = out.len();
+    decompress_block_at(input, expected_len, start_len, out)
+}
+
 pub fn decompress_block(input: &[u8], expected_len: usize) -> Result<Vec<u8>, Lz4Error> {
     if expected_len > FRAME_UNCOMPRESSED_BYTES_MAX {
         return Err(Lz4Error::LengthExceeded(expected_len as u64));
     }
     let cap = expected_len.min(input.len().saturating_mul(256).saturating_add(256));
     let mut out = Vec::with_capacity(cap);
-    decompress_block_into(input, expected_len, &mut out)?;
+    decompress_block_at(input, expected_len, 0, &mut out)?;
     Ok(out)
 }
 

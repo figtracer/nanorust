@@ -1822,16 +1822,15 @@ fn restore_from_view(
         None
     };
     let batch_jobs = batch.as_ref().map_or(0, |b| b.chunk_count());
-    let valid_threads =
-        (if batch_jobs > 0 { (threads / 2).max(1) } else { threads }).min(input_indices.len().div_ceil(VALIDATE_CHUNK_ITEMS).max(1));
     let stage_threads = if batch_jobs > 0 {
-        threads
-            .saturating_sub(valid_threads)
-            .clamp(1, STAGE_FILES_CONCURRENT_MAX)
-            .min(batch_jobs)
+        (threads / 2).clamp(1, STAGE_FILES_CONCURRENT_MAX).min(batch_jobs)
     } else {
         0
     };
+    let valid_threads = threads
+        .saturating_sub(stage_threads)
+        .max(1)
+        .min(input_indices.len().div_ceil(VALIDATE_CHUNK_ITEMS).max(1));
     let mat_failed = AtomicBool::new(false);
     let plain_next = AtomicUsize::new(0);
     let first_stale: Mutex<Option<(Vec<u8>, u8)>> = Mutex::new(None);
@@ -1989,6 +1988,23 @@ fn restore_from_view(
                                        #[cfg(target_os = "linux")] cbuf: &mut Vec<u8>,
                                        #[cfg(target_os = "linux")] blob_rel: &mut [u8; 68]|
                  -> Option<(usize, Stamp)> {
+                    let blob = store.layout.blob(&digest);
+                    let compressed = fs::File::open(&blob)
+                        .ok()
+                        .and_then(|mut file| crate::store::file_starts_with_lz4(&mut file).ok())
+                        .unwrap_or(false);
+                    if compressed {
+                        let path = target.join(std::ffi::OsStr::from_bytes(view.path(index)));
+                        let _ = fs::remove_file(&path);
+                        crate::store::materialize_blob_file(&blob, &path).ok()?;
+                        fs::set_permissions(&path, fs::Permissions::from_mode(if executable { 0o755 } else { 0o644 })).ok()?;
+                        let mut current = stamp(&path);
+                        if current == Stamp::ABSENT {
+                            return None;
+                        }
+                        current.ctime = journal::CTIME_ANY;
+                        return Some((index, current));
+                    }
                     #[cfg(target_os = "linux")]
                     if let (Some(bfd), Some(tfd)) = (blobs_fd.as_ref(), target_fd.as_ref()) {
                         let rel = view.path(index);
@@ -2026,7 +2042,6 @@ fn restore_from_view(
                         }
                     }
                     let path = target.join(std::ffi::OsStr::from_bytes(view.path(index)));
-                    let blob = store.layout.blob(&digest);
                     let mut current = match fs::hard_link(&blob, &path) {
                         Ok(()) => {
                             let meta = fs::metadata(&path).ok()?;
@@ -2062,7 +2077,7 @@ fn restore_from_view(
                     current.ctime = journal::CTIME_ANY;
                     Some((index, current))
                 };
-                if plain_outputs.len() <= 4 {
+                if plain_outputs.len() <= 1 {
                     let mut local = Vec::with_capacity(plain_outputs.len());
                     #[cfg(target_os = "linux")]
                     let mut cbuf = Vec::with_capacity(128);

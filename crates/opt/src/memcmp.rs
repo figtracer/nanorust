@@ -1814,41 +1814,53 @@ fn apply_byte_loop(module: &Module, body: &mut Body, lp: &ByteLoop) {
     body.blocks[lp.header.index()].insts = out;
 }
 
+thread_local! {
+    static BYTE_LOOP_SCRATCH: std::cell::RefCell<(Vec<u32>, Vec<bool>, Vec<ByteLoop>)> = const {
+        std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new()))
+    };
+}
+
 pub fn run_byte_loops(module: &Module, body: &mut Body, noalias: &[Option<u32>], max_bytes: u64) -> bool {
     let max_bytes = max_bytes.min(BYTE_LOOP_MAX_BYTES);
     if max_bytes < 2 {
         return false;
     }
     let cfg = crate::cfg::borrow_cfg(body);
-    let mut inst_block = vec![u32::MAX; body.insts.len()];
-    for &block in &cfg.rpo {
-        for &inst in &body.blocks[block.index()].insts {
-            inst_block[inst.index()] = block.0;
+    BYTE_LOOP_SCRATCH.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let (inst_block, touched, matched) = &mut *guard;
+        inst_block.clear();
+        inst_block.resize(body.insts.len(), u32::MAX);
+        for &block in &cfg.rpo {
+            for &inst in &body.blocks[block.index()].insts {
+                inst_block[inst.index()] = block.0;
+            }
         }
-    }
-    let mut matched: Vec<ByteLoop> = Vec::new();
-    let mut touched = vec![false; body.blocks.len()];
-    for &header in &cfg.rpo {
-        if matched.len() >= BYTE_LOOPS_PER_FUNC_MAX {
-            break;
-        }
-        if touched[header.index()] {
-            continue;
-        }
-        if let Some(lp) = find_byte_loop(module, body, &cfg, &inst_block, noalias, header, max_bytes) {
-            if touched[lp.latch.index()] || touched[lp.pre.index()] {
+        matched.clear();
+        touched.clear();
+        touched.resize(body.blocks.len(), false);
+        for &header in &cfg.rpo {
+            if matched.len() >= BYTE_LOOPS_PER_FUNC_MAX {
+                break;
+            }
+            if touched[header.index()] {
                 continue;
             }
-            touched[lp.header.index()] = true;
-            touched[lp.latch.index()] = true;
-            matched.push(lp);
+            if let Some(lp) = find_byte_loop(module, body, &cfg, inst_block, noalias, header, max_bytes) {
+                if touched[lp.latch.index()] || touched[lp.pre.index()] {
+                    continue;
+                }
+                touched[lp.header.index()] = true;
+                touched[lp.latch.index()] = true;
+                matched.push(lp);
+            }
         }
-    }
-    if matched.is_empty() {
-        return false;
-    }
-    for lp in &matched {
-        apply_byte_loop(module, body, lp);
-    }
-    true
+        if matched.is_empty() {
+            return false;
+        }
+        for lp in matched.iter() {
+            apply_byte_loop(module, body, lp);
+        }
+        true
+    })
 }

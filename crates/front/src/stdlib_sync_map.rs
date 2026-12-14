@@ -120,11 +120,16 @@ impl<'a> Lower<'a> {
             return Ok(None);
         }
         let (lay, ftys) = self.field_layout(ty, NONE)?;
-        let fields = self.world.def_fields[adt as usize].clone();
-        let Some(idx) = fields.iter().position(|f| self.world.syms.str(f.name) == field_name) else {
+        let Some(idx) = self.world.def_fields[adt as usize]
+            .iter()
+            .position(|f| self.world.syms.str(f.name) == field_name)
+        else {
             return Ok(None);
         };
-        Ok(Some((lay.offsets[idx], ftys[idx])))
+        let Some(&off) = lay.offsets.get(idx) else {
+            return Ok(None);
+        };
+        Ok(Some((off, ftys[idx])))
     }
 
     fn rwlock_offsets(&mut self, ty: Ty) -> R<Option<RwLockOffsets>> {
@@ -132,7 +137,7 @@ impl<'a> Lower<'a> {
             return Ok(None);
         }
         let adt = self.world.tys.a(ty);
-        if self.world.path(adt) != "std::sync::poison::rwlock::RwLock" {
+        if self.world.path_small(adt) != "std::sync::poison::rwlock::RwLock" {
             return Ok(None);
         }
         let args = self.world.tys.args_of(ty);
@@ -173,7 +178,7 @@ impl<'a> Lower<'a> {
             return Ok(None);
         }
         let adt = self.world.tys.a(ty);
-        if self.world.path(adt) != "std::sync::poison::mutex::Mutex" {
+        if self.world.path_small(adt) != "std::sync::poison::mutex::Mutex" {
             return Ok(None);
         }
         let args = self.world.tys.args_of(ty);
@@ -210,7 +215,7 @@ impl<'a> Lower<'a> {
             return Ok(None);
         }
         let adt = self.world.tys.a(ty);
-        if self.world.path(adt) != "hashbrown::raw::RawTable" {
+        if self.world.path_small(adt) != "hashbrown::raw::RawTable" {
             return Ok(None);
         }
         let args = self.world.tys.args_of(ty);
@@ -252,7 +257,7 @@ impl<'a> Lower<'a> {
             return Ok(None);
         }
         let def = self.world.tys.a(ty);
-        let p = self.world.path(def);
+        let p = self.world.path_small(def);
         let (base_off, hb_map_ty) = if p == "std::collections::hash::set::HashSet" {
             let Some((b_off, hb_set_ty)) = self.field_offset_by_name(ty, "base")? else {
                 return Ok(None);
@@ -313,7 +318,7 @@ impl<'a> Lower<'a> {
             return Ok(None);
         }
         let adt = self.world.tys.a(ty);
-        if self.world.path(adt) != "std::collections::hash::map::HashMap" {
+        if self.world.path_small(adt) != "std::collections::hash::map::HashMap" {
             return Ok(None);
         }
         let args = self.world.tys.args_of(ty).to_vec();
@@ -368,7 +373,7 @@ impl<'a> Lower<'a> {
             return Ok(None);
         }
         let adt = self.world.tys.a(ty);
-        if self.world.path(adt) != "std::collections::hash::map::OccupiedEntry" {
+        if self.world.path_small(adt) != "std::collections::hash::map::OccupiedEntry" {
             return Ok(None);
         }
         let Some((base_off, base_ty)) = self.field_offset_by_name(ty, "base")? else {
@@ -411,7 +416,7 @@ impl<'a> Lower<'a> {
             return Ok(None);
         }
         let adt = self.world.tys.a(ty);
-        if self.world.path(adt) != "std::collections::hash::map::VacantEntry" {
+        if self.world.path_small(adt) != "std::collections::hash::map::VacantEntry" {
             return Ok(None);
         }
         let Some((base_off, base_ty)) = self.field_offset_by_name(ty, "base")? else {
@@ -1170,7 +1175,7 @@ impl<'a> Lower<'a> {
             return Ok(None);
         }
         let err_ty = res_args[1];
-        if self.world.tys.kind(err_ty) != K::Adt || self.world.path(self.world.tys.a(err_ty)) != "std::sync::poison::PoisonError" {
+        if self.world.tys.kind(err_ty) != K::Adt || self.world.path_small(self.world.tys.a(err_ty)) != "std::sync::poison::PoisonError" {
             return Ok(None);
         }
         let Some(ok_v) = self.adt_variant_by_name(res_def, "Ok") else {
@@ -1223,12 +1228,12 @@ impl<'a> Lower<'a> {
             }
             return Ok(Some(V::Scalar(data_ptr)));
         }
-        if (self.world.path(self.world.tys.a(cur_ty)) == "std::path::PathBuf"
+        if (self.world.path_small(self.world.tys.a(cur_ty)) == "std::path::PathBuf"
             && self.world.tys.kind(target) == K::Adt
-            && self.world.path(self.world.tys.a(target)) == "std::path::Path")
-            || (self.world.path(self.world.tys.a(cur_ty)) == "std::ffi::os_str::OsString"
+            && self.world.path_small(self.world.tys.a(target)) == "std::path::Path")
+            || (self.world.path_small(self.world.tys.a(cur_ty)) == "std::ffi::os_str::OsString"
                 && self.world.tys.kind(target) == K::Adt
-                && self.world.path(self.world.tys.a(target)) == "std::ffi::os_str::OsStr")
+                && self.world.path_small(self.world.tys.a(target)) == "std::ffi::os_str::OsStr")
         {
             let rty = self.world.tys.reference(cur_ty, false);
             if let Some((ptr, len, elem)) = self.extract_slice_pair(V::Scalar(addr), rty, cur_ty)?
@@ -1237,9 +1242,9 @@ impl<'a> Lower<'a> {
                 return Ok(Some(V::Pair(ptr, len)));
             }
         }
-        if self.world.path(self.world.tys.a(cur_ty)) == "alloc::ffi::c_str::CString"
+        if self.world.path_small(self.world.tys.a(cur_ty)) == "alloc::ffi::c_str::CString"
             && self.world.tys.kind(target) == K::Adt
-            && self.world.path(self.world.tys.a(target)) == "core::ffi::c_str::CStr"
+            && self.world.path_small(self.world.tys.a(target)) == "core::ffi::c_str::CStr"
         {
             let ptr = self.b.load(Type::Ptr, MemFlags::aligned(8), addr, 0);
             let len = self.b.load(Type::I64, MemFlags::aligned(8), addr, 8);
@@ -1249,7 +1254,7 @@ impl<'a> Lower<'a> {
             return Ok(None);
         }
         let adt = self.world.tys.a(cur_ty);
-        let p = self.world.path(adt);
+        let p = self.world.path_small(adt);
         if p == "std::sync::poison::rwlock::RwLockReadGuard" {
             let Some((data_off, _)) = self.field_offset_by_name(cur_ty, "data")? else {
                 return Ok(None);
@@ -1398,7 +1403,7 @@ impl<'a> Lower<'a> {
 
     #[inline(never)]
     pub(super) fn try_drop_sync_or_map(&mut self, addr: Value, ty: Ty, def: u32, state: &mut DropState) -> R<bool> {
-        let p = self.world.path(def);
+        let p = self.world.path_small(def);
         if p == "std::os::fd::owned::OwnedFd" {
             let fd = self.b.load(Type::I32, MemFlags::aligned(4), addr, 0);
             let close_sig = Signature {
@@ -1869,7 +1874,7 @@ impl<'a> Lower<'a> {
 
     fn emit_build_hasher(&mut self, hb_addr: Value, s_ty: Ty, expr: u32) -> R<Option<(Value, Ty)>> {
         if self.world.tys.kind(s_ty) == K::Adt
-            && self.world.path(self.world.tys.a(s_ty)) == "core::hash::BuildHasherDefault"
+            && self.world.path_small(self.world.tys.a(s_ty)) == "core::hash::BuildHasherDefault"
             && !self.world.tys.args_of(s_ty).is_empty()
         {
             let h_ty = self.world.tys.arg(s_ty, 0);
@@ -2040,7 +2045,7 @@ impl<'a> Lower<'a> {
             let sep = self.b.iconst(Type::I8, 0xff);
             return self.emit_hasher_write_int(h_slot, h_ty, V::Scalar(sep), Tys::U8, expr);
         }
-        if ik == K::Adt && self.world.path(self.world.tys.a(inner)) == "core::mem::Discriminant" {
+        if ik == K::Adt && self.world.path_small(self.world.tys.a(inner)) == "core::mem::Discriminant" {
             let dlay = self.lay(inner)?;
             if dlay.size == 0 {
                 return Ok(true);
@@ -2070,7 +2075,7 @@ impl<'a> Lower<'a> {
             return self.emit_hasher_write_int(h_slot, h_ty, dv, discr_ty, expr);
         }
         if ik == K::Adt
-            && self.world.path(self.world.tys.a(inner)) == "alloc::borrow::Cow"
+            && self.world.path_small(self.world.tys.a(inner)) == "alloc::borrow::Cow"
             && let Some((sptr, slen, elem_ty)) = self.extract_slice_pair(val, ty, inner)?
         {
             let args = self.world.tys.args_of(inner);
@@ -2227,10 +2232,10 @@ impl<'a> Lower<'a> {
         if ik == K::Slice || ik == K::Array {
             return self.can_hash_inner_ty_depth(self.world.tys.inner(inner), h_ty, depth + 1);
         }
-        if ik == K::Adt && self.world.path(self.world.tys.a(inner)) == "core::mem::Discriminant" {
+        if ik == K::Adt && self.world.path_small(self.world.tys.a(inner)) == "core::mem::Discriminant" {
             return Ok(true);
         }
-        if ik == K::Adt && self.world.path(self.world.tys.a(inner)) == "alloc::borrow::Cow" {
+        if ik == K::Adt && self.world.path_small(self.world.tys.a(inner)) == "alloc::borrow::Cow" {
             let args = self.world.tys.args_of(inner);
             if let Some(b_ty) = args.iter().copied().find(|&a| self.world.tys.kind(a) != K::Region) {
                 if b_ty == Tys::STR {
@@ -2287,7 +2292,7 @@ impl<'a> Lower<'a> {
             return Ok(false);
         }
         let h_ty = if self.world.tys.kind(s_ty) == K::Adt
-            && self.world.path(self.world.tys.a(s_ty)) == "core::hash::BuildHasherDefault"
+            && self.world.path_small(self.world.tys.a(s_ty)) == "core::hash::BuildHasherDefault"
             && !self.world.tys.args_of(s_ty).is_empty()
         {
             self.world.tys.arg(s_ty, 0)
@@ -2363,7 +2368,7 @@ impl<'a> Lower<'a> {
         {
             return true;
         }
-        if self.world.tys.kind(k_ty) == K::Adt && self.world.path(self.world.tys.a(k_ty)) == "alloc::borrow::Cow" {
+        if self.world.tys.kind(k_ty) == K::Adt && self.world.path_small(self.world.tys.a(k_ty)) == "alloc::borrow::Cow" {
             let args = self.world.tys.args_of(k_ty);
             if let Some(b_ty) = args.iter().copied().find(|&a| self.world.tys.kind(a) != K::Region)
                 && (b_ty == q_inner
@@ -2472,7 +2477,7 @@ impl<'a> Lower<'a> {
             }
         }
         if self.world.tys.kind(k_ty) == K::Adt
-            && self.world.path(self.world.tys.a(k_ty)) == "alloc::borrow::Cow"
+            && self.world.path_small(self.world.tys.a(k_ty)) == "alloc::borrow::Cow"
             && let Some((sptr, slen, elem_ty)) = self.extract_slice_pair(V::Scalar(k_ptr), k_ref_ty, k_ty)?
         {
             let args = self.world.tys.args_of(k_ty);
@@ -2939,7 +2944,7 @@ impl<'a> Lower<'a> {
         if name == "new"
             && values.is_empty()
             && self.world.tys.kind(ret_ty) == K::Adt
-            && self.world.path(self.world.tys.a(ret_ty)) == "std::fs::OpenOptions"
+            && self.world.path_small(self.world.tys.a(ret_ty)) == "std::fs::OpenOptions"
         {
             let oo_adt = self.world.tys.a(ret_ty);
             self.world.load_adt(oo_adt);
@@ -2962,7 +2967,7 @@ impl<'a> Lower<'a> {
             && values.len() == 1
             && self.world.tys.kind(values[0].1) == K::U32
             && self.world.tys.kind(ret_ty) == K::Adt
-            && self.world.path(self.world.tys.a(ret_ty)) == "std::fs::Permissions"
+            && self.world.path_small(self.world.tys.a(ret_ty)) == "std::fs::Permissions"
             && self.lay(ret_ty)?.size == 4
         {
             let mv = self.scalar(values[0].0, Tys::U32)?;
@@ -2973,7 +2978,7 @@ impl<'a> Lower<'a> {
         if name == "new"
             && values.len() == 1
             && self.world.tys.kind(ret_ty) == K::Adt
-            && self.world.path(self.world.tys.a(ret_ty)) == "alloc::io::buffered::bufwriter::BufWriter"
+            && self.world.path_small(self.world.tys.a(ret_ty)) == "alloc::io::buffered::bufwriter::BufWriter"
             && let Some((buf_off, buf_ty)) = self.field_offset_by_name(ret_ty, "buf")?
             && let Some((pan_off, _)) = self.field_offset_by_name(ret_ty, "panicked")?
             && let Some((inner_off, inner_ty)) = self.field_offset_by_name(ret_ty, "inner")?
@@ -2998,7 +3003,7 @@ impl<'a> Lower<'a> {
             && values.len() == 1
             && values[0].1 == Tys::U8
             && self.world.tys.kind(ret_ty) == K::Adt
-            && self.world.path(self.world.tys.a(ret_ty)) == "std::process::ExitCode"
+            && self.world.path_small(self.world.tys.a(ret_ty)) == "std::process::ExitCode"
         {
             let code = self.scalar(values[0].0, Tys::U8)?;
             let slot = self.slot(1, 1)?;
@@ -3010,7 +3015,7 @@ impl<'a> Lower<'a> {
             && self.world.tys.kind(values[0].1) == K::RefMut
             && values[1].1 == Tys::U32
             && self.world.tys.kind(self.world.tys.inner(values[0].1)) == K::Adt
-            && self.world.path(self.world.tys.a(self.world.tys.inner(values[0].1))) == "std::fs::OpenOptions"
+            && self.world.path_small(self.world.tys.a(self.world.tys.inner(values[0].1))) == "std::fs::OpenOptions"
             && ret_ty == values[0].1
         {
             let oo_ty = self.world.tys.inner(values[0].1);
@@ -3028,7 +3033,7 @@ impl<'a> Lower<'a> {
         if matches!(name.as_str(), "piped" | "null" | "inherit")
             && values.is_empty()
             && self.world.tys.kind(ret_ty) == K::Adt
-            && self.world.path(self.world.tys.a(ret_ty)) == "std::process::Stdio"
+            && self.world.path_small(self.world.tys.a(ret_ty)) == "std::process::Stdio"
         {
             let stdio_adt = self.world.tys.a(ret_ty);
             self.world.load_adt(stdio_adt);
@@ -3050,7 +3055,7 @@ impl<'a> Lower<'a> {
             && values.len() == 1
             && self.world.tys.kind(values[0].1) == K::U64
             && self.world.tys.kind(ret_ty) == K::Adt
-            && self.world.path(self.world.tys.a(ret_ty)) == "core::time::Duration"
+            && self.world.path_small(self.world.tys.a(ret_ty)) == "core::time::Duration"
             && let Some((secs_off, _)) = self.field_offset_by_name(ret_ty, "secs")?
             && let Some((nanos_off, _)) = self.field_offset_by_name(ret_ty, "nanos")?
         {
@@ -3090,7 +3095,7 @@ impl<'a> Lower<'a> {
             let lt = self.world.tys.inner(values[0].1);
             if lt == self.world.tys.inner(values[1].1)
                 && self.world.tys.kind(lt) == K::Adt
-                && self.world.path(self.world.tys.a(lt)) == "core::time::Duration"
+                && self.world.path_small(self.world.tys.a(lt)) == "core::time::Duration"
                 && let Some((secs_off, _)) = self.field_offset_by_name(lt, "secs")?
                 && let Some((nanos_off, _)) = self.field_offset_by_name(lt, "nanos")?
                 && let Some(ord_def) = self.world.path_def("core::cmp::Ordering")
@@ -3130,7 +3135,7 @@ impl<'a> Lower<'a> {
             && values.is_empty()
             && self.world.tys.kind(ret_ty) == K::Adt
             && matches!(
-                self.world.path(self.world.tys.a(ret_ty)).as_str(),
+                self.world.path_small(self.world.tys.a(ret_ty)).as_str(),
                 "std::path::PathBuf" | "std::ffi::os_str::OsString"
             )
             && self.vec_field_offsets(ret_ty)?.is_some()
@@ -3150,7 +3155,7 @@ impl<'a> Lower<'a> {
             && values.len() == 1
             && self.world.tys.kind(ret_ty) == K::Adt
             && matches!(
-                self.world.path(self.world.tys.a(ret_ty)).as_str(),
+                self.world.path_small(self.world.tys.a(ret_ty)).as_str(),
                 "std::path::PathBuf" | "std::ffi::os_str::OsString"
             )
             && let Some((p, l, None)) = self.extract_as_bytes_arg(values[0], expr)?
@@ -3324,7 +3329,7 @@ impl<'a> Lower<'a> {
         }
         if name == "scope"
             && values.len() == 1
-            && self.world.path(def) == "std::thread::scoped::scope"
+            && self.world.path_small(def) == "std::thread::scoped::scope"
             && let Some(v) = self.try_lower_thread_scope(values[0], ret_ty, expr)?
         {
             return Ok(Some(v));
@@ -3332,7 +3337,7 @@ impl<'a> Lower<'a> {
         if name == "spawn"
             && values.len() == 1
             && matches!(
-                self.world.path(def).as_str(),
+                self.world.path_small(def).as_str(),
                 "std::thread::spawn" | "std::thread::functions::spawn"
             )
             && let Some(v) = self.try_lower_thread_free_spawn(values[0], ret_ty, expr)?
@@ -3342,7 +3347,7 @@ impl<'a> Lower<'a> {
         if name == "new"
             && values.is_empty()
             && self.world.tys.kind(ret_ty) == K::Adt
-            && self.world.path(self.world.tys.a(ret_ty)) == "std::thread::builder::Builder"
+            && self.world.path_small(self.world.tys.a(ret_ty)) == "std::thread::builder::Builder"
         {
             let lay = self.lay(ret_ty)?;
             let slot = self.slot(lay.size.max(1), lay.align.max(1))?;
@@ -3369,7 +3374,7 @@ impl<'a> Lower<'a> {
         if name == "new"
             && values.is_empty()
             && self.world.tys.kind(ret_ty) == K::Adt
-            && self.world.path(self.world.tys.a(ret_ty)) == "std::sync::poison::condvar::Condvar"
+            && self.world.path_small(self.world.tys.a(ret_ty)) == "std::sync::poison::condvar::Condvar"
         {
             let lay = self.lay(ret_ty)?;
             let slot = self.slot(lay.size.max(1), lay.align.max(1))?;
@@ -3380,7 +3385,7 @@ impl<'a> Lower<'a> {
         if name == "new"
             && values.is_empty()
             && self.world.tys.kind(ret_ty) == K::Adt
-            && self.world.path(self.world.tys.a(ret_ty)) == "std::ffi::os_str::OsString"
+            && self.world.path_small(self.world.tys.a(ret_ty)) == "std::ffi::os_str::OsString"
             && let Some((in1_off, buf_ty)) = self.field_offset_by_name(ret_ty, "inner")?
             && let Some((in2_off, vec_ty)) = self.field_offset_by_name(buf_ty, "inner")?
             && let Some((ptr_off, cap_off, len_off, _)) = self.vec_field_offsets(vec_ty)?
@@ -3398,7 +3403,7 @@ impl<'a> Lower<'a> {
         if name == "from_vec"
             && values.len() == 1
             && self.world.tys.kind(ret_ty) == K::Adt
-            && self.world.path(self.world.tys.a(ret_ty)) == "std::ffi::os_str::OsString"
+            && self.world.path_small(self.world.tys.a(ret_ty)) == "std::ffi::os_str::OsString"
             && let Some((in1_off, buf_ty)) = self.field_offset_by_name(ret_ty, "inner")?
             && let Some((in2_off, vec_ty)) = self.field_offset_by_name(buf_ty, "inner")?
             && let Some((dst_ptr_off, dst_cap_off, dst_len_off, dst_elem)) = self.vec_field_offsets(vec_ty)?
@@ -3422,7 +3427,7 @@ impl<'a> Lower<'a> {
         if name == "new"
             && values.len() == 1
             && self.world.tys.kind(ret_ty) == K::Adt
-            && self.world.path(self.world.tys.a(ret_ty)) == "core::sync::atomic::Atomic"
+            && self.world.path_small(self.world.tys.a(ret_ty)) == "core::sync::atomic::Atomic"
             && let Some(elem_ty) = self.world.tys.args_of(ret_ty).first().copied()
             && values[0].1 == elem_ty
         {
@@ -3434,7 +3439,7 @@ impl<'a> Lower<'a> {
         if name == "new"
             && values.is_empty()
             && self.world.tys.kind(ret_ty) == K::Adt
-            && self.world.path(self.world.tys.a(ret_ty)) == "std::sync::once_lock::OnceLock"
+            && self.world.path_small(self.world.tys.a(ret_ty)) == "std::sync::once_lock::OnceLock"
             && let Some((once_off, once_ty)) = self.field_offset_by_name(ret_ty, "once")?
             && let Some((once_in_rel, once_in_ty)) = self.field_offset_by_name(once_ty, "inner")?
             && let Some((sq_rel, _)) = self.field_offset_by_name(once_in_ty, "state_and_queued")?
@@ -3451,7 +3456,7 @@ impl<'a> Lower<'a> {
         }
         if name == "var_os"
             && values.len() == 1
-            && self.world.path(def) == "std::env::var_os"
+            && self.world.path_small(def) == "std::env::var_os"
             && self.world.tys.kind(ret_ty) == K::Adt
             && self.world.prelude_def("Option", true) == Some(self.world.tys.a(ret_ty))
             && self.world.tys.args_of(ret_ty).len() == 1
@@ -3635,7 +3640,7 @@ impl<'a> Lower<'a> {
             && values.len() == 1
             && rk.is_ref()
             && self.world.tys.kind(ret_ty) == K::Adt
-            && self.world.path(self.world.tys.a(ret_ty)) == "std::path::Display"
+            && self.world.path_small(self.world.tys.a(ret_ty)) == "std::path::Display"
             && let Some((p, l, None)) = self.extract_as_bytes_arg(values[0], expr)?
         {
             let slot = self.slot(16, 8)?;
@@ -3666,7 +3671,7 @@ impl<'a> Lower<'a> {
             && rk == K::RefMut
             && values[1].1 == Tys::BOOL
             && self.world.tys.kind(self.world.tys.inner(recv_ty)) == K::Adt
-            && self.world.path(self.world.tys.a(self.world.tys.inner(recv_ty))) == "std::fs::OpenOptions"
+            && self.world.path_small(self.world.tys.a(self.world.tys.inner(recv_ty))) == "std::fs::OpenOptions"
         {
             let oo_ty = self.world.tys.inner(recv_ty);
             let oo_adt = self.world.tys.a(oo_ty);
@@ -3756,7 +3761,7 @@ impl<'a> Lower<'a> {
             && rk.is_ref()
             && self.world.tys.kind(ret_ty) == K::Adt
             && matches!(
-                self.world.path(self.world.tys.a(ret_ty)).as_str(),
+                self.world.path_small(self.world.tys.a(ret_ty)).as_str(),
                 "std::path::PathBuf" | "std::ffi::os_str::OsString"
             )
             && let Some((p, l, None)) = self.extract_as_bytes_arg(values[0], expr)?
@@ -3769,7 +3774,7 @@ impl<'a> Lower<'a> {
             && rk.is_ref()
             && ret_ty == Tys::BOOL
             && self.world.tys.kind(self.world.tys.inner(recv_ty)) == K::Adt
-            && self.world.path(self.world.tys.a(self.world.tys.inner(recv_ty))) == "std::fs::FileType"
+            && self.world.path_small(self.world.tys.a(self.world.tys.inner(recv_ty))) == "std::fs::FileType"
             && self.lay(self.world.tys.inner(recv_ty))?.size == 4
         {
             let p = self.scalar(values[0].0, recv_ty)?;
@@ -3783,14 +3788,17 @@ impl<'a> Lower<'a> {
             };
             return Ok(Some(V::Scalar(self.b.icmp(IntCC::Eq, masked, want))));
         }
-        if matches!(name.as_str(), "ino" | "len" | "is_file" | "is_dir" | "mtime" | "mtime_nsec")
+        if matches!(name.as_str(), "ino" | "dev" | "len" | "is_file" | "is_dir" | "mtime" | "mtime_nsec")
             && values.len() == 1
             && rk.is_ref()
             && self.world.tys.kind(self.world.tys.inner(recv_ty)) == K::Adt
-            && self.world.path(self.world.tys.a(self.world.tys.inner(recv_ty))) == "std::fs::Metadata"
+            && self
+                .world
+                .path_eq(self.world.tys.a(self.world.tys.inner(recv_ty)), "std::fs::Metadata")
         {
             let field_nm = match name.as_str() {
                 "ino" => "st_ino",
+                "dev" => "st_dev",
                 "len" => "st_size",
                 "is_file" | "is_dir" => "st_mode",
                 "mtime" => "st_mtime",
@@ -3841,10 +3849,22 @@ impl<'a> Lower<'a> {
             && rk.is_ref()
             && ret_ty == Tys::I32
             && self.world.tys.kind(self.world.tys.inner(recv_ty)) == K::Adt
-            && self.world.path(self.world.tys.a(self.world.tys.inner(recv_ty))) == "std::fs::File"
+            && self.world.path_eq(self.world.tys.a(self.world.tys.inner(recv_ty)), "std::fs::File")
             && self.lay(self.world.tys.inner(recv_ty))?.size == 4
         {
             let p = self.scalar(values[0].0, recv_ty)?;
+            let fd = self.b.load(Type::I32, MemFlags::aligned(4), p, 0);
+            return Ok(Some(V::Scalar(fd)));
+        }
+        if name == "into_raw_fd"
+            && values.len() == 1
+            && rk == K::Adt
+            && ret_ty == Tys::I32
+            && self.world.path_eq(self.world.tys.a(recv_ty), "std::fs::File")
+            && self.lay(recv_ty)?.size == 4
+        {
+            let place = self.spill(values[0].0, recv_ty)?;
+            let p = self.place_addr(place, recv_ty, expr)?;
             let fd = self.b.load(Type::I32, MemFlags::aligned(4), p, 0);
             return Ok(Some(V::Scalar(fd)));
         }
@@ -3852,7 +3872,7 @@ impl<'a> Lower<'a> {
             && values.len() == 1
             && rk.is_ref()
             && self.world.tys.kind(self.world.tys.inner(recv_ty)) == K::Adt
-            && self.world.path(self.world.tys.a(self.world.tys.inner(recv_ty))) == "std::process::ExitStatus"
+            && self.world.path_small(self.world.tys.a(self.world.tys.inner(recv_ty))) == "std::process::ExitStatus"
             && self.lay(self.world.tys.inner(recv_ty))?.size == 4
         {
             let p = self.scalar(values[0].0, recv_ty)?;
@@ -3910,7 +3930,7 @@ impl<'a> Lower<'a> {
             && rk.is_ref()
             && self.world.tys.kind(ret_ty) == K::U32
             && self.world.tys.kind(self.world.tys.inner(recv_ty)) == K::Adt
-            && self.world.path(self.world.tys.a(self.world.tys.inner(recv_ty))) == "std::process::Child"
+            && self.world.path_small(self.world.tys.a(self.world.tys.inner(recv_ty))) == "std::process::Child"
         {
             let child_ty = self.world.tys.inner(recv_ty);
             if let Some((h_off, h_ty)) = self.field_offset_by_name(child_ty, "handle")?
@@ -3926,7 +3946,7 @@ impl<'a> Lower<'a> {
             && rk == K::RefMut
             && values[1].1 == Tys::I32
             && self.world.tys.kind(self.world.tys.inner(recv_ty)) == K::Adt
-            && self.world.path(self.world.tys.a(self.world.tys.inner(recv_ty))) == "std::process::Command"
+            && self.world.path_small(self.world.tys.a(self.world.tys.inner(recv_ty))) == "std::process::Command"
         {
             let cmd_ty = self.world.tys.inner(recv_ty);
             if let Some((in_off, in_ty)) = self.field_offset_by_name(cmd_ty, "inner")?
@@ -3947,7 +3967,7 @@ impl<'a> Lower<'a> {
             && values.len() == 1
             && rk.is_ref()
             && self.world.tys.kind(self.world.tys.inner(recv_ty)) == K::Adt
-            && self.world.path(self.world.tys.a(self.world.tys.inner(recv_ty))) == "core::time::Duration"
+            && self.world.path_small(self.world.tys.a(self.world.tys.inner(recv_ty))) == "core::time::Duration"
         {
             let dur_ty = self.world.tys.inner(recv_ty);
             if let Some((secs_off, _)) = self.field_offset_by_name(dur_ty, "secs")?
@@ -4205,7 +4225,7 @@ impl<'a> Lower<'a> {
             && values.len() == 2
             && !rk.is_ref()
             && self.world.tys.kind(recv_ty) == K::Adt
-            && self.world.path(self.world.tys.a(recv_ty)) == "core::cmp::Ordering"
+            && self.world.path_small(self.world.tys.a(recv_ty)) == "core::cmp::Ordering"
             && values[1].1 == recv_ty
             && ret_ty == recv_ty
             && let Some(eq_v) = self.adt_variant_by_name(self.world.tys.a(recv_ty), "Equal")
@@ -4706,7 +4726,10 @@ impl<'a> Lower<'a> {
         if name == "into_inner"
             && values.len() == 1
             && rk == K::Adt
-            && self.world.path(self.world.tys.a(recv_ty)).starts_with("core::sync::atomic::Atomic")
+            && self
+                .world
+                .path_small(self.world.tys.a(recv_ty))
+                .starts_with("core::sync::atomic::Atomic")
             && let Repr::Scalar(sc) = self.lay(ret_ty)?.repr
         {
             let ir_t = crate::lower::ir_scalar(sc);
@@ -4840,7 +4863,7 @@ impl<'a> Lower<'a> {
             && self.world.tys.inner(recv_ty) == Tys::STR
             && self.world.tys.kind(ret_ty) == K::Adt
             && matches!(
-                self.world.path(self.world.tys.a(ret_ty)).as_str(),
+                self.world.path_small(self.world.tys.a(ret_ty)).as_str(),
                 "core::str::iter::EscapeDebug" | "core::str::iter::EscapeDefault"
             )
             && let Some((in_off, fm_ty)) = self.field_offset_by_name(ret_ty, "inner")?
@@ -5529,7 +5552,8 @@ impl<'a> Lower<'a> {
         }
         if matches!(
             name.as_str(),
-            "is_ascii_alphanumeric"
+            "is_ascii"
+                | "is_ascii_alphanumeric"
                 | "is_alphanumeric"
                 | "is_alphabetic"
                 | "is_ascii_alphabetic"
@@ -5553,6 +5577,10 @@ impl<'a> Lower<'a> {
                     let v = self.scalar(values[0].0, recv_ty)?;
                     if ck == K::U8 { self.b.cast(CastOp::Zext, Type::I32, v) } else { v }
                 };
+                if name == "is_ascii" {
+                    let lim = self.b.iconst(Type::I32, 0x7f);
+                    return Ok(Some(V::Scalar(self.b.icmp(IntCC::Ule, c32, lim))));
+                }
                 let c0 = self.b.iconst(Type::I32, b'0' as u128);
                 let c9 = self.b.iconst(Type::I32, b'9' as u128);
                 let ca = self.b.iconst(Type::I32, b'a' as u128);
@@ -5628,7 +5656,7 @@ impl<'a> Lower<'a> {
         if name == "into_inner"
             && values.len() == 1
             && rk == K::Adt
-            && self.world.path(self.world.tys.a(recv_ty)) == "std::sync::once_lock::OnceLock"
+            && self.world.path_small(self.world.tys.a(recv_ty)) == "std::sync::once_lock::OnceLock"
             && self.world.tys.kind(ret_ty) == K::Adt
             && self.world.prelude_def("Option", true) == Some(self.world.tys.a(ret_ty))
             && self.world.tys.args_of(ret_ty).len() == 1
@@ -5679,7 +5707,7 @@ impl<'a> Lower<'a> {
             && values.len() == 2
             && rk.is_ref()
             && ret_ty == Tys::prim(K::U64)
-            && self.world.path(def) == "core::hash::BuildHasher::hash_one"
+            && self.world.path_small(def) == "core::hash::BuildHasher::hash_one"
         {
             let s_ty = self.world.tys.inner(recv_ty);
             let x_ty = values[1].1;
@@ -5703,7 +5731,7 @@ impl<'a> Lower<'a> {
             && ret_ty == Tys::UNIT
             && rk.is_ref()
             && self.world.tys.kind(values[1].1) == K::RefMut
-            && self.world.path(def) == "core::hash::Hash::hash"
+            && self.world.path_small(def) == "core::hash::Hash::hash"
         {
             let h_ty = self.world.tys.inner(values[1].1);
             let mut inner = self.world.tys.inner(recv_ty);
@@ -5715,9 +5743,9 @@ impl<'a> Lower<'a> {
                 || matches!(ik, K::Bool | K::Char | K::Str)
                 || ((ik == K::Slice || ik == K::Array) && self.can_hash_inner_ty(self.world.tys.inner(inner), h_ty).unwrap_or(false))
                 || (ik == K::Adt && self.world.prelude_def("String", true) == Some(self.world.tys.a(inner)))
-                || (ik == K::Adt && self.world.path(self.world.tys.a(inner)) == "core::mem::Discriminant")
+                || (ik == K::Adt && self.world.path_small(self.world.tys.a(inner)) == "core::mem::Discriminant")
                 || (ik == K::Adt
-                    && self.world.path(self.world.tys.a(inner)) == "alloc::borrow::Cow"
+                    && self.world.path_small(self.world.tys.a(inner)) == "alloc::borrow::Cow"
                     && self.can_hash_inner_ty(inner, h_ty).unwrap_or(false))
                 || (ik == K::Adt
                     && self.world.prelude_def("Option", true) == Some(self.world.tys.a(inner))
@@ -5764,7 +5792,7 @@ impl<'a> Lower<'a> {
             && name == "build_hasher"
             && rk.is_ref()
             && self.world.tys.kind(self.world.tys.inner(recv_ty)) == K::Adt
-            && self.world.path(self.world.tys.a(self.world.tys.inner(recv_ty))) == "core::hash::BuildHasherDefault"
+            && self.world.path_small(self.world.tys.a(self.world.tys.inner(recv_ty))) == "core::hash::BuildHasherDefault"
             && let Some(v) = self.lower_default_of_ty(ret_ty, expr)?
         {
             return Ok(Some(v));
@@ -5802,7 +5830,7 @@ impl<'a> Lower<'a> {
             && name == "join"
             && rk == K::Adt
             && matches!(
-                self.world.path(self.world.tys.a(recv_ty)).as_str(),
+                self.world.path_small(self.world.tys.a(recv_ty)).as_str(),
                 "std::thread::scoped::ScopedJoinHandle" | "std::thread::join_handle::JoinHandle" | "std::thread::JoinHandle"
             )
             && let Some(v) = self.try_lower_thread_join(values[0], ret_ty, expr)?
@@ -5813,7 +5841,7 @@ impl<'a> Lower<'a> {
         if values.len() == 2
             && name == "stack_size"
             && rk == K::Adt
-            && self.world.path(self.world.tys.a(recv_ty)) == "std::thread::builder::Builder"
+            && self.world.path_small(self.world.tys.a(recv_ty)) == "std::thread::builder::Builder"
             && ret_ty == recv_ty
             && values[1].1 == Tys::USIZE
             && let Some((ss_off, ss_ty)) = self.field_offset_by_name(recv_ty, "stack_size")?
@@ -5831,7 +5859,7 @@ impl<'a> Lower<'a> {
         if values.len() == 2
             && name == "spawn"
             && rk == K::Adt
-            && self.world.path(self.world.tys.a(recv_ty)) == "std::thread::builder::Builder"
+            && self.world.path_small(self.world.tys.a(recv_ty)) == "std::thread::builder::Builder"
             && let Some(v) = self.try_lower_builder_spawn(values[0], values[1], None, ret_ty, expr)?
         {
             return Ok(Some(v));
@@ -5840,7 +5868,7 @@ impl<'a> Lower<'a> {
         if values.len() == 3
             && name == "spawn_scoped"
             && rk == K::Adt
-            && self.world.path(self.world.tys.a(recv_ty)) == "std::thread::builder::Builder"
+            && self.world.path_small(self.world.tys.a(recv_ty)) == "std::thread::builder::Builder"
             && let Some(v) = self.try_lower_builder_spawn(values[0], values[2], Some(values[1]), ret_ty, expr)?
         {
             return Ok(Some(v));
@@ -5850,7 +5878,7 @@ impl<'a> Lower<'a> {
             && name == "spawn"
             && rk.is_ref()
             && self.world.tys.kind(self.world.tys.inner(recv_ty)) == K::Adt
-            && self.world.path(self.world.tys.a(self.world.tys.inner(recv_ty))) == "std::thread::scoped::Scope"
+            && self.world.path_small(self.world.tys.a(self.world.tys.inner(recv_ty))) == "std::thread::scoped::Scope"
             && let Some(v) = self.try_lower_scope_spawn(values[0], values[1], ret_ty, expr)?
         {
             return Ok(Some(v));
@@ -5858,7 +5886,7 @@ impl<'a> Lower<'a> {
 
         if values.len() == 1 && name == "into_inner" {
             if rk == K::Adt
-                && self.world.path(self.world.tys.a(recv_ty)) == "std::sync::poison::PoisonError"
+                && self.world.path_small(self.world.tys.a(recv_ty)) == "std::sync::poison::PoisonError"
                 && let Some((g_off, g_ty)) = self.field_offset_by_name(recv_ty, "data")?
                 && g_ty == ret_ty
             {
@@ -6060,7 +6088,7 @@ impl<'a> Lower<'a> {
                 let guard_ty = self.world.tys.arg(ret_ty, 0);
                 let err_ty = self.world.tys.arg(ret_ty, 1);
                 if self.world.tys.kind(err_ty) == K::Adt
-                    && self.world.path(self.world.tys.a(err_ty)) == "std::sync::poison::TryLockError"
+                    && self.world.path_small(self.world.tys.a(err_ty)) == "std::sync::poison::TryLockError"
                     && let Some(ok_v) = self.adt_variant_by_name(res_def, "Ok")
                     && let Some(err_v) = self.adt_variant_by_name(res_def, "Err")
                     && let Some((g_lock_off, _)) = self.field_offset_by_name(guard_ty, "lock")?
@@ -6144,7 +6172,7 @@ impl<'a> Lower<'a> {
             }
 
             if self.world.tys.kind(inner_ty) == K::Adt
-                && self.world.path(self.world.tys.a(inner_ty)) == "core::sync::atomic::Atomic"
+                && self.world.path_small(self.world.tys.a(inner_ty)) == "core::sync::atomic::Atomic"
                 && let Some(elem_ty) = self.world.tys.args_of(inner_ty).first().copied()
                 && let Some(ir_ty) = self.atomic_ir_type(elem_ty)
             {
@@ -6235,7 +6263,7 @@ impl<'a> Lower<'a> {
                 && matches!(name.as_str(), "notify_one" | "notify_all")
                 && ret_ty == Tys::UNIT
                 && self.world.tys.kind(inner_ty) == K::Adt
-                && self.world.path(self.world.tys.a(inner_ty)) == "std::sync::poison::condvar::Condvar"
+                && self.world.path_small(self.world.tys.a(inner_ty)) == "std::sync::poison::condvar::Condvar"
                 && let Some((cv_in_off, cv_in_ty)) = self.field_offset_by_name(inner_ty, "inner")?
                 && let Some((cv_f_off, _)) = self.field_offset_by_name(cv_in_ty, "futex")?
             {
@@ -6252,7 +6280,7 @@ impl<'a> Lower<'a> {
             if values.len() == 2
                 && name == "wait"
                 && self.world.tys.kind(inner_ty) == K::Adt
-                && self.world.path(self.world.tys.a(inner_ty)) == "std::sync::poison::condvar::Condvar"
+                && self.world.path_small(self.world.tys.a(inner_ty)) == "std::sync::poison::condvar::Condvar"
                 && self.world.tys.kind(ret_ty) == K::Adt
                 && self.world.prelude_def("Result", true) == Some(self.world.tys.a(ret_ty))
                 && self.world.tys.args_of(ret_ty).len() == 2
@@ -6318,7 +6346,7 @@ impl<'a> Lower<'a> {
             if values.len() == 2
                 && name == "call_once"
                 && self.world.tys.kind(inner_ty) == K::Adt
-                && self.world.path(self.world.tys.a(inner_ty)) == "std::sync::once::Once"
+                && self.world.path_small(self.world.tys.a(inner_ty)) == "std::sync::once::Once"
                 && ret_ty == Tys::UNIT
                 && let Some((once_in_rel, once_in_ty)) = self.field_offset_by_name(inner_ty, "inner")?
                 && let Some((sq_rel, _)) = self.field_offset_by_name(once_in_ty, "state_and_queued")?
@@ -6412,7 +6440,7 @@ impl<'a> Lower<'a> {
                 && name == "take"
                 && rk == K::RefMut
                 && self.world.tys.kind(inner_ty) == K::Adt
-                && self.world.path(self.world.tys.a(inner_ty)) == "std::sync::once_lock::OnceLock"
+                && self.world.path_small(self.world.tys.a(inner_ty)) == "std::sync::once_lock::OnceLock"
                 && self.world.tys.kind(ret_ty) == K::Adt
                 && self.world.prelude_def("Option", true) == Some(self.world.tys.a(ret_ty))
                 && self.world.tys.args_of(ret_ty).len() == 1
@@ -6465,7 +6493,7 @@ impl<'a> Lower<'a> {
             if values.len() == 1
                 && name == "get"
                 && self.world.tys.kind(inner_ty) == K::Adt
-                && self.world.path(self.world.tys.a(inner_ty)) == "std::sync::once_lock::OnceLock"
+                && self.world.path_small(self.world.tys.a(inner_ty)) == "std::sync::once_lock::OnceLock"
                 && self.world.tys.kind(ret_ty) == K::Adt
                 && self.world.prelude_def("Option", true) == Some(self.world.tys.a(ret_ty))
                 && self.world.tys.args_of(ret_ty).len() == 1
@@ -6513,7 +6541,7 @@ impl<'a> Lower<'a> {
             if values.len() == 2
                 && name == "get_or_init"
                 && self.world.tys.kind(inner_ty) == K::Adt
-                && self.world.path(self.world.tys.a(inner_ty)) == "std::sync::once_lock::OnceLock"
+                && self.world.path_small(self.world.tys.a(inner_ty)) == "std::sync::once_lock::OnceLock"
                 && self.world.tys.kind(ret_ty).is_ref()
                 && let Some(v) = self.try_lower_once_lock_get_or_init(values[0], values[1], inner_ty, ret_ty, expr)?
             {
@@ -6523,7 +6551,7 @@ impl<'a> Lower<'a> {
             if values.len() == 2
                 && name == "set"
                 && self.world.tys.kind(inner_ty) == K::Adt
-                && self.world.path(self.world.tys.a(inner_ty)) == "std::sync::once_lock::OnceLock"
+                && self.world.path_small(self.world.tys.a(inner_ty)) == "std::sync::once_lock::OnceLock"
                 && self.world.tys.kind(ret_ty) == K::Adt
                 && self.world.prelude_def("Result", true) == Some(self.world.tys.a(ret_ty))
                 && self.world.tys.args_of(ret_ty).len() == 2
@@ -7379,7 +7407,7 @@ impl<'a> Lower<'a> {
                     }
                     "entry" if values.len() == 2 && values[1].1 == hm.k_ty => {
                         if self.world.tys.kind(ret_ty) != K::Adt
-                            || self.world.path(self.world.tys.a(ret_ty)) != "std::collections::hash::map::Entry"
+                            || self.world.path_small(self.world.tys.a(ret_ty)) != "std::collections::hash::map::Entry"
                         {
                             return Ok(None);
                         }
@@ -7918,7 +7946,7 @@ impl<'a> Lower<'a> {
     fn try_lower_env_var_os(&mut self, (key_val, key_ty): (V, Ty), ret_ty: Ty, expr: u32) -> R<Option<V>> {
         let opt_def = self.world.tys.a(ret_ty);
         let os_ty = self.world.tys.arg(ret_ty, 0);
-        if self.world.tys.kind(os_ty) != K::Adt || self.world.path(self.world.tys.a(os_ty)) != "std::ffi::os_str::OsString" {
+        if self.world.tys.kind(os_ty) != K::Adt || self.world.path_small(self.world.tys.a(os_ty)) != "std::ffi::os_str::OsString" {
             return Ok(None);
         }
         let Some(some_v) = self.adt_variant_by_name(opt_def, "Some") else {
@@ -8052,7 +8080,7 @@ impl<'a> Lower<'a> {
             return Ok(None);
         }
         let def = self.world.tys.a(ty);
-        let p = self.world.path(def);
+        let p = self.world.path_small(def);
         let is_atomic = match p.as_str() {
             "alloc::rcs::arc::Arc" | "alloc::sync::Arc" => true,
             "alloc::rcs::rc::Rc" | "alloc::rc::Rc" => false,
@@ -8446,7 +8474,7 @@ impl<'a> Lower<'a> {
             return Ok(None);
         }
         let adt = self.world.tys.a(ty);
-        let p = self.world.path(adt);
+        let p = self.world.path_small(adt);
         let (kind, map_iter_ty, base_off) = match p.as_str() {
             "std::collections::hash::map::Iter" => (HashMapIterKind::MapIter, ty, 0u64),
             "std::collections::hash::map::IterMut" => (HashMapIterKind::MapIterMut, ty, 0u64),
@@ -9039,7 +9067,7 @@ impl<'a> Lower<'a> {
             return Ok(None);
         }
         let scope_ty = self.world.tys.inner(scope_ref_param);
-        if self.world.tys.kind(scope_ty) != K::Adt || self.world.path(self.world.tys.a(scope_ty)) != "std::thread::scoped::Scope" {
+        if self.world.tys.kind(scope_ty) != K::Adt || self.world.path_small(self.world.tys.a(scope_ty)) != "std::thread::scoped::Scope" {
             return Ok(None);
         }
         let Some((data_off, arc_sd_ty)) = self.field_offset_by_name(scope_ty, "data")? else {
@@ -9834,13 +9862,13 @@ impl<'a> Lower<'a> {
     }
 
     fn try_lower_std_fs_path_env_call(&mut self, def: u32, name: &str, values: &[(V, Ty)], ret_ty: Ty, expr: u32) -> R<Option<V>> {
-        let path = self.world.path(def);
+        let path = self.world.path_small(def);
         if name == "new"
             && values.len() == 1
             && self.world.tys.kind(ret_ty).is_ref()
             && self.world.tys.kind(self.world.tys.inner(ret_ty)) == K::Adt
             && matches!(
-                self.world.path(self.world.tys.a(self.world.tys.inner(ret_ty))).as_str(),
+                self.world.path_small(self.world.tys.a(self.world.tys.inner(ret_ty))).as_str(),
                 "std::path::Path" | "std::ffi::os_str::OsStr"
             )
             && self.world.tys.kind(values[0].1).is_ref()
@@ -9852,7 +9880,7 @@ impl<'a> Lower<'a> {
             && values.len() == 1
             && self.world.tys.kind(ret_ty) == K::Adt
             && matches!(
-                self.world.path(self.world.tys.a(ret_ty)).as_str(),
+                self.world.path_small(self.world.tys.a(ret_ty)).as_str(),
                 "core::io::error::Error" | "alloc::io::error::Error" | "std::io::error::Error"
             )
         {
@@ -10296,7 +10324,7 @@ impl<'a> Lower<'a> {
 
         if name == "channel"
             && values.is_empty()
-            && self.world.path(def) == "std::sync::mpsc::channel"
+            && self.world.path_small(def) == "std::sync::mpsc::channel"
             && self.world.tys.kind(ret_ty) == K::Tuple
             && self.world.tys.args_of(ret_ty).len() == 2
             && let Some(res) = self.try_lower_mpsc_channel(ret_ty, expr)?
@@ -10306,7 +10334,7 @@ impl<'a> Lower<'a> {
         if name == "new"
             && values.len() == 1
             && self.world.tys.kind(ret_ty) == K::Adt
-            && self.world.path(self.world.tys.a(ret_ty)) == "std::process::Command"
+            && self.world.path_small(self.world.tys.a(ret_ty)) == "std::process::Command"
             && let Some((in_off, sys_cmd_ty)) = self.field_offset_by_name(ret_ty, "inner")?
             && let Some(os_adt) = self.world.path_def("std::ffi::os_str::OsStr")
             && let Some((p, l, drop_p)) = self.extract_as_bytes_arg(values[0], expr)?
@@ -10408,7 +10436,7 @@ impl<'a> Lower<'a> {
             && let Some(p_adt) = path_adt
             && let Some((p, l, drop_p)) = self.extract_as_bytes_arg(values[0], expr)?
             && self.world.tys.kind(values[1].1) == K::Adt
-            && self.world.path(self.world.tys.a(values[1].1)) == "std::fs::Permissions"
+            && self.world.path_small(self.world.tys.a(values[1].1)) == "std::fs::Permissions"
         {
             let perm_ty = values[1].1;
             let perm_adt = self.world.tys.a(perm_ty);
@@ -10443,7 +10471,7 @@ impl<'a> Lower<'a> {
             && self.world.prelude_def("Result", true) == Some(self.world.tys.a(ret_ty))
             && self.world.tys.args_of(ret_ty).len() == 2
             && self.world.tys.kind(self.world.tys.arg(ret_ty, 0)) == K::Adt
-            && self.world.path(self.world.tys.a(self.world.tys.arg(ret_ty, 0))) == "std::fs::File"
+            && self.world.path_small(self.world.tys.a(self.world.tys.arg(ret_ty, 0))) == "std::fs::File"
             && let Some(p_adt) = path_adt
             && let Some(oo_adt) = self.world.path_def("std::fs::OpenOptions")
             && let Some((p, l, drop_p)) = self.extract_as_bytes_arg(values[0], expr)?
@@ -11611,9 +11639,9 @@ impl<'a> Lower<'a> {
         let str_ty = self.world.tys.arg(ret_ty, 0);
         let ve_ty = self.world.tys.arg(ret_ty, 1);
         if self.world.tys.kind(str_ty) != K::Adt
-            || self.world.path(self.world.tys.a(str_ty)) != "alloc::string::String"
+            || self.world.path_small(self.world.tys.a(str_ty)) != "alloc::string::String"
             || self.world.tys.kind(ve_ty) != K::Adt
-            || self.world.path(self.world.tys.a(ve_ty)) != "std::env::VarError"
+            || self.world.path_small(self.world.tys.a(ve_ty)) != "std::env::VarError"
         {
             return Ok(None);
         }
@@ -11830,12 +11858,12 @@ impl<'a> Lower<'a> {
             let sys_stdio_def = self.world.tys.a(sys_stdio_ty);
             let arg_ty = values[1].1;
             let sys_stdio_val =
-                if self.world.tys.kind(arg_ty) == K::Adt && self.world.path(self.world.tys.a(arg_ty)) == "std::process::Stdio" {
+                if self.world.tys.kind(arg_ty) == K::Adt && self.world.path_small(self.world.tys.a(arg_ty)) == "std::process::Stdio" {
                     let sp = self.spill(values[1].0, arg_ty)?;
                     let sa = self.place_addr(sp, arg_ty, expr)?;
                     Some(self.read(Place::Mem(sa, None), sys_stdio_ty)?)
                 } else if self.world.tys.kind(arg_ty) == K::Adt
-                    && self.world.path(self.world.tys.a(arg_ty)) == "std::fs::File"
+                    && self.world.path_small(self.world.tys.a(arg_ty)) == "std::fs::File"
                     && let Some(fd_v) = self.adt_variant_by_name(sys_stdio_def, "Fd")
                 {
                     let fp = self.spill(values[1].0, arg_ty)?;

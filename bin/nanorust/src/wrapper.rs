@@ -1421,6 +1421,51 @@ pub fn workspace_root(start: &Path, cargo_home: &str) -> Option<String> {
     Some(root)
 }
 
+pub(crate) fn discover_roots_with_env(
+    invocation: &Invocation,
+    toolchain: &Toolchain,
+    cwd: &str,
+    base_env: &std::collections::BTreeMap<String, String>,
+    unit_env: &[(String, String)],
+) -> Result<Roots, String> {
+    let lookup = |name: &str| -> Option<&str> {
+        unit_env
+            .iter()
+            .rev()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+            .or_else(|| base_env.get(name).map(String::as_str))
+    };
+    let cargo_home_raw = lookup("CARGO_HOME")
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(cargo_home);
+    let cargo_home = nanorust::roots::plain(&cargo_home_raw);
+    let mut given: Vec<(Root, String)> = Vec::new();
+    let ws = match lookup("NANORUST_WS") {
+        Some(ws) if !ws.is_empty() => Some(ws.to_string()),
+        _ => workspace_root(Path::new(cwd), &cargo_home),
+    };
+    if let Some(ws) = ws {
+        given.push((Root::Ws, nanorust::roots::plain(&ws)));
+    }
+    let out_dir = absolute(cwd, &invocation.out_dir);
+    let target = find_upwards(Path::new(&out_dir), "CACHEDIR.TAG").ok_or("no CACHEDIR.TAG above the output directory")?;
+    given.push((
+        Root::Target,
+        nanorust::roots::plain(target.to_str().ok_or("target directory is not UTF-8")?),
+    ));
+    given.push((Root::CargoHome, cargo_home));
+    given.push((Root::Sysroot, nanorust::roots::plain(&toolchain.sysroot)));
+    let mut unique: Vec<(Root, String)> = Vec::new();
+    for (root, path) in given {
+        if !unique.iter().any(|(_, seen)| *seen == path) {
+            unique.push((root, path));
+        }
+    }
+    Roots::new(&unique).map_err(|error| error.to_string())
+}
+
 fn discover_roots(invocation: &Invocation, toolchain: &Toolchain, cwd: &str) -> Result<Roots, String> {
     let cargo_home = nanorust::roots::plain(&cargo_home());
     let mut given: Vec<(Root, String)> = Vec::new();
@@ -1609,6 +1654,88 @@ impl Facts for Machine<'_> {
     }
 }
 
+pub(crate) struct EnvMachine<'a> {
+    inner: Machine<'a>,
+    base_env: &'a std::collections::BTreeMap<String, String>,
+    unit_env: &'a [(String, String)],
+    cached_backend: Option<(&'a str, Digest)>,
+}
+
+impl<'a> EnvMachine<'a> {
+    pub(crate) fn for_roots(
+        store: &'a Store,
+        roots: &Roots,
+        base_env: &'a std::collections::BTreeMap<String, String>,
+        unit_env: &'a [(String, String)],
+        cached_backend: Option<(&'a str, Digest)>,
+    ) -> EnvMachine<'a> {
+        EnvMachine {
+            inner: Machine::for_roots(store, roots),
+            base_env,
+            unit_env,
+            cached_backend,
+        }
+    }
+}
+
+impl Facts for EnvMachine<'_> {
+    fn variables(&self) -> Vec<(String, String)> {
+        let mut merged: std::collections::BTreeMap<&str, &str> = std::collections::BTreeMap::new();
+        for (k, v) in self.base_env {
+            if derive::keyed_variable(k) {
+                merged.insert(k.as_str(), v.as_str());
+            }
+        }
+        for (k, v) in self.unit_env {
+            if !crate::direct::DROPPED.contains(&k.as_str()) && derive::keyed_variable(k) {
+                merged.insert(k.as_str(), v.as_str());
+            }
+        }
+        merged.into_iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    fn variable(&self, name: &str) -> Option<String> {
+        if let Some((_, v)) = self
+            .unit_env
+            .iter()
+            .rev()
+            .find(|(k, _)| k == name && !crate::direct::DROPPED.contains(&k.as_str()))
+        {
+            return Some(v.clone());
+        }
+        self.base_env.get(name).cloned()
+    }
+
+    fn digest(&self, path: &str) -> Result<Digest, String> {
+        if let Some((bpath, bdigest)) = self.cached_backend
+            && path == bpath
+        {
+            return Ok(bdigest);
+        }
+        self.inner.digest(path)
+    }
+
+    fn kind(&self, path: &str) -> Kind {
+        self.inner.kind(path)
+    }
+
+    fn list(&self, directory: &str) -> Vec<(String, u64)> {
+        self.inner.list(directory)
+    }
+
+    fn walk(&self, directory: &str, skip: &[&str]) -> Result<Vec<String>, String> {
+        self.inner.walk(directory, skip)
+    }
+
+    fn identity(&self, digest: &Digest) -> Digest {
+        self.inner.identity(digest)
+    }
+
+    fn modified_nanos(&self, path: &str) -> Result<i128, String> {
+        self.inner.modified_nanos(path)
+    }
+}
+
 struct Plan<'a> {
     choice: &'a Choice,
     backend: Option<&'a Path>,
@@ -1686,7 +1813,7 @@ fn syntax_table_path(store: &Store, prepared: &Prepared) -> PathBuf {
     store.layout.root.join("tables").join(prepared.pre_key.hex())
 }
 
-fn check_index_path(store: &Store, check_key: &Digest) -> PathBuf {
+pub(crate) fn check_index_path(store: &Store, check_key: &Digest) -> PathBuf {
     store.layout.root.join("check-index").join(check_key.hex())
 }
 
@@ -1713,11 +1840,11 @@ fn write_check_index(
     let _ = write_atomic(&check_index_path(store, check_key), entry.encode().as_bytes(), 0o644);
 }
 
-fn is_pure_bin(invocation: &Invocation) -> bool {
+pub(crate) fn is_pure_bin(invocation: &Invocation) -> bool {
     !invocation.crate_types.is_empty() && invocation.crate_types.iter().all(|kind| *kind == CrateType::Bin)
 }
 
-fn check_index_eligible(invocation: &Invocation) -> bool {
+pub(crate) fn check_index_eligible(invocation: &Invocation) -> bool {
     !invocation.is_build_script()
         && invocation.emits.contains(&Emit::Link)
         && (invocation.emits.contains(&Emit::Metadata) || is_pure_bin(invocation))
@@ -1727,7 +1854,7 @@ fn json_escape_path(path: &str) -> String {
     path.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-fn rewrite_check_dep_info(
+pub(crate) fn rewrite_check_dep_info(
     text: &str,
     build_out_dir: &str,
     check_out_dir: &str,
@@ -1767,7 +1894,7 @@ fn rewrite_check_dep_info(
     out
 }
 
-fn rewrite_check_stderr(
+pub(crate) fn rewrite_check_stderr(
     text: &str,
     build_out_dir: &str,
     check_out_dir: &str,
@@ -2575,7 +2702,7 @@ pub(crate) fn log_event_backend(
     }
 }
 
-fn unit_id(invocation: &Invocation) -> Option<String> {
+pub(crate) fn unit_id(invocation: &Invocation) -> Option<String> {
     invocation.codegen_option("metadata").filter(|value| !value.is_empty()).or_else(|| {
         let trimmed = invocation.extra_filename.trim_start_matches('-');
         (!trimmed.is_empty()).then(|| trimmed.to_string())
@@ -2693,7 +2820,7 @@ fn note_unit(rustc: &str, args: &[String]) {
     let Some(cwd) = std::env::current_dir().ok().and_then(|path| path.to_str().map(str::to_string)) else {
         return;
     };
-    let clean = |text: &str| !text.contains(UNIT_FIELD) && !text.contains(UNIT_RECORD) && !text.contains('\n');
+    let clean = |text: &str| !text.contains(UNIT_FIELD) && !text.contains(UNIT_RECORD);
     if !clean(&cwd) || !clean(rustc) || !args.iter().all(|arg| clean(arg)) {
         return;
     }
