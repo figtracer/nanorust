@@ -13,6 +13,13 @@ pub const ZERO_CHECK_BYTES: [u64; 10] = [1, 2, 3, 4, 7, 8, 9, 16, 33, 64];
 pub const ZERO_CHECK_BURST_LOOPS: u64 = 52;
 pub const ZERO_CHECK_BURST_PER_MILLE: u64 = 200;
 pub const ZERO_CHECK_STEP_COST: u64 = 6;
+pub const ZERO_CHECK_HEADER_VALUE_PER_MILLE: u64 = 300;
+pub const ZERO_CHECK_HEADER_CURSOR_PER_MILLE: u64 = 500;
+pub const SCAN_PAST_WEIGHT_VECOPT_OVERREADS: u64 = 0;
+pub const SCAN_PAST_FILL: u8 = 0x41;
+pub const SCAN_PAST_STOP: u8 = 0x20;
+pub const SCAN_PAST_LIMIT_MIN: u64 = 80;
+pub const SCAN_PAST_EXTRA_MASK: u64 = 15;
 pub const PHASED_TRIPS_MIN: u64 = 3;
 pub const PHASED_TRIPS_MAX: u64 = 12;
 pub const FILL_UNIFORM_PER_MILLE: u64 = 400;
@@ -450,12 +457,16 @@ impl FunctionGen<'_> {
         } else {
             1
         };
+        let from_header = self
+            .shape
+            .chance(ZERO_CHECK_HEADER_VALUE_PER_MILLE)
+            .then(|| self.shape.chance(ZERO_CHECK_HEADER_CURSOR_PER_MILLE));
         for _ in 0..burst {
-            self.zero_check_loop(builder);
+            self.zero_check_loop(builder, from_header);
         }
     }
 
-    fn zero_check_loop(&mut self, builder: &mut FunctionBuilder) {
+    fn zero_check_loop(&mut self, builder: &mut FunctionBuilder, from_header: Option<bool>) {
         let length = *self.shape.pick(&ZERO_CHECK_BYTES);
         if !self.spend((length + 4) * ZERO_CHECK_STEP_COST) {
             return;
@@ -483,6 +494,14 @@ impl FunctionGen<'_> {
         let result = builder.append_block_param(join, Type::I64);
         builder.jump(header, &[start]);
         builder.switch_to_block(header);
+        let marker = u128::from(self.shape.next_u64());
+        let header_value = from_header.map(|from_cursor| {
+            if from_cursor {
+                (builder.cast(CastOp::Bitcast, Type::I64, cursor), true)
+            } else {
+                (builder.iconst(Type::I64, marker), false)
+            }
+        });
         if self.shape.chance(500) {
             let at_end = builder.icmp(IntCC::Eq, cursor, end);
             builder.brif(at_end, all_zero, &[], body, &[]);
@@ -508,13 +527,60 @@ impl FunctionGen<'_> {
             _ => builder.brif(byte, non_zero, &[], header, &[next]),
         }
         builder.seal_block(header);
-        for (block, marker) in [(all_zero, self.shape.next_u64()), (non_zero, 2)] {
-            begin(builder, block);
-            let value = builder.iconst(Type::I64, u128::from(marker));
-            builder.jump(join, &[value]);
-        }
+        begin(builder, all_zero);
+        let value = match header_value {
+            Some((cursor, true)) => {
+                let origin = builder.cast(CastOp::Bitcast, Type::I64, start);
+                builder.binary(BinaryOp::Isub, cursor, origin)
+            }
+            Some((value, false)) => value,
+            None => builder.iconst(Type::I64, marker),
+        };
+        builder.jump(join, &[value]);
+        begin(builder, non_zero);
+        let value = builder.iconst(Type::I64, 2);
+        builder.jump(join, &[value]);
         begin(builder, join);
         self.pool.push(result);
+    }
+
+    pub(super) fn byte_scan_past(&mut self, builder: &mut FunctionBuilder) {
+        let slot = builder.create_slot(SLOT_BYTES, 1);
+        let base = builder.stack_addr(slot, 0);
+        let filler = builder.iconst(Type::I8, u128::from(SCAN_PAST_FILL));
+        let length = builder.iconst(Type::I64, u128::from(SLOT_BYTES));
+        builder.memset(base, filler, length);
+        let stop = builder.iconst(Type::I8, u128::from(SCAN_PAST_STOP));
+        let at = self.shape.between(u64::from(SLOT_BYTES) - 8, u64::from(SLOT_BYTES) - 1);
+        builder.store(MemFlags::aligned(1), stop, base, i32::try_from(at).expect("small"));
+        let skip = self.shape.between(1, 7);
+        let start = builder.stack_addr(slot, i32::try_from(skip).expect("small"));
+        let extra = self.masked(builder, Type::I64, SCAN_PAST_EXTRA_MASK);
+        let least = builder.iconst(Type::I64, u128::from(SCAN_PAST_LIMIT_MIN));
+        let limit = builder.binary(BinaryOp::Iadd, extra, least);
+        let header = builder.create_block();
+        let index = builder.append_block_param(header, Type::I64);
+        let body = builder.create_block();
+        let latch = builder.create_block();
+        let join = builder.create_block();
+        let position = builder.append_block_param(join, Type::I64);
+        let zero = builder.iconst(Type::I64, 0);
+        builder.jump(header, &[zero]);
+        builder.switch_to_block(header);
+        let more = builder.icmp(IntCC::Ult, index, limit);
+        builder.brif(more, body, &[], join, &[index]);
+        begin(builder, body);
+        let addr = self.element_addr(builder, start, index, 1);
+        let byte = builder.load(Type::I8, MemFlags::aligned(1), addr, 0);
+        let hit = builder.icmp(IntCC::Eq, byte, stop);
+        builder.brif(hit, join, &[index], latch, &[]);
+        begin(builder, latch);
+        let one = builder.iconst(Type::I64, 1);
+        let next = builder.binary(BinaryOp::Iadd, index, one);
+        builder.jump(header, &[next]);
+        builder.seal_block(header);
+        begin(builder, join);
+        self.pool.push(position);
     }
 
     pub(super) fn phased_loop(&mut self, builder: &mut FunctionBuilder, depth: u32) {

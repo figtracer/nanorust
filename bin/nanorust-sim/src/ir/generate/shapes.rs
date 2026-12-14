@@ -1,5 +1,5 @@
 use super::calls::RECURSION_DEPTH_MAX;
-use super::loops::PROMOTED_TRIPS_MAX;
+use super::loops::{PROMOTED_TRIPS_MAX, SCAN_PAST_WEIGHT_VECOPT_OVERREADS};
 use super::peepholes::PEEPHOLE_COST;
 use super::{FUNCTION_COST_MAX, FunctionGen, SLOT_BYTES, scalar_bits};
 use nanorust_ir::{BinaryOp, Block, FunctionBuilder, IntCC, Type, Value};
@@ -35,6 +35,7 @@ impl FunctionGen<'_> {
         let slot_loop = u64::from(SLOT_BYTES) * SHAPE_STEP_COST;
         let table: &[(u64, u64, &Emit<Self>)] = &[
             (6 * loops, slot_loop, &Self::byte_scan),
+            (SCAN_PAST_WEIGHT_VECOPT_OVERREADS * loops, slot_loop, &Self::byte_scan_past),
             (5 * loops, slot_loop, &Self::byte_compare),
             (5 * loops, slot_loop, &Self::reduce_loop),
             (3 * loops, 0, &Self::zero_check),
