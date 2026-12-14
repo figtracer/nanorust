@@ -3905,6 +3905,69 @@ pub fn run_with_noalias(body: &mut Body, _noalias: &[Option<u32>]) -> bool {
                                 BinaryOp::Iadd if iconst_of(body, args[0]) == Some(1) && facts.below_some(args[1], false) => {
                                     learn_inc_one_bounds(body, facts, args[1], res);
                                 }
+                                BinaryOp::Iadd => {
+                                    for (lo, half) in [(args[0], args[1]), (args[1], args[0])] {
+                                        if let Some(InstData::Binary {
+                                            op: BinaryOp::Ushr,
+                                            args: [diff, sh],
+                                        }) = def_data(body, half)
+                                            && iconst_of(body, sh) == Some(1)
+                                            && let Some(InstData::Binary {
+                                                op: BinaryOp::Isub,
+                                                args: [hi, sub_lo],
+                                            }) = def_data(body, diff)
+                                            && repl.get(sub_lo) == lo
+                                        {
+                                            let hi = repl.get(hi);
+                                            if facts.query(body, IntCC::Ult, lo, hi) == Some(true) {
+                                                facts.push_fact(
+                                                    body,
+                                                    Fact {
+                                                        a: lo,
+                                                        b: res,
+                                                        cond: IntCC::Ule,
+                                                    },
+                                                );
+                                                facts.push_fact(
+                                                    body,
+                                                    Fact {
+                                                        a: res,
+                                                        b: hi,
+                                                        cond: IntCC::Ult,
+                                                    },
+                                                );
+                                                let mut upper: [Option<Value>; 4] = [None; 4];
+                                                let mut ucnt = 0usize;
+                                                for f in &facts.list {
+                                                    let lim = match f.cond {
+                                                        IntCC::Ule | IntCC::Ult if f.a == hi => Some(f.b),
+                                                        IntCC::Uge | IntCC::Ugt if f.b == hi => Some(f.a),
+                                                        _ => None,
+                                                    };
+                                                    if let Some(lim) = lim
+                                                        && !upper[..ucnt].contains(&Some(lim))
+                                                    {
+                                                        upper[ucnt] = Some(lim);
+                                                        ucnt += 1;
+                                                        if ucnt == upper.len() {
+                                                            break;
+                                                        }
+                                                    }
+                                                }
+                                                for lim in upper.into_iter().take(ucnt).flatten() {
+                                                    facts.push_fact(
+                                                        body,
+                                                        Fact {
+                                                            a: res,
+                                                            b: lim,
+                                                            cond: IntCC::Ult,
+                                                        },
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                                 BinaryOp::Urem => {
                                     facts.push_fact(
                                         body,

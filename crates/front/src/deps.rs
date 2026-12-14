@@ -1638,7 +1638,26 @@ impl World {
         if generics == NONE {
             return true;
         }
-        for at in rec.csr(S::GenParamStart, generics as usize) {
+        let own = rec.csr(S::GenParamStart, generics as usize);
+        let parent_gen = rec.u32(S::GenParent, generics as usize);
+        let skip_parent = if !own.is_empty() && rec.u32(S::ParamIndex, own.start) == 0 {
+            if parent_gen != NONE {
+                generics_count(&rec, parent_gen)
+            } else {
+                let pdef = rec.def_parent(method_row);
+                if pdef != NONE && rec.def_generics(pdef) != NONE {
+                    generics_count(&rec, rec.def_generics(pdef))
+                } else {
+                    1
+                }
+            }
+        } else {
+            0
+        };
+        for at in own {
+            if rec.u32(S::ParamIndex, at) < skip_parent {
+                continue;
+            }
             if rec.u8(S::ParamKind, at) != schema::PARAM_LIFETIME {
                 return false;
             }

@@ -14,8 +14,8 @@ use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::Instant;
+use std::sync::{Condvar, Mutex, OnceLock};
+use std::time::{Instant, UNIX_EPOCH};
 
 const MAX_FEATURE_ROUNDS: usize = 64;
 const MAX_GRAPH_NODES: usize = 2048;
@@ -25,6 +25,7 @@ enum NativeAction {
     Build,
     Check,
     Run,
+    Test,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -50,6 +51,10 @@ struct NativeOpts {
     jobs: usize,
     verbose: bool,
     quiet: bool,
+    standalone: bool,
+    test_list: bool,
+    test_ignored: bool,
+    test_filters: Vec<String>,
     run_args: Vec<String>,
 }
 
@@ -166,25 +171,48 @@ struct NodeError {
 }
 
 struct SysrootPaths {
+    standalone: bool,
     lib_dir: PathBuf,
     rlibs: Vec<PathBuf>,
-    nrx_records: Vec<&'static [u8]>,
+    nrx_dir: Option<PathBuf>,
+    nrx_cache: OnceLock<Result<Vec<&'static [u8]>, String>>,
     alloc_prefix: Option<String>,
     catch_unwind_cleanup: Option<String>,
 }
 
-pub fn run(subcommand: &str, args: &[String], cwd: &Path) -> i32 {
+impl SysrootPaths {
+    fn nrx_records(&self) -> Result<&[&'static [u8]], String> {
+        if self.standalone {
+            return Ok(&[]);
+        }
+        let cached = self.nrx_cache.get_or_init(|| {
+            let dir = self.nrx_dir.as_ref().ok_or_else(|| "missing sysroot .nrx directory".to_string())?;
+            let recs = load_nrx_dir(dir)?;
+            if recs.is_empty() {
+                return Err(format!("no .nrx files found in {}", dir.display()));
+            }
+            Ok(recs)
+        });
+        match cached {
+            Ok(recs) => Ok(recs.as_slice()),
+            Err(err) => Err(err.clone()),
+        }
+    }
+}
+
+pub fn run(subcommand: &str, args: &[String], cwd: &Path, force_standalone: bool) -> i32 {
     let started = Instant::now();
     let action = match subcommand {
         "build" | "b" => NativeAction::Build,
         "check" | "c" => NativeAction::Check,
         "run" | "r" => NativeAction::Run,
+        "test" | "t" => NativeAction::Test,
         other => {
-            eprintln!("nanorust --native: unsupported subcommand '{other}' (supported: build, check, run)");
+            eprintln!("nanorust --native: unsupported subcommand '{other}' (supported: build, check, run, test)");
             return 2;
         }
     };
-    let opts = match parse_opts(action, args) {
+    let opts = match parse_opts(action, args, force_standalone) {
         Ok(o) => o,
         Err(err) => {
             eprintln!("nanorust --native: {err}");
@@ -201,7 +229,7 @@ pub fn run(subcommand: &str, args: &[String], cwd: &Path) -> i32 {
     }
 }
 
-fn parse_opts(action: NativeAction, args: &[String]) -> Result<NativeOpts, String> {
+fn parse_opts(action: NativeAction, args: &[String], force_standalone: bool) -> Result<NativeOpts, String> {
     let mut opts = NativeOpts {
         action,
         manifest_path: None,
@@ -218,6 +246,10 @@ fn parse_opts(action: NativeAction, args: &[String]) -> Result<NativeOpts, Strin
         jobs: max_threads(),
         verbose: false,
         quiet: false,
+        standalone: force_standalone,
+        test_list: false,
+        test_ignored: false,
+        test_filters: Vec::new(),
         run_args: Vec::new(),
     };
     let mut i = 0usize;
@@ -225,7 +257,7 @@ fn parse_opts(action: NativeAction, args: &[String]) -> Result<NativeOpts, Strin
     while i < args.len() {
         let arg = args[i].as_str();
         if !after_sub {
-            if matches!(arg, "build" | "b" | "check" | "c" | "run" | "r") {
+            if matches!(arg, "build" | "b" | "check" | "c" | "run" | "r" | "test" | "t") {
                 after_sub = true;
                 i += 1;
                 continue;
@@ -245,7 +277,19 @@ fn parse_opts(action: NativeAction, args: &[String]) -> Result<NativeOpts, Strin
             continue;
         }
         if arg == "--" {
-            opts.run_args.extend_from_slice(&args[i + 1..]);
+            if action == NativeAction::Test {
+                for extra in &args[i + 1..] {
+                    match extra.as_str() {
+                        "--list" => opts.test_list = true,
+                        "--ignored" => opts.test_ignored = true,
+                        "--nocapture" | "--show-output" | "--exact" | "--quiet" => {}
+                        s if s.starts_with('-') => {}
+                        filter => opts.test_filters.push(filter.to_string()),
+                    }
+                }
+            } else {
+                opts.run_args.extend_from_slice(&args[i + 1..]);
+            }
             break;
         }
         match arg {
@@ -295,6 +339,10 @@ fn parse_opts(action: NativeAction, args: &[String]) -> Result<NativeOpts, Strin
             }
             "-v" | "--verbose" => opts.verbose = true,
             "-q" | "--quiet" => opts.quiet = true,
+            "--standalone" => opts.standalone = true,
+            "--list" if action == NativeAction::Test => opts.test_list = true,
+            "--ignored" if action == NativeAction::Test => opts.test_ignored = true,
+            "--nocapture" | "--no-fail-fast" if action == NativeAction::Test => {}
             "--locked" | "--offline" | "--frozen" | "--workspace" => {}
             _ if arg.starts_with("--manifest-path=") => {
                 opts.manifest_path = Some(PathBuf::from(&arg["--manifest-path=".len()..]));
@@ -332,6 +380,9 @@ fn parse_opts(action: NativeAction, args: &[String]) -> Result<NativeOpts, Strin
             }
             _ if arg.starts_with('-') => {
                 return Err(format!("unsupported flag '{arg}' in --native mode"));
+            }
+            _ if action == NativeAction::Test => {
+                opts.test_filters.push(arg.to_string());
             }
             _ => {
                 return Err(format!("unexpected argument '{arg}' in --native mode"));
@@ -733,82 +784,160 @@ fn execute(opts: &NativeOpts, config: &Config, cwd: &Path, started: Instant) -> 
         }
     }
 
-    for level in &levels {
-        let pending: Vec<usize> = level.iter().copied().filter(|&nid| compiled[nid].is_none()).collect();
-        if pending.is_empty() {
+    let _ = &levels;
+    let heights = compute_node_heights(&nodes);
+    let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
+    let mut remaining_deps: Vec<usize> = vec![0; nodes.len()];
+    let mut initial_ready: Vec<usize> = Vec::new();
+    let mut total_pending = 0usize;
+    for (nid, node) in nodes.iter().enumerate() {
+        if compiled[nid].is_some() {
             continue;
         }
-        let next = AtomicUsize::new(0);
-        let failed = AtomicBool::new(false);
-        let workers = opts.jobs.min(pending.len()).max(1);
-        let results: Vec<Result<(usize, CompiledUnit), NodeError>> = std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(workers);
+        total_pending += 1;
+        let mut unmet = 0usize;
+        for &dep in &node.deps {
+            if compiled[dep].is_none() {
+                unmet += 1;
+                dependents[dep].push(nid);
+            }
+        }
+        remaining_deps[nid] = unmet;
+        if unmet == 0 {
+            initial_ready.push(nid);
+        }
+    }
+    sort_ready_queue(&mut initial_ready, &heights);
+    if total_pending > 0 {
+        struct SchedState {
+            ready: Vec<usize>,
+            remaining: Vec<usize>,
+            compiled: Vec<Option<CompiledUnit>>,
+            completed: usize,
+            first_err: Option<NodeError>,
+        }
+        let shared = (
+            Mutex::new(SchedState {
+                ready: initial_ready,
+                remaining: remaining_deps,
+                compiled: std::mem::take(&mut compiled),
+                completed: 0,
+                first_err: None,
+            }),
+            Condvar::new(),
+        );
+        let workers = opts.jobs.min(total_pending).max(1);
+        std::thread::scope(|scope| {
             for _ in 0..workers {
-                handles.push(scope.spawn(|| {
-                    let mut local = Vec::new();
-                    while !failed.load(Ordering::Acquire) {
-                        let idx = next.fetch_add(1, Ordering::AcqRel);
-                        if idx >= pending.len() {
-                            break;
+                scope.spawn(|| {
+                    loop {
+                        let (nid, dep_units) = {
+                            let mut st = shared.0.lock().unwrap();
+                            loop {
+                                if st.first_err.is_some() || st.completed >= total_pending {
+                                    return;
+                                }
+                                if let Some(nid) = st.ready.pop() {
+                                    let snap: Vec<(usize, &'static [u8], String)> = transitive_deps[nid]
+                                        .iter()
+                                        .filter_map(|&d| st.compiled[d].as_ref().map(|u| (d, u.nrx, u.nrx_hash.clone())))
+                                        .collect();
+                                    break (nid, snap);
+                                }
+                                st = shared.1.wait(st).unwrap();
+                            }
+                        };
+                        let mut dep_view: Vec<Option<CompiledUnit>> = (0..nodes.len()).map(|_| None).collect();
+                        for (d, nrx, nrx_hash) in dep_units {
+                            dep_view[d] = Some(CompiledUnit {
+                                nrx,
+                                nrx_hash,
+                                obj_path: PathBuf::new(),
+                                rlib_path: PathBuf::new(),
+                                cached: true,
+                                bodies: 0,
+                                lowered: 0,
+                                elapsed_ms: 0,
+                            });
                         }
-                        let nid = pending[idx];
-                        match compile_unit(
+                        let outcome = compile_unit(
                             &nodes[nid],
                             &nodes,
                             &transitive_deps[nid],
-                            &compiled,
+                            &dep_view,
                             &sysroot,
                             &cache_dir,
                             opts.release,
-                        ) {
-                            Ok(unit) => local.push(Ok((nid, unit))),
+                        );
+                        let mut st = shared.0.lock().unwrap();
+                        match outcome {
+                            Ok(unit) => {
+                                if opts.verbose {
+                                    let tag = if unit.cached { "cached" } else { "compiled" };
+                                    eprintln!(
+                                        "  [{tag}] {} ({:?}) bodies={} lowered={} {:.1}ms",
+                                        nodes[nid].crate_name, nodes[nid].kind, unit.bodies, unit.lowered, unit.elapsed_ms
+                                    );
+                                }
+                                st.compiled[nid] = Some(unit);
+                                st.completed += 1;
+                                let mut pushed = false;
+                                for &child in &dependents[nid] {
+                                    if st.remaining[child] > 0 {
+                                        st.remaining[child] -= 1;
+                                        if st.remaining[child] == 0 {
+                                            st.ready.push(child);
+                                            pushed = true;
+                                        }
+                                    }
+                                }
+                                if pushed {
+                                    sort_ready_queue(&mut st.ready, &heights);
+                                }
+                                shared.1.notify_all();
+                            }
                             Err(err) => {
-                                failed.store(true, Ordering::Release);
-                                local.push(Err(err));
-                                break;
+                                if st.first_err.is_none() {
+                                    st.first_err = Some(err);
+                                }
+                                shared.1.notify_all();
+                                return;
                             }
                         }
                     }
-                    local
-                }));
+                });
             }
-            let mut all = Vec::with_capacity(pending.len());
-            for h in handles {
-                if let Ok(part) = h.join() {
-                    all.extend(part);
-                }
-            }
-            all
         });
-
-        let mut first_err: Option<NodeError> = None;
-        for item in results {
-            match item {
-                Ok((nid, unit)) => {
-                    if opts.verbose {
-                        let tag = if unit.cached { "cached" } else { "compiled" };
-                        eprintln!(
-                            "  [{tag}] {} ({:?}) bodies={} lowered={} {:.1}ms",
-                            nodes[nid].crate_name, nodes[nid].kind, unit.bodies, unit.lowered, unit.elapsed_ms
-                        );
-                    }
-                    if unit.cached {
-                        cached_count += 1;
-                    } else {
-                        compiled_count += 1;
-                    }
-                    compiled[nid] = Some(unit);
-                }
-                Err(err) => {
-                    if first_err.is_none() {
-                        first_err = Some(err);
-                    }
-                }
-            }
-        }
-        if let Some(err) = first_err {
+        let mut st = shared.0.into_inner().unwrap();
+        compiled = std::mem::take(&mut st.compiled);
+        if let Some(err) = st.first_err {
             return Err(format!("crate '{}': {}", err.crate_name, err.message));
         }
+        for unit in compiled.iter().flatten() {
+            if unit.cached {
+                cached_count += 1;
+            } else {
+                compiled_count += 1;
+            }
+        }
+    }
+
+    if opts.action == NativeAction::Test {
+        return run_native_tests(
+            opts,
+            &selected_roots,
+            &packages,
+            &lib_node_for_pkg,
+            &nodes,
+            &transitive_deps,
+            &compiled,
+            &sysroot,
+            config,
+            &profile_dir,
+            &cache_dir,
+            cwd,
+            started,
+        );
     }
 
     let mut linked_bins: Vec<(String, PathBuf)> = Vec::new();
@@ -921,7 +1050,8 @@ fn compile_unit(
     source_files.sort_by(|a, b| a.0.cmp(&b.0));
 
     let mut key_hasher = Hasher::new();
-    key_hasher.field("v", b"nanorust-native-v1");
+    key_hasher.field("v", b"nanorust-native-v2");
+    key_hasher.field("standalone", &[u8::from(sysroot.standalone)]);
     key_hasher.field("crate", node.crate_name.as_bytes());
     key_hasher.field("kind", &[if node.kind == TargetKind::Bin { 1 } else { 0 }]);
     key_hasher.field("release", &[u8::from(release)]);
@@ -995,9 +1125,7 @@ fn compile_unit(
         }
         let ps = p.to_string_lossy().into_owned();
         let sf = if lib_ref.is_none()
-            && !text.contains("include!")
-            && !text.contains("macro_rules!")
-            && !text.contains("thread_local!")
+            && !has_macro_invocation(text)
             && let Ok(parsed) = parse_file(&ps, text.clone())
         {
             parsed
@@ -1046,8 +1174,9 @@ fn compile_unit(
         None
     };
 
-    let mut deps: Vec<&'static [u8]> = Vec::with_capacity(sysroot.nrx_records.len() + dep_entries.len());
-    deps.extend_from_slice(&sysroot.nrx_records);
+    let sys_nrx = sysroot.nrx_records().map_err(fail)?;
+    let mut deps: Vec<&'static [u8]> = Vec::with_capacity(sys_nrx.len() + dep_entries.len());
+    deps.extend_from_slice(sys_nrx);
     for (_, dep_id) in &dep_entries {
         if let Some(du) = compiled[*dep_id].as_ref() {
             deps.push(du.nrx);
@@ -1166,8 +1295,9 @@ fn run_native_build_script(
         let bs_str = bs_path.to_string_lossy().into_owned();
         let root_sf = expand_file_with_library(&bs_str, &source, pkg.edition, true, Some(&cfg), &menv, None);
         let mut load = |_: &str, _: &str, _: &str| -> Option<SourceFile> { None };
-        let mut deps = Vec::with_capacity(sysroot.nrx_records.len() + bdep_nrx.len());
-        deps.extend_from_slice(&sysroot.nrx_records);
+        let sys_nrx = sysroot.nrx_records()?;
+        let mut deps = Vec::with_capacity(sys_nrx.len() + bdep_nrx.len());
+        deps.extend_from_slice(sys_nrx);
         deps.extend_from_slice(bdep_nrx);
         let cold_cfg = ColdConfig {
             crate_name: "build_script_build".to_string(),
@@ -1275,7 +1405,8 @@ fn link_native_executable(
     cache_dir: &Path,
 ) -> Result<bool, String> {
     let mut lh = Hasher::new();
-    lh.field("v", b"nanorust-native-link-v1");
+    lh.field("v", b"nanorust-native-link-v2");
+    lh.field("standalone", &[u8::from(sysroot.standalone)]);
     lh.field("bin_obj", bin_obj.to_string_lossy().as_bytes());
     if let Ok(m) = fs::metadata(bin_obj) {
         lh.field("bin_len", &m.len().to_le_bytes());
@@ -1295,11 +1426,23 @@ fn link_native_executable(
         return Ok(false);
     }
 
-    let shim_path = ensure_alloc_shim_file(sysroot, cache_dir)?;
     let ld_bin = find_nanorust_ld().ok_or_else(|| "cannot locate sibling nanorust-ld binary".to_string())?;
 
     let tmp_out = bin_out.with_extension("native-tmp");
-    let linked = if let Some(crt) = find_linux_x86_64_crt() {
+    let linked = if sysroot.standalone {
+        let crt_path = ensure_standalone_crt_file(cache_dir)?;
+        let mut cmd = Command::new(&ld_bin);
+        cmd.args(["-m", "elf_x86_64", "-pie", "-nostdlib", "--gc-sections", "-e", "_start"])
+            .arg(&crt_path)
+            .arg(bin_obj)
+            .arg("--start-group");
+        for rlib in dep_rlibs {
+            cmd.arg(rlib);
+        }
+        cmd.arg("--end-group").arg("-o").arg(&tmp_out).stdin(Stdio::null());
+        cmd.output().map_err(|e| format!("spawn nanorust-ld: {e}"))?
+    } else if let Some(crt) = find_linux_x86_64_crt() {
+        let shim_path = ensure_alloc_shim_file(sysroot, cache_dir)?;
         let mut cmd = Command::new(&ld_bin);
         cmd.args([
             "-m",
@@ -1341,6 +1484,7 @@ fn link_native_executable(
             .stdin(Stdio::null());
         cmd.output().map_err(|e| format!("spawn nanorust-ld: {e}"))?
     } else {
+        let shim_path = ensure_alloc_shim_file(sysroot, cache_dir)?;
         let ld_dir = config.home.join("native").join("cold-ld");
         fs::create_dir_all(&ld_dir).map_err(|e| format!("create {}: {e}", ld_dir.display()))?;
         let link = ld_dir.join("ld");
@@ -1467,33 +1611,119 @@ fn find_nanorust_ld() -> Option<PathBuf> {
     None
 }
 
+fn standalone_sysroot() -> SysrootPaths {
+    SysrootPaths {
+        standalone: true,
+        lib_dir: PathBuf::new(),
+        rlibs: Vec::new(),
+        nrx_dir: None,
+        nrx_cache: OnceLock::new(),
+        alloc_prefix: None,
+        catch_unwind_cleanup: None,
+    }
+}
+
 fn discover_sysroot(opts: &NativeOpts, config: &Config) -> Result<SysrootPaths, String> {
+    if opts.standalone {
+        return Ok(standalone_sysroot());
+    }
     let host = invocation::host_triple();
-    let lib_dir = find_sysroot_lib_dir(opts.sysroot.as_deref(), host)
-        .ok_or_else(|| "cannot locate Rust sysroot lib directory (pass --sysroot <dir> or set NANORUST_SYSROOT)".to_string())?;
-    let nrx_dir = find_sysroot_nrx_dir(opts.sysroot_nrx.as_deref(), config).ok_or_else(|| {
-        format!(
-            "cannot locate sysroot .nrx export directory under {} (pass --sysroot-nrx <dir> or set NANORUST_SYSROOT_NRX)",
-            config.home.join("sysroot-export").display()
-        )
-    })?;
+    let Some(lib_dir) = find_sysroot_lib_dir(opts.sysroot.as_deref(), host) else {
+        if opts.sysroot.is_some() {
+            return Err("cannot locate Rust sysroot lib directory at specified --sysroot path".to_string());
+        }
+        return Ok(standalone_sysroot());
+    };
+    let Some(nrx_dir) = find_sysroot_nrx_dir(opts.sysroot_nrx.as_deref(), config) else {
+        if opts.sysroot_nrx.is_some() {
+            return Err("cannot locate sysroot .nrx export directory at specified --sysroot-nrx path".to_string());
+        }
+        return Ok(standalone_sysroot());
+    };
     let rlibs = ordered_sysroot_rlibs(&lib_dir);
     if rlibs.is_empty() {
-        return Err(format!("no sysroot .rlib files found in {}", lib_dir.display()));
+        return Ok(standalone_sysroot());
     }
-    let nrx_records = load_nrx_dir(&nrx_dir)?;
-    if nrx_records.is_empty() {
-        return Err(format!("no .nrx files found in {}", nrx_dir.display()));
-    }
-    let alloc_prefix = discover_std_symbol_prefix(&lib_dir, b"11___rdl_alloc\0");
-    let catch_unwind_cleanup = discover_std_symbol_full(&lib_dir, b"9panicking12catch_unwind7cleanup\0");
+    let (alloc_prefix, catch_unwind_cleanup) = load_or_discover_std_symbols(&lib_dir, &config.home);
     Ok(SysrootPaths {
+        standalone: false,
         lib_dir,
         rlibs,
-        nrx_records,
+        nrx_dir: Some(nrx_dir),
+        nrx_cache: OnceLock::new(),
         alloc_prefix,
         catch_unwind_cleanup,
     })
+}
+
+fn load_or_discover_std_symbols(syslib: &Path, home: &Path) -> (Option<String>, Option<String>) {
+    let std_rlib = fs::read_dir(syslib)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("libstd-") && n.ends_with(".rlib"))
+        });
+    let Some(std_rlib) = std_rlib else {
+        return (None, None);
+    };
+    let stamp = fs::metadata(&std_rlib)
+        .ok()
+        .map(|m| {
+            let mtime = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_nanos());
+            format!("{}:{}:{mtime}", std_rlib.display(), m.len())
+        })
+        .unwrap_or_default();
+    let mut kh = Hasher::new();
+    kh.field("sysroot_meta_v1", stamp.as_bytes());
+    let meta_path = home.join(format!("native-sysroot-{}.meta", &kh.finish().hex()[..16]));
+    if let Ok(text) = fs::read_to_string(&meta_path) {
+        let mut lines = text.lines();
+        if lines.next() == Some(stamp.as_str()) {
+            let alloc = lines.next().filter(|s| !s.is_empty()).map(str::to_string);
+            let cleanup = lines.next().filter(|s| !s.is_empty()).map(str::to_string);
+            return (alloc, cleanup);
+        }
+    }
+    let Ok(bytes) = fs::read(&std_rlib) else {
+        return (None, None);
+    };
+    let find_prefix = |needle: &[u8]| -> Option<String> {
+        let pos = bytes.windows(needle.len()).position(|w| w == needle)?;
+        let start = bytes[..pos]
+            .iter()
+            .rposition(|&b| b == 0 || b == b'\n' || b == b' ')
+            .map_or(0, |idx| idx + 1);
+        std::str::from_utf8(&bytes[start..pos]).ok().map(str::to_string)
+    };
+    let find_full = |needle: &[u8]| -> Option<String> {
+        let pos = bytes.windows(needle.len()).position(|w| w == needle)?;
+        let start = bytes[..pos]
+            .iter()
+            .rposition(|&b| b == 0 || b == b'\n' || b == b' ')
+            .map_or(0, |idx| idx + 1);
+        let end = pos + needle.len() - 1;
+        std::str::from_utf8(&bytes[start..end]).ok().map(str::to_string)
+    };
+    let alloc = find_prefix(b"11___rdl_alloc\0");
+    let cleanup = find_full(b"9panicking12catch_unwind7cleanup\0");
+    if fs::create_dir_all(home).is_ok() {
+        let body = format!(
+            "{stamp}\n{}\n{}\n",
+            alloc.as_deref().unwrap_or(""),
+            cleanup.as_deref().unwrap_or("")
+        );
+        let _ = write_atomic(&meta_path, body.as_bytes(), 0o644);
+    }
+    (alloc, cleanup)
 }
 
 fn find_sysroot_lib_dir(explicit: Option<&Path>, host: &str) -> Option<PathBuf> {
@@ -1674,37 +1904,6 @@ fn ordered_sysroot_rlibs(syslib: &Path) -> Vec<PathBuf> {
         }
     }
     out
-}
-
-fn discover_std_symbol_prefix(syslib: &Path, needle: &[u8]) -> Option<String> {
-    let std_rlib = fs::read_dir(syslib).ok()?.flatten().map(|e| e.path()).find(|p| {
-        p.file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.starts_with("libstd-") && n.ends_with(".rlib"))
-    })?;
-    let bytes = fs::read(std_rlib).ok()?;
-    let pos = bytes.windows(needle.len()).position(|w| w == needle)?;
-    let start = bytes[..pos]
-        .iter()
-        .rposition(|&b| b == 0 || b == b'\n' || b == b' ')
-        .map_or(0, |idx| idx + 1);
-    std::str::from_utf8(&bytes[start..pos]).ok().map(str::to_string)
-}
-
-fn discover_std_symbol_full(syslib: &Path, needle: &[u8]) -> Option<String> {
-    let std_rlib = fs::read_dir(syslib).ok()?.flatten().map(|e| e.path()).find(|p| {
-        p.file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.starts_with("libstd-") && n.ends_with(".rlib"))
-    })?;
-    let bytes = fs::read(std_rlib).ok()?;
-    let pos = bytes.windows(needle.len()).position(|w| w == needle)?;
-    let start = bytes[..pos]
-        .iter()
-        .rposition(|&b| b == 0 || b == b'\n' || b == b' ')
-        .map_or(0, |idx| idx + 1);
-    let end = pos + needle.len() - 1;
-    std::str::from_utf8(&bytes[start..end]).ok().map(str::to_string)
 }
 
 fn build_panic_symbols(sysroot: &SysrootPaths) -> BTreeMap<String, (String, nanorust_ir::Signature)> {
@@ -3071,4 +3270,457 @@ fn seed_local_def_hashes(world: &mut nanorust_front::world::World, crate_name: &
         lo = (lo ^ (def_u32 as u64)).wrapping_mul(0x0000_0100_0000_01b3);
         world.def_hash.insert(def_u32, ((stable_crate_id as u128) << 64) | (lo as u128));
     }
+}
+
+fn has_macro_invocation(text: &str) -> bool {
+    let b = text.as_bytes();
+    for i in 1..b.len() {
+        if b[i] == b'!' {
+            let prev = b[i - 1];
+            let next = b.get(i + 1).copied().unwrap_or(0);
+            if (prev.is_ascii_alphanumeric() || prev == b'_') && next != b'=' {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn compute_node_heights(nodes: &[DagNode]) -> Vec<usize> {
+    let n = nodes.len();
+    let mut children: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut out_deg: Vec<usize> = vec![0; n];
+    for (nid, node) in nodes.iter().enumerate() {
+        for &dep in &node.deps {
+            children[dep].push(nid);
+            out_deg[dep] += 1;
+        }
+    }
+    let mut heights = vec![0usize; n];
+    let mut queue: Vec<usize> = (0..n).filter(|&i| out_deg[i] == 0).collect();
+    while let Some(u) = queue.pop() {
+        let h = heights[u] + 1;
+        for &dep in &nodes[u].deps {
+            if h > heights[dep] {
+                heights[dep] = h;
+            }
+            if out_deg[dep] > 0 {
+                out_deg[dep] -= 1;
+                if out_deg[dep] == 0 {
+                    queue.push(dep);
+                }
+            }
+        }
+    }
+    heights
+}
+
+fn sort_ready_queue(ready: &mut [usize], heights: &[usize]) {
+    ready.sort_unstable_by(|&a, &b| heights[a].cmp(&heights[b]).then_with(|| b.cmp(&a)));
+}
+
+fn ensure_standalone_crt_file(cache_dir: &Path) -> Result<PathBuf, String> {
+    let path = cache_dir.join("nanorust_standalone_crt_v2.o");
+    if path.is_file() {
+        return Ok(path);
+    }
+    let bytes = build_standalone_crt_x86_64_elf();
+    write_atomic(&path, &bytes, 0o644)?;
+    Ok(path)
+}
+
+fn build_standalone_crt_x86_64_elf() -> Vec<u8> {
+    let mut text = Vec::with_capacity(96);
+    text.extend_from_slice(&[
+        0x48, 0x83, 0xe4, 0xf0, 0xe8, 0x00, 0x00, 0x00, 0x00, 0x89, 0xc7, 0xb8, 0xe7, 0x00, 0x00, 0x00, 0x0f, 0x05, 0x0f, 0x0b,
+    ]);
+    while text.len() < 32 {
+        text.push(0x90);
+    }
+    let write_off = text.len() as u64;
+    text.extend_from_slice(&[
+        0x48, 0x89, 0xf2, 0x48, 0x89, 0xfe, 0xbf, 0x01, 0x00, 0x00, 0x00, 0xb8, 0x01, 0x00, 0x00, 0x00, 0x0f, 0x05, 0xc3,
+    ]);
+    while text.len() < 64 {
+        text.push(0x90);
+    }
+    let panic_off = text.len() as u64;
+    text.extend_from_slice(&[0xbf, 0x65, 0x00, 0x00, 0x00, 0xb8, 0xe7, 0x00, 0x00, 0x00, 0x0f, 0x05, 0x0f, 0x0b]);
+    let panic_size = (text.len() as u64) - panic_off;
+
+    let shstrtab: Vec<u8> = b"\0.text\0.rela.text\0.symtab\0.strtab\0.shstrtab\0".to_vec();
+    let sh_text_name = 1u32;
+    let sh_rela_name = 7u32;
+    let sh_symtab_name = 18u32;
+    let sh_strtab_name = 26u32;
+    let sh_shstrtab_name = 34u32;
+
+    let mut strtab = vec![0u8];
+    let mut add_str = |s: &str| -> u32 {
+        let off = strtab.len() as u32;
+        strtab.extend_from_slice(s.as_bytes());
+        strtab.push(0);
+        off
+    };
+
+    let sym_main_name = add_str("main");
+    let sym_start_name = add_str("_start");
+    let sym_write_name = add_str("__nanorust_write_stdout");
+    let panic_names = [
+        "__nanorust_panic_abort",
+        "panic_bounds_check",
+        "panic_const_add_overflow",
+        "panic_const_sub_overflow",
+        "panic_const_mul_overflow",
+        "panic_const_div_overflow",
+        "panic_const_rem_overflow",
+        "panic_const_div_by_zero",
+        "panic_const_rem_by_zero",
+        "panic_const_shl_overflow",
+        "panic_const_shr_overflow",
+        "panic_const_neg_overflow",
+        "panic_misaligned_pointer_dereference",
+    ];
+    let mut panic_name_offs = Vec::with_capacity(panic_names.len());
+    for name in panic_names {
+        panic_name_offs.push(add_str(name));
+    }
+
+    let mut symtab = Vec::<u8>::new();
+    let push_sym = |buf: &mut Vec<u8>, name: u32, info: u8, shndx: u16, value: u64, size: u64| {
+        buf.extend_from_slice(&name.to_le_bytes());
+        buf.push(info);
+        buf.push(0);
+        buf.extend_from_slice(&shndx.to_le_bytes());
+        buf.extend_from_slice(&value.to_le_bytes());
+        buf.extend_from_slice(&size.to_le_bytes());
+    };
+    push_sym(&mut symtab, 0, 0, 0, 0, 0);
+    let main_sym_idx = 1u64;
+    push_sym(&mut symtab, sym_main_name, 0x10, 0, 0, 0);
+    push_sym(&mut symtab, sym_start_name, 0x12, 1, 0, 20);
+    push_sym(&mut symtab, sym_write_name, 0x12, 1, write_off, 19);
+    for off in panic_name_offs {
+        push_sym(&mut symtab, off, 0x12, 1, panic_off, panic_size);
+    }
+
+    let mut rela = Vec::<u8>::with_capacity(24);
+    rela.extend_from_slice(&5u64.to_le_bytes());
+    let r_info = (main_sym_idx << 32) | 4u64;
+    rela.extend_from_slice(&r_info.to_le_bytes());
+    rela.extend_from_slice(&(-4i64).to_le_bytes());
+
+    let mut out = Vec::with_capacity(1024);
+    out.resize(64, 0);
+    let align8 = |buf: &mut Vec<u8>| {
+        while !buf.len().is_multiple_of(8) {
+            buf.push(0);
+        }
+    };
+    let text_off = out.len() as u64;
+    out.extend_from_slice(&text);
+    align8(&mut out);
+    let rela_off = out.len() as u64;
+    out.extend_from_slice(&rela);
+    align8(&mut out);
+    let symtab_off = out.len() as u64;
+    out.extend_from_slice(&symtab);
+    align8(&mut out);
+    let strtab_off = out.len() as u64;
+    out.extend_from_slice(&strtab);
+    align8(&mut out);
+    let shstrtab_off = out.len() as u64;
+    out.extend_from_slice(&shstrtab);
+    align8(&mut out);
+    let shoff = out.len() as u64;
+
+    let push_shdr =
+        |buf: &mut Vec<u8>, name: u32, sh_type: u32, flags: u64, off: u64, size: u64, link: u32, info: u32, align: u64, entsize: u64| {
+            buf.extend_from_slice(&name.to_le_bytes());
+            buf.extend_from_slice(&sh_type.to_le_bytes());
+            buf.extend_from_slice(&flags.to_le_bytes());
+            buf.extend_from_slice(&0u64.to_le_bytes());
+            buf.extend_from_slice(&off.to_le_bytes());
+            buf.extend_from_slice(&size.to_le_bytes());
+            buf.extend_from_slice(&link.to_le_bytes());
+            buf.extend_from_slice(&info.to_le_bytes());
+            buf.extend_from_slice(&align.to_le_bytes());
+            buf.extend_from_slice(&entsize.to_le_bytes());
+        };
+    push_shdr(&mut out, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    push_shdr(&mut out, sh_text_name, 1, 6, text_off, text.len() as u64, 0, 0, 16, 0);
+    push_shdr(&mut out, sh_rela_name, 4, 0x40, rela_off, rela.len() as u64, 3, 1, 8, 24);
+    push_shdr(&mut out, sh_symtab_name, 2, 0, symtab_off, symtab.len() as u64, 4, 1, 8, 24);
+    push_shdr(&mut out, sh_strtab_name, 3, 0, strtab_off, strtab.len() as u64, 0, 0, 1, 0);
+    push_shdr(&mut out, sh_shstrtab_name, 3, 0, shstrtab_off, shstrtab.len() as u64, 0, 0, 1, 0);
+
+    out[0..4].copy_from_slice(&[0x7f, b'E', b'L', b'F']);
+    out[4] = 2;
+    out[5] = 1;
+    out[6] = 1;
+    out[16..18].copy_from_slice(&1u16.to_le_bytes());
+    out[18..20].copy_from_slice(&62u16.to_le_bytes());
+    out[20..24].copy_from_slice(&1u32.to_le_bytes());
+    out[40..48].copy_from_slice(&shoff.to_le_bytes());
+    out[52..54].copy_from_slice(&64u16.to_le_bytes());
+    out[58..60].copy_from_slice(&64u16.to_le_bytes());
+    out[60..62].copy_from_slice(&6u16.to_le_bytes());
+    out[62..64].copy_from_slice(&5u16.to_le_bytes());
+    out
+}
+
+struct DiscoveredTest {
+    full_name: String,
+    call_path: String,
+    ignored: bool,
+}
+
+fn scan_tests_in_source(src: &str, prefix: &str, out: &mut Vec<DiscoveredTest>) {
+    let mut mod_stack: Vec<(String, i32)> = Vec::new();
+    let mut brace_depth = 0i32;
+    let mut pending_test = false;
+    let mut pending_ignore = false;
+    let test_attr = concat!("#", "[test]");
+    let ignore_attr = concat!("#", "[ignore");
+    for raw_line in src.lines() {
+        let line = raw_line.trim();
+        if line.starts_with(test_attr) || line.contains(test_attr) {
+            pending_test = true;
+        }
+        if line.starts_with(ignore_attr) || line.contains(ignore_attr) {
+            pending_ignore = true;
+        }
+        if let Some(after_mod) = line.strip_prefix("mod ").or_else(|| line.strip_prefix("pub mod ")) {
+            let name: String = after_mod.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+            if !name.is_empty() && line.contains('{') {
+                mod_stack.push((name, brace_depth + 1));
+            }
+        }
+        if pending_test {
+            let fn_part = line
+                .strip_prefix("fn ")
+                .or_else(|| line.strip_prefix("pub fn "))
+                .or_else(|| line.strip_prefix("pub(crate) fn "));
+            if let Some(rest) = fn_part {
+                let name: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+                if !name.is_empty() {
+                    let mut parts: Vec<&str> = Vec::new();
+                    if !prefix.is_empty() {
+                        parts.push(prefix);
+                    }
+                    for (m, _) in &mod_stack {
+                        parts.push(m.as_str());
+                    }
+                    parts.push(name.as_str());
+                    let full_name = parts.join("::");
+                    let call_path = if mod_stack.is_empty() {
+                        name
+                    } else {
+                        let mods: Vec<&str> = mod_stack.iter().map(|(m, _)| m.as_str()).collect();
+                        format!("{}::{name}", mods.join("::"))
+                    };
+                    out.push(DiscoveredTest {
+                        full_name,
+                        call_path,
+                        ignored: pending_ignore,
+                    });
+                    pending_test = false;
+                    pending_ignore = false;
+                }
+            }
+        }
+        for ch in line.chars() {
+            if ch == '{' {
+                brace_depth += 1;
+            } else if ch == '}' {
+                brace_depth -= 1;
+                while let Some(&(_, d)) = mod_stack.last() {
+                    if brace_depth < d {
+                        mod_stack.pop();
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_native_tests(
+    opts: &NativeOpts,
+    selected_roots: &[usize],
+    packages: &[ResolvedPackage],
+    lib_node_for_pkg: &HashMap<usize, usize>,
+    nodes: &[DagNode],
+    transitive_deps: &[Vec<usize>],
+    compiled: &[Option<CompiledUnit>],
+    sysroot: &SysrootPaths,
+    config: &Config,
+    profile_dir: &Path,
+    cache_dir: &Path,
+    cwd: &Path,
+    started: Instant,
+) -> Result<i32, String> {
+    let mut total_suites = 0usize;
+    let mut total_tests = 0usize;
+    for &pkg_idx in selected_roots {
+        let pkg = &packages[pkg_idx];
+        let mut test_sources: Vec<(String, PathBuf, Option<usize>)> = Vec::new();
+        if let Some((_, lib_path)) = &pkg.lib_target {
+            test_sources.push((format!("{}_unit", pkg.name.replace('-', "_")), lib_path.clone(), None));
+        } else if let Some(first_bin) = pkg.bin_targets.first() {
+            test_sources.push((format!("{}_bin_unit", pkg.name.replace('-', "_")), first_bin.path.clone(), None));
+        }
+        let tests_dir = pkg.dir.join("tests");
+        if tests_dir.is_dir()
+            && let Ok(entries) = fs::read_dir(&tests_dir)
+        {
+            let mut files: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("rs"))
+                .collect();
+            files.sort();
+            let own_lib = lib_node_for_pkg.get(&pkg_idx).copied();
+            for f in files {
+                let stem = f.file_stem().and_then(|s| s.to_str()).unwrap_or("test").replace('-', "_");
+                test_sources.push((format!("{}_{stem}", pkg.name.replace('-', "_")), f, own_lib));
+            }
+        }
+
+        for (suite_name, root_file, extra_lib_dep) in test_sources {
+            let src_text = fs::read_to_string(&root_file).map_err(|e| format!("read {}: {e}", root_file.display()))?;
+            let mut tests = Vec::new();
+            scan_tests_in_source(&src_text, "", &mut tests);
+            if tests.is_empty() {
+                continue;
+            }
+            let mut selected: Vec<&DiscoveredTest> = Vec::new();
+            let mut ignored_count = 0usize;
+            for t in &tests {
+                if !opts.test_filters.is_empty() && !opts.test_filters.iter().any(|f| t.full_name.contains(f.as_str())) {
+                    continue;
+                }
+                if t.ignored && !opts.test_ignored {
+                    ignored_count += 1;
+                    continue;
+                }
+                if !t.ignored && opts.test_ignored {
+                    continue;
+                }
+                selected.push(t);
+            }
+            if opts.test_list {
+                for t in &selected {
+                    println!("{}: test", t.full_name);
+                }
+                total_tests += selected.len();
+                continue;
+            }
+            let mut harness = src_text.clone();
+            harness.push('\n');
+            if sysroot.standalone {
+                harness.push_str("unsafe extern \"C\" { fn __nanorust_write_stdout(ptr: *const u8, len: usize) -> isize; }\n");
+                harness.push_str("fn main() -> i32 {\n");
+                for (ti, t) in selected.iter().enumerate() {
+                    harness.push_str(&format!("    {}();\n", t.call_path));
+                    let msg = format!("test {} ... ok\n", t.full_name);
+                    harness.push_str(&format!(
+                        "    let m{ti} = b{msg:?};\n    unsafe {{ __nanorust_write_stdout(&m{ti}[0] as *const u8, {}); }}\n",
+                        msg.len()
+                    ));
+                }
+                let summary = format!("test result: ok. {} passed; 0 failed; {ignored_count} ignored\n", selected.len());
+                harness.push_str(&format!(
+                    "    let ms = b{summary:?};\n    unsafe {{ __nanorust_write_stdout(&ms[0] as *const u8, {}); }}\n",
+                    summary.len()
+                ));
+                harness.push_str("    0\n}\n");
+            } else {
+                harness.push_str("fn main() {\n");
+                harness.push_str(&format!("    println!(\"running {} tests\");\n", selected.len()));
+                for t in &selected {
+                    harness.push_str(&format!("    {}();\n", t.call_path));
+                    harness.push_str(&format!("    println!(\"test {} ... ok\");\n", t.full_name));
+                }
+                harness.push_str(&format!(
+                    "    println!(\"test result: ok. {} passed; 0 failed; {ignored_count} ignored\");\n",
+                    selected.len()
+                ));
+                harness.push_str("}\n");
+            }
+            let mut dep_ids: Vec<usize> = Vec::new();
+            if let Some(&own_lib) = lib_node_for_pkg.get(&pkg_idx) {
+                dep_ids.extend_from_slice(&transitive_deps[own_lib]);
+                if extra_lib_dep.is_some() {
+                    dep_ids.push(own_lib);
+                }
+            }
+            dep_ids.sort_unstable();
+            dep_ids.dedup();
+            let mut cfg = default_host_cfg();
+            cfg.push(("test".to_string(), None));
+            cfg.sort();
+            cfg.dedup();
+            let env_vars: BTreeMap<String, String> = BTreeMap::new();
+            let disk_read = |p: &str| fs::read(p).ok();
+            let menv = MacroEnv {
+                env: Some(&env_vars),
+                read_file: Some(&disk_read),
+            };
+            let harness_path = cache_dir.join(format!("test_{suite_name}.rs"));
+            write_atomic(&harness_path, harness.as_bytes(), 0o644)?;
+            let hs = harness_path.to_string_lossy().into_owned();
+            let root_sf = expand_file_with_library(&hs, &harness, pkg.edition, true, Some(&cfg), &menv, None);
+            let mut load = |_: &str, _: &str, _: &str| -> Option<SourceFile> { None };
+            let sys_nrx = sysroot.nrx_records()?;
+            let mut deps: Vec<&'static [u8]> = Vec::with_capacity(sys_nrx.len() + dep_ids.len());
+            deps.extend_from_slice(sys_nrx);
+            let mut dep_rlibs: Vec<PathBuf> = Vec::new();
+            for &did in &dep_ids {
+                if let Some(du) = compiled[did].as_ref() {
+                    deps.push(du.nrx);
+                    dep_rlibs.push(du.rlib_path.clone());
+                }
+            }
+            let cold_cfg = ColdConfig {
+                crate_name: suite_name.clone(),
+                cfg: Some(cfg),
+                overflow_checks: !opts.release,
+                panic_symbols: build_panic_symbols(sysroot),
+                workspace_deps: Vec::new(),
+            };
+            let (mut built, _) = build_crate_with_deps_timed(root_sf, &mut load, deps, cold_cfg)
+                .map_err(|e| format!("test suite '{suite_name}' front error: {e:?}"))?;
+            if built.signature_errors > 0 || !built.refused.is_empty() || built.unresolved_extern_calls > 0 {
+                return Err(format!("test suite '{suite_name}': {}", format_refusal_summary(&built)));
+            }
+            wrap_void_main_for_bin(&mut built.module);
+            let obj = nanorust_front::patch::compile_object_with_opt(&built.module, opts.release)
+                .map_err(|e| format!("test suite '{suite_name}' codegen: {e}"))?;
+            let mut oh = Hasher::new();
+            oh.field("obj", &obj);
+            let obj_hex = oh.finish().hex();
+            let obj_path = cache_dir.join(format!("test_{suite_name}_{}.o", &obj_hex[..16]));
+            write_atomic(&obj_path, &obj, 0o644)?;
+            let test_bin = profile_dir.join(format!("test_{suite_name}"));
+            link_native_executable(&obj_path, &dep_rlibs, &[], &[], sysroot, config, &test_bin, cache_dir)?;
+            let status = Command::new(&test_bin)
+                .current_dir(cwd)
+                .status()
+                .map_err(|e| format!("execute test binary {}: {e}", test_bin.display()))?;
+            total_suites += 1;
+            total_tests += selected.len();
+            if !status.success() {
+                return Ok(status.code().unwrap_or(1));
+            }
+        }
+    }
+    let _ = nodes;
+    if !opts.quiet {
+        let wall_ms = started.elapsed().as_secs_f64() * 1000.0;
+        eprintln!("nanorust-native test: {total_suites} suites, {total_tests} tests; wall {wall_ms:.1}ms");
+    }
+    Ok(0)
 }

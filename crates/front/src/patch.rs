@@ -668,7 +668,7 @@ pub fn compile_object_with_opt(module: &nanorust_ir::Module, release: bool) -> R
     let opt = if release {
         nanorust_backend::OptLevel::Speed
     } else {
-        nanorust_backend::OptLevel::None
+        nanorust_backend::OptLevel::Template
     };
     nanorust_backend::compile_module_threads(module, target, opt, &empty, threads).map_err(|e| format!("codegen failed: {e:?}"))
 }

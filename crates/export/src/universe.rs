@@ -28,11 +28,7 @@ impl<'a> Universe<'a> {
         Universe::build(blobs, Record::open)
     }
 
-    fn build(blobs: &[&'a [u8]], parse: fn(&'a [u8]) -> Result<Record<'a>, RecordError>) -> Result<Universe<'a>, UniverseError> {
-        let mut records = Vec::with_capacity(blobs.len());
-        for (at, blob) in blobs.iter().enumerate() {
-            records.push(parse(blob).map_err(|error| UniverseError::Record(at, error))?);
-        }
+    pub fn from_records(records: Vec<Record<'a>>) -> Result<Universe<'a>, UniverseError> {
         let mut by_crate: Vec<(u64, u32)> = records
             .iter()
             .enumerate()
@@ -41,13 +37,22 @@ impl<'a> Universe<'a> {
             })
             .map(|(at, record)| (record.stable_crate_id(), at as u32))
             .collect();
-        by_crate.sort();
+        by_crate.sort_unstable();
         if let Some(pair) = by_crate.windows(2).find(|pair| pair[0].0 == pair[1].0) {
             return Err(UniverseError::Duplicate(pair[0].0));
         }
         Ok(Universe { records, by_crate })
     }
 
+    fn build(blobs: &[&'a [u8]], parse: fn(&'a [u8]) -> Result<Record<'a>, RecordError>) -> Result<Universe<'a>, UniverseError> {
+        let mut records = Vec::with_capacity(blobs.len());
+        for (at, blob) in blobs.iter().enumerate() {
+            records.push(parse(blob).map_err(|error| UniverseError::Record(at, error))?);
+        }
+        Universe::from_records(records)
+    }
+
+    #[inline]
     pub fn record_of_crate(&self, stable_crate_id: u64) -> Option<u32> {
         self.by_crate
             .binary_search_by_key(&stable_crate_id, |pair| pair.0)
@@ -55,12 +60,14 @@ impl<'a> Universe<'a> {
             .map(|at| self.by_crate[at].1)
     }
 
+    #[inline]
     pub fn find(&self, hash: u128) -> Option<Def> {
         let record = self.record_of_crate((hash >> 64) as u64)?;
         let def = self.records[record as usize].find_def(hash)?;
         Some(Def { record, def })
     }
 
+    #[inline]
     pub fn home(&self, at: Def) -> Def {
         let record = &self.records[at.record as usize];
         if record.def_flags(at.def) & schema::DEF_FOREIGN == 0 {
@@ -69,6 +76,7 @@ impl<'a> Universe<'a> {
         self.find(record.def_hash(at.def)).unwrap_or(at)
     }
 
+    #[inline]
     pub fn crate_root(&self, record: u32) -> Option<Def> {
         let r = &self.records[record as usize];
         let root = r.defs() > 0 && r.def_parent(0) == NONE && r.def_flags(0) & schema::DEF_FOREIGN == 0;
@@ -92,6 +100,7 @@ impl<'a> Universe<'a> {
         None
     }
 
+    #[inline]
     pub fn child(&self, module: Def, name: &str, namespaces: u8) -> Option<Def> {
         let module = self.home(module);
         let record = &self.records[module.record as usize];

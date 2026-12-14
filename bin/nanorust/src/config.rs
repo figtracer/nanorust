@@ -27,6 +27,7 @@ pub struct Config {
     pub trace_rustc: bool,
     pub test_jit: bool,
     pub native: bool,
+    pub standalone: bool,
 }
 
 pub fn home_dir() -> PathBuf {
@@ -252,7 +253,8 @@ impl Config {
         let cold_front = no_rustc || flag("NANORUST_COLD_FRONT");
         let trace_rustc = flag("NANORUST_TRACE_RUSTC");
         let test_jit = flag("NANORUST_TEST_JIT");
-        let native = flag("NANORUST_NATIVE");
+        let standalone = flag("NANORUST_STANDALONE");
+        let native = standalone || flag("NANORUST_NATIVE");
         Config {
             home,
             store,
@@ -268,6 +270,7 @@ impl Config {
             trace_rustc,
             test_jit,
             native,
+            standalone,
         }
     }
 }

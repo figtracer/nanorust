@@ -34,6 +34,7 @@ const USAGE: &str = "usage: nanorust <command> [args]
       --trace-rustc      print one line for every crate that still required rustc
       --jit              with test, run cached test objects through sibling nanorust-jit
       --native           compile and link workspace natively via nanorust-front and nanorust-ld with zero cargo and zero rustc
+      --standalone       compile and link statically with zero cargo, zero rustc, zero gcc, and zero sysroot
   setup [--source DIR] [--shim [DIR]] [--shim-only [DIR]]
                          build the backend and install it into ~/.nanorust (and optional PATH shims)
   doctor                 check the toolchain, backend and store
@@ -88,6 +89,7 @@ environment:
   NANORUST_TRACE_RUSTC=1 print one line for every crate that still required rustc
   NANORUST_TEST_JIT=1    run tests through sibling nanorust-jit without cargo or linker
   NANORUST_NATIVE=1      compile and link natively via nanorust-front and nanorust-ld with zero cargo and zero rustc
+  NANORUST_STANDALONE=1  compile and link statically with zero cargo, zero rustc, zero gcc, and zero sysroot
   NANORUST_TELEMETRY_JSON
                          append one JSON summary line per driver invocation to this file
   NANORUST_TELEMETRY=1   print one compact telemetry line per driver invocation to stderr

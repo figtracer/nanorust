@@ -999,6 +999,7 @@ pub fn collect(
                         let Some(loaded) = load(&load_parent, &load_name, &prefix) else {
                             return unsupported("module file not found", node);
                         };
+                        let loaded = ensure_loaded_expanded(loaded, items, world.overflow_checks);
                         let root = loaded.file.ast.root();
                         let index = items.push_file(loaded, prefix);
                         collect(world, items, index, root, def, load)?;
@@ -1066,11 +1067,56 @@ pub fn collect(
         let Some(loaded) = load(&src_path, &text, &prefix) else {
             return unsupported("module file not found", node);
         };
+        let loaded = ensure_loaded_expanded(loaded, items, world.overflow_checks);
         let mod_root = loaded.file.ast.root();
         let index = items.push_file(loaded, prefix);
         collect(world, items, index, mod_root, def, load)?;
     }
     Ok(())
+}
+
+fn ensure_loaded_expanded(mut loaded: SourceFile, items: &Items, overflow_checks: bool) -> SourceFile {
+    if items.lazy_only.is_some() {
+        return loaded;
+    }
+    let has_cfg = loaded.source.contains("#[cfg(");
+    let tok_len = loaded.file.tokens.kind.len();
+    let needs_macro = loaded.file.ast.kind.iter().enumerate().any(|(ni, k)| match *k {
+        N::ExprMac | N::StmtMac | N::ItemMacCall => true,
+        N::StmtLet | N::Param | N::ClosureParam => {
+            let lo = loaded.file.ast.lo[ni] as usize;
+            lo < tok_len && loaded.file.tokens.kind[lo] == T::Pound
+        }
+        N::ExprCall | N::ExprMethod if has_cfg => {
+            let lo = loaded.file.ast.lo[ni] as usize;
+            let hi = loaded.file.ast.hi[ni] as usize;
+            lo < hi && hi <= tok_len && loaded.file.tokens.kind[lo..hi].contains(&T::Pound)
+        }
+        _ => false,
+    });
+    if needs_macro {
+        let (next_src, next_file) = crate::macros::expand(
+            &loaded.source,
+            &loaded.path,
+            nanorust_syntax::Edition::E2024,
+            overflow_checks,
+            items.cfg.as_deref(),
+        );
+        if next_src != loaded.source {
+            loaded.source = next_src;
+            loaded.file = next_file;
+        }
+    }
+    if loaded.source.contains("derive")
+        && let Some(derived) = crate::derive::synthesize(&loaded.source, &loaded.file, items.cfg.as_deref())
+    {
+        let mut reparsed = nanorust_syntax::File::default();
+        if reparsed.parse(&derived, nanorust_syntax::Edition::E2024).is_none() {
+            loaded.source = derived;
+            loaded.file = reparsed;
+        }
+    }
+    loaded
 }
 
 pub fn cfg_off(src: &Src, cfg: Option<&[(String, Option<String>)]>, node: u32) -> bool {
@@ -3120,9 +3166,6 @@ pub fn eval_const_with_self(
             if !matches!(world.kind(def), DefKind::Struct | DefKind::Variant) {
                 return None;
             }
-            if world.kind(def) == DefKind::Struct && !world.def_ctor_fn[def as usize] {
-                return None;
-            }
             if world.kind(def) == DefKind::Variant {
                 let p = world.def_parent[def as usize];
                 if p != NONE {
@@ -3130,6 +3173,9 @@ pub fn eval_const_with_self(
                 }
             } else {
                 world.load_adt(def);
+            }
+            if world.kind(def) == DefKind::Struct && !world.def_ctor_fn[def as usize] {
+                return None;
             }
             let fields = world.def_fields[def as usize].len();
             if children.len() - 1 != fields {
@@ -3164,11 +3210,18 @@ pub fn eval_const_with_self(
                     return Some(ConstVal::Int(rec.u128(nanorust_export::section::S::McValue, row)));
                 }
             }
-            if matches!(world.kind(def), DefKind::Variant | DefKind::Struct)
-                && !world.def_ctor_fn[def as usize]
-                && world.def_fields[def as usize].is_empty()
-            {
-                return Some(ConstVal::Struct(def, Vec::new()));
+            if matches!(world.kind(def), DefKind::Variant | DefKind::Struct) {
+                if world.kind(def) == DefKind::Variant {
+                    let p = world.def_parent[def as usize];
+                    if p != NONE {
+                        world.load_adt(p);
+                    }
+                } else {
+                    world.load_adt(def);
+                }
+                if !world.def_ctor_fn[def as usize] && world.def_fields[def as usize].is_empty() {
+                    return Some(ConstVal::Struct(def, Vec::new()));
+                }
             }
             if !matches!(world.kind(def), DefKind::Const | DefKind::AssocConst) {
                 return None;
@@ -3313,6 +3366,7 @@ fn resolve_const_path_def(world: &mut World, items: &Items, module: u32, self_ty
     match world.kind(parent_def) {
         DefKind::Mod | DefKind::Crate => member(world, items, parent_def, name, types_ns, 0),
         DefKind::Enum => {
+            world.load_adt(parent_def);
             if let Some(&variant) = world.def_variants[parent_def as usize]
                 .iter()
                 .find(|&&v| world.def_name[v as usize] == name)

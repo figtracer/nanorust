@@ -575,6 +575,9 @@ pub struct LowerScratch {
     pub(crate) coalesced_stores: Vec<(u32, i32, u8, i32)>,
     pub constants: Vec<u128>,
     pub constants256: Vec<u128>,
+    pub byte_luts: Vec<[u8; 256]>,
+    pub block_lowered: Vec<bool>,
+    pub lut_skipped: Vec<bool>,
     pub param_sret: Option<VReg>,
     pub param_noalias: Vec<(VReg, u32)>,
     pub(crate) dom_valid: bool,
@@ -668,6 +671,7 @@ impl LowerScratch {
         self.tables = tables;
         self.constants = lowered.constants;
         self.constants256 = lowered.constants256;
+        self.byte_luts = lowered.byte_luts;
         self.param_noalias = lowered.param_noalias;
         self.catch_pads = lowered.catch_pads;
         self.cold_blocks = lowered.cold_blocks;
@@ -719,6 +723,15 @@ impl<'a> Lower<'a> {
         }
         scratch.constants.clear();
         scratch.constants256.clear();
+        scratch.byte_luts.clear();
+        scratch.block_lowered.clear();
+        scratch.block_lowered.resize(body.blocks.len(), false);
+        scratch.lut_skipped.clear();
+        scratch.lut_skipped.resize(body.blocks.len(), false);
+        scratch.block_lowered.clear();
+        scratch.block_lowered.resize(body.blocks.len(), false);
+        scratch.lut_skipped.clear();
+        scratch.lut_skipped.resize(body.blocks.len(), false);
         scratch.param_sret = None;
         scratch.param_noalias.clear();
         scratch.dom_valid = false;
@@ -2465,8 +2478,41 @@ impl<'a> Lower<'a> {
                 }
             }
             base = self.body.resolve(chosen.0);
-            index = Some((self.body.resolve(chosen.1), chosen.3));
+            let mut idx_val = self.body.resolve(chosen.1);
+            let idx_scale = chosen.3;
             pre_scale = chosen.2;
+            if pre_scale.is_none()
+                && matches!(self.value_type(idx_val), Type::I64 | Type::Ptr)
+                && let Some((idx_inst, InstData::Binary { op: iop, args: iargs }, isingle)) = self.def_of(idx_val)
+            {
+                let idelta = match iop {
+                    nanorust_ir::BinaryOp::Iadd => self
+                        .imm32_of(iargs[1])
+                        .map(|imm| (iargs[0], i64::from(imm)))
+                        .or_else(|| self.imm32_of(iargs[0]).map(|imm| (iargs[1], i64::from(imm)))),
+                    nanorust_ir::BinaryOp::Isub => self.imm32_of(iargs[1]).map(|imm| (iargs[0], -i64::from(imm))),
+                    _ => None,
+                };
+                let scale_mul: i64 = match idx_scale {
+                    Scale::S1 => 1,
+                    Scale::S2 => 2,
+                    Scale::S4 => 4,
+                    Scale::S8 => 8,
+                };
+                if let Some((inner_iv, d)) = idelta
+                    && self.folded_load_of(inner_iv).is_none()
+                    && let Some(scaled_d) = d.checked_mul(scale_mul)
+                    && let Some(new_disp) = disp.checked_add(scaled_d)
+                    && i32::try_from(new_disp).is_ok()
+                {
+                    if chain && isingle {
+                        absorb(idx_inst);
+                    }
+                    disp = new_disp;
+                    idx_val = self.body.resolve(inner_iv);
+                }
+            }
+            index = Some((idx_val, idx_scale));
             let mut base_chain = chain;
             while peeled < ADDRESS_FOLD_DEPTH_MAX {
                 let Some((inst, InstData::Binary { op, args }, single)) = self.def_of(base) else {
@@ -2643,6 +2689,7 @@ impl<'a> Lower<'a> {
             tables: std::mem::take(&mut self.s.tables),
             constants: std::mem::take(&mut self.s.constants),
             constants256: std::mem::take(&mut self.s.constants256),
+            byte_luts: std::mem::take(&mut self.s.byte_luts),
             param_sret: self.s.param_sret,
             param_noalias: std::mem::take(&mut self.s.param_noalias),
             cold_blocks: std::mem::take(&mut self.s.cold_blocks),
@@ -2689,6 +2736,13 @@ impl<'a> Lower<'a> {
     }
 
     fn lower_block(&mut self, id: u32, block: Block) -> Lowered<()> {
+        self.s.block_lowered[block.index()] = true;
+        if self.s.lut_skipped[block.index()] {
+            self.begin(id, &[]);
+            self.push(MInst::Unreachable);
+            self.end();
+            return Ok(());
+        }
         let mut params = std::mem::take(&mut self.s.regs);
         params.clear();
         let is_entry = id == 0;
@@ -3795,6 +3849,63 @@ impl<'a> Lower<'a> {
                     };
                     return self.folded_load_of(other).is_none();
                 }
+                InstData::Call {
+                    callee: Callee::Direct(func),
+                    args,
+                } => {
+                    if self.features & nanorust_ir::features::FMA == 0 {
+                        return false;
+                    }
+                    let f = self.module.func(func);
+                    if f.body.is_some() || !matches!(f.name.as_str(), "fma" | "fmaf") {
+                        return false;
+                    }
+                    let list = self.body.list(args);
+                    if list.len() != 3 {
+                        return false;
+                    }
+                    let a = self.body.resolve(list[0]);
+                    let b = self.body.resolve(list[1]);
+                    let c = self.body.resolve(list[2]);
+                    if self.value_type(a) != ty || a == b || c == loaded {
+                        return false;
+                    }
+                    let other = if b == loaded {
+                        a
+                    } else if a == loaded {
+                        b
+                    } else {
+                        return false;
+                    };
+                    return self.folded_load_of(other).is_none();
+                }
+                InstData::X86 {
+                    op: nanorust_ir::X86Op::Fmadd32 | nanorust_ir::X86Op::Fmadd64,
+                    args,
+                    ..
+                } => {
+                    if self.features & nanorust_ir::features::FMA == 0 {
+                        return false;
+                    }
+                    let list = self.body.list(args);
+                    if list.len() != 3 {
+                        return false;
+                    }
+                    let a = self.body.resolve(list[0]);
+                    let b = self.body.resolve(list[1]);
+                    let c = self.body.resolve(list[2]);
+                    if self.value_type(a) != ty || a == b || c == loaded {
+                        return false;
+                    }
+                    let other = if b == loaded {
+                        a
+                    } else if a == loaded {
+                        b
+                    } else {
+                        return false;
+                    };
+                    return self.folded_load_of(other).is_none();
+                }
                 _ => return false,
             }
         }
@@ -4656,6 +4767,7 @@ pub struct LoweredFunction {
     pub tables: Vec<Vec<u32>>,
     pub constants: Vec<u128>,
     pub constants256: Vec<u128>,
+    pub byte_luts: Vec<[u8; 256]>,
     pub param_sret: Option<VReg>,
     pub param_noalias: Vec<(VReg, u32)>,
     pub cold_blocks: Vec<bool>,

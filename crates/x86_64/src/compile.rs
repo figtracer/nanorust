@@ -665,6 +665,7 @@ fn classify_mem_write(
         | MInst::CvtPackedFloatToInt { .. }
         | MInst::VexVarShift { .. }
         | MInst::VexFma { .. }
+        | MInst::VexFmaMem { .. }
         | MInst::VexLoadDquYmm { .. }
         | MInst::VexMovYmm { .. }
         | MInst::VexMovToXmm { .. }
@@ -1250,7 +1251,8 @@ fn hoist_loop_invariants(
         let mut ymm_budget = 10u32;
 
         for &b in body {
-            if !latches.iter().all(|&l| mach_dominates(&ps.rpo_pos, &ps.idom, b, l)) {
+            let dom_all = latches.iter().all(|&l| mach_dominates(&ps.rpo_pos, &ps.idom, b, l));
+            if !dom_all && func.cold[b as usize] {
                 continue;
             }
             let blk = func.blocks[b as usize];
@@ -1264,6 +1266,11 @@ fn hoist_loop_invariants(
                     seen_trap = true;
                 }
                 let (dst_vreg, is_ymm) = match inst {
+                    MInst::Lea {
+                        dst: Reg::Virtual(d),
+                        src: crate::minst::Amode::Label { .. },
+                    } if gpr_budget > 0 => (d, false),
+                    _ if !dom_all => continue,
                     MInst::Lea {
                         dst: Reg::Virtual(d),
                         src: crate::minst::Amode::Base { .. },
@@ -1771,6 +1778,7 @@ fn inst_reads_memory(inst: &MInst) -> bool {
             | MInst::VexPackedRM { .. }
             | MInst::VexPackedImmRM { .. }
             | MInst::VexShuffleImmRM { .. }
+            | MInst::VexFmaMem { .. }
             | MInst::Vex256FmaMem { .. }
             | MInst::Vex256VarShiftMem { .. }
             | MInst::AluMem { .. }
@@ -2328,6 +2336,142 @@ fn preserve_jcc_macro_fusion(func: &mut MachFunction<MInst>, ps: &mut PeepholeSc
     }
 }
 
+fn resolve_backedge_edge(
+    func: &MachFunction<MInst>,
+    edge: nanorust_codegen::Edge,
+    blk_idx: u32,
+    hdr_of_blk: u32,
+) -> Option<(u32, usize, usize)> {
+    let target = edge.block;
+    if target == blk_idx || target == hdr_of_blk {
+        return Some((target, edge.args_start as usize, edge.args_end as usize));
+    }
+    let tb = func.blocks[target as usize];
+    if tb.params_start == tb.params_end
+        && tb.insts_end == tb.insts_start + 1
+        && matches!(func.insts[tb.insts_start as usize], MInst::Jmp { .. })
+        && tb.edges_end == tb.edges_start + 1
+    {
+        let e2 = func.edges[tb.edges_start as usize];
+        if e2.block == blk_idx || e2.block == hdr_of_blk {
+            return Some((e2.block, e2.args_start as usize, e2.args_end as usize));
+        }
+    }
+    None
+}
+
+fn sink_backedge_iv_updates(func: &mut MachFunction<MInst>, ps: &mut PeepholeScratch) {
+    if ps.block_loop_hdr.len() != func.blocks.len() {
+        return;
+    }
+    let mut pairs: Vec<(nanorust_codegen::VReg, nanorust_codegen::VReg)> = Vec::new();
+    for blk_idx in 0..func.blocks.len() {
+        let hdr_of_blk = ps.block_loop_hdr[blk_idx];
+        if hdr_of_blk == BLK_NONE {
+            continue;
+        }
+        let blk = func.blocks[blk_idx];
+        let start = blk.insts_start as usize;
+        let end = blk.insts_end as usize;
+        let len = end.saturating_sub(start);
+        if !(3..=256).contains(&len) {
+            continue;
+        }
+        pairs.clear();
+        for &e in &func.edges[blk.edges_start as usize..blk.edges_end as usize] {
+            let Some((target, a0, a1)) = resolve_backedge_edge(func, e, blk_idx as u32, hdr_of_blk) else {
+                continue;
+            };
+            let tb = func.blocks[target as usize];
+            let p_slice = &func.params[tb.params_start as usize..tb.params_end as usize];
+            let a_slice = &func.edge_args[a0..a1];
+            for (&iv, &iv_next) in p_slice.iter().zip(a_slice.iter()) {
+                if iv != iv_next && func.vreg_classes[iv.index()] == RegClass::Int {
+                    pairs.push((iv, iv_next));
+                }
+            }
+        }
+        if pairs.is_empty() {
+            continue;
+        }
+        let insert_pos = if len >= 2 && matches!(func.insts[end - 1], MInst::Jcc { .. }) && is_pure_flag_setter(&func.insts[end - 2]) {
+            end - 2
+        } else {
+            end - 1
+        };
+        for &(iv, iv_next) in &pairs {
+            let mut def_pos = None;
+            let mut multiple_defs = false;
+            for (off, inst) in func.insts[start..insert_pos].iter().enumerate() {
+                let pos = start + off;
+                let is_cand = matches!(
+                    *inst,
+                    MInst::Lea {
+                        dst: Reg::Virtual(d),
+                        src: Amode::Base {
+                            base: Reg::Virtual(b),
+                            ..
+                        },
+                    } | MInst::Lea32 {
+                        dst: Reg::Virtual(d),
+                        src: Amode::Base {
+                            base: Reg::Virtual(b),
+                            ..
+                        },
+                    } if d == iv_next && b == iv
+                );
+                if is_cand {
+                    if def_pos.is_some() {
+                        multiple_defs = true;
+                        break;
+                    }
+                    def_pos = Some(pos);
+                } else {
+                    ps.ops.clear();
+                    inst.collect_operands(&mut ps.ops);
+                    if ps
+                        .ops
+                        .iter()
+                        .any(|op| op.kind != OperandKind::Use && op.reg == Reg::Virtual(iv_next))
+                    {
+                        multiple_defs = true;
+                        break;
+                    }
+                }
+            }
+            let Some(dp) = def_pos else { continue };
+            if multiple_defs || dp + 1 >= insert_pos {
+                continue;
+            }
+            let mut ok = true;
+            let mut iv_used_after = false;
+            for inst in &func.insts[(dp + 1)..insert_pos] {
+                ps.ops.clear();
+                inst.collect_operands(&mut ps.ops);
+                for &op in &ps.ops {
+                    if op.reg == Reg::Virtual(iv_next) {
+                        ok = false;
+                        break;
+                    }
+                    if op.reg == Reg::Virtual(iv) {
+                        if op.kind != OperandKind::Use {
+                            ok = false;
+                            break;
+                        }
+                        iv_used_after = true;
+                    }
+                }
+                if !ok {
+                    break;
+                }
+            }
+            if ok && iv_used_after {
+                func.insts[dp..insert_pos].rotate_left(1);
+            }
+        }
+    }
+}
+
 fn schedule_hot_loops(func: &mut MachFunction<MInst>, has_volatile: bool, ps: &mut PeepholeScratch) {
     let vreg_count = func.vreg_classes.len();
     if vreg_count == 0 || func.insts.len() < 8 || ps.block_loop_hdr.len() != func.blocks.len() {
@@ -2781,6 +2925,52 @@ fn schedule_hot_loops(func: &mut MachFunction<MInst>, has_volatile: bool, ps: &m
                     }
                     loads_since_store.push(v);
                     last_load = v;
+                }
+            }
+
+            {
+                let blk_meta = func.blocks[blk_idx];
+                let hdr_of_blk = ps.block_loop_hdr[blk_idx];
+                for &e in &func.edges[blk_meta.edges_start as usize..blk_meta.edges_end as usize] {
+                    let Some((target, a0, a1)) = resolve_backedge_edge(func, e, blk_idx as u32, hdr_of_blk) else {
+                        continue;
+                    };
+                    let tb = func.blocks[target as usize];
+                    let p_slice = &func.params[tb.params_start as usize..tb.params_end as usize];
+                    let a_slice = &func.edge_args[a0..a1];
+                    for (&iv, &iv_next) in p_slice.iter().zip(a_slice.iter()) {
+                        if iv == iv_next || func.vreg_classes[iv.index()] != RegClass::Int {
+                            continue;
+                        }
+                        let iv_lid = vreg_local_id[iv.index()];
+                        let next_lid = vreg_local_id[iv_next.index()];
+                        if iv_lid == BLK_NONE || next_lid == BLK_NONE {
+                            continue;
+                        }
+                        let next_def = last_def[next_lid as usize];
+                        if next_def == u16::MAX || edges_head[next_def as usize] != usize::MAX {
+                            continue;
+                        }
+                        for u in 0..n {
+                            if u as u16 == next_def {
+                                continue;
+                            }
+                            let s0 = inst_ops_start[u];
+                            let s1 = inst_ops_start[u + 1];
+                            if inst_ops[s0..s1].iter().any(|&(lid, _)| lid == iv_lid) {
+                                add_edge(
+                                    u as u16,
+                                    next_def,
+                                    0,
+                                    &mut edges_head,
+                                    &mut edges_to,
+                                    &mut edges_lat,
+                                    &mut edges_next,
+                                    &mut in_deg,
+                                );
+                            }
+                        }
+                    }
                 }
             }
 
@@ -3239,6 +3429,7 @@ impl Compiler {
                 mark_simd_slow_paths_cold(&mut lowered.func, &mut s.peephole_scratch);
                 sink_loop_exit_defs(&mut lowered.func, &mut lowered.cold_blocks, &mut s.peephole_scratch);
                 schedule_ymm_pressure(&mut lowered.func, &mut s.peephole_scratch);
+                sink_backedge_iv_updates(&mut lowered.func, &mut s.peephole_scratch);
                 preserve_jcc_macro_fusion(&mut lowered.func, &mut s.peephole_scratch);
                 schedule_hot_loops(&mut lowered.func, lowered.has_volatile, &mut s.peephole_scratch);
                 preserve_jcc_macro_fusion(&mut lowered.func, &mut s.peephole_scratch);
@@ -3287,7 +3478,7 @@ impl Compiler {
         }
         s.frame.preserve_none = module.func(func).sig.call_conv == nanorust_ir::CallConv::PreserveNone;
         if let Some(markers) = slot_markers {
-            if !lowered.constants.is_empty() || !lowered.constants256.is_empty() {
+            if !lowered.constants.is_empty() || !lowered.constants256.is_empty() || !lowered.byte_luts.is_empty() {
                 s.scratch.reclaim(lowered);
                 return unsupported("stencil needs a vector constant pool");
             }

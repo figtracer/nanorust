@@ -1,8 +1,10 @@
 use crate::schema::{self, NONE};
 use crate::section::{S, SECTION_COUNT, WIDTH_BYTES};
+use crate::write::FastMap;
 use crate::{HEADER_BYTES, MAGIC, SECTION_ALIGN_BYTES, SECTION_ENTRY_BYTES, VERSION};
 use std::fmt;
 use std::ops::Range;
+use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RecordError {
@@ -29,11 +31,166 @@ impl fmt::Display for RecordError {
     }
 }
 
+#[inline(always)]
+fn trait_bloom_mask(h: u128) -> u64 {
+    let x = (h as u64) ^ ((h >> 64) as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    (1u64 << (x & 63)) | (1u64 << ((x >> 6) & 63))
+}
+
+pub struct RecordIndex {
+    trait_bloom: u64,
+    trait_impls: FastMap<u128, (u32, u32)>,
+    inherent_impls: FastMap<u128, (u32, u32)>,
+    def_by_hash: FastMap<u128, u32>,
+    children: FastMap<u32, (u32, u32)>,
+    validated_utf8: bool,
+}
+
+impl RecordIndex {
+    pub fn build(record: Record<'_>, validate_utf8: bool) -> Result<RecordIndex, RecordError> {
+        let mut validated_utf8 = false;
+        if validate_utf8 {
+            let str_bytes = record.section_bytes(S::StrBytes);
+            let Ok(text) = std::str::from_utf8(str_bytes) else {
+                return Err(RecordError::Utf8);
+            };
+            let n_ends = record.rows(S::StrEnd);
+            let mut last = 0u32;
+            for row in 0..n_ends {
+                let end = record.u32(S::StrEnd, row);
+                if end < last || end as usize > str_bytes.len() || !text.is_char_boundary(end as usize) {
+                    return Err(RecordError::Csr(crate::section::NAMES[S::StrEnd as usize]));
+                }
+                last = end;
+            }
+            validated_utf8 = true;
+        }
+
+        let def_count = record.rows(S::DefByHash);
+        let mut def_by_hash: FastMap<u128, u32> = FastMap::with_capacity_and_hasher(def_count, Default::default());
+        for mid in 0..def_count {
+            let def = record.u32(S::DefByHash, mid);
+            def_by_hash.insert(record.def_hash(def), def);
+        }
+
+        let impl_rows = record.rows(S::ImplOrder);
+        let mut trait_bloom = 0u64;
+        let mut trait_impls: FastMap<u128, (u32, u32)> = FastMap::default();
+        let mut inherent_impls: FastMap<u128, (u32, u32)> = FastMap::default();
+        if impl_rows > 0 {
+            let mut idx = 0usize;
+            while idx < impl_rows {
+                let row0 = record.u32(S::ImplOrder, idx) as usize;
+                let td0 = record.u32(S::ImplTrait, row0);
+                let th0 = if td0 == NONE { 0 } else { record.def_hash(td0) };
+                let start = idx;
+                idx += 1;
+                while idx < impl_rows {
+                    let row = record.u32(S::ImplOrder, idx) as usize;
+                    let td = record.u32(S::ImplTrait, row);
+                    let th = if td == NONE { 0 } else { record.def_hash(td) };
+                    if th != th0 {
+                        break;
+                    }
+                    idx += 1;
+                }
+                trait_bloom |= trait_bloom_mask(th0);
+                trait_impls.insert(th0, (start as u32, idx as u32));
+                if th0 == 0 {
+                    let mut j = start;
+                    while j < idx {
+                        let s0 = record.u128(S::ImplSimple, record.u32(S::ImplOrder, j) as usize);
+                        let s_start = j;
+                        j += 1;
+                        while j < idx {
+                            let s = record.u128(S::ImplSimple, record.u32(S::ImplOrder, j) as usize);
+                            if s != s0 {
+                                break;
+                            }
+                            j += 1;
+                        }
+                        inherent_impls.insert(s0, (s_start as u32, j as u32));
+                    }
+                }
+            }
+        }
+
+        let child_rows = record.rows(S::ChildModule);
+        let mut children: FastMap<u32, (u32, u32)> = FastMap::default();
+        if child_rows > 0 {
+            let mut idx = 0usize;
+            while idx < child_rows {
+                let m0 = record.u32(S::ChildModule, idx);
+                let start = idx;
+                idx += 1;
+                while idx < child_rows && record.u32(S::ChildModule, idx) == m0 {
+                    idx += 1;
+                }
+                children.insert(m0, (start as u32, idx as u32));
+            }
+        }
+
+        Ok(RecordIndex {
+            trait_bloom,
+            trait_impls,
+            inherent_impls,
+            def_by_hash,
+            children,
+            validated_utf8,
+        })
+    }
+}
+
+pub struct IndexedRecord {
+    bytes: &'static [u8],
+    index: Arc<RecordIndex>,
+}
+
+impl IndexedRecord {
+    pub fn parse(bytes: &'static [u8]) -> Result<IndexedRecord, RecordError> {
+        let base = Record::open(bytes)?;
+        for (start, target) in CSR_CHECKED {
+            base.check_monotonic(start, base.rows(target))?;
+        }
+        let index = RecordIndex::build(base, true)?;
+        Ok(IndexedRecord {
+            bytes,
+            index: Arc::new(index),
+        })
+    }
+
+    pub fn open(bytes: &'static [u8]) -> Result<IndexedRecord, RecordError> {
+        let base = Record::open(bytes)?;
+        let index = RecordIndex::build(base, false)?;
+        Ok(IndexedRecord {
+            bytes,
+            index: Arc::new(index),
+        })
+    }
+
+    #[inline]
+    pub fn record(&self) -> Record<'_> {
+        Record {
+            bytes: self.bytes,
+            index: Some(&self.index),
+        }
+    }
+
+    #[inline]
+    pub fn index(&self) -> &Arc<RecordIndex> {
+        &self.index
+    }
+
+    #[inline]
+    pub fn raw_bytes(&self) -> &'static [u8] {
+        self.bytes
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct Record<'a> {
     bytes: &'a [u8],
-    offsets: [usize; SECTION_COUNT],
-    rows: [usize; SECTION_COUNT],
+    index: Option<&'a RecordIndex>,
 }
 
 const CSR_CHECKED: [(S, S); 12] = [
@@ -51,10 +208,12 @@ const CSR_CHECKED: [(S, S); 12] = [
     (S::ArgCastStart, S::CastOffset),
 ];
 
+#[inline(always)]
 fn read_u32(bytes: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(bytes[at..at + 4].try_into().expect("4 bytes"))
 }
 
+#[inline(always)]
 fn read_u64(bytes: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(bytes[at..at + 8].try_into().expect("8 bytes"))
 }
@@ -90,16 +249,11 @@ impl<'a> Record<'a> {
         if bytes.len() < HEADER_BYTES + SECTION_ENTRY_BYTES * SECTION_COUNT {
             return Err(RecordError::Short);
         }
-        let mut record = Record {
-            bytes,
-            offsets: [0; SECTION_COUNT],
-            rows: [0; SECTION_COUNT],
-        };
-        for section in 0..SECTION_COUNT {
+        for (section, width_byte) in WIDTH_BYTES.iter().copied().enumerate() {
             let entry = HEADER_BYTES + section * SECTION_ENTRY_BYTES;
             let offset = read_u64(bytes, entry);
             let rows = read_u64(bytes, entry + 8);
-            let width = WIDTH_BYTES[section] as u64;
+            let width = width_byte as u64;
             let name = crate::section::NAMES[section];
             if !offset.is_multiple_of(SECTION_ALIGN_BYTES as u64) {
                 return Err(RecordError::Bounds(name));
@@ -108,10 +262,31 @@ impl<'a> Record<'a> {
             if end.is_none_or(|end| end > bytes.len() as u64) {
                 return Err(RecordError::Bounds(name));
             }
-            record.offsets[section] = offset as usize;
-            record.rows[section] = rows as usize;
         }
-        Ok(record)
+        Ok(Record { bytes, index: None })
+    }
+
+    #[inline]
+    pub fn with_index(self, index: &'a RecordIndex) -> Record<'a> {
+        Record {
+            bytes: self.bytes,
+            index: Some(index),
+        }
+    }
+
+    pub fn parse_and_index(bytes: &'a [u8]) -> Result<(Record<'a>, RecordIndex), RecordError> {
+        let base = Record::open(bytes)?;
+        for (start, target) in CSR_CHECKED {
+            base.check_monotonic(start, base.rows(target))?;
+        }
+        let index = RecordIndex::build(base, true)?;
+        Ok((base, index))
+    }
+
+    pub fn open_and_index(bytes: &'a [u8]) -> Result<(Record<'a>, RecordIndex), RecordError> {
+        let base = Record::open(bytes)?;
+        let index = RecordIndex::build(base, false)?;
+        Ok((base, index))
     }
 
     fn check_monotonic(&self, section: S, bound: usize) -> Result<(), RecordError> {
@@ -126,61 +301,86 @@ impl<'a> Record<'a> {
         Ok(())
     }
 
+    #[inline(always)]
+    fn section_offset(&self, section: S) -> usize {
+        let entry = HEADER_BYTES + (section as usize) * SECTION_ENTRY_BYTES;
+        unsafe { u64::from_le(self.bytes.as_ptr().add(entry).cast::<u64>().read_unaligned()) as usize }
+    }
+
+    #[inline(always)]
     pub fn bytes(&self) -> usize {
         self.bytes.len()
     }
 
+    #[inline(always)]
+    pub fn raw_bytes(&self) -> &'a [u8] {
+        self.bytes
+    }
+
+    #[inline(always)]
     pub fn section_bytes(&self, section: S) -> &'a [u8] {
-        let offset = self.offsets[section as usize];
-        &self.bytes[offset..offset + self.rows[section as usize] * WIDTH_BYTES[section as usize] as usize]
+        let offset = self.section_offset(section);
+        let len = self.rows(section) * WIDTH_BYTES[section as usize] as usize;
+        &self.bytes[offset..offset + len]
     }
 
+    #[inline(always)]
     pub fn rows(&self, section: S) -> usize {
-        self.rows[section as usize]
+        let entry = HEADER_BYTES + (section as usize) * SECTION_ENTRY_BYTES + 8;
+        unsafe { u64::from_le(self.bytes.as_ptr().add(entry).cast::<u64>().read_unaligned()) as usize }
     }
 
+    #[inline(always)]
     fn at(&self, section: S, row: usize, width: usize) -> usize {
         assert!(
             WIDTH_BYTES[section as usize] as usize == width,
             "{section:?} is not {width} bytes wide"
         );
-        assert!(
-            row < self.rows[section as usize],
-            "{section:?} row {row} past {}",
-            self.rows[section as usize]
-        );
-        self.offsets[section as usize] + row * width
+        let rows = self.rows(section);
+        assert!(row < rows, "{section:?} row {row} past {rows}");
+        self.section_offset(section) + row * width
     }
 
+    #[inline(always)]
     pub fn u8(&self, section: S, row: usize) -> u8 {
-        self.bytes[self.at(section, row, 1)]
+        let at = self.at(section, row, 1);
+        unsafe { *self.bytes.as_ptr().add(at) }
     }
 
+    #[inline(always)]
     pub fn u32(&self, section: S, row: usize) -> u32 {
-        read_u32(self.bytes, self.at(section, row, 4))
+        let at = self.at(section, row, 4);
+        unsafe { u32::from_le(self.bytes.as_ptr().add(at).cast::<u32>().read_unaligned()) }
     }
 
+    #[inline(always)]
     pub fn u64(&self, section: S, row: usize) -> u64 {
-        read_u64(self.bytes, self.at(section, row, 8))
+        let at = self.at(section, row, 8);
+        unsafe { u64::from_le(self.bytes.as_ptr().add(at).cast::<u64>().read_unaligned()) }
     }
 
+    #[inline(always)]
     pub fn u128(&self, section: S, row: usize) -> u128 {
         let at = self.at(section, row, 16);
-        u128::from_le_bytes(self.bytes[at..at + 16].try_into().expect("16 bytes"))
+        unsafe { u128::from_le(self.bytes.as_ptr().add(at).cast::<u128>().read_unaligned()) }
     }
 
+    #[inline]
     pub fn krate(&self) -> &'a str {
         self.str(read_u32(self.bytes, 16))
     }
 
+    #[inline]
     pub fn meta(&self, at: u32) -> Option<u128> {
         ((at as usize) < self.rows(S::Meta)).then(|| self.u128(S::Meta, at as usize))
     }
 
+    #[inline(always)]
     pub fn stable_crate_id(&self) -> u64 {
         read_u64(self.bytes, 24)
     }
 
+    #[inline(always)]
     pub fn str_bytes(&self, id: u32) -> &'a [u8] {
         let start = if id == 0 {
             0
@@ -192,33 +392,45 @@ impl<'a> Record<'a> {
         &blob[start..end]
     }
 
+    #[inline(always)]
     pub fn str(&self, id: u32) -> &'a str {
-        std::str::from_utf8(self.str_bytes(id)).expect("validated UTF-8 at a char boundary")
+        let bytes = self.str_bytes(id);
+        if self.index.is_some_and(|idx| idx.validated_utf8) {
+            unsafe { std::str::from_utf8_unchecked(bytes) }
+        } else {
+            std::str::from_utf8(bytes).expect("validated UTF-8 at a char boundary")
+        }
     }
 
+    #[inline(always)]
     pub fn csr(&self, start: S, row: usize) -> Range<usize> {
         let lo = self.u32(start, row) as usize;
         let hi = self.u32(start, row + 1) as usize;
         lo..hi
     }
 
+    #[inline]
     pub fn list(&self, list: u32) -> impl Iterator<Item = u32> + 'a {
         let record = *self;
         self.csr(S::ListStart, list as usize).map(move |at| record.u32(S::ListItem, at))
     }
 
+    #[inline(always)]
     pub fn list_len(&self, list: u32) -> usize {
         self.csr(S::ListStart, list as usize).len()
     }
 
+    #[inline(always)]
     pub fn defs(&self) -> usize {
         self.rows(S::DefHash)
     }
 
+    #[inline(always)]
     pub fn def_hash(&self, def: u32) -> u128 {
         self.u128(S::DefHash, def as usize)
     }
 
+    #[inline]
     pub fn def_segment(&self, def: u32) -> &'a str {
         self.str(self.u32(S::DefPath, def as usize))
     }
@@ -240,26 +452,32 @@ impl<'a> Record<'a> {
         out
     }
 
+    #[inline]
     pub fn def_name(&self, def: u32) -> &'a str {
         self.str(self.u32(S::DefName, def as usize))
     }
 
+    #[inline(always)]
     pub fn def_flags(&self, def: u32) -> u8 {
         self.u8(S::DefFlags, def as usize)
     }
 
+    #[inline(always)]
     pub fn def_kind(&self, def: u32) -> u8 {
         self.u8(S::DefKind, def as usize)
     }
 
+    #[inline(always)]
     pub fn def_generics(&self, def: u32) -> u32 {
         self.u32(S::DefGenerics, def as usize)
     }
 
+    #[inline(always)]
     pub fn def_type(&self, def: u32) -> u32 {
         self.u32(S::DefType, def as usize)
     }
 
+    #[inline(always)]
     pub fn def_extra(&self, def: u32) -> u32 {
         self.u32(S::DefExtra, def as usize)
     }
@@ -275,11 +493,16 @@ impl<'a> Record<'a> {
         })
     }
 
+    #[inline(always)]
     pub fn def_parent(&self, def: u32) -> u32 {
         self.u32(S::DefParent, def as usize)
     }
 
+    #[inline]
     pub fn find_def(&self, hash: u128) -> Option<u32> {
+        if let Some(idx) = self.index {
+            return idx.def_by_hash.get(&hash).copied();
+        }
         let (mut lo, mut hi) = (0usize, self.rows(S::DefByHash));
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
@@ -293,6 +516,7 @@ impl<'a> Record<'a> {
         None
     }
 
+    #[inline]
     fn lower_bound(&self, rows: usize, less: impl Fn(usize) -> bool) -> usize {
         let (mut lo, mut hi) = (0usize, rows);
         while lo < hi {
@@ -306,13 +530,21 @@ impl<'a> Record<'a> {
         lo
     }
 
+    #[inline]
     pub fn children(&self, module: u32) -> Range<usize> {
+        if let Some(idx) = self.index {
+            return match idx.children.get(&module) {
+                Some(&(lo, hi)) => lo as usize..hi as usize,
+                None => 0..0,
+            };
+        }
         let rows = self.rows(S::ChildModule);
         let lo = self.lower_bound(rows, |row| self.u32(S::ChildModule, row) < module);
         let hi = self.lower_bound(rows, |row| self.u32(S::ChildModule, row) <= module);
         lo..hi
     }
 
+    #[inline]
     pub fn child(&self, module: u32, name: &str, namespace: u8) -> Option<usize> {
         let range = self.children(module);
         let start = range.start + self.lower_bound(range.len(), |at| self.str(self.u32(S::ChildName, range.start + at)) < name);
@@ -321,7 +553,14 @@ impl<'a> Record<'a> {
             .find(|&row| self.u8(S::ChildFlags, row) & namespace != 0)
     }
 
+    #[inline]
     pub fn inherent_impls(&self, simple: u128) -> Range<usize> {
+        if let Some(idx) = self.index {
+            return match idx.inherent_impls.get(&simple) {
+                Some(&(lo, hi)) => lo as usize..hi as usize,
+                None => 0..0,
+            };
+        }
         let range = self.trait_impls(0);
         let key = |at: usize| self.u128(S::ImplSimple, self.u32(S::ImplOrder, range.start + at) as usize);
         let lo = range.start + self.lower_bound(range.len(), |at| key(at) < simple);
@@ -329,7 +568,18 @@ impl<'a> Record<'a> {
         lo..hi
     }
 
+    #[inline(always)]
     pub fn trait_impls(&self, trait_hash: u128) -> Range<usize> {
+        if let Some(idx) = self.index {
+            let mask = trait_bloom_mask(trait_hash);
+            if (idx.trait_bloom & mask) != mask {
+                return 0..0;
+            }
+            return match idx.trait_impls.get(&trait_hash) {
+                Some(&(lo, hi)) => lo as usize..hi as usize,
+                None => 0..0,
+            };
+        }
         let rows = self.rows(S::ImplOrder);
         let key = |at: usize| {
             let trait_def = self.u32(S::ImplTrait, self.u32(S::ImplOrder, at) as usize);
@@ -340,23 +590,28 @@ impl<'a> Record<'a> {
         lo..hi
     }
 
+    #[inline(always)]
     pub fn ty_kind(&self, ty: u32) -> schema::Ty {
         schema::Ty::from_u8(self.u8(S::TyKind, ty as usize)).expect("a type kind")
     }
 
+    #[inline(always)]
     pub fn ty_ops(&self, ty: u32) -> [u32; 3] {
         let row = ty as usize;
         [self.u32(S::TyA, row), self.u32(S::TyB, row), self.u32(S::TyC, row)]
     }
 
+    #[inline(always)]
     pub fn ty_list(&self, ty: u32) -> u32 {
         self.u32(S::TyList, ty as usize)
     }
 
+    #[inline(always)]
     pub fn ty_hash(&self, ty: u32) -> u128 {
         self.u128(S::TyHash, ty as usize)
     }
 
+    #[inline]
     pub fn child_prim(&self, module: u32, name: &str) -> Option<u8> {
         let row = self.child(module, name, schema::CHILD_NS_TYPE)?;
         if self.u32(S::ChildRes, row) != NONE {
@@ -371,6 +626,7 @@ impl<'a> Record<'a> {
             .filter(move |&row| self.u8(S::ChildFlags, row) & schema::CHILD_REEXPORT != 0)
     }
 
+    #[inline]
     pub fn const_value(&self, def: u32) -> Option<u32> {
         let kind = self.def_kind(def);
         if kind != schema::DefKind::Const as u8 && kind != schema::DefKind::AssocConst as u8 {
@@ -380,6 +636,7 @@ impl<'a> Record<'a> {
         (extra != NONE).then_some(extra)
     }
 
+    #[inline]
     pub fn layout_for_ty(&self, ty_id: u32) -> Option<usize> {
         (0..self.rows(S::LayTy)).find(|&row| self.u32(S::LayTy, row) == ty_id)
     }
@@ -442,6 +699,7 @@ impl<'a> Record<'a> {
         stats
     }
 
+    #[inline(always)]
     pub fn none() -> u32 {
         NONE
     }

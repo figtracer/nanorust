@@ -700,7 +700,7 @@ pub fn sample_instruction(rng: &mut Rng, labels: &[Label]) -> Inst {
                 imm: rng.below(256) as u8,
             },
         },
-        64 => match rng.below(6) {
+        64 => match rng.below(8) {
             0 => Inst::VexShiftImm {
                 op: rng.pick(&VEX_SHIFT_IMM_OPS),
                 wide: rng.chance(1, 2),
@@ -733,6 +733,42 @@ pub fn sample_instruction(rng: &mut Rng, labels: &[Label]) -> Inst {
             4 => Inst::VexLoadXmm {
                 dst: xmm(rng),
                 src: mem(rng),
+            },
+            5 => Inst::VexFma {
+                kind: rng.pick(&[
+                    crate::inst::VexFmaKind::Fmadd213,
+                    crate::inst::VexFmaKind::Fmsub213,
+                    crate::inst::VexFmaKind::Fnmadd213,
+                    crate::inst::VexFmaKind::Fnmsub213,
+                    crate::inst::VexFmaKind::Fmadd231,
+                    crate::inst::VexFmaKind::Fmsub231,
+                    crate::inst::VexFmaKind::Fnmadd231,
+                    crate::inst::VexFmaKind::Fnmsub231,
+                ]),
+                wide: rng.chance(1, 2),
+                precision,
+                scalar: rng.chance(1, 2),
+                dst: xmm(rng),
+                src1: xmm(rng),
+                src2: xmm(rng),
+            },
+            6 => Inst::VexFmaMem {
+                kind: rng.pick(&[
+                    crate::inst::VexFmaKind::Fmadd213,
+                    crate::inst::VexFmaKind::Fmsub213,
+                    crate::inst::VexFmaKind::Fnmadd213,
+                    crate::inst::VexFmaKind::Fnmsub213,
+                    crate::inst::VexFmaKind::Fmadd231,
+                    crate::inst::VexFmaKind::Fmsub231,
+                    crate::inst::VexFmaKind::Fnmadd231,
+                    crate::inst::VexFmaKind::Fnmsub231,
+                ]),
+                wide: rng.chance(1, 2),
+                precision,
+                scalar: rng.chance(1, 2),
+                dst: xmm(rng),
+                src1: xmm(rng),
+                src2: mem(rng),
             },
             _ => Inst::VexStoreXmm {
                 dst: mem(rng),

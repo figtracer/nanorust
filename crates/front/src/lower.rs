@@ -3000,6 +3000,7 @@ impl<'a> Lower<'a> {
             K::Tuple => Ok((lay, self.world.tys.args_small(ty))),
             K::Adt => {
                 let def = self.world.tys.a(ty);
+                self.world.load_adt(def);
                 let args = self.world.tys.args_small(ty);
                 let (fields_def, variant_lay) = if self.world.kind(def) == DefKind::Enum {
                     let index = self
@@ -5373,6 +5374,29 @@ impl<'a> Lower<'a> {
         Ok(self.b.data_addr(id, 0))
     }
 
+    fn has_rust_alloc_import(&self) -> bool {
+        self.ctx.imports.contains_key("__rust_alloc")
+            || self.world.panic_symbols.contains_key("__rust_alloc")
+            || self.sysroot_runtime_symbol("__rust_alloc").is_some()
+    }
+
+    fn std_call_blocked_by_missing_alloc(&self, def: u32) -> bool {
+        if self.has_rust_alloc_import() {
+            return false;
+        }
+        matches!(self.world.name(def), "make_mut")
+    }
+
+    fn std_method_blocked_by_missing_alloc(&self, def: u32) -> bool {
+        if self.has_rust_alloc_import() {
+            return false;
+        }
+        matches!(
+            self.world.name(def),
+            "resize_with" | "split_off" | "dedup_by_key" | "make_mut" | "reserve" | "reserve_exact" | "entry"
+        )
+    }
+
     fn import(&mut self, name: &str, params: &[Type]) -> R<FuncId> {
         if let Some(id) = self.ctx.imports.get(name) {
             return Ok(*id);
@@ -5626,7 +5650,9 @@ impl<'a> Lower<'a> {
             {
                 return Ok(val);
             }
-            if let Some(val) = self.try_lower_std_call(def, &values, ty, expr)? {
+            if !self.std_call_blocked_by_missing_alloc(def)
+                && let Some(val) = self.try_lower_std_call(def, &values, ty, expr)?
+            {
                 return Ok(val);
             }
             if op == "!=" && self.is_default_external_ne(def, args) {
@@ -6217,7 +6243,9 @@ impl<'a> Lower<'a> {
                     Some(v) => v,
                     None => &vbuf[..vlen],
                 };
-                if let Some(val) = self.try_lower_std_call(def, values, ty, expr)? {
+                if !self.std_call_blocked_by_missing_alloc(def)
+                    && let Some(val) = self.try_lower_std_call(def, values, ty, expr)?
+                {
                     return Ok(val);
                 }
                 if let Some(val) = self.try_vec_or_string_ctor(def, values, ty, expr)? {
@@ -8241,7 +8269,9 @@ impl<'a> Lower<'a> {
         if let Some(val) = self.try_vec_or_string_method(def, &values, ty)? {
             return Ok(val);
         }
-        if let Some(val) = self.try_lower_std_method(def, &values, ty, expr)? {
+        if !self.std_method_blocked_by_missing_alloc(def)
+            && let Some(val) = self.try_lower_std_method(def, &values, ty, expr)?
+        {
             return Ok(val);
         }
         if values.len() == 1 && self.is_clone_trait_method(def) && self.world.tys.kind(values[0].1).is_ref() {

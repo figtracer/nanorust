@@ -1179,6 +1179,11 @@ fn run_with(module: Option<&nanorust_ir::Module>, body: &mut Body, noalias: &[Op
         edges_valid = false;
         remove_unreachable(body);
     }
+    if !repair && allow_thread && fold_switch_to_branchless(body, &mut sc, &mut edges_valid) {
+        changed = true;
+        edges_valid = false;
+        remove_unreachable(body);
+    }
     let _ = edges_valid;
     if dedup_cold_traps(body, &mut sc) {
         changed = true;
@@ -2020,10 +2025,24 @@ fn selects_ok(body: &Body, cond: Value, a: &[Value], b: &[Value], allow_any_sing
             last_pair = Some((va, vb));
         }
     }
+    let cond_is_ord = matches!(
+        crate::util::def_data(body, cond),
+        Some(InstData::Icmp {
+            cond: IntCC::Ult | IntCC::Ule | IntCC::Ugt | IntCC::Uge | IntCC::Slt | IntCC::Sle | IntCC::Sgt | IntCC::Sge,
+            ..
+        })
+    );
+    let two_way_ok = diffs == 2
+        && allow_any_single
+        && (all_const
+            || (cond_is_ord
+                && a.iter()
+                    .zip(b)
+                    .all(|(&va, &vb)| va == vb || body.value_type(va).is_int() || body.value_type(va) == Type::Ptr)));
     match (diffs, last_pair) {
         (0, _) => true,
         (1, Some((va, vb))) => allow_any_single || is_min_max_select(body, cond, va, vb),
-        (2, _) => allow_any_single && all_const,
+        (2, _) => two_way_ok,
         _ => false,
     }
 }
@@ -4605,6 +4624,584 @@ pub fn fold_unreachable_branches(body: &mut Body) -> bool {
             }
             _ => {}
         }
+    }
+    changed
+}
+
+fn switch_arm_is_pure_const_or_inc(body: &Body, arm: Block) -> bool {
+    let insts = &body.blocks[arm.index()].insts;
+    if insts.is_empty() || insts.len() - 1 > 4 {
+        return false;
+    }
+    for &inst in &insts[..insts.len() - 1] {
+        let ok = matches!(
+            body.insts[inst.index()],
+            InstData::Iconst { .. }
+                | InstData::Binary {
+                    op: BinaryOp::Iadd | BinaryOp::Isub | BinaryOp::Bor | BinaryOp::Band | BinaryOp::Bxor,
+                    ..
+                }
+                | InstData::Cast { .. }
+        );
+        if !ok {
+            return false;
+        }
+    }
+    matches!(body.insts[insts[insts.len() - 1].index()], InstData::Jump { .. })
+}
+
+fn value_is_inc_one(body: &Body, v: Value, base: Value) -> bool {
+    let v = body.resolve(v);
+    let base = body.resolve(base);
+    match crate::util::def_data(body, v) {
+        Some(InstData::Binary {
+            op: BinaryOp::Iadd,
+            args: [a, b],
+        }) => {
+            let a = body.resolve(a);
+            let b = body.resolve(b);
+            (a == base && iconst_of(body, b) == Some(1)) || (b == base && iconst_of(body, a) == Some(1))
+        }
+        _ => false,
+    }
+}
+
+fn emit_case_bitmask_hit(body: &mut Body, block: Block, arg: Value, arg64: Value, cases: &[u128]) -> Value {
+    let arg_ty = body.value_type(arg);
+    if cases.len() == 1 {
+        let k = body.append_inst(block, InstData::Iconst { ty: arg_ty, imm: cases[0] }, &[arg_ty]);
+        let kv = body.inst_results(k)[0];
+        let c = body.append_inst(
+            block,
+            InstData::Icmp {
+                cond: IntCC::Eq,
+                args: [arg, kv],
+            },
+            &[Type::I8],
+        );
+        return body.inst_results(c)[0];
+    }
+    if cases.len() == 2 {
+        let k0 = body.append_inst(block, InstData::Iconst { ty: arg_ty, imm: cases[0] }, &[arg_ty]);
+        let c0 = body.append_inst(
+            block,
+            InstData::Icmp {
+                cond: IntCC::Eq,
+                args: [arg, body.inst_results(k0)[0]],
+            },
+            &[Type::I8],
+        );
+        let k1 = body.append_inst(block, InstData::Iconst { ty: arg_ty, imm: cases[1] }, &[arg_ty]);
+        let c1 = body.append_inst(
+            block,
+            InstData::Icmp {
+                cond: IntCC::Eq,
+                args: [arg, body.inst_results(k1)[0]],
+            },
+            &[Type::I8],
+        );
+        let r = body.append_inst(
+            block,
+            InstData::Binary {
+                op: BinaryOp::Bor,
+                args: [body.inst_results(c0)[0], body.inst_results(c1)[0]],
+            },
+            &[Type::I8],
+        );
+        return body.inst_results(r)[0];
+    }
+    let ulow = cases[0];
+    let uhigh = cases[cases.len() - 1];
+    let (base_off, span) = if uhigh < 64 { (0u128, uhigh + 1) } else { (ulow, uhigh - ulow + 1) };
+    let u = if base_off == 0 {
+        arg64
+    } else {
+        let lo_k = body.append_inst(
+            block,
+            InstData::Iconst {
+                ty: Type::I64,
+                imm: base_off,
+            },
+            &[Type::I64],
+        );
+        let sub = body.append_inst(
+            block,
+            InstData::Binary {
+                op: BinaryOp::Isub,
+                args: [arg64, body.inst_results(lo_k)[0]],
+            },
+            &[Type::I64],
+        );
+        body.inst_results(sub)[0]
+    };
+    let max_k = body.append_inst(
+        block,
+        InstData::Iconst {
+            ty: Type::I64,
+            imm: span - 1,
+        },
+        &[Type::I64],
+    );
+    let in_r = body.append_inst(
+        block,
+        InstData::Icmp {
+            cond: IntCC::Ule,
+            args: [u, body.inst_results(max_k)[0]],
+        },
+        &[Type::I8],
+    );
+    let in_r = body.inst_results(in_r)[0];
+    let one64 = body.append_inst(block, InstData::Iconst { ty: Type::I64, imm: 1 }, &[Type::I64]);
+    let one64 = body.inst_results(one64)[0];
+    let bit = if span <= 64 {
+        let mut mask = 0u64;
+        for &c in cases {
+            mask |= 1u64 << ((c - base_off) as u32);
+        }
+        let mk = body.append_inst(
+            block,
+            InstData::Iconst {
+                ty: Type::I64,
+                imm: u128::from(mask),
+            },
+            &[Type::I64],
+        );
+        let sh = body.append_inst(
+            block,
+            InstData::Binary {
+                op: BinaryOp::Ushr,
+                args: [body.inst_results(mk)[0], u],
+            },
+            &[Type::I64],
+        );
+        let b = body.append_inst(
+            block,
+            InstData::Binary {
+                op: BinaryOp::Band,
+                args: [body.inst_results(sh)[0], one64],
+            },
+            &[Type::I64],
+        );
+        body.inst_results(b)[0]
+    } else {
+        let mut mask_lo = 0u64;
+        let mut mask_hi = 0u64;
+        for &c in cases {
+            let bit_idx = (c - base_off) as u32;
+            if bit_idx < 64 {
+                mask_lo |= 1u64 << bit_idx;
+            } else {
+                mask_hi |= 1u64 << (bit_idx - 64);
+            }
+        }
+        let k64 = body.append_inst(block, InstData::Iconst { ty: Type::I64, imm: 64 }, &[Type::I64]);
+        let is_lo = body.append_inst(
+            block,
+            InstData::Icmp {
+                cond: IntCC::Ult,
+                args: [u, body.inst_results(k64)[0]],
+            },
+            &[Type::I8],
+        );
+        let mlo = body.append_inst(
+            block,
+            InstData::Iconst {
+                ty: Type::I64,
+                imm: u128::from(mask_lo),
+            },
+            &[Type::I64],
+        );
+        let mhi = body.append_inst(
+            block,
+            InstData::Iconst {
+                ty: Type::I64,
+                imm: u128::from(mask_hi),
+            },
+            &[Type::I64],
+        );
+        let word = body.append_inst(
+            block,
+            InstData::Select {
+                args: [body.inst_results(is_lo)[0], body.inst_results(mlo)[0], body.inst_results(mhi)[0]],
+            },
+            &[Type::I64],
+        );
+        let k63 = body.append_inst(block, InstData::Iconst { ty: Type::I64, imm: 63 }, &[Type::I64]);
+        let sh_amt = body.append_inst(
+            block,
+            InstData::Binary {
+                op: BinaryOp::Band,
+                args: [u, body.inst_results(k63)[0]],
+            },
+            &[Type::I64],
+        );
+        let sh = body.append_inst(
+            block,
+            InstData::Binary {
+                op: BinaryOp::Ushr,
+                args: [body.inst_results(word)[0], body.inst_results(sh_amt)[0]],
+            },
+            &[Type::I64],
+        );
+        let b = body.append_inst(
+            block,
+            InstData::Binary {
+                op: BinaryOp::Band,
+                args: [body.inst_results(sh)[0], one64],
+            },
+            &[Type::I64],
+        );
+        body.inst_results(b)[0]
+    };
+    let bit8 = body.append_inst(
+        block,
+        InstData::Cast {
+            op: CastOp::Trunc,
+            to: Type::I8,
+            arg: bit,
+        },
+        &[Type::I8],
+    );
+    let hit = body.append_inst(
+        block,
+        InstData::Binary {
+            op: BinaryOp::Band,
+            args: [in_r, body.inst_results(bit8)[0]],
+        },
+        &[Type::I8],
+    );
+    body.inst_results(hit)[0]
+}
+
+fn fold_switch_to_branchless(body: &mut Body, sc: &mut CfgOptScratch, edges_valid: &mut bool) -> bool {
+    if body.layout.len() <= 2 {
+        return false;
+    }
+    let has_switch = body.layout.iter().any(|&b| {
+        body.terminator(b)
+            .is_some_and(|t| matches!(body.insts[t.index()], InstData::Switch { .. }))
+    });
+    if !has_switch {
+        return false;
+    }
+    if !*edges_valid {
+        fill_edge_counts(body, &mut sc.edges_in);
+        *edges_valid = true;
+    }
+    let entry = body.entry();
+    sc.consumed.clear();
+    sc.consumed.resize(body.blocks.len(), false);
+    sc.layout_buf.clear();
+    sc.layout_buf.extend_from_slice(&body.layout);
+    let mut changed = false;
+    let mut any_removed = false;
+
+    for i in 0..sc.layout_buf.len() {
+        let block = sc.layout_buf[i];
+        if sc.consumed[block.index()] || body.blocks[block.index()].cold {
+            continue;
+        }
+        let Some(term) = body.terminator(block) else {
+            continue;
+        };
+        let InstData::Switch { arg, table } = body.insts[term.index()] else {
+            continue;
+        };
+        let arg = body.resolve(arg);
+        let arg_ty = body.value_type(arg);
+        if !matches!(arg_ty, Type::I16 | Type::I32 | Type::I64) {
+            continue;
+        }
+        let default_call = body.jump_tables[table.index()].default;
+        let cases_raw = body.jump_tables[table.index()].cases.clone();
+        if cases_raw.len() < 4 {
+            continue;
+        }
+        let mut groups: Vec<(BlockCall, Vec<u128>)> = Vec::new();
+        for (c, call) in cases_raw {
+            if same_block_call(body, call, default_call) {
+                continue;
+            }
+            if let Some((_, list)) = groups.iter_mut().find(|(gcall, _)| same_block_call(body, *gcall, call)) {
+                list.push(c);
+            } else {
+                groups.push((call, vec![c]));
+            }
+        }
+        if groups.is_empty() || groups.len() > 4 {
+            continue;
+        }
+        let mut spans_ok = true;
+        let mut has_multi_case = false;
+        for (_, list) in &mut groups {
+            list.sort_unstable();
+            list.dedup();
+            if list.len() >= 3 {
+                has_multi_case = true;
+            }
+            let ulow = list[0];
+            let uhigh = list[list.len() - 1];
+            if ulow > u64::MAX as u128 || uhigh - ulow >= 128 {
+                spans_ok = false;
+                break;
+            }
+        }
+        if !spans_ok || !has_multi_case {
+            continue;
+        }
+
+        let mut switch_in: std::collections::BTreeMap<Block, usize> = std::collections::BTreeMap::new();
+        *switch_in.entry(body.block_call(default_call).block).or_insert(0) += 1;
+        for &(c_call, ref list) in &groups {
+            *switch_in.entry(body.block_call(c_call).block).or_insert(0) += list.len();
+        }
+
+        let resolve_target = |call: BlockCall| -> Option<(Block, Vec<Value>, Option<Block>)> {
+            let bc = body.block_call(call);
+            let tb = bc.block;
+            let args = body.list(bc.args);
+            if args.is_empty()
+                && tb != entry
+                && tb != block
+                && !sc.consumed[tb.index()]
+                && !body.blocks[tb.index()].cold
+                && !body.blocks[tb.index()].catch
+                && body.blocks[tb.index()].params.is_empty()
+                && switch_in.get(&tb).copied().unwrap_or(0) == sc.edges_in[tb.index()]
+                && switch_arm_is_pure_const_or_inc(body, tb)
+            {
+                let arm_term = body.terminator(tb)?;
+                let InstData::Jump { dest } = body.insts[arm_term.index()] else {
+                    return None;
+                };
+                let mc = body.block_call(dest);
+                return Some((mc.block, body.list(mc.args).to_vec(), Some(tb)));
+            }
+            Some((tb, args.to_vec(), None))
+        };
+
+        let Some((def_merge, def_args, def_arm)) = resolve_target(default_call) else {
+            continue;
+        };
+        let mut resolved_groups: Vec<(Vec<u128>, Vec<Value>, Option<Block>)> = Vec::with_capacity(groups.len());
+        let mut merge_ok = def_merge != block && !body.blocks[def_merge.index()].cold;
+        if merge_ok {
+            for (gcall, list) in &groups {
+                let Some((gm, gargs, garm)) = resolve_target(*gcall) else {
+                    merge_ok = false;
+                    break;
+                };
+                if gm != def_merge || gargs.len() != def_args.len() {
+                    merge_ok = false;
+                    break;
+                }
+                resolved_groups.push((list.clone(), gargs, garm));
+            }
+        }
+        if !merge_ok || def_args.is_empty() {
+            continue;
+        }
+
+        let mut arm_blocks: Vec<Block> = Vec::new();
+        if let Some(ab) = def_arm {
+            arm_blocks.push(ab);
+        }
+        for (_, _, ab) in &resolved_groups {
+            if let Some(ab) = *ab
+                && !arm_blocks.contains(&ab)
+            {
+                arm_blocks.push(ab);
+            }
+        }
+        if !arm_blocks.is_empty() {
+            values_used_elsewhere_into(body, &arm_blocks, &mut sc.used_elsewhere, &mut sc.val_owner);
+            if arm_blocks.iter().any(|&ab| sc.used_elsewhere[ab.index()]) {
+                continue;
+            }
+        }
+
+        let is_defined_in_arm = |body: &Body, v: Value| -> bool {
+            let v = body.resolve(v);
+            match body.values[v.index()].def {
+                nanorust_ir::ValueDef::Result(inst, _) => arm_blocks.iter().any(|&ab| body.blocks[ab.index()].insts.contains(&inst)),
+                nanorust_ir::ValueDef::Param(b, _) => arm_blocks.contains(&b),
+                _ => false,
+            }
+        };
+
+        enum ParamKind {
+            Same(Value),
+            IncOne { base: Value, groups: Vec<usize> },
+            Select { default_v: Value, updates: Vec<(usize, Value)> },
+        }
+
+        let mut param_plans: Vec<ParamKind> = Vec::with_capacity(def_args.len());
+        let mut diff_count = 0usize;
+        let mut plans_ok = true;
+        for (pi, &dv_raw) in def_args.iter().enumerate() {
+            let dv = body.resolve(dv_raw);
+            let ty = body.value_type(dv);
+            let mut diffs: Vec<(usize, Value)> = Vec::new();
+            for (gi, (_, gargs, _)) in resolved_groups.iter().enumerate() {
+                let gv = body.resolve(gargs[pi]);
+                if gv != dv {
+                    diffs.push((gi, gv));
+                }
+            }
+            if diffs.is_empty() {
+                if is_defined_in_arm(body, dv) {
+                    plans_ok = false;
+                    break;
+                }
+                param_plans.push(ParamKind::Same(dv));
+                continue;
+            }
+            diff_count += 1;
+            if diff_count > 5 || !(ty.is_int() || ty == Type::Ptr) || ty == Type::I128 {
+                plans_ok = false;
+                break;
+            }
+            if !is_defined_in_arm(body, dv) && diffs.iter().all(|&(_, gv)| value_is_inc_one(body, gv, dv)) {
+                param_plans.push(ParamKind::IncOne {
+                    base: dv,
+                    groups: diffs.into_iter().map(|(gi, _)| gi).collect(),
+                });
+                continue;
+            }
+            let dv_val = if is_defined_in_arm(body, dv) {
+                if iconst_of(body, dv).is_some() {
+                    dv
+                } else {
+                    plans_ok = false;
+                    break;
+                }
+            } else {
+                dv
+            };
+            let all_ok = diffs
+                .iter()
+                .all(|&(_, gv)| !is_defined_in_arm(body, gv) || iconst_of(body, gv).is_some());
+            if !all_ok {
+                plans_ok = false;
+                break;
+            }
+            param_plans.push(ParamKind::Select {
+                default_v: dv_val,
+                updates: diffs,
+            });
+        }
+        if !plans_ok || diff_count == 0 {
+            continue;
+        }
+
+        let _saved_term = body.blocks[block.index()].insts.pop().expect("switch terminator");
+        let arg64 = if arg_ty == Type::I64 {
+            arg
+        } else {
+            let z = body.append_inst(
+                block,
+                InstData::Cast {
+                    op: CastOp::Zext,
+                    to: Type::I64,
+                    arg,
+                },
+                &[Type::I64],
+            );
+            body.inst_results(z)[0]
+        };
+        let mut hits: Vec<Value> = Vec::with_capacity(resolved_groups.len());
+        for (list, _, _) in &resolved_groups {
+            hits.push(emit_case_bitmask_hit(body, block, arg, arg64, list));
+        }
+
+        let materialize_in_block = |body: &mut Body, v: Value, ty: Type| -> Value {
+            if is_defined_in_arm(body, v) {
+                let k = iconst_of(body, v).expect("checked const");
+                let ki = body.append_inst(block, InstData::Iconst { ty, imm: k }, &[ty]);
+                body.inst_results(ki)[0]
+            } else {
+                v
+            }
+        };
+
+        let mut new_args: Vec<Value> = Vec::with_capacity(def_args.len());
+        for (pi, plan) in param_plans.into_iter().enumerate() {
+            let ty = body.value_type(def_args[pi]);
+            match plan {
+                ParamKind::Same(v) => new_args.push(v),
+                ParamKind::IncOne { base, groups: gidxs } => {
+                    let mut h = hits[gidxs[0]];
+                    for &gi in &gidxs[1..] {
+                        let o = body.append_inst(
+                            block,
+                            InstData::Binary {
+                                op: BinaryOp::Bor,
+                                args: [h, hits[gi]],
+                            },
+                            &[Type::I8],
+                        );
+                        h = body.inst_results(o)[0];
+                    }
+                    let delta = if ty == Type::I8 {
+                        h
+                    } else {
+                        let z = body.append_inst(
+                            block,
+                            InstData::Cast {
+                                op: CastOp::Zext,
+                                to: ty,
+                                arg: h,
+                            },
+                            &[ty],
+                        );
+                        body.inst_results(z)[0]
+                    };
+                    let sum = body.append_inst(
+                        block,
+                        InstData::Binary {
+                            op: BinaryOp::Iadd,
+                            args: [base, delta],
+                        },
+                        &[ty],
+                    );
+                    new_args.push(body.inst_results(sum)[0]);
+                }
+                ParamKind::Select { default_v, updates } => {
+                    if updates.len() == 1
+                        && ty == Type::I8
+                        && iconst_of(body, default_v) == Some(0)
+                        && iconst_of(body, updates[0].1) == Some(1)
+                    {
+                        new_args.push(hits[updates[0].0]);
+                    } else {
+                        let mut cur = materialize_in_block(body, default_v, ty);
+                        for (gi, gv) in updates {
+                            let val = materialize_in_block(body, gv, ty);
+                            let sel = body.append_inst(
+                                block,
+                                InstData::Select {
+                                    args: [hits[gi], val, cur],
+                                },
+                                &[ty],
+                            );
+                            cur = body.inst_results(sel)[0];
+                        }
+                        new_args.push(cur);
+                    }
+                }
+            }
+        }
+        let dest = body.make_block_call(def_merge, &new_args);
+        body.append_inst(block, InstData::Jump { dest }, &[]);
+        for ab in arm_blocks {
+            sc.consumed[ab.index()] = true;
+            clear_block_inline(body, ab);
+            any_removed = true;
+        }
+        changed = true;
+    }
+    if any_removed {
+        *edges_valid = false;
     }
     changed
 }

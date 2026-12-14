@@ -576,8 +576,8 @@ pub struct VerdictEnv {
 impl VerdictEnv {
     pub fn new(world: &World, local_defs_end: u32) -> Self {
         let end = (local_defs_end as usize).min(world.def_kind.len());
-        let mut path_to_def: FastMap<String, u32> = FastMap::default();
-        let mut impl_items_by_impl: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+        let mut path_to_def: FastMap<String, u32> = FastMap::with_capacity_and_hasher(end, Default::default());
+        let mut impl_items_by_impl: FastMap<u32, Vec<u32>> = FastMap::default();
         for def in 0..world.def_kind.len() as u32 {
             if def < end as u32 || !world.def_hash.contains_key(&def) {
                 let path = world.path(def);
@@ -615,11 +615,11 @@ impl VerdictEnv {
             }
             hash_bounds_for(world, def, &mut h);
             if let Some(items) = impl_items_by_impl.get(&def) {
-                let mut item_hashes: Vec<(String, u128)> = Vec::with_capacity(items.len());
+                let mut item_hashes: Vec<(&str, u128)> = Vec::with_capacity(items.len());
                 for &item in items {
                     let mut ih = Hasher128::new();
-                    let name = world.name(item).to_string();
-                    ih.mix_str(&name);
+                    let name = world.name(item);
+                    ih.mix_str(name);
                     ih.mix_u8(world.def_kind[item as usize] as u8);
                     ih.mix_u32(world.def_params[item as usize]);
                     ih.mix_u8(u8::from(world.def_has_self[item as usize]));
@@ -631,10 +631,10 @@ impl VerdictEnv {
                     }
                     item_hashes.push((name, ih.finish().0));
                 }
-                item_hashes.sort();
+                item_hashes.sort_unstable();
                 h.mix_u32(item_hashes.len() as u32);
                 for (name, dig) in item_hashes {
-                    h.mix_str(&name);
+                    h.mix_str(name);
                     h.mix_u128(dig);
                 }
             }
@@ -795,7 +795,7 @@ pub fn compute_body_digest(world: &World, items: &Items, def: u32) -> Option<Rea
     let tok_lo = src.lo(node);
     let tok_hi = src.hi(node);
     let mut h = Hasher128::new();
-    h.mix_str(&world.path(def));
+    h.mix_str(&world.path_small(def));
     h.mix_u8(world.def_kind[def as usize] as u8);
     h.mix_u32(world.def_params[def as usize]);
     h.mix_u8(u8::from(world.def_has_self[def as usize]));
@@ -845,10 +845,10 @@ pub fn compute_scope_digest(world: &World, items: &Items, env: &VerdictEnv, def:
     let module = crate::collect::module_of(world, def);
     let mut h = Hasher128::new();
     h.mix_u128(env.impls_header_digest.0);
-    h.mix_str(&world.path(module));
+    h.mix_str(&world.path_small(module));
     let tok_lo = src.lo(node);
     let tok_hi = src.hi(node);
-    let mut idents: Vec<&str> = Vec::new();
+    let mut idents: Vec<&str> = Vec::with_capacity(((tok_hi - tok_lo) / 4) as usize);
     for tok in tok_lo..tok_hi {
         if src.tok(tok) == T::Ident {
             idents.push(src.text(tok));

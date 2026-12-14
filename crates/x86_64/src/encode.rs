@@ -1246,8 +1246,47 @@ impl Encoder {
                     (VexFmaKind::Fnmadd213, true) => 0xad,
                     (VexFmaKind::Fnmsub213, false) => 0xae,
                     (VexFmaKind::Fnmsub213, true) => 0xaf,
+                    (VexFmaKind::Fmadd231, false) => 0xb8,
+                    (VexFmaKind::Fmadd231, true) => 0xb9,
+                    (VexFmaKind::Fmsub231, false) => 0xba,
+                    (VexFmaKind::Fmsub231, true) => 0xbb,
+                    (VexFmaKind::Fnmadd231, false) => 0xbc,
+                    (VexFmaKind::Fnmadd231, true) => 0xbd,
+                    (VexFmaKind::Fnmsub231, false) => 0xbe,
+                    (VexFmaKind::Fnmsub231, true) => 0xbf,
                 };
                 self.vex3_rr(2, 1, w, l, opcode, dst.number(), src1.number(), src2.number());
+            }
+            Inst::VexFmaMem {
+                kind,
+                wide,
+                precision,
+                scalar,
+                dst,
+                src1,
+                src2,
+            } => {
+                let w = precision == Precision::F64;
+                let l = wide && !scalar;
+                let opcode = match (kind, scalar) {
+                    (VexFmaKind::Fmadd213, false) => 0xa8,
+                    (VexFmaKind::Fmadd213, true) => 0xa9,
+                    (VexFmaKind::Fmsub213, false) => 0xaa,
+                    (VexFmaKind::Fmsub213, true) => 0xab,
+                    (VexFmaKind::Fnmadd213, false) => 0xac,
+                    (VexFmaKind::Fnmadd213, true) => 0xad,
+                    (VexFmaKind::Fnmsub213, false) => 0xae,
+                    (VexFmaKind::Fnmsub213, true) => 0xaf,
+                    (VexFmaKind::Fmadd231, false) => 0xb8,
+                    (VexFmaKind::Fmadd231, true) => 0xb9,
+                    (VexFmaKind::Fmsub231, false) => 0xba,
+                    (VexFmaKind::Fmsub231, true) => 0xbb,
+                    (VexFmaKind::Fnmadd231, false) => 0xbc,
+                    (VexFmaKind::Fnmadd231, true) => 0xbd,
+                    (VexFmaKind::Fnmsub231, false) => 0xbe,
+                    (VexFmaKind::Fnmsub231, true) => 0xbf,
+                };
+                self.vex3_rm(2, 1, w, l, opcode, dst.number(), src1.number(), &src2);
             }
             Inst::VexLoadYmm { dst, src } => {
                 self.vex3_rm(1, 0, false, true, 0x10, dst.number(), 0, &src);

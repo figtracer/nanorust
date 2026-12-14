@@ -2179,7 +2179,33 @@ impl<'a> Cx<'a> {
                 let children = self.src.children(node);
                 let inner = self.lower_body_ty(children[0])?;
                 let len = children[1];
-                let Some(value) = crate::collect::eval_const_usize(self.world, self.items, self.t.file, self.tycx.module, len, 0) else {
+                let mut found_len = crate::collect::eval_const_usize(self.world, self.items, self.t.file, self.tycx.module, len, 0);
+                if found_len.is_none() && self.src.kind(len) == N::ExprPath {
+                    let pnode = self.src.children(len).first().copied().unwrap_or(len);
+                    let psegs = segments(&self.src, pnode);
+                    if psegs.len() == 1
+                        && let Some(sym) = self.world.syms.get(seg_name(&self.src, psegs[0]))
+                        && let Some(&(_, item)) = self.local_consts.iter().rev().find(|(s, _)| *s == sym)
+                        && let Some(&(_, crate::world::ConstVal::Int(v))) = self.t.body_consts.get(&item)
+                    {
+                        found_len = u32::try_from(v).ok();
+                    }
+                }
+                if found_len.is_none() {
+                    let mut budget = 50_000u32;
+                    let mut env: Vec<(String, crate::world::ConstVal)> = Vec::new();
+                    for &(lsym, litem) in &self.local_consts {
+                        if let Some((_, lval)) = self.t.body_consts.get(&litem) {
+                            env.push((self.world.syms.str(lsym).to_string(), lval.clone()));
+                        }
+                    }
+                    if let Some(crate::world::ConstVal::Int(v)) =
+                        self.eval_const_expr_ext(self.t.file, self.tycx.module, self.tycx.self_ty, len, &mut env, 0, &mut budget)
+                    {
+                        found_len = u32::try_from(v).ok();
+                    }
+                }
+                let Some(value) = found_len else {
                     return unsupported("array length that is not a literal", node);
                 };
                 Ok(self.world.tys.array(inner, value))
@@ -4731,6 +4757,18 @@ impl<'a> Cx<'a> {
         self.eval_const_expr_ext(file, module, self_ty, body, &mut env, depth + 1, budget)
     }
 
+    fn const_val_to_u128_in(world: &World, val: &crate::world::ConstVal) -> Option<u128> {
+        match val {
+            crate::world::ConstVal::Int(n) => Some(*n),
+            crate::world::ConstVal::Bool(b) => Some(u128::from(*b)),
+            crate::world::ConstVal::Char(c) => Some(*c as u128),
+            crate::world::ConstVal::Struct(def, fields) if fields.is_empty() && world.kind(*def) == DefKind::Variant => {
+                Some(world.def_discr[*def as usize])
+            }
+            _ => None,
+        }
+    }
+
     fn const_val_to_u128(val: &crate::world::ConstVal) -> Option<u128> {
         match val {
             crate::world::ConstVal::Int(n) => Some(*n),
@@ -4740,8 +4778,8 @@ impl<'a> Cx<'a> {
         }
     }
 
-    fn const_cast_val(val: crate::world::ConstVal, ty_name: &str) -> Option<crate::world::ConstVal> {
-        let n = Self::const_val_to_u128(&val)?;
+    fn const_cast_val(world: &World, val: crate::world::ConstVal, ty_name: &str) -> Option<crate::world::ConstVal> {
+        let n = Self::const_val_to_u128_in(world, &val)?;
         let out = match ty_name {
             "u8" => (n as u8) as u128,
             "u16" => (n as u16) as u128,
@@ -4944,7 +4982,7 @@ impl<'a> Cx<'a> {
                 let (&val_n, &ty_node) = (children.first()?, children.get(1)?);
                 let val = self.eval_const_expr_ext(file, module, self_ty, val_n, env, depth + 1, budget)?;
                 let ty_text = src.text(src.lo(ty_node));
-                if let Some(c) = Self::const_cast_val(val.clone(), ty_text) {
+                if let Some(c) = Self::const_cast_val(self.world, val.clone(), ty_text) {
                     return Some(c);
                 }
                 if src.kind(ty_node) == N::TyPath
@@ -4952,7 +4990,7 @@ impl<'a> Cx<'a> {
                 {
                     let segs = segments(&src, p);
                     if let Some(&last) = segs.last() {
-                        return Self::const_cast_val(val, seg_name(&src, last));
+                        return Self::const_cast_val(self.world, val, seg_name(&src, last));
                     }
                 }
                 None
@@ -4986,9 +5024,32 @@ impl<'a> Cx<'a> {
                 }
                 Some(crate::world::ConstVal::Tuple(elems))
             }
+            N::ExprRepeat => {
+                let children = src.children(node);
+                if children.len() != 2 {
+                    return None;
+                }
+                let val = self.eval_const_expr_ext(file, module, self_ty, children[0], env, depth + 1, budget)?;
+                let cnt_v = self.eval_const_expr_ext(file, module, self_ty, children[1], env, depth + 1, budget)?;
+                let count = Self::const_val_to_u128_in(self.world, &cnt_v)? as usize;
+                if count > 4096 {
+                    return None;
+                }
+                Some(crate::world::ConstVal::Array(vec![val; count]))
+            }
             N::ExprArray => {
+                let children = src.children(node);
+                if children.len() == 2 && src.tok(src.hi(children[0])) == T::Semi {
+                    let val = self.eval_const_expr_ext(file, module, self_ty, children[0], env, depth + 1, budget)?;
+                    let cnt_v = self.eval_const_expr_ext(file, module, self_ty, children[1], env, depth + 1, budget)?;
+                    let count = Self::const_val_to_u128_in(self.world, &cnt_v)? as usize;
+                    if count > 4096 {
+                        return None;
+                    }
+                    return Some(crate::world::ConstVal::Array(vec![val; count]));
+                }
                 let mut elems = Vec::new();
-                for c in src.children(node) {
+                for c in children {
                     elems.push(self.eval_const_expr_ext(file, module, self_ty, c, env, depth + 1, budget)?);
                 }
                 Some(crate::world::ConstVal::Array(elems))
@@ -5242,6 +5303,29 @@ impl<'a> Cx<'a> {
                 let children = src.children(node);
                 let lhs = children[0];
                 let rhs_v = self.eval_const_expr_ext(file, module, self_ty, children[1], env, depth + 1, budget)?;
+                if kind == N::ExprAssign && src.kind(lhs) == N::ExprIndex {
+                    let ic = src.children(lhs);
+                    let (&base_n, &idx_n) = (ic.first()?, ic.get(1)?);
+                    if src.kind(base_n) != N::ExprPath {
+                        return None;
+                    }
+                    let bpath = *src.children(base_n).first()?;
+                    let bsegs = segments(&src, bpath);
+                    if bsegs.len() != 1 {
+                        return None;
+                    }
+                    let bname = seg_name(&src, bsegs[0]);
+                    let idx_v = self.eval_const_expr_ext(file, module, self_ty, idx_n, env, depth + 1, budget)?;
+                    let idx = Self::const_val_to_u128_in(self.world, &idx_v)? as usize;
+                    let pos = env.iter().rposition(|(k, _)| k == bname)?;
+                    if let crate::world::ConstVal::Array(ref mut elems) = env[pos].1
+                        && idx < elems.len()
+                    {
+                        elems[idx] = rhs_v;
+                        return Some(crate::world::ConstVal::Tuple(Vec::new()));
+                    }
+                    return None;
+                }
                 if src.kind(lhs) != N::ExprPath {
                     return None;
                 }

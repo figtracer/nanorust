@@ -572,7 +572,34 @@ impl Builder {
         id
     }
 
+    pub fn clear(&mut self) {
+        for col in &mut self.cols {
+            col.clear();
+        }
+        self.str_slots.fill(EMPTY_SLOT);
+        self.str_count = 0;
+        self.list_slots.fill(EMPTY_SLOT);
+        self.list_count = 0;
+        self.defs.clear();
+        self.def_hashes.clear();
+        self.tys.clear();
+        self.ty_hashes.clear();
+        self.regions.clear();
+        self.region_hashes.clear();
+        self.consts.clear();
+        self.const_hashes.clear();
+        self.preds.clear();
+        self.pred_hashes.clear();
+        self.scalars.clear();
+        self.str("");
+        self.list(&[]);
+    }
+
     pub fn finish(mut self, krate: &str, stable_crate_id: u64, out: &mut Vec<u8>) {
+        self.finish_reusable(krate, stable_crate_id, out);
+    }
+
+    pub fn finish_reusable(&mut self, krate: &str, stable_crate_id: u64, out: &mut Vec<u8>) {
         let krate = self.str(krate);
         let mut by_hash: Vec<u32> = (0..self.def_hashes.len() as u32).collect();
         by_hash.sort_by_key(|&def| self.def_hashes[def as usize]);

@@ -4,7 +4,29 @@ use nanorust_front::program::ColdProgram;
 use nanorust_front::ty::{K, Ty};
 use nanorust_front::world::{DefKind, Encoding, NONE, Pass, Prim, Repr, Scalar, World};
 use nanorust_ir::{FastMap, FastSet, Linkage, ParamKind, Signature, Type};
+use std::cell::RefCell;
 use std::collections::BTreeMap;
+
+thread_local! {
+    static NRX_BUILDER_POOL: RefCell<Option<Builder>> = const { RefCell::new(None) };
+}
+
+fn take_nrx_builder() -> Builder {
+    NRX_BUILDER_POOL.with(|cell| {
+        if let Some(mut b) = cell.borrow_mut().take() {
+            b.clear();
+            b
+        } else {
+            Builder::new()
+        }
+    })
+}
+
+fn put_nrx_builder(b: Builder) {
+    NRX_BUILDER_POOL.with(|cell| {
+        *cell.borrow_mut() = Some(b);
+    });
+}
 
 pub fn emit_nrx(crate_name: &str, built: &mut ColdProgram) -> Vec<u8> {
     let mut out = Vec::new();
@@ -13,7 +35,7 @@ pub fn emit_nrx(crate_name: &str, built: &mut ColdProgram) -> Vec<u8> {
 }
 
 pub fn emit_nrx_into(crate_name: &str, built: &mut ColdProgram, out: &mut Vec<u8>) {
-    let mut b = Builder::new();
+    let mut b = take_nrx_builder();
     let world = &mut built.world;
     let total_defs = world.def_kind.len();
     let mut def_map = vec![NONE; total_defs];
@@ -57,8 +79,7 @@ pub fn emit_nrx_into(crate_name: &str, built: &mut ColdProgram, out: &mut Vec<u8
                 cold_fn_symbol(crate_name, world, def_u32, &[])
             };
             if emitted_symbols_pre.contains(symbol.as_str()) {
-                let parts: Vec<Ty> = world.tys.args_of(dty).to_vec();
-                for pty in parts {
+                for &pty in world.tys.args_of(dty) {
                     push_lay_ty(world, pty);
                 }
             }
@@ -107,8 +128,7 @@ pub fn emit_nrx_into(crate_name: &str, built: &mut ColdProgram, out: &mut Vec<u8
             }
             _ => {}
         }
-        let args: Vec<Ty> = world.tys.args_of(ty).to_vec();
-        for a in args {
+        for &a in world.tys.args_of(ty) {
             collect_foreign_in_ty(world, a, total_defs, seen_tys, out);
         }
     }
@@ -245,8 +265,25 @@ pub fn emit_nrx_into(crate_name: &str, built: &mut ColdProgram, out: &mut Vec<u8
             b.push_u32(S::GenParent, parent_gen);
             b.push_u8(S::GenFlags, 0);
             b.open(S::GenParamStart);
+            let mut tbuf = [0u8; 16];
             for i in 0..n_params {
-                let pname = b.str(&format!("T{i}"));
+                tbuf[0] = b'T';
+                let mut pos = tbuf.len();
+                let mut v = i;
+                if v == 0 {
+                    pos -= 1;
+                    tbuf[pos] = b'0';
+                } else {
+                    while v > 0 {
+                        pos -= 1;
+                        tbuf[pos] = b'0' + (v % 10) as u8;
+                        v /= 10;
+                    }
+                }
+                let digits = tbuf.len() - pos;
+                tbuf.copy_within(pos.., 1);
+                let pname_str = std::str::from_utf8(&tbuf[..1 + digits]).expect("ascii");
+                let pname = b.str(pname_str);
                 b.push_u32(S::ParamName, pname);
                 b.push_u8(S::ParamKind, schema::PARAM_TYPE);
                 b.push_u32(S::ParamIndex, i);
@@ -283,12 +320,13 @@ pub fn emit_nrx_into(crate_name: &str, built: &mut ColdProgram, out: &mut Vec<u8
         b.push_u32(S::AdtRepr, 0);
         b.open(S::AdtVariantStart);
 
-        let variants: Vec<u32> = if kind == DefKind::Enum {
-            world.def_variants[def].clone()
+        let single_variant = [def_u32];
+        let variants: &[u32] = if kind == DefKind::Enum {
+            &world.def_variants[def]
         } else {
-            vec![def_u32]
+            &single_variant
         };
-        for &vdef in &variants {
+        for &vdef in variants {
             let vidx = vdef as usize;
             let vrow = def_map[vidx];
             let vname = b.str(world.name(vdef));
@@ -304,8 +342,7 @@ pub fn emit_nrx_into(crate_name: &str, built: &mut ColdProgram, out: &mut Vec<u8
             b.push_u8(S::VarCtor, ctor);
             b.open(S::VarFieldStart);
 
-            let fields = world.def_fields[vidx].clone();
-            for field in fields {
+            for field in &world.def_fields[vidx] {
                 let fname = b.str(world.syms.str(field.name));
                 let fdef_row = if field.def != NONE && (field.def as usize) < def_map.len() {
                     def_map[field.def as usize]
@@ -362,20 +399,21 @@ pub fn emit_nrx_into(crate_name: &str, built: &mut ColdProgram, out: &mut Vec<u8
         assoc_rows.insert(def_u32, arow);
     }
 
+    let mut items_buf: Vec<u32> = Vec::new();
     for (def, &def_row) in def_map.iter().enumerate() {
         let def_u32 = def as u32;
         if world.ext.def_src.contains_key(&def_u32) || world.kind(def_u32) != DefKind::Trait {
             continue;
         }
-        let mut items = Vec::new();
+        items_buf.clear();
         if let Some(kids) = children_by_parent.get(&def_u32) {
             for &kid in kids {
                 if let Some(&arow) = assoc_rows.get(&kid) {
-                    items.push(arow);
+                    items_buf.push(arow);
                 }
             }
         }
-        let assoc_list = b.list(&items);
+        let assoc_list = b.list(&items_buf);
         let trow = b.rows(S::TraitDef);
         b.push_u32(S::TraitDef, def_row);
         b.push_u32(S::TraitFlags, 0);
@@ -383,6 +421,7 @@ pub fn emit_nrx_into(crate_name: &str, built: &mut ColdProgram, out: &mut Vec<u8
         b.set(S::DefExtra, def_row, trow as u128);
     }
 
+    let mut arg_ids_buf: Vec<u32> = Vec::new();
     for def in 0..total_defs {
         let def_u32 = def as u32;
         if world.ext.def_src.contains_key(&def_u32) || world.kind(def_u32) != DefKind::Impl {
@@ -392,32 +431,32 @@ pub fn emit_nrx_into(crate_name: &str, built: &mut ColdProgram, out: &mut Vec<u8
             continue;
         };
         let self_ety = export_ty(world, &mut b, &def_map, erased_region, self_ty, &mut ty_memo);
-        let (trait_row, trait_list) = if let Some((tdef, targs)) = world.impl_trait.get(&def_u32).cloned() {
-            let trow = if (tdef as usize) < def_map.len() {
-                def_map[tdef as usize]
+        let (trait_row, trait_list) = if let Some((tdef, targs)) = world.impl_trait.get(&def_u32) {
+            let trow = if (*tdef as usize) < def_map.len() {
+                def_map[*tdef as usize]
             } else {
                 NONE
             };
-            let mut arg_ids = Vec::with_capacity(targs.len() + 1);
-            arg_ids.push(schema::tagged(schema::TAG_TY, self_ety));
-            for targ in targs {
+            arg_ids_buf.clear();
+            arg_ids_buf.push(schema::tagged(schema::TAG_TY, self_ety));
+            for &targ in targs {
                 let ety = export_ty(world, &mut b, &def_map, erased_region, targ, &mut ty_memo);
-                arg_ids.push(schema::tagged(schema::TAG_TY, ety));
+                arg_ids_buf.push(schema::tagged(schema::TAG_TY, ety));
             }
-            (trow, b.list(&arg_ids))
+            (trow, b.list(&arg_ids_buf))
         } else {
             (NONE, b.list(&[]))
         };
         let simple_hash = simple_self_hash(world, &b, &def_map, self_ty);
-        let mut items = Vec::new();
+        items_buf.clear();
         if let Some(kids) = children_by_parent.get(&def_u32) {
             for &kid in kids {
                 if let Some(&arow) = assoc_rows.get(&kid) {
-                    items.push(arow);
+                    items_buf.push(arow);
                 }
             }
         }
-        let assoc_list = b.list(&items);
+        let assoc_list = b.list(&items_buf);
         let irow = b.rows(S::ImplDef);
         b.push_u32(S::ImplDef, def_map[def]);
         b.push_u32(S::ImplTrait, trait_row);
@@ -429,44 +468,38 @@ pub fn emit_nrx_into(crate_name: &str, built: &mut ColdProgram, out: &mut Vec<u8
         b.set(S::DefExtra, def_map[def], irow as u128);
     }
 
-    let mut combined_children: BTreeMap<(u32, String, u32), u8> = BTreeMap::new();
-    for (&(mod_def, name_sym), &target_def) in world.types_ns.iter() {
-        if (mod_def as usize) < total_defs
-            && (target_def as usize) < total_defs
-            && !world.ext.def_src.contains_key(&mod_def)
-            && def_map[mod_def as usize] != NONE
-            && def_map[target_def as usize] != NONE
-        {
-            let key = (
-                def_map[mod_def as usize],
-                world.syms.str(name_sym).to_string(),
-                def_map[target_def as usize],
-            );
-            *combined_children.entry(key).or_insert(schema::CHILD_PUBLIC) |= schema::CHILD_NS_TYPE;
+    {
+        let mut combined_children: BTreeMap<(u32, &str, u32), u8> = BTreeMap::new();
+        for (&(mod_def, name_sym), &target_def) in world.types_ns.iter() {
+            if (mod_def as usize) < total_defs
+                && (target_def as usize) < total_defs
+                && !world.ext.def_src.contains_key(&mod_def)
+                && def_map[mod_def as usize] != NONE
+                && def_map[target_def as usize] != NONE
+            {
+                let key = (def_map[mod_def as usize], world.syms.str(name_sym), def_map[target_def as usize]);
+                *combined_children.entry(key).or_insert(schema::CHILD_PUBLIC) |= schema::CHILD_NS_TYPE;
+            }
         }
-    }
-    for (&(mod_def, name_sym), &target_def) in world.values_ns.iter() {
-        if (mod_def as usize) < total_defs
-            && (target_def as usize) < total_defs
-            && !world.ext.def_src.contains_key(&mod_def)
-            && def_map[mod_def as usize] != NONE
-            && def_map[target_def as usize] != NONE
-        {
-            let key = (
-                def_map[mod_def as usize],
-                world.syms.str(name_sym).to_string(),
-                def_map[target_def as usize],
-            );
-            *combined_children.entry(key).or_insert(schema::CHILD_PUBLIC) |= schema::CHILD_NS_VALUE;
+        for (&(mod_def, name_sym), &target_def) in world.values_ns.iter() {
+            if (mod_def as usize) < total_defs
+                && (target_def as usize) < total_defs
+                && !world.ext.def_src.contains_key(&mod_def)
+                && def_map[mod_def as usize] != NONE
+                && def_map[target_def as usize] != NONE
+            {
+                let key = (def_map[mod_def as usize], world.syms.str(name_sym), def_map[target_def as usize]);
+                *combined_children.entry(key).or_insert(schema::CHILD_PUBLIC) |= schema::CHILD_NS_VALUE;
+            }
         }
-    }
-    for ((mod_row, name, res_row), flags) in combined_children {
-        let name_id = b.str(&name);
-        b.push_u32(S::ChildModule, mod_row);
-        b.push_u32(S::ChildName, name_id);
-        b.push_u32(S::ChildRes, res_row);
-        b.push_u8(S::ChildPrim, 0);
-        b.push_u8(S::ChildFlags, flags);
+        for ((mod_row, name, res_row), flags) in combined_children {
+            let name_id = b.str(name);
+            b.push_u32(S::ChildModule, mod_row);
+            b.push_u32(S::ChildName, name_id);
+            b.push_u32(S::ChildRes, res_row);
+            b.push_u8(S::ChildPrim, 0);
+            b.push_u8(S::ChildFlags, flags);
+        }
     }
 
     let mut layout_memo: FastMap<u32, u32> = FastMap::default();
@@ -481,13 +514,7 @@ pub fn emit_nrx_into(crate_name: &str, built: &mut ColdProgram, out: &mut Vec<u8
         let _ = export_layout(world, &mut b, lid, ety, &mut layout_memo);
     }
 
-    let emitted_symbols: FastSet<String> = built
-        .module
-        .funcs
-        .iter()
-        .filter(|f| f.body.is_some() && f.linkage == Linkage::Export)
-        .map(|f| f.name.clone())
-        .collect();
+    let empty_list = b.list(&[]);
     let mut exported_mono_symbols: FastSet<String> = FastSet::default();
 
     for def in 0..total_defs {
@@ -504,7 +531,7 @@ pub fn emit_nrx_into(crate_name: &str, built: &mut ColdProgram, out: &mut Vec<u8
         } else {
             cold_fn_symbol(crate_name, world, def_u32, &[])
         };
-        if !emitted_symbols.contains(symbol.as_str()) || !exported_mono_symbols.insert(symbol.clone()) {
+        if !emitted_symbols_pre.contains(symbol.as_str()) || !exported_mono_symbols.insert(symbol.clone()) {
             continue;
         }
         let sig_ty = world.def_ty[def];
@@ -515,16 +542,16 @@ pub fn emit_nrx_into(crate_name: &str, built: &mut ColdProgram, out: &mut Vec<u8
         b.push_u8(S::AbiConv, 0);
         b.push_u8(S::AbiFlags, schema::ABI_CAN_UNWIND);
         b.open(S::AbiArgStart);
-        let mut all_passes = Vec::with_capacity(arg_passes.len() + 1);
-        all_passes.push(ret_pass);
-        all_passes.extend_from_slice(&arg_passes);
-        for pass in all_passes {
+        b.push_u8(S::ArgMode, export_pass_mode(ret_pass));
+        b.push_u32(S::ArgLayout, NONE);
+        b.push_u32(S::ArgAttrs, 0);
+        b.open(S::ArgCastStart);
+        for pass in arg_passes {
             b.push_u8(S::ArgMode, export_pass_mode(pass));
             b.push_u32(S::ArgLayout, NONE);
             b.push_u32(S::ArgAttrs, 0);
             b.open(S::ArgCastStart);
         }
-        let empty_list = b.list(&[]);
         let sym_id = b.str(&symbol);
         let sig_id = b.str(&format_sig(&sig));
         b.push_u32(S::MonoDef, def_map[def]);
@@ -536,7 +563,7 @@ pub fn emit_nrx_into(crate_name: &str, built: &mut ColdProgram, out: &mut Vec<u8
         b.push_u8(S::MonoShim, 0);
     }
 
-    let mut world_monos: Vec<ExportMono> = Vec::new();
+    let mut world_monos: Vec<(u32, u32)> = Vec::new();
     for (&(def, _), &mono_idx) in &world.monos {
         let Some(mono) = world.mono.get(mono_idx as usize) else {
             continue;
@@ -547,32 +574,23 @@ pub fn emit_nrx_into(crate_name: &str, built: &mut ColdProgram, out: &mut Vec<u8
         if (def as usize) >= def_map.len() || def_map[def as usize] == NONE {
             continue;
         }
-        world_monos.push(ExportMono {
-            def_row: def_map[def as usize],
-            symbol: mono.symbol.clone(),
-            sig: mono.sig.clone(),
-            ret_pass: mono.ret,
-            arg_passes: mono.args.clone(),
-            ret_cast: mono.ret_cast.clone(),
-            arg_casts: mono.arg_casts.clone(),
-            can_unwind: mono.can_unwind,
-        });
+        world_monos.push((def_map[def as usize], mono_idx));
     }
-    world_monos.sort_by(|a, c| a.symbol.cmp(&c.symbol));
-    for m in world_monos {
+    world_monos.sort_by(|a, c| world.mono[a.1 as usize].symbol.cmp(&world.mono[c.1 as usize].symbol));
+    for (def_row, mono_idx) in world_monos {
+        let m = &world.mono[mono_idx as usize];
         let abi_row = b.rows(S::AbiConv);
         b.push_u8(S::AbiConv, 0);
         b.push_u8(S::AbiFlags, if m.can_unwind { schema::ABI_CAN_UNWIND } else { 0 });
         b.open(S::AbiArgStart);
-        push_arg_pass(&mut b, m.ret_pass, &m.ret_cast);
-        for (idx, &pass) in m.arg_passes.iter().enumerate() {
+        push_arg_pass(&mut b, m.ret, &m.ret_cast);
+        for (idx, &pass) in m.args.iter().enumerate() {
             let cast = m.arg_casts.get(idx).map(|v| v.as_slice()).unwrap_or(&[]);
             push_arg_pass(&mut b, pass, cast);
         }
-        let empty_list = b.list(&[]);
         let sym_id = b.str(&m.symbol);
         let sig_id = b.str(&format_sig(&m.sig));
-        b.push_u32(S::MonoDef, m.def_row);
+        b.push_u32(S::MonoDef, def_row);
         b.push_u32(S::MonoList, empty_list);
         b.push_u8(S::MonoKind, schema::MONO_ITEM);
         b.push_u32(S::MonoSymbol, sym_id);
@@ -581,18 +599,8 @@ pub fn emit_nrx_into(crate_name: &str, built: &mut ColdProgram, out: &mut Vec<u8
         b.push_u8(S::MonoShim, 0);
     }
 
-    b.finish(crate_name, stable_crate_id, out);
-}
-
-struct ExportMono {
-    def_row: u32,
-    symbol: String,
-    sig: Signature,
-    ret_pass: Pass,
-    arg_passes: Vec<Pass>,
-    ret_cast: Vec<(u64, Type)>,
-    arg_casts: Vec<Vec<(u64, Type)>>,
-    can_unwind: bool,
+    b.finish_reusable(crate_name, stable_crate_id, out);
+    put_nrx_builder(b);
 }
 
 fn push_arg_pass(b: &mut Builder, pass: Pass, cast: &[(u64, Type)]) {

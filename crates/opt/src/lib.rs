@@ -196,7 +196,7 @@ pub fn run_function_pass(module: &Module, body: &mut Body, pass: Pass, noalias: 
         Pass::Gvn => gvn::run(module, body, noalias),
         Pass::Cond => cond::run_with_noalias(body, noalias),
         Pass::Licm => licm::run(module, body, noalias),
-        Pass::Unroll => unroll::run(body),
+        Pass::Unroll => unroll::run_with_module(module, body),
         Pass::Thread => cfgopt::thread_pass(body),
         Pass::Fill => fill::run(body),
         Pass::Escape => escape::run(module, body, &[]),

@@ -128,6 +128,10 @@ pub enum VexFmaKind {
     Fmsub213,
     Fnmadd213,
     Fnmsub213,
+    Fmadd231,
+    Fmsub231,
+    Fnmadd231,
+    Fnmsub231,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -1019,6 +1023,15 @@ pub enum Inst {
         src1: Xmm,
         src2: Xmm,
     },
+    VexFmaMem {
+        kind: VexFmaKind,
+        wide: bool,
+        precision: Precision,
+        scalar: bool,
+        dst: Xmm,
+        src1: Xmm,
+        src2: Mem,
+    },
     VexLoadYmm {
         dst: Xmm,
         src: Mem,
@@ -1297,6 +1310,7 @@ impl Inst {
                 | Inst::VexExtractI128 { .. }
                 | Inst::VexVarShift { wide: true, .. }
                 | Inst::VexFma { wide: true, .. }
+                | Inst::VexFmaMem { wide: true, .. }
                 | Inst::VexBroadcast { wide: true, .. }
                 | Inst::VexPackedRR { wide: true, .. }
                 | Inst::VexPackedRM { wide: true, .. }

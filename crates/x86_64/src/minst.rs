@@ -466,11 +466,21 @@ pub enum MInst {
     },
     VexFma {
         kind: VexFmaKind,
+        wide: bool,
         precision: Precision,
         scalar: bool,
         dst: Reg,
         src1: Reg,
         src2: Reg,
+    },
+    VexFmaMem {
+        kind: VexFmaKind,
+        wide: bool,
+        precision: Precision,
+        scalar: bool,
+        dst: Reg,
+        src1: Reg,
+        src2: Amode,
     },
     Vex256FmaMem {
         kind: VexFmaKind,
@@ -829,6 +839,11 @@ impl MInst {
                 f(src1, Use);
                 f(src2, Use);
             }
+            MInst::VexFmaMem { dst, src1, src2, .. } => {
+                f(dst, Mod);
+                f(src1, Use);
+                src2.visit(f);
+            }
             MInst::Vex256FmaMem {
                 dst_ptr,
                 a_ptr,
@@ -1040,6 +1055,7 @@ impl MInst {
             | MInst::RoundPacked { .. }
             | MInst::VexVarShift { .. }
             | MInst::VexFma { .. }
+            | MInst::VexFmaMem { .. }
             | MInst::VexLoadDquYmm { .. }
             | MInst::VexStoreDquYmm { .. }
             | MInst::VexMovYmm { .. }
@@ -1514,6 +1530,11 @@ impl MachInst for MInst {
                 operands.push(Operand::mod_of(dst));
                 operands.push(Operand::use_of(src1));
                 operands.push(Operand::use_of(src2));
+            }
+            MInst::VexFmaMem { dst, src1, ref src2, .. } => {
+                operands.push(Operand::mod_of(dst));
+                operands.push(Operand::use_of(src1));
+                src2.push_operands(operands);
             }
             MInst::Vex256FmaMem {
                 dst_ptr,

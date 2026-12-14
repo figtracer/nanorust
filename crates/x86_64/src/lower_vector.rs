@@ -1242,8 +1242,9 @@ impl Lower<'_> {
                     crate::regs::Precision::F32
                 };
                 self.emit_vex_fma_fused(
-                    crate::inst::VexFmaKind::Fmadd213,
+                    crate::inst::VexFmaKind::Fmadd231,
                     precision,
+                    true,
                     true,
                     dst,
                     values[0],

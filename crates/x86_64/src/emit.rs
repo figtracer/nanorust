@@ -787,7 +787,13 @@ impl Mirrors {
                 cond,
                 dst: Reg::Physical(d),
             } => {
+                let was_zero = self.zeroed.contains(d);
                 self.forget(d);
+                if was_zero {
+                    self.zext8.insert(d);
+                    self.zext16.insert(d);
+                    self.zext32.insert(d);
+                }
                 self.setcc_flags = Some((d, cond));
             }
             MInst::Lea32 { dst: Reg::Physical(d), .. } => {
@@ -829,6 +835,7 @@ impl Mirrors {
             | MInst::CvtPackedFloatToInt { dst: Reg::Physical(d), .. }
             | MInst::VexVarShift { dst: Reg::Physical(d), .. }
             | MInst::VexFma { dst: Reg::Physical(d), .. }
+            | MInst::VexFmaMem { dst: Reg::Physical(d), .. }
             | MInst::VexLoadDquYmm { dst: Reg::Physical(d), .. }
             | MInst::VexMovYmm { dst: Reg::Physical(d), .. }
             | MInst::VexMovToXmm { dst: Reg::Physical(d), .. }
@@ -5525,6 +5532,169 @@ fn emit_insts(
                 dst: Reg::Physical(d),
                 src: Reg::Physical(s),
             } if mirrors.cmp_flags == Some(CmpFlags::RR(d, s, width)) => {}
+            MInst::Alu {
+                op: AluOp::Add,
+                width: width @ (Width::W32 | Width::W64),
+                dst: Reg::Physical(d),
+                src: Reg::Physical(s),
+            } if !keeps_defs
+                && !fused_copy_next
+                && copied == BLOCK_NONE
+                && mirrors.cmp_flags.is_some()
+                && preg_gpr(d) != Gpr::Rsp
+                && preg_gpr(s) != Gpr::Rsp
+                && {
+                    let cf = mirrors.cmp_flags.unwrap();
+                    let touches_cf = |p: PReg| match cf {
+                        CmpFlags::RR(a, b, _) => p == a || p == b,
+                        CmpFlags::Imm(a, _, _) => p == a,
+                    };
+                    if touches_cf(d) {
+                        false
+                    } else {
+                        let mut found = false;
+                        let limit = seg_end.min(inst + 5);
+                        let mut ec = edit_cursor;
+                        for j in (inst + 1)..limit {
+                            while ec < allocation.edits.len() && allocation.edits[ec].inst < j {
+                                ec += 1;
+                            }
+                            if ec < allocation.edits.len() && allocation.edits[ec].inst == j {
+                                break;
+                            }
+                            let mut next_phys = code.func.insts[j as usize];
+                            next_phys.instantiate(allocation.inst_pregs(j));
+                            let matches_cf = match (cf, next_phys) {
+                                (
+                                    CmpFlags::RR(a, b, w),
+                                    MInst::Alu {
+                                        op: AluOp::Cmp,
+                                        width: nw,
+                                        dst: Reg::Physical(na),
+                                        src: Reg::Physical(nb),
+                                    },
+                                ) => na == a && nb == b && nw == w,
+                                (
+                                    CmpFlags::Imm(a, w, imm),
+                                    MInst::AluImm {
+                                        op: AluOp::Cmp,
+                                        width: nw,
+                                        dst: Reg::Physical(na),
+                                        imm: nimm,
+                                    },
+                                ) => na == a && nw == w && nimm == imm,
+                                _ => false,
+                            };
+                            if matches_cf {
+                                found = true;
+                                break;
+                            }
+                            if !next_phys.preserves_flags() {
+                                break;
+                            }
+                            let mut reads_flags = false;
+                            if matches!(
+                                next_phys,
+                                MInst::Jcc { .. } | MInst::Setcc { .. } | MInst::Cmov { .. } | MInst::CmovMem { .. }
+                            ) {
+                                reads_flags = true;
+                            }
+                            if reads_flags {
+                                break;
+                            }
+                            let mut clobbers_cf = false;
+                            next_phys.visit(&mut |r, k| {
+                                if k != OperandKind::Use
+                                    && let Reg::Physical(p) = *r
+                                    && touches_cf(p)
+                                {
+                                    clobbers_cf = true;
+                                }
+                            });
+                            if clobbers_cf {
+                                break;
+                            }
+                        }
+                        found
+                    }
+                } =>
+            {
+                emitter.put(Inst::Lea {
+                    width,
+                    dst: preg_gpr(d),
+                    src: Mem::indexed(preg_gpr(d), preg_gpr(s), crate::inst::Scale::S1, 0),
+                });
+                mirrors.forget(d);
+                if width == Width::W32 {
+                    mirrors.zext32.insert(d);
+                }
+            }
+            MInst::Alu {
+                op: AluOp::Cmp,
+                width,
+                dst: Reg::Physical(d),
+                src: Reg::Physical(s),
+            } if !keeps_defs
+                && !fused_copy_next
+                && copied == BLOCK_NONE
+                && !inst_edits.iter().any(|e| e.after)
+                && inst + 2 < seg_end
+                && {
+                    let mut ec = edit_cursor;
+                    while ec < allocation.edits.len() && allocation.edits[ec].inst < inst + 1 {
+                        ec += 1;
+                    }
+                    let no_edits = ec >= allocation.edits.len() || allocation.edits[ec].inst > inst + 2;
+                    if !no_edits {
+                        false
+                    } else {
+                        let mut p1 = code.func.insts[inst as usize + 1];
+                        p1.instantiate(allocation.inst_pregs(inst + 1));
+                        let mut p2 = code.func.insts[inst as usize + 2];
+                        p2.instantiate(allocation.inst_pregs(inst + 2));
+                        matches!(
+                            (p1, p2),
+                            (
+                                MInst::Setcc {
+                                    dst: Reg::Physical(sd),
+                                    ..
+                                },
+                                MInst::Extend {
+                                    signed: false,
+                                    from: Width::W8,
+                                    to: Width::W32 | Width::W64,
+                                    dst: Reg::Physical(ed),
+                                    src: Reg::Physical(es),
+                                }
+                            ) if sd == ed && sd == es && sd != d && sd != s && !mirrors.zeroed.contains(sd)
+                        )
+                    }
+                } =>
+            {
+                let mut p1 = code.func.insts[inst as usize + 1];
+                p1.instantiate(allocation.inst_pregs(inst + 1));
+                if let MInst::Setcc {
+                    dst: Reg::Physical(sd), ..
+                } = p1
+                {
+                    emitter.put(Inst::AluRR {
+                        op: AluOp::Xor,
+                        width: Width::W32,
+                        dst: preg_gpr(sd),
+                        src: preg_gpr(sd),
+                    });
+                    mirrors.forget(sd);
+                    mirrors.set_imm(sd, 0);
+                    mirrors.zeroed.insert(sd);
+                }
+                emitter.put(Inst::AluRR {
+                    op: AluOp::Cmp,
+                    width,
+                    dst: preg_gpr(d),
+                    src: preg_gpr(s),
+                });
+                mirrors.after_inst(&physical, keeps_defs);
+            }
             MInst::AluImm {
                 op: AluOp::Cmp,
                 width,
@@ -7350,6 +7520,7 @@ fn inst_preserves_flags(inst: &Inst) -> bool {
             | Inst::CvtPackedFloatToInt { .. }
             | Inst::VexVarShift { .. }
             | Inst::VexFma { .. }
+            | Inst::VexFmaMem { .. }
             | Inst::VexLoadYmm { .. }
             | Inst::VexStoreYmm { .. }
             | Inst::VexLoadDquYmm { .. }
@@ -7425,7 +7596,8 @@ fn inst_amode_mut(inst: &mut MInst) -> Option<&mut Amode> {
         | MInst::SseMem { src, .. }
         | MInst::VexLoadDquYmm { src, .. }
         | MInst::VexBroadcastI128 { src, .. }
-        | MInst::VexPackedRM { src2: src, .. } => Some(src),
+        | MInst::VexPackedRM { src2: src, .. }
+        | MInst::VexFmaMem { src2: src, .. } => Some(src),
         MInst::UcomiMem { right, .. } => Some(right),
         MInst::Store { dst, .. }
         | MInst::StoreImm { dst, .. }
@@ -7459,7 +7631,8 @@ fn inst_amode(inst: &MInst) -> Option<&Amode> {
         | MInst::SseMem { src, .. }
         | MInst::VexLoadDquYmm { src, .. }
         | MInst::VexBroadcastI128 { src, .. }
-        | MInst::VexPackedRM { src2: src, .. } => Some(src),
+        | MInst::VexPackedRM { src2: src, .. }
+        | MInst::VexFmaMem { src2: src, .. } => Some(src),
         MInst::UcomiMem { right, .. } => Some(right),
         MInst::Store { dst, .. }
         | MInst::StoreImm { dst, .. }
@@ -7505,6 +7678,7 @@ pub struct Emitter<'a> {
     pub blocks: u32,
     pub tables: u32,
     pub constants_len: u32,
+    pub constants256_len: u32,
     pub encoder: &'a mut Encoder,
     pub cfi: &'a mut Vec<(u32, Cfi)>,
     pub cfa_offset: i64,
@@ -7589,6 +7763,13 @@ impl Emitter<'_> {
             }
             Amode::Outgoing { offset } => Mem::base(Gpr::Rsp, offset),
             Amode::Symbol { symbol, addend, access } => Mem::Symbol { symbol, addend, access },
+            Amode::Label { label, addend } if label.0 >= crate::lower_inst::BYTE_LUT_LABEL_BASE => Mem::Label {
+                label: Label(
+                    self.blocks + self.tables + self.constants_len + self.constants256_len + label.0
+                        - crate::lower_inst::BYTE_LUT_LABEL_BASE,
+                ),
+                addend,
+            },
             Amode::Label { label, addend } if label.0 >= crate::lower_inst::VECTOR_CONSTANT256_LABEL_BASE => Mem::Label {
                 label: Label(self.blocks + self.tables + self.constants_len + label.0 - crate::lower_inst::VECTOR_CONSTANT256_LABEL_BASE),
                 addend,
@@ -9209,6 +9390,7 @@ impl Emitter<'_> {
             }),
             MInst::VexFma {
                 kind,
+                wide,
                 precision,
                 scalar,
                 dst,
@@ -9216,13 +9398,33 @@ impl Emitter<'_> {
                 src2,
             } => self.put(Inst::VexFma {
                 kind,
-                wide: false,
+                wide,
                 precision,
                 scalar,
                 dst: xmm(dst),
                 src1: xmm(src1),
                 src2: xmm(src2),
             }),
+            MInst::VexFmaMem {
+                kind,
+                wide,
+                precision,
+                scalar,
+                dst,
+                src1,
+                src2,
+            } => {
+                let mem = self.mem(&src2);
+                self.put(Inst::VexFmaMem {
+                    kind,
+                    wide,
+                    precision,
+                    scalar,
+                    dst: xmm(dst),
+                    src1: xmm(src1),
+                    src2: mem,
+                });
+            }
             MInst::Vex256FmaMem {
                 kind,
                 precision,
@@ -10915,7 +11117,8 @@ pub fn emit_function(
     let tables = &lowered.tables;
     let constants = &lowered.constants;
     let constants256 = &lowered.constants256;
-    let constants_total = constants.len() as u32 + constants256.len() as u32;
+    let byte_luts = &lowered.byte_luts;
+    let constants_total = constants.len() as u32 + constants256.len() as u32 + byte_luts.len() as u32;
     let saved_pop_bytes: usize = frame.saved.iter().map(|r| if r.number() >= 8 { 2 } else { 1 }).sum();
     let epilogue_est = if frame.frame_pointer {
         3 + saved_pop_bytes + 2
@@ -10945,6 +11148,7 @@ pub fn emit_function(
         blocks: func.blocks.len() as u32,
         tables: tables.len() as u32,
         constants_len: constants.len() as u32,
+        constants256_len: constants256.len() as u32,
         encoder,
         cfi,
         cfa_offset: 8,
@@ -11043,6 +11247,15 @@ pub fn emit_function(
             emitter.encoder.put_data(&bytes);
             emitter.encoder.put_data(&bytes);
         }
+        if !byte_luts.is_empty() {
+            emitter.encoder.pad_to(32);
+        }
+        for (index, lut) in byte_luts.iter().enumerate() {
+            emitter.encoder.bind(Label(
+                block_count as u32 + tables.len() as u32 + constants.len() as u32 + constants256.len() as u32 + index as u32,
+            ));
+            emitter.encoder.put_data(lut);
+        }
         scratch.calls = calls;
         return;
     }
@@ -11114,6 +11327,15 @@ pub fn emit_function(
             let bytes = constant.to_le_bytes();
             emitter.encoder.put_data(&bytes);
             emitter.encoder.put_data(&bytes);
+        }
+        if !byte_luts.is_empty() {
+            emitter.encoder.pad_to(32);
+        }
+        for (index, lut) in byte_luts.iter().enumerate() {
+            emitter.encoder.bind(Label(
+                1 + tables.len() as u32 + constants.len() as u32 + constants256.len() as u32 + index as u32,
+            ));
+            emitter.encoder.put_data(lut);
         }
         scratch.calls = calls;
         return;
@@ -11553,6 +11775,16 @@ pub fn emit_function(
         let bytes = constant.to_le_bytes();
         emitter.encoder.put_data(&bytes);
         emitter.encoder.put_data(&bytes);
+    }
+    if !byte_luts.is_empty() {
+        scratch.has_32b_align = true;
+        emitter.encoder.pad_to(32);
+    }
+    for (index, lut) in byte_luts.iter().enumerate() {
+        emitter.encoder.bind(Label(
+            func.blocks.len() as u32 + tables.len() as u32 + constants.len() as u32 + constants256.len() as u32 + index as u32,
+        ));
+        emitter.encoder.put_data(lut);
     }
     scratch.mirrors = mirrors;
     scratch.block_liveness = block_liveness;

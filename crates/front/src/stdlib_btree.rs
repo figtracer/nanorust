@@ -1652,27 +1652,126 @@ impl<'a> Lower<'a> {
         self.b.jump(done_bb, &[]);
 
         self.b.switch_to_block(hit_bb);
+        let old_v_slot = self.slot(bt.v_size.max(1), bt.v_align)?;
+        self.emit_btree_remove_at(map_ptr, bt, hit_node, hit_idx, hit_h, None, old_v_slot, dealloc_fn)?;
+        if !self.dead() {
+            let old_v = self.read(Place::Mem(old_v_slot, None), bt.v_ty)?;
+            let sv = self.construct(ret_ty, some_v, &[old_v])?;
+            if let Some(d) = dest {
+                self.store(d, sv, ret_ty)?;
+            }
+            self.b.jump(done_bb, &[]);
+        }
+
+        self.b.switch_to_block(done_bb);
+        match dest {
+            Some(d) => self.read(d, ret_ty).map(Some),
+            None => Ok(Some(V::Zst)),
+        }
+    }
+
+    fn emit_btree_pop_edge(&mut self, map_ptr: Value, bt: &BTreeLayout, is_last: bool, ret_ty: Ty) -> R<Option<V>> {
+        if self.world.tys.kind(ret_ty) != K::Adt || self.world.prelude_def("Option", true) != Some(self.world.tys.a(ret_ty)) {
+            return Ok(None);
+        }
+        let Some(dealloc_fn) = self.alloc_import("__rust_dealloc") else {
+            return Ok(None);
+        };
+        let opt_def = self.world.tys.a(ret_ty);
+        let Some(some_v) = self.adt_variant_by_name(opt_def, "Some") else {
+            return Ok(None);
+        };
+        let Some(none_v) = self.adt_variant_by_name(opt_def, "None") else {
+            return Ok(None);
+        };
+        let tup_ty = self.world.tys.arg(ret_ty, 0);
+        if self.world.tys.kind(tup_ty) != K::Tuple || self.world.tys.args_of(tup_ty).len() != 2 {
+            return Ok(None);
+        }
+        let tup_lay = self.lay(tup_ty)?;
+        let len = self.b.load(Type::I64, MemFlags::aligned(8), map_ptr, bt.length_off as i32);
+        let zero64 = self.b.iconst(Type::I64, 0);
+        let one64 = self.b.iconst(Type::I64, 1);
+        let empty = self.b.icmp(IntCC::Eq, len, zero64);
+        let dest = self.dest(ret_ty)?;
+        let none_bb = self.b.create_block();
+        let some_bb = self.b.create_block();
+        let done_bb = self.b.create_block();
+        self.b.brif(empty, none_bb, &[], some_bb, &[]);
+
+        self.b.switch_to_block(none_bb);
+        let nv = self.construct(ret_ty, none_v, &[])?;
+        if let Some(d) = dest {
+            self.store(d, nv, ret_ty)?;
+        }
+        self.b.jump(done_bb, &[]);
+
+        self.b.switch_to_block(some_bb);
+        let root = self.b.load(Type::Ptr, MemFlags::aligned(8), map_ptr, bt.root_node_off as i32);
+        let height = self.b.load(Type::I64, MemFlags::aligned(8), map_ptr, bt.root_height_off as i32);
+        let (leaf, idx) = if !is_last {
+            (self.btree_first_leaf(root, height, bt), zero64)
+        } else {
+            let l = self.btree_last_leaf(root, height, bt);
+            let llen = self.btree_load_len(l, bt);
+            (l, self.b.binary(BinaryOp::Isub, llen, one64))
+        };
+        let old_k_slot = self.slot(bt.k_size.max(1), bt.k_align)?;
+        let old_v_slot = self.slot(bt.v_size.max(1), bt.v_align)?;
+        self.emit_btree_remove_at(map_ptr, bt, leaf, idx, zero64, Some(old_k_slot), old_v_slot, dealloc_fn)?;
+        if !self.dead() {
+            let old_k = self.read(Place::Mem(old_k_slot, None), bt.k_ty)?;
+            let old_v = self.read(Place::Mem(old_v_slot, None), bt.v_ty)?;
+            let tslot = self.slot(tup_lay.size.max(1), tup_lay.align.max(1))?;
+            let t0 = self.ptr_add(tslot, tup_lay.offsets[0]);
+            self.store(Place::Mem(t0, None), old_k, bt.k_ty)?;
+            let t1 = self.ptr_add(tslot, tup_lay.offsets[1]);
+            self.store(Place::Mem(t1, None), old_v, bt.v_ty)?;
+            let tup_v = self.read(Place::Mem(tslot, None), tup_ty)?;
+            let sv = self.construct(ret_ty, some_v, &[tup_v])?;
+            if let Some(d) = dest {
+                self.store(d, sv, ret_ty)?;
+            }
+            self.b.jump(done_bb, &[]);
+        }
+
+        self.b.switch_to_block(done_bb);
+        match dest {
+            Some(d) => self.read(d, ret_ty).map(Some),
+            None => Ok(Some(V::Zst)),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_btree_remove_at(
+        &mut self,
+        map_ptr: Value,
+        bt: &BTreeLayout,
+        hit_node: Value,
+        hit_idx: Value,
+        hit_h: Value,
+        old_k_slot: Option<Value>,
+        old_v_slot: Value,
+        dealloc_fn: FuncId,
+    ) -> R<()> {
         let zero64 = self.b.iconst(Type::I64, 0);
         let one64 = self.b.iconst(Type::I64, 1);
         let null_p = self.b.iconst(Type::Ptr, 0);
         let zero8 = self.b.iconst(Type::I8, 0);
         let one8 = self.b.iconst(Type::I8, 1);
 
-        let old_v_slot = self.slot(bt.v_size.max(1), bt.v_align)?;
         let hit_vp = self.btree_elem_ptr(hit_node, bt.vals_off, bt.v_size, hit_idx);
         self.btree_copy_one(old_v_slot, hit_vp, bt.v_size);
 
         let hit_kp = self.btree_elem_ptr(hit_node, bt.keys_off, bt.k_size, hit_idx);
-        if self.needs_drop(bt.k_ty)? {
+        if let Some(ks) = old_k_slot {
+            self.btree_copy_one(ks, hit_kp, bt.k_size);
+        } else if self.needs_drop(bt.k_ty)? {
             let pad = self.cleanup_pad()?;
             self.drop_glue(hit_kp, bt.k_ty, pad)?;
         }
         if self.dead() {
-            self.b.switch_to_block(done_bb);
-            return match dest {
-                Some(d) => self.read(d, ret_ty).map(Some),
-                None => Ok(Some(V::Zst)),
-            };
+            return Ok(());
         }
 
         let old_len = self.b.load(Type::I64, MemFlags::aligned(8), map_ptr, bt.length_off as i32);
@@ -1934,18 +2033,7 @@ impl<'a> Lower<'a> {
         self.b.jump(ret_some_bb, &[]);
 
         self.b.switch_to_block(ret_some_bb);
-        let old_v = self.read(Place::Mem(old_v_slot, None), bt.v_ty)?;
-        let sv = self.construct(ret_ty, some_v, &[old_v])?;
-        if let Some(d) = dest {
-            self.store(d, sv, ret_ty)?;
-        }
-        self.b.jump(done_bb, &[]);
-
-        self.b.switch_to_block(done_bb);
-        match dest {
-            Some(d) => self.read(d, ret_ty).map(Some),
-            None => Ok(Some(V::Zst)),
-        }
+        Ok(())
     }
 
     fn emit_btree_bound_edge(
@@ -4210,7 +4298,11 @@ impl<'a> Lower<'a> {
                             if let Some(bt2) = self.btree_map_layout(it_ty)? {
                                 let p2 = self.spill(it_val, it_ty)?;
                                 let mp2 = self.place_addr(p2, it_ty, expr)?;
-                                if let Some(ii_def) = self.world.path_def("alloc::collections::btree::map::IntoIter") {
+                                if let Some(ii_def) = self
+                                    .world
+                                    .path_def("alloc::collections::btree::map::IntoIter")
+                                    .or_else(|| self.world.ext_def_by_path("alloc::collections::btree::map::IntoIter"))
+                                {
                                     let args = self.world.tys.args_of(it_ty).to_vec();
                                     let dst_it = self.world.tys.adt(ii_def, &args);
                                     if let Some(iv) = self.emit_btree_iter_init(mp2, &bt2, dst_it, expr)? {
@@ -4221,7 +4313,10 @@ impl<'a> Lower<'a> {
                             } else if self.world.tys.kind(it_ty).is_ref() {
                                 let inner2 = self.world.tys.inner(it_ty);
                                 if let Some(bt2) = self.btree_map_layout(inner2)?
-                                    && let Some(it_def) = self.world.path_def("alloc::collections::btree::map::Iter")
+                                    && let Some(it_def) = self
+                                        .world
+                                        .path_def("alloc::collections::btree::map::Iter")
+                                        .or_else(|| self.world.ext_def_by_path("alloc::collections::btree::map::Iter"))
                                 {
                                     let mp2 = self.scalar(it_val, it_ty)?;
                                     let dst_it = self.world.tys.adt(it_def, &[bt2.k_ty, bt2.v_ty]);
@@ -4359,6 +4454,9 @@ impl<'a> Lower<'a> {
                         None => Ok(Some(V::Zst)),
                     };
                 }
+                "pop_first" | "pop_last" if values.len() == 1 => {
+                    return self.emit_btree_pop_edge(map_ptr, &bt, name == "pop_last", ret_ty);
+                }
                 "first_key_value" | "last_key_value" if values.len() == 1 => {
                     if self.world.tys.kind(ret_ty) != K::Adt || self.world.prelude_def("Option", true) != Some(self.world.tys.a(ret_ty)) {
                         return Ok(None);
@@ -4455,7 +4553,11 @@ impl<'a> Lower<'a> {
                                 let p2 = self.spill(it_val, it_ty)?;
                                 let base2 = self.place_addr(p2, it_ty, expr)?;
                                 let mp2 = self.ptr_add(base2, mo2);
-                                if let Some(ii_def) = self.world.path_def("alloc::collections::btree::set::IntoIter") {
+                                if let Some(ii_def) = self
+                                    .world
+                                    .path_def("alloc::collections::btree::set::IntoIter")
+                                    .or_else(|| self.world.ext_def_by_path("alloc::collections::btree::set::IntoIter"))
+                                {
                                     let args = self.world.tys.args_of(it_ty).to_vec();
                                     let dst_it = self.world.tys.adt(ii_def, &args);
                                     if let Some(iv) = self.emit_btree_iter_init(mp2, &bt2, dst_it, expr)? {
@@ -4466,7 +4568,10 @@ impl<'a> Lower<'a> {
                             } else if self.world.tys.kind(it_ty).is_ref() {
                                 let inner2 = self.world.tys.inner(it_ty);
                                 if let Some((mo2, _, bt2)) = self.btree_set_layout(inner2)?
-                                    && let Some(it_def) = self.world.path_def("alloc::collections::btree::set::Iter")
+                                    && let Some(it_def) = self
+                                        .world
+                                        .path_def("alloc::collections::btree::set::Iter")
+                                        .or_else(|| self.world.ext_def_by_path("alloc::collections::btree::set::Iter"))
                                 {
                                     let base2 = self.scalar(it_val, it_ty)?;
                                     let mp2 = self.ptr_add(base2, mo2);

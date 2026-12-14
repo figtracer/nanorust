@@ -393,6 +393,10 @@ fn fmt_sse(inst: &Inst, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 crate::inst::VexFmaKind::Fmsub213 => "vfmsub213",
                 crate::inst::VexFmaKind::Fnmadd213 => "vfnmadd213",
                 crate::inst::VexFmaKind::Fnmsub213 => "vfnmsub213",
+                crate::inst::VexFmaKind::Fmadd231 => "vfmadd231",
+                crate::inst::VexFmaKind::Fmsub231 => "vfmsub231",
+                crate::inst::VexFmaKind::Fnmadd231 => "vfnmadd231",
+                crate::inst::VexFmaKind::Fnmsub231 => "vfnmsub231",
             };
             let suffix = match (scalar, precision) {
                 (true, Precision::F32) => "ss",
@@ -404,6 +408,47 @@ fn fmt_sse(inst: &Inst, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 write!(f, "{base}{suffix} ymm{}, ymm{}, ymm{}", dst.number(), src1.number(), src2.number())
             } else {
                 write!(f, "{base}{suffix} {dst}, {src1}, {src2}")
+            }
+        }
+        Inst::VexFmaMem {
+            kind,
+            wide,
+            precision,
+            scalar,
+            dst,
+            src1,
+            src2,
+        } => {
+            let base = match kind {
+                crate::inst::VexFmaKind::Fmadd213 => "vfmadd213",
+                crate::inst::VexFmaKind::Fmsub213 => "vfmsub213",
+                crate::inst::VexFmaKind::Fnmadd213 => "vfnmadd213",
+                crate::inst::VexFmaKind::Fnmsub213 => "vfnmsub213",
+                crate::inst::VexFmaKind::Fmadd231 => "vfmadd231",
+                crate::inst::VexFmaKind::Fmsub231 => "vfmsub231",
+                crate::inst::VexFmaKind::Fnmadd231 => "vfnmadd231",
+                crate::inst::VexFmaKind::Fnmsub231 => "vfnmsub231",
+            };
+            let suffix = match (scalar, precision) {
+                (true, Precision::F32) => "ss",
+                (true, Precision::F64) => "sd",
+                (false, Precision::F32) => "ps",
+                (false, Precision::F64) => "pd",
+            };
+            let size = match (scalar, wide, precision) {
+                (true, _, Precision::F32) => "dword ptr",
+                (true, _, Precision::F64) => "qword ptr",
+                (false, true, _) => "ymmword ptr",
+                (false, false, _) => "xmmword ptr",
+            };
+            let m = MemText {
+                mem: &src2,
+                size: Some(size),
+            };
+            if wide && !scalar {
+                write!(f, "{base}{suffix} ymm{}, ymm{}, {m}", dst.number(), src1.number())
+            } else {
+                write!(f, "{base}{suffix} {dst}, {src1}, {m}")
             }
         }
         Inst::VexLoadYmm { dst, src } => {

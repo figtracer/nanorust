@@ -39,6 +39,7 @@ struct DriverFlags {
     trace_rustc: bool,
     jit: bool,
     native: bool,
+    standalone: bool,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -62,7 +63,7 @@ struct TelemetryRecord {
 fn is_nanorust_driver_flag(arg: &str) -> bool {
     matches!(
         arg,
-        "--llvm" | "--no-store" | "--cold-front" | "--no-rustc" | "--trace-rustc" | "--jit" | "--native"
+        "--llvm" | "--no-store" | "--cold-front" | "--no-rustc" | "--trace-rustc" | "--jit" | "--native" | "--standalone"
     )
 }
 
@@ -299,6 +300,10 @@ fn split_driver_flags(args: &[String]) -> (Vec<String>, DriverFlags) {
                 "--trace-rustc" => flags.trace_rustc = true,
                 "--jit" => flags.jit = true,
                 "--native" => flags.native = true,
+                "--standalone" => {
+                    flags.standalone = true;
+                    flags.native = true;
+                }
                 _ => {}
             }
         } else {
@@ -1483,17 +1488,41 @@ pub(crate) fn disable_thp() {
     }
 }
 
+fn cargo_available() -> bool {
+    if let Ok(path_os) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_os) {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            let cand = dir.join("cargo");
+            if cand.is_file() {
+                return true;
+            }
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let cand = PathBuf::from(home).join(".cargo").join("bin").join("cargo");
+        if cand.is_file() {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn cargo(args: &[String]) -> i32 {
     disable_thp();
     let clock = Instant::now();
     let (filtered_args, flags) = split_driver_flags(args);
     let parsed = parse_cargo_invocation(&filtered_args);
     let cwd = effective_cwd(parsed.cwd_override.as_deref());
-    if (flags.native || Config::from_env().native)
+    let env_cfg = Config::from_env();
+    let force_standalone = flags.standalone || env_cfg.standalone;
+    let use_native = flags.native || env_cfg.native || !cargo_available();
+    if use_native
         && let Some(sub) = parsed.subcommand.as_deref()
-        && matches!(sub, "build" | "b" | "check" | "c" | "run" | "r")
+        && matches!(sub, "build" | "b" | "check" | "c" | "run" | "r" | "test" | "t")
     {
-        return crate::native_build::run(sub, &filtered_args, &cwd);
+        return crate::native_build::run(sub, &filtered_args, &cwd, force_standalone);
     }
     let selected_toolchain = select_toolchain(&parsed, &cwd);
 

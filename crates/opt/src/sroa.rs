@@ -235,7 +235,7 @@ impl Analysis {
             self.escaped[slot as usize] = true;
             return;
         }
-        if matches!(ty, Type::I128 | Type::V128) {
+        if matches!(ty, Type::I64 | Type::I128 | Type::V128) {
             self.has_wide_op = true;
         }
         self.fields[slot as usize].push(Field {
@@ -330,6 +330,53 @@ fn normalize(fields: &mut Vec<Field>) -> bool {
             j += 1;
         }
         let span = end - start;
+        if overlap && !has_v128 && span == 8 {
+            let mut has_4 = false;
+            let mut can_split_4 = true;
+            let mut lo_f32 = false;
+            let mut hi_f32 = false;
+            for f in &expanded[i..j] {
+                if f.ty == Type::Ptr {
+                    can_split_4 = false;
+                    break;
+                }
+                if f.offset == start && f.size == 8 {
+                    continue;
+                }
+                if f.offset == start && f.size == 4 {
+                    has_4 = true;
+                    if f.ty == Type::F32 {
+                        lo_f32 = true;
+                    }
+                    continue;
+                }
+                if f.offset == start + 4 && f.size == 4 {
+                    has_4 = true;
+                    if f.ty == Type::F32 {
+                        hi_f32 = true;
+                    }
+                    continue;
+                }
+                can_split_4 = false;
+                break;
+            }
+            if can_split_4 && has_4 {
+                out.push(Field {
+                    offset: start,
+                    size: 4,
+                    ty: if lo_f32 { Type::F32 } else { Type::I32 },
+                    stored,
+                });
+                out.push(Field {
+                    offset: start + 4,
+                    size: 4,
+                    ty: if hi_f32 { Type::F32 } else { Type::I32 },
+                    stored,
+                });
+                i = j;
+                continue;
+            }
+        }
         let ty = if !overlap {
             first_ty
         } else {
@@ -1889,6 +1936,165 @@ fn split_wide_ops(body: &mut Body, a: &Analysis, promotable: &[bool], scratch: &
         body.blocks[block.index()].insts = out;
     }
     if any {
+        repl.apply(body);
+    }
+    let has_split_8 = |slot: u32, at: u32| -> bool {
+        !a.fields[slot as usize].iter().any(|f| f.offset == at && f.size == 8)
+            && a.fields[slot as usize].iter().any(|f| f.offset == at && f.size == 4)
+            && a.fields[slot as usize].iter().any(|f| f.offset == at + 4 && f.size == 4)
+    };
+    repl.reset(body);
+    let mut any8 = false;
+    for li in 0..body.layout.len() {
+        let block = body.layout[li];
+        let mut out = std::mem::take(&mut body.blocks[block.index()].insts);
+        scratch.clear();
+        scratch.extend_from_slice(&out);
+        out.clear();
+        for inst in scratch.iter().copied() {
+            match body.insts[inst.index()] {
+                InstData::Load {
+                    ty: Type::I64,
+                    flags,
+                    offset,
+                    addr,
+                } if !flags.volatile => {
+                    if let Some((slot, off)) = a.addr_of(addr)
+                        && promotable[slot as usize]
+                        && let Ok(at) = u32::try_from(off + i64::from(offset))
+                        && has_split_8(slot, at)
+                        && let Some(hi_off) = offset.checked_add(4)
+                    {
+                        let lo = new_value(
+                            body,
+                            &mut out,
+                            InstData::Load {
+                                ty: Type::I32,
+                                flags: MemFlags::aligned(1),
+                                offset,
+                                addr,
+                            },
+                            Type::I32,
+                        );
+                        let hi = new_value(
+                            body,
+                            &mut out,
+                            InstData::Load {
+                                ty: Type::I32,
+                                flags: MemFlags::aligned(1),
+                                offset: hi_off,
+                                addr,
+                            },
+                            Type::I32,
+                        );
+                        let lo64 = new_value(
+                            body,
+                            &mut out,
+                            InstData::Cast {
+                                op: CastOp::Zext,
+                                to: Type::I64,
+                                arg: lo,
+                            },
+                            Type::I64,
+                        );
+                        let hi64 = new_value(
+                            body,
+                            &mut out,
+                            InstData::Cast {
+                                op: CastOp::Zext,
+                                to: Type::I64,
+                                arg: hi,
+                            },
+                            Type::I64,
+                        );
+                        let sh = crate::util::iconst(body, &mut out, Type::I64, 32);
+                        let hi_s = new_value(
+                            body,
+                            &mut out,
+                            InstData::Binary {
+                                op: BinaryOp::Ishl,
+                                args: [hi64, sh],
+                            },
+                            Type::I64,
+                        );
+                        let combined = new_value(
+                            body,
+                            &mut out,
+                            InstData::Binary {
+                                op: BinaryOp::Bor,
+                                args: [lo64, hi_s],
+                            },
+                            Type::I64,
+                        );
+                        repl.set(body.inst_results(inst)[0], combined);
+                        any8 = true;
+                        continue;
+                    }
+                }
+                InstData::Store { flags, offset, args } if !flags.volatile && body.value_type(args[0]) == Type::I64 => {
+                    if let Some((slot, off)) = a.addr_of(args[1])
+                        && promotable[slot as usize]
+                        && let Ok(at) = u32::try_from(off + i64::from(offset))
+                        && has_split_8(slot, at)
+                        && let Some(hi_off) = offset.checked_add(4)
+                    {
+                        let lo = new_value(
+                            body,
+                            &mut out,
+                            InstData::Cast {
+                                op: CastOp::Trunc,
+                                to: Type::I32,
+                                arg: args[0],
+                            },
+                            Type::I32,
+                        );
+                        let sh = crate::util::iconst(body, &mut out, Type::I64, 32);
+                        let shifted = new_value(
+                            body,
+                            &mut out,
+                            InstData::Binary {
+                                op: BinaryOp::Ushr,
+                                args: [args[0], sh],
+                            },
+                            Type::I64,
+                        );
+                        let hi = new_value(
+                            body,
+                            &mut out,
+                            InstData::Cast {
+                                op: CastOp::Trunc,
+                                to: Type::I32,
+                                arg: shifted,
+                            },
+                            Type::I32,
+                        );
+                        out.push(body.make_inst(
+                            InstData::Store {
+                                flags: MemFlags::aligned(1),
+                                offset,
+                                args: [lo, args[1]],
+                            },
+                            &[],
+                        ));
+                        out.push(body.make_inst(
+                            InstData::Store {
+                                flags: MemFlags::aligned(1),
+                                offset: hi_off,
+                                args: [hi, args[1]],
+                            },
+                            &[],
+                        ));
+                        any8 = true;
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+            out.push(inst);
+        }
+        body.blocks[block.index()].insts = out;
+    }
+    if any8 {
         repl.apply(body);
     }
 }

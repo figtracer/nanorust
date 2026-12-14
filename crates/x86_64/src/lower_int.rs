@@ -1977,7 +1977,21 @@ impl Lower<'_> {
                 });
             }
             (Vals::One(dst), Vals::One(when_true), Vals::One(when_false)) => {
-                let swap = self.use_count(args[2]) > 1 && self.use_count(args[1]) == 1;
+                let t_param = matches!(
+                    self.body.values[self.body.resolve(args[1]).index()].def,
+                    nanorust_ir::ValueDef::Param(b, _) if self.s.block_ids[b.index()] == self.current_block
+                );
+                let f_param = matches!(
+                    self.body.values[self.body.resolve(args[2]).index()].def,
+                    nanorust_ir::ValueDef::Param(b, _) if self.s.block_ids[b.index()] == self.current_block
+                );
+                let swap = if t_param && !f_param {
+                    true
+                } else if f_param && !t_param {
+                    false
+                } else {
+                    self.use_count(args[2]) > 1 && self.use_count(args[1]) == 1
+                };
                 let (base, alt) = if swap { (when_true, when_false) } else { (when_false, when_true) };
                 self.copy(RegClass::Int, dst, base);
                 let flag = match fused {

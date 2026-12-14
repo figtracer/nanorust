@@ -8,7 +8,7 @@ mod text;
 mod universe;
 mod write;
 
-pub use read::{Record, RecordError};
+pub use read::{IndexedRecord, Record, RecordError, RecordIndex};
 pub use section::S;
 pub use text::{Text, render};
 pub use universe::{Def, Universe, UniverseError};
