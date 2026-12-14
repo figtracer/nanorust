@@ -369,16 +369,21 @@ fn early(
     }
     let mut dirty = cfgopt::tco(module, func, body);
     dirty |= step(module, body, Pass::Fold, observer, noalias);
-    let sret = sret_param_of(module, func, body);
-    if sroa::elide_sret_copies(module, body, sret) | sroa::forward_slot_copies(module, body, noalias, nocapture) {
-        dirty = true;
-        step(module, body, Pass::Fold, observer, noalias);
-    }
-    let sroa_changed = step(module, body, Pass::Sroa, observer, noalias);
-    if sroa_changed {
-        dirty = true;
-        step(module, body, Pass::Fold, observer, noalias);
-    }
+    let sroa_changed = if !body.slots.is_empty() {
+        let sret = sret_param_of(module, func, body);
+        if sroa::elide_sret_copies(module, body, sret) | sroa::forward_slot_copies(module, body, noalias, nocapture) {
+            dirty = true;
+            step(module, body, Pass::Fold, observer, noalias);
+        }
+        let sc = step(module, body, Pass::Sroa, observer, noalias);
+        if sc {
+            dirty = true;
+            step(module, body, Pass::Fold, observer, noalias);
+        }
+        sc
+    } else {
+        false
+    };
     let gvn_changed = step_facts(module, body, Pass::Gvn, observer, noalias, nounwind, readonly, nocapture);
     if gvn_changed {
         dirty = true;
@@ -389,7 +394,10 @@ fn early(
         dirty = true;
         step(module, body, Pass::Fold, observer, noalias);
     }
-    if (sroa_changed || gvn_changed || memcmp_changed) && sroa::forward_slot_copies(module, body, noalias, nocapture) {
+    if !body.slots.is_empty()
+        && (sroa_changed || gvn_changed || memcmp_changed)
+        && sroa::forward_slot_copies(module, body, noalias, nocapture)
+    {
         dirty = true;
         step_facts(module, body, Pass::Gvn, observer, noalias, nounwind, readonly, nocapture);
         step(module, body, Pass::Fold, observer, noalias);
@@ -418,7 +426,7 @@ fn early(
             step(module, body, Pass::Cfg, observer, noalias);
         }
     }
-    if branchy(body) && escape::has_alloc_call(module, body) && (!module.func(func).cold || body.blocks.len() <= 64) {
+    if branchy(body) && escape_nc.has_alloc_call_fast(module, body) && (!module.func(func).cold || body.blocks.len() <= 64) {
         for _ in 0..8 {
             if !step_facts(module, body, Pass::Gvn, observer, noalias, nounwind, readonly, nocapture) {
                 break;
@@ -565,10 +573,12 @@ fn late(
     }
     let size_opt = profile.is_size();
     if !branchy(body) {
-        let mut single_changed = sroa::forward_slot_copies(module, body, noalias, nocapture);
+        let mut single_changed = !body.slots.is_empty() && sroa::forward_slot_copies(module, body, noalias, nocapture);
         if step_escape(module, body, observer, escape_nc) {
             single_changed = true;
-            step_ro(module, body, Pass::Sroa, observer, noalias, readonly);
+            if !body.slots.is_empty() {
+                step_ro(module, body, Pass::Sroa, observer, noalias, readonly);
+            }
             step_ro(module, body, Pass::Fold, observer, noalias, readonly);
         }
         if !body.slots.is_empty() && step_facts(module, body, Pass::Gvn, observer, noalias, nounwind, readonly, nocapture) {
@@ -579,7 +589,7 @@ fn late(
             dse::run_with_nocapture(module, body, noalias, nounwind, nocapture);
             step_ro(module, body, Pass::Dce, observer, noalias, readonly);
         }
-        if slotcolor::run(body, nocapture) {
+        if body.slots.len() >= 2 && slotcolor::run(body, nocapture) {
             if dse::run_with_nocapture(module, body, noalias, nounwind, nocapture) {
                 step_ro(module, body, Pass::Dce, observer, noalias, readonly);
             }
@@ -601,13 +611,14 @@ fn late(
     if !is_cold {
         let byte_loop_max = if size_opt { 32 } else { memcmp::BYTE_LOOP_MAX_BYTES };
         if cyc {
-            if memcmp::run_byte_loops(module, body, noalias, byte_loop_max) {
+            let bl1 = memcmp::run_byte_loops(module, body, noalias, byte_loop_max);
+            if bl1 {
                 changed = true;
                 loop_changed = true;
                 cyc = has_cycle(body);
             }
             if cyc {
-                if memcmp::run_byte_loops(module, body, noalias, byte_loop_max) {
+                if bl1 && memcmp::run_byte_loops(module, body, noalias, byte_loop_max) {
                     changed = true;
                     loop_changed = true;
                 }
@@ -660,7 +671,7 @@ fn late(
             step_ro(module, body, Pass::Dce, observer, noalias, readonly);
             cyc = has_cycle(body);
         }
-        if branchy(body) && escape::has_alloc_call(module, body) && (!is_cold || body.blocks.len() <= 64) {
+        if branchy(body) && escape_nc.has_alloc_call_fast(module, body) && (!is_cold || body.blocks.len() <= 64) {
             for _ in 0..8 {
                 if !step_facts(module, body, Pass::Gvn, observer, noalias, nounwind, readonly, nocapture) {
                     break;
@@ -742,9 +753,18 @@ fn late(
                     cyc = has_cycle(body);
                 }
             }
-            let hoisted = step_facts(module, body, Pass::Licm, observer, noalias, nounwind, readonly, nocapture);
-            if hoisted {
+            let (licm_changed, hoisted) = if gate_allows(Pass::Licm) {
+                observer.before(Pass::Licm);
+                let (c, f) = licm::run_with_facts_outcome(module, body, noalias, nounwind, readonly, nocapture);
+                observer.after(Pass::Licm, c);
+                (c, f)
+            } else {
+                (false, false)
+            };
+            if licm_changed {
                 changed = true;
+            }
+            if hoisted {
                 loop_changed = true;
                 step_ro(module, body, Pass::Sroa, observer, noalias, readonly);
                 step_ro(module, body, Pass::Fold, observer, noalias, readonly);
@@ -791,10 +811,11 @@ fn late(
                 step_ro(module, body, Pass::Fold, observer, noalias, readonly);
             }
         }
-        if sroa::forward_slot_copies(module, body, noalias, nocapture)
-            | sroa::elide_sret_copies(module, body, sret_val)
-            | sroa::elide_slot_sret_copies(module, func, body)
-            | sroa::coalesce_large_copy_slots(module, func, body)
+        if !body.slots.is_empty()
+            && (sroa::forward_slot_copies(module, body, noalias, nocapture)
+                | sroa::elide_sret_copies(module, body, sret_val)
+                | sroa::elide_slot_sret_copies(module, func, body)
+                | sroa::coalesce_large_copy_slots(module, func, body))
         {
             sroa::forward_slot_copies(module, body, noalias, nocapture);
         }
@@ -867,7 +888,7 @@ fn late(
         step_ro(module, body, Pass::Compact, observer, noalias, readonly);
     }
     let mut post_changed = false;
-    if slotcolor::run(body, nocapture) {
+    if body.slots.len() >= 2 && slotcolor::run(body, nocapture) {
         if dse::run_with_nocapture(module, body, noalias, nounwind, nocapture) {
             step_ro(module, body, Pass::Dce, observer, noalias, readonly);
         }
@@ -911,6 +932,38 @@ fn resolve_all(module: &mut Module) {
     }
 }
 
+fn resolve_all_threads(module: &mut Module, threads: usize) {
+    let count = module.funcs.len();
+    if threads <= 1 || count < 512 {
+        resolve_all(module);
+        return;
+    }
+    let chunk = (count / (threads * 4)).clamp(16, 128);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let next_ref = &next;
+    let funcs = module.funcs.as_mut_slice();
+    let ptr = funcs.as_mut_ptr() as usize;
+    std::thread::scope(|scope| {
+        for _ in 0..threads.min(count.div_ceil(chunk)) {
+            scope.spawn(move || {
+                loop {
+                    let start = next_ref.fetch_add(chunk, std::sync::atomic::Ordering::Relaxed);
+                    if start >= count {
+                        break;
+                    }
+                    let end = (start + chunk).min(count);
+                    for idx in start..end {
+                        let func = unsafe { &mut *(ptr as *mut nanorust_ir::Function).add(idx) };
+                        if let Some(body) = &mut func.body {
+                            body.resolve_aliases();
+                        }
+                    }
+                }
+            });
+        }
+    });
+}
+
 pub const PARALLEL_CHUNK_FUNCTIONS: usize = 16;
 
 pub fn optimize_threads(module: &mut Module, threads: usize) {
@@ -940,16 +993,28 @@ pub fn optimize_threads_marked_with_profile_and_facts(
     if threads == 1 {
         return optimize_observed_with_profile_and_facts(module, profile, facts, &mut Quiet);
     }
-    resolve_all(module);
+    resolve_all_threads(module, threads);
     inline::strip_noop_calls(module);
-    inline::dedup_local_funcs(module, true);
+    inline::dedup_local_funcs_threads(module, true, threads);
     inline::strip_dead_locals(module);
     let resume = inline::resume_func(module);
     let ext_readonly: &[bool] = &facts.readonly;
     let ext_nocapture: &[u64] = &facts.nocapture;
-    let cold_funcs = cfgopt::compute_cold_funcs(module);
+    let (cold_funcs, early_escape_nc) = if module.funcs.len() >= 512 {
+        std::thread::scope(|scope| {
+            let shared: &Module = module;
+            let esc_handle = scope.spawn(|| escape::compute_escape_nocapture(shared, ext_nocapture));
+            let cold = cfgopt::compute_cold_funcs(shared);
+            let esc = esc_handle.join().expect("early escape thread");
+            (cold, esc)
+        })
+    } else {
+        (
+            cfgopt::compute_cold_funcs(module),
+            escape::compute_escape_nocapture(module, ext_nocapture),
+        )
+    };
     let cold_ref: &[bool] = &cold_funcs;
-    let early_escape_nc = escape::compute_escape_nocapture(module, ext_nocapture);
     let early_escape_ref: &escape::EscapeNocapture = &early_escape_nc;
     inline::run_parallel_with_profile_and_facts(
         module,
@@ -981,7 +1046,7 @@ pub fn optimize_threads_marked_with_profile_and_facts(
     );
     ipcp::run(module);
     inline::strip_noop_calls(module);
-    let (_, late_nounwind) = inline::lower_nounwind_invokes_keep(module, &facts.nounwind);
+    let (_, late_nounwind) = inline::lower_nounwind_invokes_keep_threads(module, &facts.nounwind, threads);
     inline::strip_dead_locals(module);
     let (late_readonly, late_nocapture, late_escape_nc) = std::thread::scope(|scope| {
         let shared: &Module = module;
@@ -1090,8 +1155,8 @@ pub fn optimize_threads_marked_with_profile_and_facts(
         function.body = cell.into_inner();
     }
     inline::strip_noop_calls(module);
-    inline::lower_nounwind_invokes_with_external(module, &facts.nounwind);
-    inline::dedup_local_funcs(module, false);
+    inline::lower_nounwind_invokes_with_external_threads(module, &facts.nounwind, threads);
+    inline::dedup_local_funcs_threads(module, false, threads);
     inline::strip_dead_locals(module);
 }
 

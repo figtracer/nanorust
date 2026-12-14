@@ -2374,6 +2374,7 @@ pub fn companion_build_newer(plan: &Plan) -> bool {
 
 enum CheckUnitRole {
     BuildScript,
+    HostDep,
     ProcMacro {
         dst_lib: PathBuf,
     },
@@ -2549,6 +2550,53 @@ fn rewrite_unit_for_check(
     }
 }
 
+struct PrecomputedNeutral<'a> {
+    inner: &'a dyn nanorust::derive::Facts,
+    digests: &'a BTreeMap<String, nanorust::sha256::Digest>,
+}
+
+impl nanorust::derive::Facts for PrecomputedNeutral<'_> {
+    fn variables(&self) -> Vec<(String, String)> {
+        self.inner.variables()
+    }
+
+    fn variable(&self, name: &str) -> Option<String> {
+        self.inner.variable(name)
+    }
+
+    fn digest(&self, path: &str) -> Result<nanorust::sha256::Digest, String> {
+        let normalized = nanorust_syntax::crate_table::normalize(path);
+        if let Some(&digest) = self.digests.get(&normalized) {
+            return Ok(digest);
+        }
+        self.inner.digest(path)
+    }
+
+    fn kind(&self, path: &str) -> nanorust::derive::Kind {
+        self.inner.kind(path)
+    }
+
+    fn list(&self, directory: &str) -> Vec<(String, u64)> {
+        self.inner.list(directory)
+    }
+
+    fn modified_nanos(&self, path: &str) -> Result<i128, String> {
+        self.inner.modified_nanos(path)
+    }
+
+    fn walk(&self, directory: &str, skip: &[&str]) -> Result<Vec<String>, String> {
+        self.inner.walk(directory, skip)
+    }
+
+    fn identity(&self, digest: &nanorust::sha256::Digest) -> nanorust::sha256::Digest {
+        self.inner.identity(digest)
+    }
+
+    fn rlib_rmeta_digest(&self, path: &str) -> Option<nanorust::sha256::Digest> {
+        self.inner.rlib_rmeta_digest(path)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn verify_and_materialize_check_unit(
     store: &crate::store::Store,
@@ -2557,6 +2605,7 @@ fn verify_and_materialize_check_unit(
     invocation: &nanorust::invocation::Invocation,
     base_env: &BTreeMap<String, String>,
     cached_backend: Option<(&str, nanorust::sha256::Digest)>,
+    precomputed_neutral: Option<&BTreeMap<String, nanorust::sha256::Digest>>,
     check_out_dir: &Path,
     check_rmeta: &Path,
     check_dep: &Path,
@@ -2575,7 +2624,12 @@ fn verify_and_materialize_check_unit(
     if manifest.digest() != entry.manifest {
         return Err(format!("check manifest digest mismatch for {}", invocation.crate_name));
     }
-    let matched = if derive::matches(&manifest, &roots, &unit.cwd, &machine) {
+    let matched = if let Some(digests) = precomputed_neutral
+        && !digests.is_empty()
+        && derive::matches(&manifest, &roots, &unit.cwd, &PrecomputedNeutral { inner: &machine, digests })
+    {
+        true
+    } else if derive::matches(&manifest, &roots, &unit.cwd, &machine) {
         true
     } else {
         let root_file = nanorust_syntax::crate_table::normalize(&derive::absolute(&unit.cwd, &invocation.source));
@@ -2751,20 +2805,13 @@ pub fn check_from_build(plan: &Plan) -> Outcome {
         return Outcome::Cargo("cannot create check deps directory".to_string());
     }
 
-    let mut roles: Vec<CheckUnitRole> = Vec::with_capacity(build_units.units.len());
-    let mut extern_remap: BTreeMap<String, String> = BTreeMap::new();
-    let mut replaced_dep_dirs: BTreeSet<String> = BTreeSet::new();
-    let mut used_lib_stems: BTreeSet<String> = BTreeSet::new();
-    let mut build_only_outputs: BTreeSet<String> = BTreeSet::new();
-    let mut proc_macro_pairs: Vec<(String, PathBuf)> = Vec::new();
-    let mut check_indices: Vec<usize> = Vec::new();
-
-    for (index, unit) in build_units.units.iter().enumerate() {
+    let mut parsed_invocations: Vec<Option<nanorust::invocation::Invocation>> = Vec::with_capacity(build_units.units.len());
+    for unit in &build_units.units {
         if unit.build_script() {
             if unit.dep_info().is_none() {
                 return Outcome::Cargo("build script lacks dep-info".to_string());
             }
-            roles.push(CheckUnitRole::BuildScript);
+            parsed_invocations.push(None);
             continue;
         }
         if unit.argv.len() < 2 {
@@ -2775,6 +2822,81 @@ pub fn check_from_build(plan: &Plan) -> Outcome {
         };
         if invocation.uncacheable.is_some() || nanorust::policy::untracked_proc_macro(&invocation).is_some() {
             return Outcome::Cargo("unit not cacheable".to_string());
+        }
+        parsed_invocations.push(Some(invocation));
+    }
+
+    let mut producer: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for (idx, unit) in build_units.units.iter().enumerate() {
+        for out in &unit.outputs {
+            producer.insert(out.clone(), idx);
+            producer.insert(resolve(out, &unit.cwd), idx);
+        }
+    }
+    let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); build_units.units.len()];
+    for (idx, unit) in build_units.units.iter().enumerate() {
+        for ext in unit.externs() {
+            if let Some(&dep) = producer.get(ext).or_else(|| producer.get(&resolve(ext, &unit.cwd))) {
+                dependents[dep].push(idx);
+            }
+        }
+    }
+    let ws_norm = plan
+        .worktree()
+        .map(|(ws, _, _)| nanorust_syntax::crate_table::normalize(&ws.to_string_lossy()));
+    let mut host_set: Vec<bool> = build_units
+        .units
+        .iter()
+        .enumerate()
+        .map(|(idx, unit)| {
+            unit.build_script()
+                || parsed_invocations[idx]
+                    .as_ref()
+                    .is_some_and(nanorust::invocation::Invocation::is_proc_macro)
+        })
+        .collect();
+    let mut is_host_dep: Vec<bool> = vec![false; build_units.units.len()];
+    loop {
+        let mut progressed = false;
+        for (idx, unit) in build_units.units.iter().enumerate() {
+            if host_set[idx] || dependents[idx].is_empty() {
+                continue;
+            }
+            if !dependents[idx].iter().all(|&dep| host_set[dep]) {
+                continue;
+            }
+            let Some(inv) = parsed_invocations[idx].as_ref() else {
+                continue;
+            };
+            let source_abs = nanorust_syntax::crate_table::normalize(&nanorust::derive::absolute(&unit.cwd, &inv.source));
+            let in_ws = ws_norm.as_deref().is_some_and(|ws| nanorust::derive::under(&source_abs, ws));
+            if !in_ws {
+                host_set[idx] = true;
+                is_host_dep[idx] = true;
+                progressed = true;
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+
+    let mut roles: Vec<CheckUnitRole> = Vec::with_capacity(build_units.units.len());
+    let mut extern_remap: BTreeMap<String, String> = BTreeMap::new();
+    let mut replaced_dep_dirs: BTreeSet<String> = BTreeSet::new();
+    let mut used_lib_stems: BTreeSet<String> = BTreeSet::new();
+    let mut build_only_outputs: BTreeSet<String> = BTreeSet::new();
+    let mut proc_macro_pairs: Vec<(String, PathBuf)> = Vec::new();
+    let mut check_indices: Vec<usize> = Vec::new();
+
+    for (index, (unit, inv_opt)) in build_units.units.iter().zip(parsed_invocations).enumerate() {
+        let Some(invocation) = inv_opt else {
+            roles.push(CheckUnitRole::BuildScript);
+            continue;
+        };
+        if is_host_dep[index] {
+            roles.push(CheckUnitRole::HostDep);
+            continue;
         }
         let old_out_dir = nanorust::derive::absolute(&unit.cwd, &invocation.out_dir);
         if invocation.is_proc_macro() {
@@ -2863,20 +2985,6 @@ pub fn check_from_build(plan: &Plan) -> Outcome {
                 None => return Outcome::Cargo(format!("{path} is not a source of any unit")),
             }
         }
-        let producer: std::collections::HashMap<&str, usize> = build_units
-            .units
-            .iter()
-            .enumerate()
-            .flat_map(|(idx, unit)| unit.outputs.iter().map(move |out| (out.as_str(), idx)))
-            .collect();
-        let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); build_units.units.len()];
-        for (idx, unit) in build_units.units.iter().enumerate() {
-            for ext in unit.externs() {
-                if let Some(&dep) = producer.get(ext) {
-                    dependents[dep].push(idx);
-                }
-            }
-        }
         let mut queue: Vec<usize> = dirty_set.iter().copied().collect();
         while let Some(node) = queue.pop() {
             for &next in &dependents[node] {
@@ -2912,6 +3020,15 @@ pub fn check_from_build(plan: &Plan) -> Outcome {
         Some((text, digest))
     });
     let cached_backend = cached_backend_owned.as_ref().map(|(p, d)| (p.as_str(), *d));
+    let precomputed_neutral_owned: Option<BTreeMap<String, nanorust::sha256::Digest>> =
+        if build_stale.is_none() && crate::neutral::enabled() {
+            fs::read(crate::noop::neutral_path(&build_plan))
+                .ok()
+                .and_then(|bytes| crate::neutral::decode_journal(&bytes))
+        } else {
+            None
+        };
+    let precomputed_neutral = precomputed_neutral_owned.as_ref();
     let clean_targets: Vec<usize> = check_indices.iter().copied().filter(|idx| !dirty_set.contains(idx)).collect();
     let mut verified: Vec<Option<Result<VerifiedCheckUnit, String>>> = (0..build_units.units.len()).map(|_| None).collect();
     let aborted = std::sync::atomic::AtomicBool::new(false);
@@ -2956,6 +3073,7 @@ pub fn check_from_build(plan: &Plan) -> Outcome {
                             invocation,
                             base_env_ref,
                             cached_backend,
+                            precomputed_neutral,
                             check_out_dir,
                             check_rmeta,
                             check_dep,
@@ -3007,7 +3125,7 @@ pub fn check_from_build(plan: &Plan) -> Outcome {
     let mut check_output_paths: Vec<String> = Vec::new();
     for (index, unit) in build_units.units.iter().enumerate() {
         match &roles[index] {
-            CheckUnitRole::BuildScript => {
+            CheckUnitRole::BuildScript | CheckUnitRole::HostDep => {
                 projected_units.push(unit.clone());
             }
             CheckUnitRole::ProcMacro { dst_lib, .. } => {

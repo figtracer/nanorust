@@ -1,6 +1,5 @@
 use crate::entity::{Block, BlockCall, DataId, FuncId, Inst, Value};
 use crate::function::{Body, ValueDef};
-use crate::hash::FastSet;
 use crate::inst::{AtomicOrdering, Callee, CastOp, InstData};
 use crate::module::{DataInit, Linkage, Module, ParamKind, Signature, SymbolRef};
 use crate::types::Type;
@@ -8,8 +7,104 @@ use crate::{ALIGN_BYTES_MAX, BLOCK_PARAMS_MAX, CALL_ARGS_MAX, STACK_SLOT_BYTES_M
 use std::cell::RefCell;
 use std::fmt;
 
+static VERIFY_SCRATCH_POOL: std::sync::Mutex<Vec<VerifyScratch>> = std::sync::Mutex::new(Vec::new());
+
+fn take_verify_scratch() -> VerifyScratch {
+    if let Ok(mut pool) = VERIFY_SCRATCH_POOL.lock()
+        && let Some(sc) = pool.pop()
+    {
+        return sc;
+    }
+    VerifyScratch::default()
+}
+
+fn return_verify_scratch(sc: VerifyScratch) {
+    if let Ok(mut pool) = VERIFY_SCRATCH_POOL.lock()
+        && pool.len() < 8
+    {
+        pool.push(sc);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct NameSlot {
+    stamp: u32,
+    hash: u64,
+    entry: u32,
+}
+
+struct NameTableScratch {
+    slots: Vec<NameSlot>,
+    stamp: u32,
+}
+
+impl NameTableScratch {
+    const fn new() -> Self {
+        Self {
+            slots: Vec::new(),
+            stamp: 0,
+        }
+    }
+
+    fn reset(&mut self, count: usize) {
+        let want = (count.saturating_mul(2)).max(16).next_power_of_two();
+        if self.slots.len() < want {
+            self.slots.resize(
+                want,
+                NameSlot {
+                    stamp: 0,
+                    hash: 0,
+                    entry: 0,
+                },
+            );
+        }
+        self.stamp = self.stamp.wrapping_add(1);
+        if self.stamp == 0 {
+            for slot in &mut self.slots {
+                slot.stamp = 0;
+            }
+            self.stamp = 1;
+        }
+    }
+
+    #[inline(always)]
+    fn hash_str(name: &str) -> u64 {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for &b in name.as_bytes() {
+            h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+        }
+        h
+    }
+
+    fn insert(&mut self, module: &Module, name: &str, entry: u32) -> bool {
+        let hash = Self::hash_str(name);
+        let mask = self.slots.len() - 1;
+        let stamp = self.stamp;
+        let mut idx = (hash as usize) & mask;
+        loop {
+            let slot = self.slots[idx];
+            if slot.stamp != stamp {
+                self.slots[idx] = NameSlot { stamp, hash, entry };
+                return true;
+            }
+            if slot.hash == hash {
+                let existing = if (slot.entry & (1u32 << 31)) == 0 {
+                    module.funcs[slot.entry as usize].name.as_str()
+                } else {
+                    module.datas[(slot.entry & !(1u32 << 31)) as usize].name.as_str()
+                };
+                if existing == name {
+                    return false;
+                }
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+}
+
 thread_local! {
     static VERIFY_SCRATCH: RefCell<VerifyScratch> = RefCell::new(VerifyScratch::default());
+    static VERIFY_NAMES_SCRATCH: RefCell<NameTableScratch> = const { RefCell::new(NameTableScratch::new()) };
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -98,14 +193,14 @@ fn fail<T>(location: Location, reason: VerifyReason) -> Result<T, VerifyError> {
     Err(VerifyError { location, reason })
 }
 
-fn check_name<'a>(location: Location, name: &'a str, seen: &mut FastSet<&'a str>) -> Result<(), VerifyError> {
+fn check_name(module: &Module, location: Location, name: &str, entry: u32, seen: &mut NameTableScratch) -> Result<(), VerifyError> {
     if name.is_empty() {
         return fail(location, VerifyReason::NameEmpty);
     }
     if name.len() > SYMBOL_NAME_BYTES_MAX {
         return fail(location, VerifyReason::NameTooLong { bytes: name.len() });
     }
-    if !seen.insert(name) {
+    if !seen.insert(module, name, entry) {
         return fail(location, VerifyReason::NameDuplicate { name: name.to_string() });
     }
     Ok(())
@@ -184,7 +279,7 @@ pub fn verify_module_threads(module: &Module, threads: usize) -> Result<(), Veri
     std::thread::scope(|scope| {
         for _ in 0..threads.min(count.div_ceil(chunk)) {
             scope.spawn(|| {
-                let mut scratch = VerifyScratch::default();
+                let mut scratch = take_verify_scratch();
                 loop {
                     let start = next.fetch_add(chunk, std::sync::atomic::Ordering::Relaxed);
                     if start >= count {
@@ -200,6 +295,7 @@ pub fn verify_module_threads(module: &Module, threads: usize) -> Result<(), Veri
                         }
                     }
                 }
+                return_verify_scratch(scratch);
             });
         }
     });
@@ -213,41 +309,48 @@ pub fn verify_decls(module: &Module) -> Result<(), VerifyError> {
     for (index, sig) in module.sigs.iter().enumerate() {
         check_sig(Location::Sig(index), sig)?;
     }
-    let mut names: FastSet<&str> = FastSet::with_capacity_and_hasher(module.funcs.len() + module.datas.len(), Default::default());
-    for (index, func) in module.funcs.iter().enumerate() {
-        let location = Location::Func(FuncId::new(index));
-        check_name(location, &func.name, &mut names)?;
-        check_sig(location, &func.sig)?;
-        if (func.linkage == Linkage::Import) == func.body.is_some() {
-            return fail(
-                location,
-                VerifyReason::LinkageBody {
-                    linkage: func.linkage,
-                    has_body: func.body.is_some(),
-                },
-            );
+    VERIFY_NAMES_SCRATCH.with(|cell| {
+        let mut names = cell.borrow_mut();
+        names.reset(module.funcs.len() + module.datas.len());
+        for (index, func) in module.funcs.iter().enumerate() {
+            let location = Location::Func(FuncId::new(index));
+            check_name(module, location, &func.name, index as u32, &mut names)?;
+            check_sig(location, &func.sig)?;
+            if (func.linkage == Linkage::Import) == func.body.is_some() {
+                return fail(
+                    location,
+                    VerifyReason::LinkageBody {
+                        linkage: func.linkage,
+                        has_body: func.body.is_some(),
+                    },
+                );
+            }
         }
-    }
+        for (index, data) in module.datas.iter().enumerate() {
+            let location = Location::Data(DataId::new(index));
+            check_name(module, location, &data.name, (index as u32) | (1u32 << 31), &mut names)?;
+            if (data.linkage == Linkage::Import) == data.init.is_some() {
+                return fail(
+                    location,
+                    VerifyReason::LinkageBody {
+                        linkage: data.linkage,
+                        has_body: data.init.is_some(),
+                    },
+                );
+            }
+            check_align(location, data.align)?;
+            if data
+                .section
+                .as_ref()
+                .is_some_and(|section| section.is_empty() || section.len() > SYMBOL_NAME_BYTES_MAX)
+            {
+                return fail(location, VerifyReason::NameEmpty);
+            }
+        }
+        Ok(())
+    })?;
     for (index, data) in module.datas.iter().enumerate() {
         let location = Location::Data(DataId::new(index));
-        check_name(location, &data.name, &mut names)?;
-        if (data.linkage == Linkage::Import) == data.init.is_some() {
-            return fail(
-                location,
-                VerifyReason::LinkageBody {
-                    linkage: data.linkage,
-                    has_body: data.init.is_some(),
-                },
-            );
-        }
-        check_align(location, data.align)?;
-        if data
-            .section
-            .as_ref()
-            .is_some_and(|section| section.is_empty() || section.len() > SYMBOL_NAME_BYTES_MAX)
-        {
-            return fail(location, VerifyReason::NameEmpty);
-        }
         if let Some(DataInit::Alias(target)) = &data.init {
             let mut cur = *target;
             let mut resolved = false;

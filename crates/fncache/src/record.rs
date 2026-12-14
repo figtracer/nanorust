@@ -214,6 +214,7 @@ impl RemapScratch {
 
 thread_local! {
     static REMAP_SCRATCH: RefCell<RemapScratch> = const { RefCell::new(RemapScratch::new()) };
+    static LZ4_ENCODE_SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
 #[inline(always)]
@@ -375,10 +376,14 @@ pub fn encode(key: Key, compiled: &CompiledFunction, ref_index: impl Fn(SymbolRe
     header[52..56].copy_from_slice(&(ext_len as u32).to_le_bytes());
     out[0..HEADER_BYTES].copy_from_slice(&header);
     if out.len() >= LZ4_COMPRESS_MIN_BYTES {
-        let framed = lz4_compress_frame(out);
-        if (framed.len() as u64).saturating_mul(LZ4_RATIO_DEN) < (out.len() as u64).saturating_mul(LZ4_RATIO_NUM) {
-            *out = framed;
-        }
+        LZ4_ENCODE_SCRATCH.with(|cell| {
+            let mut framed = cell.borrow_mut();
+            lz4_compress_frame_into(out, &mut framed);
+            if (framed.len() as u64).saturating_mul(LZ4_RATIO_DEN) < (out.len() as u64).saturating_mul(LZ4_RATIO_NUM) {
+                out.clear();
+                out.extend_from_slice(&framed);
+            }
+        });
     }
     true
 }
@@ -434,8 +439,12 @@ fn lz4_extend_match(input: &[u8], mut a: usize, mut b: usize, limit: usize) -> u
     b - start
 }
 
-fn lz4_compress_frame(input: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(LZ4_HEADER_BYTES + input.len() + (input.len() / 255) + 16);
+fn lz4_compress_frame_into(input: &[u8], out: &mut Vec<u8>) {
+    out.clear();
+    let want = LZ4_HEADER_BYTES + input.len() + (input.len() / 255) + 16;
+    if out.capacity() < want {
+        out.reserve(want - out.len());
+    }
     out.extend_from_slice(&LZ4_FRAME_MAGIC);
     out.extend_from_slice(&(input.len() as u64).to_le_bytes());
     if input.len() < LZ4_MFLIMIT {
@@ -443,13 +452,13 @@ fn lz4_compress_frame(input: &[u8]) -> Vec<u8> {
             let lit_len = input.len();
             if lit_len >= 15 {
                 out.push(0xf0);
-                lz4_push_len(&mut out, lit_len - 15);
+                lz4_push_len(out, lit_len - 15);
             } else {
                 out.push((lit_len as u8) << 4);
             }
             out.extend_from_slice(input);
         }
-        return out;
+        return;
     }
     let mflimit = input.len() - LZ4_MFLIMIT;
     let matchlimit = input.len() - LZ4_LAST_LITERALS;
@@ -492,12 +501,12 @@ fn lz4_compress_frame(input: &[u8]) -> Vec<u8> {
         let match_len = match_extra + LZ4_MIN_MATCH;
         out.push(((lit_len.min(15) as u8) << 4) | (match_extra.min(15) as u8));
         if lit_len >= 15 {
-            lz4_push_len(&mut out, lit_len - 15);
+            lz4_push_len(out, lit_len - 15);
         }
         out.extend_from_slice(&input[anchor..ip]);
         out.extend_from_slice(&(offset as u16).to_le_bytes());
         if match_extra >= 15 {
-            lz4_push_len(&mut out, match_extra - 15);
+            lz4_push_len(out, match_extra - 15);
         }
         ip += match_len;
         anchor = ip;
@@ -511,13 +520,12 @@ fn lz4_compress_frame(input: &[u8]) -> Vec<u8> {
     if !tail.is_empty() {
         if tail.len() >= 15 {
             out.push(0xf0);
-            lz4_push_len(&mut out, tail.len() - 15);
+            lz4_push_len(out, tail.len() - 15);
         } else {
             out.push((tail.len() as u8) << 4);
         }
         out.extend_from_slice(tail);
     }
-    out
 }
 
 fn lz4_decompress_frame(frame: &[u8]) -> Result<Vec<u8>, RecordError> {

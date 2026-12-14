@@ -38,9 +38,18 @@ impl Writer {
     pub fn uv(&mut self, value: u64) {
         if value < 0x80 {
             self.bytes.push(value as u8);
-        } else {
-            self.uv_slow(value);
+            return;
         }
+        if value < 0x4000 {
+            self.bytes.extend_from_slice(&[(value as u8) | 0x80, (value >> 7) as u8]);
+            return;
+        }
+        if value < 0x20_0000 {
+            self.bytes
+                .extend_from_slice(&[(value as u8) | 0x80, ((value >> 7) as u8) | 0x80, (value >> 14) as u8]);
+            return;
+        }
+        self.uv_slow(value);
     }
 
     #[cold]

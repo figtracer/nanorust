@@ -2,7 +2,7 @@ use crate::FxBuild;
 use crate::codec::{Reader, Writer};
 use crate::thin::{ThinSummary, extract_summaries};
 use nanorust_backend::{OptLevel, Precompiled, Target};
-use nanorust_fncache::{Key, KeyContext, Keyer, SALT_BYTES};
+use nanorust_fncache::{Key, KeyContext, SALT_BYTES, with_pooled_keyer};
 use nanorust_ir::{Data, FuncId, InlineHint, Linkage, Module, Signature, SymbolRef, Visibility};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -157,12 +157,6 @@ impl Image {
     }
 }
 
-struct FuncHashed {
-    hash: Key,
-    refs: Vec<SymbolRef>,
-    addr_taken: Vec<bool>,
-}
-
 pub fn summarize(
     upstream: &Module,
     context: &KeyContext,
@@ -178,18 +172,23 @@ pub fn summarize(
             work.push((idx, (body.insts.len() + body.blocks.len()).max(1) as u32));
         }
     }
-    let mut hashed_funcs: Vec<Option<FuncHashed>> = (0..func_count).map(|_| None).collect();
+    let mut refs: Vec<SymbolRef>;
+    let mut ref_addr_taken: Vec<bool>;
+    let mut func_spans: Vec<(Key, u32, u32)> = vec![(Key::from_bytes([0; 16]), 0, 0); func_count];
 
     if threads <= 1 || work.len() < 16 {
-        let mut keyer = Keyer::new();
-        for &(idx, _) in &work {
-            let hash = keyer.body_hash(upstream, FuncId::new(idx), context);
-            hashed_funcs[idx] = Some(FuncHashed {
-                hash,
-                refs: keyer.refs().to_vec(),
-                addr_taken: keyer.addr_taken().to_vec(),
-            });
-        }
+        refs = Vec::with_capacity(work.len() * 4);
+        ref_addr_taken = Vec::with_capacity(work.len() * 4);
+        with_pooled_keyer(|keyer| {
+            for &(idx, _) in &work {
+                let hash = keyer.body_hash(upstream, FuncId::new(idx), context);
+                let start = refs.len() as u32;
+                refs.extend_from_slice(keyer.refs());
+                ref_addr_taken.extend_from_slice(keyer.addr_taken());
+                let end = refs.len() as u32;
+                func_spans[idx] = (hash, start, end);
+            }
+        });
     } else {
         work.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         let heavy_end = work.partition_point(|&(_, w)| w >= 64);
@@ -197,64 +196,81 @@ pub fn summarize(
         let next_heavy = AtomicUsize::new(0);
         let next_light = AtomicUsize::new(heavy_end);
         let work_slice = work.as_slice();
+        let mut slabs: Vec<(Vec<SymbolRef>, Vec<bool>)> = Vec::with_capacity(workers);
+        let mut loc_map: Vec<Option<(usize, Key, u32, u32)>> = vec![None; func_count];
         std::thread::scope(|scope| {
             let handles: Vec<_> = (0..workers)
                 .map(|_| {
                     scope.spawn(|| {
-                        let mut keyer = Keyer::new();
-                        let mut local: Vec<(usize, FuncHashed)> = Vec::new();
-                        loop {
-                            let (start, stop) = {
-                                let h = next_heavy.fetch_add(1, Ordering::Relaxed);
-                                if h < heavy_end {
-                                    (h, h + 1)
-                                } else {
-                                    let cur = next_light.load(Ordering::Relaxed);
-                                    if cur >= work_slice.len() {
-                                        break;
+                        let mut local_meta: Vec<(usize, Key, u32, u32)> = Vec::new();
+                        let mut local_refs: Vec<SymbolRef> = Vec::new();
+                        let mut local_addr: Vec<bool> = Vec::new();
+                        with_pooled_keyer(|keyer| {
+                            loop {
+                                let (start, stop) = {
+                                    let h = next_heavy.fetch_add(1, Ordering::Relaxed);
+                                    if h < heavy_end {
+                                        (h, h + 1)
+                                    } else {
+                                        let cur = next_light.load(Ordering::Relaxed);
+                                        if cur >= work_slice.len() {
+                                            break;
+                                        }
+                                        let rem = work_slice.len() - cur;
+                                        let step = (rem / (workers * 2)).clamp(1, SUMMARIZE_BATCH_MAX);
+                                        let s = next_light.fetch_add(step, Ordering::Relaxed);
+                                        if s >= work_slice.len() {
+                                            break;
+                                        }
+                                        (s, (s + step).min(work_slice.len()))
                                     }
-                                    let rem = work_slice.len() - cur;
-                                    let step = (rem / (workers * 2)).clamp(1, SUMMARIZE_BATCH_MAX);
-                                    let s = next_light.fetch_add(step, Ordering::Relaxed);
-                                    if s >= work_slice.len() {
-                                        break;
-                                    }
-                                    (s, (s + step).min(work_slice.len()))
+                                };
+                                for &(idx, _) in &work_slice[start..stop] {
+                                    let hash = keyer.body_hash(upstream, FuncId::new(idx), context);
+                                    let rs = local_refs.len() as u32;
+                                    local_refs.extend_from_slice(keyer.refs());
+                                    local_addr.extend_from_slice(keyer.addr_taken());
+                                    let re = local_refs.len() as u32;
+                                    local_meta.push((idx, hash, rs, re));
                                 }
-                            };
-                            for &(idx, _) in &work_slice[start..stop] {
-                                let hash = keyer.body_hash(upstream, FuncId::new(idx), context);
-                                local.push((
-                                    idx,
-                                    FuncHashed {
-                                        hash,
-                                        refs: keyer.refs().to_vec(),
-                                        addr_taken: keyer.addr_taken().to_vec(),
-                                    },
-                                ));
                             }
-                        }
-                        local
+                        });
+                        (local_meta, local_refs, local_addr)
                     })
                 })
                 .collect();
             for h in handles {
-                for (idx, item) in h.join().expect("LTO image worker panicked") {
-                    hashed_funcs[idx] = Some(item);
+                let (local_meta, local_refs, local_addr) = h.join().expect("LTO image worker panicked");
+                let slab_id = slabs.len();
+                for (idx, hash, rs, re) in local_meta {
+                    loc_map[idx] = Some((slab_id, hash, rs, re));
                 }
+                slabs.push((local_refs, local_addr));
             }
         });
+        let total_refs: usize = slabs.iter().map(|(r, _)| r.len()).sum();
+        refs = Vec::with_capacity(total_refs);
+        ref_addr_taken = Vec::with_capacity(total_refs);
+        for (idx, loc) in loc_map.into_iter().enumerate() {
+            let start = refs.len() as u32;
+            let hash = if let Some((slab_id, hash, rs, re)) = loc {
+                refs.extend_from_slice(&slabs[slab_id].0[rs as usize..re as usize]);
+                ref_addr_taken.extend_from_slice(&slabs[slab_id].1[rs as usize..re as usize]);
+                hash
+            } else {
+                Key::from_bytes([0; 16])
+            };
+            let end = refs.len() as u32;
+            func_spans[idx] = (hash, start, end);
+        }
     }
 
-    let total_refs: usize = hashed_funcs.iter().filter_map(|c| c.as_ref()).map(|c| c.refs.len()).sum();
-    let mut refs = Vec::with_capacity(total_refs);
-    let mut ref_addr_taken = Vec::with_capacity(total_refs);
     let mut funcs = Vec::with_capacity(func_count);
     let mut func_kept = Vec::with_capacity(func_count);
     let mut sigs: Vec<Signature> = Vec::with_capacity(func_count.min(256));
     let mut sig_intern: HashMap<&Signature, u32, FxBuild> = HashMap::with_capacity_and_hasher(func_count.min(256), FxBuild);
 
-    for (idx, hashed) in hashed_funcs.into_iter().enumerate() {
+    for (idx, (hash, start, end)) in func_spans.into_iter().enumerate() {
         let function = &upstream.funcs[idx];
         let sig = if let Some(&id) = sig_intern.get(&function.sig) {
             id
@@ -264,15 +280,6 @@ pub fn summarize(
             sig_intern.insert(&function.sig, id);
             id
         };
-        let start = refs.len() as u32;
-        let hash = if let Some(item) = hashed {
-            refs.extend_from_slice(&item.refs);
-            ref_addr_taken.extend_from_slice(&item.addr_taken);
-            item.hash
-        } else {
-            Key::from_bytes([0; 16])
-        };
-        let end = refs.len() as u32;
         func_kept.push(always_kept(&function.name));
         funcs.push(ShellFunc {
             name: function.name.clone(),

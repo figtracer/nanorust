@@ -126,14 +126,11 @@ pub const FLOAT_LIVE_BUDGET_NOCALL: usize = 12;
 pub const CALL_CHEAP_HOIST_CAP: usize = 6;
 
 fn is_trivial_materializable(data: &InstData) -> bool {
-    matches!(
-        data,
-        InstData::Iconst { .. }
-            | InstData::Fconst { .. }
-            | InstData::StackAddr { .. }
-            | InstData::FuncAddr { .. }
-            | InstData::DataAddr { .. }
-    )
+    match data {
+        InstData::Iconst { ty, imm } => *ty != Type::V128 || *imm == 0 || *imm == u128::MAX,
+        InstData::Fconst { .. } | InstData::StackAddr { .. } | InstData::FuncAddr { .. } | InstData::DataAddr { .. } => true,
+        _ => false,
+    }
 }
 
 fn is_cheap_alu(data: &InstData) -> bool {
@@ -839,23 +836,37 @@ pub fn run_with_facts(
     readonly: &[bool],
     nocapture: &[u64],
 ) -> bool {
+    run_with_facts_outcome(module, body, noalias, nounwind, readonly, nocapture).0
+}
+
+pub(crate) fn run_with_facts_outcome(
+    module: &Module,
+    body: &mut Body,
+    noalias: &[Option<u32>],
+    nounwind: &[bool],
+    readonly: &[bool],
+    nocapture: &[u64],
+) -> (bool, bool) {
     remove_unreachable(body);
     let mut changed = false;
+    let mut followup = false;
     for _ in 0..8 {
         if !rotate_one_loop(body) {
             break;
         }
         changed = true;
+        followup = true;
     }
     let max_rounds = if body.blocks.len() > 256 { 4 } else { ROUNDS_MAX };
     for _ in 0..max_rounds {
-        let (round, restart) = round(module, body, noalias, nounwind, readonly, nocapture);
-        changed |= round;
-        if !restart {
+        let (r_changed, r_restart, r_non_const) = round(module, body, noalias, nounwind, readonly, nocapture);
+        changed |= r_changed;
+        followup |= r_non_const;
+        if !r_restart {
             break;
         }
     }
-    changed
+    (changed, followup)
 }
 
 struct Writes {
@@ -1321,7 +1332,7 @@ fn round(
     nounwind: &[bool],
     readonly: &[bool],
     nocapture: &[u64],
-) -> (bool, bool) {
+) -> (bool, bool, bool) {
     let cfg = crate::cfg::borrow_cfg(body);
     LICM_SCRATCH.with(|cell| {
         let mut sc = cell.borrow_mut();
@@ -1355,7 +1366,7 @@ fn round(
         let mut loop_count = 0usize;
         find_loops_into(body, &cfg, loops, &mut loop_count, in_loop, find_work);
         if loop_count == 0 {
-            return (false, false);
+            return (false, false, false);
         }
         let nslots = body.slots.len();
         if escape_blocks.len() < nslots {
@@ -1405,6 +1416,7 @@ fn round(
         hoisted.resize(body.values.len(), false);
         ordered_blocks.clear();
         let mut changed = false;
+        let mut non_const = false;
         for lp in &loops[..loop_count] {
             for block in &lp.blocks {
                 in_loop[block.index()] = true;
@@ -1527,7 +1539,7 @@ fn round(
                     for block in &lp.blocks {
                         in_loop[block.index()] = false;
                     }
-                    return (true, true);
+                    return (true, true, true);
                 }
                 if existing_preheader(body, &cfg, lp, in_loop).is_none()
                     && promote(
@@ -1548,7 +1560,7 @@ fn round(
                     for block in &lp.blocks {
                         in_loop[block.index()] = false;
                     }
-                    return (true, true);
+                    return (true, true, true);
                 }
                 for block in &lp.blocks {
                     in_loop[block.index()] = false;
@@ -1557,10 +1569,13 @@ fn round(
             }
             let Some(pre) = existing_preheader(body, &cfg, lp, in_loop) else {
                 if make_preheader(body, lp, in_loop) {
+                    let any_non_const = selected
+                        .iter()
+                        .any(|&(_, inst)| !matches!(body.insts[inst.index()], InstData::Iconst { .. }));
                     for block in &lp.blocks {
                         in_loop[block.index()] = false;
                     }
-                    return (true, true);
+                    return (true, true, any_non_const);
                 }
                 for block in &lp.blocks {
                     in_loop[block.index()] = false;
@@ -1590,6 +1605,12 @@ fn round(
             for &(_, inst) in selected.iter() {
                 moved_flag[inst.index()] = false;
             }
+            if moved
+                .iter()
+                .any(|&inst| !matches!(body.insts[inst.index()], InstData::Iconst { .. }))
+            {
+                non_const = true;
+            }
             let insts = &mut body.blocks[pre.index()].insts;
             let term = insts.pop().expect("preheader has a terminator");
             insts.extend(moved.iter().copied());
@@ -1599,7 +1620,7 @@ fn round(
                 in_loop[block.index()] = false;
             }
         }
-        (changed, changed)
+        (changed, non_const, non_const)
     })
 }
 

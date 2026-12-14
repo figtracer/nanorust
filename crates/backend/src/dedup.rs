@@ -2,34 +2,12 @@ use nanorust_ir::{
     Block, BlockCall, Body, Callee, DataId, DataInit, FuncId, Function, InlineHint, InstData, Linkage, Module, ParamKind, Signature,
     SymbolRef, Value, ValueDef, ValueList,
 };
-use std::collections::HashMap;
-use std::hash::BuildHasherDefault;
+use std::cell::RefCell;
 
 const MIN_FUNCS_FOR_DEDUP: usize = 16;
 const MIN_INSTS_FOR_DEDUP: usize = 4;
 const INLINE_COLD_MAX_INSTS: usize = 8;
-
-#[derive(Default)]
-struct FxHasher(u64);
-
-impl std::hash::Hasher for FxHasher {
-    #[inline(always)]
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.0 = (self.0.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
-        }
-    }
-
-    #[inline(always)]
-    fn write_u64(&mut self, i: u64) {
-        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
-    }
-
-    #[inline(always)]
-    fn finish(&self) -> u64 {
-        self.0
-    }
-}
+const DEDUP_EMPTY: u32 = u32::MAX;
 
 #[inline(always)]
 fn mix(h: &mut u64, v: u64) {
@@ -216,7 +194,7 @@ struct CanonScratch {
 }
 
 impl CanonScratch {
-    fn new() -> CanonScratch {
+    const fn new() -> CanonScratch {
         CanonScratch {
             block_map: Vec::new(),
             val_map: Vec::new(),
@@ -449,117 +427,246 @@ struct ModuleScan {
     refs_local_defined: Vec<bool>,
     ext_func_refs: Vec<u32>,
     data_refs: Vec<u32>,
+    data_used_in_code: Vec<bool>,
+    seen_ext_stamp: Vec<u32>,
+    seen_data_stamp: Vec<u32>,
+    seen_epoch: u32,
 }
 
-fn scan_module(module: &Module) -> ModuleScan {
-    let n_funcs = module.funcs.len();
-    let n_datas = module.datas.len();
-    let mut direct_calls = vec![0u32; n_funcs];
-    let mut self_calls = vec![0u32; n_funcs];
-    let mut code_addr_taken = vec![false; n_funcs];
-    let mut data_addr_taken = vec![false; n_funcs];
-    let mut devirt_reachable = vec![false; n_funcs];
-    let mut calls_defined = vec![false; n_funcs];
-    let mut refs_local_defined = vec![false; n_funcs];
-    let mut ext_func_refs = vec![0u32; n_funcs];
-    let mut data_refs = vec![0u32; n_datas];
-    let mut data_used_in_code = vec![false; n_datas];
-    let mut seen_ext_stamp = vec![0u32; n_funcs];
-    let mut seen_data_stamp = vec![0u32; n_datas];
+impl ModuleScan {
+    const fn new() -> ModuleScan {
+        ModuleScan {
+            direct_calls: Vec::new(),
+            self_calls: Vec::new(),
+            code_addr_taken: Vec::new(),
+            data_addr_taken: Vec::new(),
+            devirt_reachable: Vec::new(),
+            calls_defined: Vec::new(),
+            refs_local_defined: Vec::new(),
+            ext_func_refs: Vec::new(),
+            data_refs: Vec::new(),
+            data_used_in_code: Vec::new(),
+            seen_ext_stamp: Vec::new(),
+            seen_data_stamp: Vec::new(),
+            seen_epoch: 0,
+        }
+    }
 
-    for (fidx, func) in module.funcs.iter().enumerate() {
-        let Some(body) = func.body.as_ref() else {
-            continue;
-        };
-        let stamp = (fidx + 1) as u32;
-        for &block in &body.layout {
-            for &inst in &body.blocks[block.index()].insts {
-                match body.insts[inst.index()] {
-                    InstData::Call {
-                        callee: Callee::Direct(target),
-                        ..
-                    }
-                    | InstData::TailCall {
-                        callee: Callee::Direct(target),
-                        ..
-                    }
-                    | InstData::Invoke {
-                        callee: Callee::Direct(target),
-                        ..
-                    } => {
-                        let t = target.index();
-                        direct_calls[t] = direct_calls[t].saturating_add(1);
-                        if t == fidx {
-                            self_calls[fidx] = self_calls[fidx].saturating_add(1);
-                        } else if module.funcs[t].body.is_some() {
-                            calls_defined[fidx] = true;
-                            if module.funcs[t].linkage == Linkage::Local {
-                                refs_local_defined[fidx] = true;
-                            }
-                        } else if seen_ext_stamp[t] != stamp {
-                            seen_ext_stamp[t] = stamp;
-                            ext_func_refs[t] = ext_func_refs[t].saturating_add(1);
+    fn scan(&mut self, module: &Module) {
+        let n_funcs = module.funcs.len();
+        let n_datas = module.datas.len();
+        self.direct_calls.clear();
+        self.direct_calls.resize(n_funcs, 0);
+        self.self_calls.clear();
+        self.self_calls.resize(n_funcs, 0);
+        self.code_addr_taken.clear();
+        self.code_addr_taken.resize(n_funcs, false);
+        self.data_addr_taken.clear();
+        self.data_addr_taken.resize(n_funcs, false);
+        self.devirt_reachable.clear();
+        self.devirt_reachable.resize(n_funcs, false);
+        self.calls_defined.clear();
+        self.calls_defined.resize(n_funcs, false);
+        self.refs_local_defined.clear();
+        self.refs_local_defined.resize(n_funcs, false);
+        self.ext_func_refs.clear();
+        self.ext_func_refs.resize(n_funcs, 0);
+        self.data_refs.clear();
+        self.data_refs.resize(n_datas, 0);
+        self.data_used_in_code.clear();
+        self.data_used_in_code.resize(n_datas, false);
+        if self.seen_ext_stamp.len() < n_funcs {
+            self.seen_ext_stamp.resize(n_funcs, 0);
+        }
+        if self.seen_data_stamp.len() < n_datas {
+            self.seen_data_stamp.resize(n_datas, 0);
+        }
+        let need_stamps = n_funcs as u32;
+        if self.seen_epoch > u32::MAX.saturating_sub(need_stamps + 1) {
+            self.seen_ext_stamp.fill(0);
+            self.seen_data_stamp.fill(0);
+            self.seen_epoch = 0;
+        }
+        let base_epoch = self.seen_epoch;
+        self.seen_epoch = base_epoch + need_stamps;
+
+        for (fidx, func) in module.funcs.iter().enumerate() {
+            let Some(body) = func.body.as_ref() else {
+                continue;
+            };
+            let stamp = base_epoch + (fidx as u32) + 1;
+            for &block in &body.layout {
+                for &inst in &body.blocks[block.index()].insts {
+                    match body.insts[inst.index()] {
+                        InstData::Call {
+                            callee: Callee::Direct(target),
+                            ..
                         }
-                    }
-                    InstData::FuncAddr { func: target } => {
-                        let t = target.index();
-                        code_addr_taken[t] = true;
-                        if t != fidx {
-                            if module.funcs[t].body.is_some() {
+                        | InstData::TailCall {
+                            callee: Callee::Direct(target),
+                            ..
+                        }
+                        | InstData::Invoke {
+                            callee: Callee::Direct(target),
+                            ..
+                        } => {
+                            let t = target.index();
+                            self.direct_calls[t] = self.direct_calls[t].saturating_add(1);
+                            if t == fidx {
+                                self.self_calls[fidx] = self.self_calls[fidx].saturating_add(1);
+                            } else if module.funcs[t].body.is_some() {
+                                self.calls_defined[fidx] = true;
                                 if module.funcs[t].linkage == Linkage::Local {
-                                    refs_local_defined[fidx] = true;
+                                    self.refs_local_defined[fidx] = true;
                                 }
-                            } else if seen_ext_stamp[t] != stamp {
-                                seen_ext_stamp[t] = stamp;
-                                ext_func_refs[t] = ext_func_refs[t].saturating_add(1);
+                            } else if self.seen_ext_stamp[t] != stamp {
+                                self.seen_ext_stamp[t] = stamp;
+                                self.ext_func_refs[t] = self.ext_func_refs[t].saturating_add(1);
                             }
                         }
+                        InstData::FuncAddr { func: target } => {
+                            let t = target.index();
+                            self.code_addr_taken[t] = true;
+                            if t != fidx {
+                                if module.funcs[t].body.is_some() {
+                                    if module.funcs[t].linkage == Linkage::Local {
+                                        self.refs_local_defined[fidx] = true;
+                                    }
+                                } else if self.seen_ext_stamp[t] != stamp {
+                                    self.seen_ext_stamp[t] = stamp;
+                                    self.ext_func_refs[t] = self.ext_func_refs[t].saturating_add(1);
+                                }
+                            }
+                        }
+                        InstData::DataAddr { data, .. } | InstData::TlsAddr { data } => {
+                            let d = data.index();
+                            self.data_used_in_code[d] = true;
+                            if self.seen_data_stamp[d] != stamp {
+                                self.seen_data_stamp[d] = stamp;
+                                self.data_refs[d] = self.data_refs[d].saturating_add(1);
+                            }
+                        }
+                        _ => {}
                     }
-                    InstData::DataAddr { data, .. } | InstData::TlsAddr { data } => {
-                        let d = data.index();
-                        data_used_in_code[d] = true;
-                        if seen_data_stamp[d] != stamp {
-                            seen_data_stamp[d] = stamp;
-                            data_refs[d] = data_refs[d].saturating_add(1);
+                }
+            }
+        }
+
+        for (didx, data) in module.datas.iter().enumerate() {
+            if matches!(data.init, Some(DataInit::Alias(_))) && self.data_used_in_code[didx] {
+                let target = module.resolve_data_alias(nanorust_ir::DataId::new(didx));
+                self.data_used_in_code[target.index()] = true;
+            }
+        }
+        for (didx, data) in module.datas.iter().enumerate() {
+            if let Some(DataInit::Bytes { relocs, .. }) = data.init.as_ref() {
+                let in_code = self.data_used_in_code[didx];
+                for reloc in relocs {
+                    if let SymbolRef::Func(f) = reloc.target {
+                        self.data_addr_taken[f.index()] = true;
+                        if in_code {
+                            self.devirt_reachable[f.index()] = true;
                         }
                     }
-                    _ => {}
                 }
             }
         }
     }
+}
 
-    for (didx, data) in module.datas.iter().enumerate() {
-        if matches!(data.init, Some(DataInit::Alias(_))) && data_used_in_code[didx] {
-            let target = module.resolve_data_alias(nanorust_ir::DataId::new(didx));
-            data_used_in_code[target.index()] = true;
+struct FlatDedupTable {
+    heads: Vec<u32>,
+    tails: Vec<u32>,
+    stamps: Vec<u32>,
+    next: Vec<u32>,
+    hashes: Vec<u64>,
+    stamp: u32,
+    mask: usize,
+}
+
+impl FlatDedupTable {
+    const fn new() -> FlatDedupTable {
+        FlatDedupTable {
+            heads: Vec::new(),
+            tails: Vec::new(),
+            stamps: Vec::new(),
+            next: Vec::new(),
+            hashes: Vec::new(),
+            stamp: 0,
+            mask: 0,
         }
     }
-    for (didx, data) in module.datas.iter().enumerate() {
-        if let Some(DataInit::Bytes { relocs, .. }) = data.init.as_ref() {
-            let in_code = data_used_in_code[didx];
-            for reloc in relocs {
-                if let SymbolRef::Func(f) = reloc.target {
-                    data_addr_taken[f.index()] = true;
-                    if in_code {
-                        devirt_reachable[f.index()] = true;
-                    }
-                }
-            }
+
+    fn reset(&mut self, item_count: usize, expected_entries: usize) {
+        let cap = (expected_entries.saturating_mul(2).max(16)).next_power_of_two();
+        if self.heads.len() < cap {
+            self.heads.resize(cap, DEDUP_EMPTY);
+            self.tails.resize(cap, DEDUP_EMPTY);
+            self.stamps.resize(cap, 0);
+        }
+        self.mask = cap - 1;
+        self.stamp = self.stamp.wrapping_add(1);
+        if self.stamp == 0 {
+            self.stamps.fill(0);
+            self.stamp = 1;
+        }
+        self.next.clear();
+        self.next.resize(item_count, DEDUP_EMPTY);
+        self.hashes.clear();
+        self.hashes.resize(item_count, 0);
+    }
+
+    #[inline(always)]
+    fn bucket_head(&self, hash: u64) -> u32 {
+        let slot = (hash as usize) & self.mask;
+        if self.stamps[slot] == self.stamp {
+            self.heads[slot]
+        } else {
+            DEDUP_EMPTY
         }
     }
 
-    ModuleScan {
-        direct_calls,
-        self_calls,
-        code_addr_taken,
-        data_addr_taken,
-        devirt_reachable,
-        calls_defined,
-        refs_local_defined,
-        ext_func_refs,
-        data_refs,
+    #[inline(always)]
+    fn insert_fifo(&mut self, index: u32, hash: u64) {
+        let slot = (hash as usize) & self.mask;
+        self.hashes[index as usize] = hash;
+        self.next[index as usize] = DEDUP_EMPTY;
+        if self.stamps[slot] == self.stamp {
+            let tail = self.tails[slot];
+            self.next[tail as usize] = index;
+            self.tails[slot] = index;
+        } else {
+            self.stamps[slot] = self.stamp;
+            self.heads[slot] = index;
+            self.tails[slot] = index;
+        }
     }
+}
+
+struct DedupScratch {
+    scan: ModuleScan,
+    non_skippable_reps: Vec<usize>,
+    skippable: Vec<usize>,
+    table: FlatDedupTable,
+    s1: CanonScratch,
+    s2: CanonScratch,
+}
+
+impl DedupScratch {
+    const fn new() -> DedupScratch {
+        DedupScratch {
+            scan: ModuleScan::new(),
+            non_skippable_reps: Vec::new(),
+            skippable: Vec::new(),
+            table: FlatDedupTable::new(),
+            s1: CanonScratch::new(),
+            s2: CanonScratch::new(),
+        }
+    }
+}
+
+thread_local! {
+    static DEDUP_SCRATCH: RefCell<DedupScratch> = const { RefCell::new(DedupScratch::new()) };
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1485,10 +1592,21 @@ pub(crate) fn dedup_before_opt(module: &mut Module) -> PreOptDedupPlan {
     if defined < MIN_FUNCS_FOR_DEDUP {
         return PreOptDedupPlan::empty();
     }
+    DEDUP_SCRATCH.with(|cell| {
+        if let Ok(mut scratch) = cell.try_borrow_mut() {
+            dedup_before_opt_with(module, &mut scratch)
+        } else {
+            let mut scratch = DedupScratch::new();
+            dedup_before_opt_with(module, &mut scratch)
+        }
+    })
+}
 
-    let scan = scan_module(module);
-    let mut non_skippable_reps: Vec<usize> = Vec::new();
-    let mut skippable: Vec<usize> = Vec::new();
+fn dedup_before_opt_with(module: &mut Module, scratch: &mut DedupScratch) -> PreOptDedupPlan {
+    let n_funcs = module.funcs.len();
+    scratch.scan.scan(module);
+    scratch.non_skippable_reps.clear();
+    scratch.skippable.clear();
 
     for (idx, func) in module.funcs.iter().enumerate() {
         let Some(body) = func.body.as_ref() else {
@@ -1498,51 +1616,60 @@ pub(crate) fn dedup_before_opt(module: &mut Module) -> PreOptDedupPlan {
             continue;
         }
         let non_local = func.linkage != Linkage::Local;
-        let ipcp_immune = non_local || scan.code_addr_taken[idx] || scan.data_addr_taken[idx];
+        let ipcp_immune = non_local || scratch.scan.code_addr_taken[idx] || scratch.scan.data_addr_taken[idx];
         if !ipcp_immune {
             continue;
         }
-        let dc = scan.direct_calls[idx];
+        let dc = scratch.scan.direct_calls[idx];
         let never_inline = func.inline == InlineHint::Never || (func.cold && body.insts.len() > INLINE_COLD_MAX_INSTS);
-        let can_skip = !scan.refs_local_defined[idx]
-            && ((dc == 0 && ((!scan.code_addr_taken[idx] && !scan.devirt_reachable[idx]) || never_inline))
+        let can_skip = !scratch.scan.refs_local_defined[idx]
+            && ((dc == 0 && ((!scratch.scan.code_addr_taken[idx] && !scratch.scan.devirt_reachable[idx]) || never_inline))
                 || (never_inline && is_already_impure_and_may_unwind(module, body)));
         if can_skip {
-            skippable.push(idx);
+            scratch.skippable.push(idx);
         } else if non_local {
-            non_skippable_reps.push(idx);
+            scratch.non_skippable_reps.push(idx);
         }
     }
 
-    if skippable.is_empty() {
+    if scratch.skippable.is_empty() {
         return PreOptDedupPlan::empty();
     }
 
-    let mut table: HashMap<u64, Vec<u32>, BuildHasherDefault<FxHasher>> =
-        HashMap::with_capacity_and_hasher(non_skippable_reps.len() + skippable.len(), BuildHasherDefault::default());
-    let mut s1 = CanonScratch::new();
-    let mut s2 = CanonScratch::new();
+    scratch
+        .table
+        .reset(n_funcs, scratch.non_skippable_reps.len() + scratch.skippable.len());
+    let DedupScratch {
+        scan,
+        non_skippable_reps,
+        skippable,
+        table,
+        s1,
+        s2,
+    } = scratch;
 
-    for &idx in &non_skippable_reps {
-        let h = hash_func_canon(module, &scan, idx, &mut s1);
-        table.entry(h).or_default().push(idx as u32);
+    for &idx in non_skippable_reps.iter() {
+        let h = hash_func_canon(module, scan, idx, s1);
+        table.insert_fifo(idx as u32, h);
     }
 
     let mut skipped: Vec<SkippedDup> = Vec::new();
     let mut remaps: Vec<(SymbolRef, SymbolRef)> = Vec::new();
 
-    for &idx in &skippable {
-        let h = hash_func_canon(module, &scan, idx, &mut s1);
+    for &idx in skippable.iter() {
+        let h = hash_func_canon(module, scan, idx, s1);
         let mut matched_rep = None;
         let remap_start = remaps.len() as u32;
-        if let Some(bucket) = table.get(&h) {
-            for &rep in bucket {
+        let mut rep = table.bucket_head(h);
+        while rep != DEDUP_EMPTY {
+            if table.hashes[rep as usize] == h {
                 remaps.truncate(remap_start as usize);
-                if bodies_canon_eq(module, &scan, rep as usize, idx, &mut s1, &mut s2, &mut remaps) {
+                if bodies_canon_eq(module, scan, rep as usize, idx, s1, s2, &mut remaps) {
                     matched_rep = Some(rep);
                     break;
                 }
             }
+            rep = table.next[rep as usize];
         }
         if let Some(rep) = matched_rep {
             let remap_end = remaps.len() as u32;
@@ -1555,7 +1682,7 @@ pub(crate) fn dedup_before_opt(module: &mut Module) -> PreOptDedupPlan {
         } else {
             remaps.truncate(remap_start as usize);
             if module.funcs[idx].linkage != Linkage::Local {
-                table.entry(h).or_default().push(idx as u32);
+                table.insert_fifo(idx as u32, h);
             }
         }
     }

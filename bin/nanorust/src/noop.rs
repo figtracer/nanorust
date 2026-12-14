@@ -211,7 +211,7 @@ impl Plan {
         if !self.is_check() {
             return Vec::new();
         }
-        let Some(pos) = self.args.iter().position(|arg| !arg.starts_with('-') && !arg.starts_with('+')) else {
+        let Some(pos) = subcommand_index(&self.args) else {
             return Vec::new();
         };
         let mut out = Vec::with_capacity(2);
@@ -291,10 +291,31 @@ pub fn neutral_path(plan: &Plan) -> PathBuf {
     plan.path.with_extension("neutral")
 }
 
+fn subcommand_index(args: &[String]) -> Option<usize> {
+    let mut index = 0usize;
+    if args.first().is_some_and(|first| first.len() > 1 && first.starts_with('+')) {
+        index = 1;
+    }
+    while index < args.len() {
+        let arg = args[index].as_str();
+        if arg == "--" {
+            return None;
+        }
+        if matches!(arg, "-C" | "--config" | "-Z" | "--color" | "--manifest-path") {
+            index += 2;
+            continue;
+        }
+        if arg.starts_with('-') {
+            index += 1;
+            continue;
+        }
+        return Some(index);
+    }
+    None
+}
+
 fn subcommand(args: &[String]) -> Option<&str> {
-    args.iter()
-        .map(String::as_str)
-        .find(|arg| !arg.starts_with('-') && !arg.starts_with('+'))
+    subcommand_index(args).map(|pos| args[pos].as_str())
 }
 
 pub fn volatile(name: &str) -> bool {
@@ -437,6 +458,27 @@ pub fn listing_with_scratch(directory: &Path, scratch: &mut ListingScratch) -> D
 pub fn listing(directory: &Path) -> Digest {
     let mut scratch = ListingScratch::default();
     listing_with_scratch(directory, &mut scratch)
+}
+
+pub fn listing_excluding(directory: &Path, skip_name: &[u8]) -> Digest {
+    use std::os::unix::ffi::OsStrExt;
+    let mut names: Vec<Vec<u8>> = Vec::new();
+    if let Ok(entries) = fs::read_dir(directory) {
+        for entry in entries.filter_map(Result::ok) {
+            let name = entry.file_name();
+            let bytes = name.as_bytes();
+            if bytes == b"target" || bytes == skip_name {
+                continue;
+            }
+            names.push(bytes.to_vec());
+        }
+    }
+    names.sort_unstable();
+    let mut hasher = Sha256::new();
+    for name in &names {
+        hasher.field("name", name);
+    }
+    hasher.finish()
 }
 
 pub fn stamp_from_file_meta(metadata: &fs::Metadata) -> Stamp {
@@ -1043,6 +1085,7 @@ pub fn record(
     started_nanos: i64,
     units_dir: Option<&Path>,
     driver_env: Vec<(String, String)>,
+    generated_lock: Option<&Path>,
 ) -> Result<usize, String> {
     let units_file = crate::direct::units_path(plan);
     let held = units_file.with_extension("units-held");
@@ -1346,6 +1389,15 @@ pub fn record(
         && let Ok(store) = crate::store::Store::open(root)
     {
         let all: BTreeSet<String> = entries.iter().map(|(path, _)| path.clone()).collect();
+        let mut fallback_outputs: BTreeSet<String> = units
+            .artifacts
+            .iter()
+            .filter(|(pkg_manifest, _)| !Path::new(pkg_manifest).starts_with(&cargo_home))
+            .flat_map(|(_, files)| files.iter().cloned())
+            .collect();
+        if fallback_outputs.is_empty() {
+            fallback_outputs = units.artifacts.iter().flat_map(|(_, files)| files.iter().cloned()).collect();
+        }
         let dep_outputs: Vec<String> = units
             .artifacts
             .iter()
@@ -1353,7 +1405,20 @@ pub fn record(
             .flat_map(|(_, files)| files.iter().cloned())
             .collect();
         let (outcome, dep_outcome) = std::thread::scope(|scope| {
-            let wt_handle = scope.spawn(|| crate::worktree::record(&store, ws, key, &all, &units.outputs, target, &neutral_digests, &env));
+            let wt_handle = scope.spawn(|| {
+                crate::worktree::record(
+                    &store,
+                    ws,
+                    key,
+                    &all,
+                    &units.outputs,
+                    &fallback_outputs,
+                    target,
+                    &neutral_digests,
+                    &env,
+                    generated_lock,
+                )
+            });
             let dep_res = if dep_outputs.is_empty() {
                 None
             } else {

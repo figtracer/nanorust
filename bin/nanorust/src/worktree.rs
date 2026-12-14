@@ -756,9 +756,11 @@ pub fn record(
     key: &str,
     paths: &BTreeSet<String>,
     outputs: &BTreeSet<String>,
+    fallback_outputs: &BTreeSet<String>,
     target: &Path,
     neutral_digests: &BTreeMap<String, Digest>,
     env: &str,
+    generated_lock: Option<&Path>,
 ) -> Result<usize, String> {
     let needle = ws.as_os_str().as_encoded_bytes();
     let target_needle = target.as_os_str().as_encoded_bytes();
@@ -778,21 +780,33 @@ pub fn record(
         u64::from_le_bytes(d.0[0..8].try_into().expect("8"))
     };
     let mut output_items: Vec<(usize, &String, PathBuf)> = Vec::new();
+    let mut fallback_items: Vec<(usize, &String, PathBuf)> = Vec::new();
     let mut input_items: Vec<(usize, &String)> = Vec::new();
     for (order, path) in paths.iter().enumerate() {
         let full = Path::new(path);
         if full.starts_with(target) {
             let relative = full.strip_prefix(target).map_err(|error| error.to_string())?;
+            if !full.is_file() || path.ends_with(".d") {
+                continue;
+            }
             let intermediate = relative
                 .components()
                 .any(|part| INTERMEDIATE.iter().any(|name| part.as_os_str() == *name));
-            if intermediate || !outputs.contains(path) || !full.is_file() || path.ends_with(".d") {
-                continue;
+            if !intermediate && outputs.contains(path) {
+                output_items.push((order, path, relative.to_path_buf()));
+            } else if fallback_outputs.contains(path)
+                && !relative
+                    .components()
+                    .any(|part| part.as_os_str() == "incremental" || part.as_os_str() == ".fingerprint")
+            {
+                fallback_items.push((order, path, relative.to_path_buf()));
             }
-            output_items.push((order, path, relative.to_path_buf()));
         } else {
             input_items.push((order, path));
         }
+    }
+    if output_items.is_empty() {
+        output_items = fallback_items;
     }
     if output_items.is_empty() {
         return Err("no final outputs".to_string());
@@ -1059,6 +1073,37 @@ pub fn record(
         let _ = file.set_modified(SystemTime::now());
     }
     let _ = write_atomic(&latest_pointer_path(store, key), snap_hex.as_bytes(), 0o644);
+    if let Some(lock_path) = generated_lock
+        && let Ok(lock_rel_path) = lock_path.strip_prefix(ws)
+    {
+        let lock_rel = lock_rel_path.to_string_lossy().into_owned();
+        let lock_dir_rel = lock_rel_path.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+        let lock_file_name = lock_path.file_name().map(|n| n.as_encoded_bytes()).unwrap_or(b"Cargo.lock");
+        let lock_dir_abs = lock_path.parent().unwrap_or(ws);
+        let mut alt_rows = rows.clone();
+        let mut altered = false;
+        for row in &mut alt_rows[..ws_end] {
+            if row.path == lock_rel && row.kind == KIND_FILE {
+                row.kind = KIND_ABSENT;
+                row.digest = zero;
+                row.stamp = Stamp::ABSENT;
+                altered = true;
+            } else if row.path == lock_dir_rel && row.kind == KIND_DIRECTORY {
+                row.digest = crate::noop::listing_excluding(lock_dir_abs, lock_file_name);
+                row.stamp = Stamp::ABSENT;
+                altered = true;
+            }
+        }
+        if altered {
+            let mut alt_encoded = journal::encode_tree_bundle(&alt_rows, ws_end, ext_end, &reloc_refs, &neutral_bytes);
+            crate::noop::append_env(&mut alt_encoded, env);
+            let alt_hex = nanorust::sha256::digest(&alt_encoded).hex()[..32].to_string();
+            let alt_path = dir.join(format!("{alt_hex}.nrw"));
+            if !alt_path.is_file() {
+                let _ = write_immutable_atomic(&alt_path, &alt_encoded, 0o644);
+            }
+        }
+    }
     prune_old_snapshots(&dir);
     Ok(rows.len())
 }
@@ -1988,11 +2033,55 @@ fn restore_from_view(
                                        #[cfg(target_os = "linux")] cbuf: &mut Vec<u8>,
                                        #[cfg(target_os = "linux")] blob_rel: &mut [u8; 68]|
                  -> Option<(usize, Stamp)> {
+                    let mut known_compressed = false;
+                    #[cfg(target_os = "linux")]
+                    if let (Some(bfd), Some(tfd)) = (blobs_fd.as_ref(), target_fd.as_ref()) {
+                        write_blob_rel_cstr(&digest, blob_rel);
+                        known_compressed = bfd
+                            .open_file(&blob_rel[..67], cbuf)
+                            .and_then(|mut file| crate::store::file_starts_with_lz4(&mut file).ok())
+                            .unwrap_or(false);
+                        if !known_compressed {
+                            let rel = view.path(index);
+                            let (dst_dir, dst_rel) = match rel.iter().rposition(|&b| b == b'/') {
+                                Some(pos) => match parent_fds.binary_search_by_key(&&rel[..pos], |entry| entry.0) {
+                                    Ok(pidx) => (&parent_fds[pidx].1, &rel[pos + 1..]),
+                                    Err(_) => (tfd, rel),
+                                },
+                                None => (tfd, rel),
+                            };
+                            if DirFd::prep_cstr(dst_rel, cbuf) {
+                                let linked = match dst_dir.link_from_cstr(bfd, blob_rel, cbuf) {
+                                    Ok(()) => true,
+                                    Err(EEXIST) => {
+                                        let _ = dst_dir.unlink_cstr(cbuf);
+                                        dst_dir.link_from_cstr(bfd, blob_rel, cbuf).is_ok()
+                                    }
+                                    Err(_) => false,
+                                };
+                                if linked && let Some(st) = dst_dir.stat_cstr(cbuf) {
+                                    if executable && (st.mode & 0o111) == 0 {
+                                        let _ = dst_dir.chmod_cstr(cbuf, 0o555);
+                                    }
+                                    return Some((
+                                        index,
+                                        Stamp {
+                                            size: st.size,
+                                            mtime: st.mtime_ns,
+                                            ctime: journal::CTIME_ANY,
+                                            inode: st.ino,
+                                        },
+                                    ));
+                                }
+                            }
+                        }
+                    }
                     let blob = store.layout.blob(&digest);
-                    let compressed = fs::File::open(&blob)
-                        .ok()
-                        .and_then(|mut file| crate::store::file_starts_with_lz4(&mut file).ok())
-                        .unwrap_or(false);
+                    let compressed = known_compressed
+                        || fs::File::open(&blob)
+                            .ok()
+                            .and_then(|mut file| crate::store::file_starts_with_lz4(&mut file).ok())
+                            .unwrap_or(false);
                     if compressed {
                         let path = target.join(std::ffi::OsStr::from_bytes(view.path(index)));
                         let _ = fs::remove_file(&path);
@@ -2004,42 +2093,6 @@ fn restore_from_view(
                         }
                         current.ctime = journal::CTIME_ANY;
                         return Some((index, current));
-                    }
-                    #[cfg(target_os = "linux")]
-                    if let (Some(bfd), Some(tfd)) = (blobs_fd.as_ref(), target_fd.as_ref()) {
-                        let rel = view.path(index);
-                        let (dst_dir, dst_rel) = match rel.iter().rposition(|&b| b == b'/') {
-                            Some(pos) => match parent_fds.binary_search_by_key(&&rel[..pos], |entry| entry.0) {
-                                Ok(pidx) => (&parent_fds[pidx].1, &rel[pos + 1..]),
-                                Err(_) => (tfd, rel),
-                            },
-                            None => (tfd, rel),
-                        };
-                        if DirFd::prep_cstr(dst_rel, cbuf) {
-                            write_blob_rel_cstr(&digest, blob_rel);
-                            let linked = match dst_dir.link_from_cstr(bfd, blob_rel, cbuf) {
-                                Ok(()) => true,
-                                Err(EEXIST) => {
-                                    let _ = dst_dir.unlink_cstr(cbuf);
-                                    dst_dir.link_from_cstr(bfd, blob_rel, cbuf).is_ok()
-                                }
-                                Err(_) => false,
-                            };
-                            if linked && let Some(st) = dst_dir.stat_cstr(cbuf) {
-                                if executable && (st.mode & 0o111) == 0 {
-                                    let _ = dst_dir.chmod_cstr(cbuf, 0o555);
-                                }
-                                return Some((
-                                    index,
-                                    Stamp {
-                                        size: st.size,
-                                        mtime: st.mtime_ns,
-                                        ctime: journal::CTIME_ANY,
-                                        inode: st.ino,
-                                    },
-                                ));
-                            }
-                        }
                     }
                     let path = target.join(std::ffi::OsStr::from_bytes(view.path(index)));
                     let mut current = match fs::hard_link(&blob, &path) {
@@ -2102,7 +2155,8 @@ fn restore_from_view(
                     }
                     plain_parts.push(local);
                 } else {
-                    let plain_threads = threads.min(plain_outputs.len().div_ceil(PLAIN_BATCH_ITEMS).max(1));
+                    let plain_threads = threads.min(plain_outputs.len()).max(1);
+                    let plain_batch = (plain_outputs.len() / (plain_threads * 2)).clamp(1, PLAIN_BATCH_ITEMS);
                     std::thread::scope(|plain_scope| {
                         let mut plain_handles = Vec::with_capacity(plain_threads);
                         for _ in 0..plain_threads {
@@ -2118,11 +2172,11 @@ fn restore_from_view(
                                     if mat_failed.load(Ordering::Relaxed) {
                                         return local;
                                     }
-                                    let start = plain_next.fetch_add(PLAIN_BATCH_ITEMS, Ordering::Relaxed);
+                                    let start = plain_next.fetch_add(plain_batch, Ordering::Relaxed);
                                     if start >= plain_outputs.len() {
                                         return local;
                                     }
-                                    let end = (start + PLAIN_BATCH_ITEMS).min(plain_outputs.len());
+                                    let end = (start + plain_batch).min(plain_outputs.len());
                                     for &(index, digest, executable) in &plain_outputs[start..end] {
                                         if mat_failed.load(Ordering::Relaxed) {
                                             return local;

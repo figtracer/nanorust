@@ -102,6 +102,9 @@ pub trait Facts {
     fn identity(&self, digest: &Digest) -> Digest {
         *digest
     }
+    fn rlib_rmeta_digest(&self, path: &str) -> Option<Digest> {
+        rlib_rmeta_digest(path)
+    }
 }
 
 pub fn keyed_variable(name: &str) -> bool {
@@ -541,7 +544,57 @@ pub fn script_manifest(
     })
 }
 
-fn rlib_rmeta_digest(path: &str) -> Option<Digest> {
+pub fn rlib_rmeta_digest_bytes(bytes: &[u8]) -> Option<Digest> {
+    if bytes.len() < 8 || &bytes[0..8] != b"!<arch>\n" {
+        return None;
+    }
+    let mut pos = 8usize;
+    while pos + 60 <= bytes.len() {
+        let hdr = &bytes[pos..pos + 60];
+        if &hdr[58..60] != b"`\n" {
+            return None;
+        }
+        let raw_name = std::str::from_utf8(&hdr[0..16]).ok()?.trim_end();
+        let size: usize = std::str::from_utf8(&hdr[48..58]).ok()?.trim().parse().ok()?;
+        let data_start = pos + 60;
+        let data_end = data_start.checked_add(size)?;
+        if data_end > bytes.len() {
+            return None;
+        }
+        let name = raw_name.trim_end_matches('/');
+        if name == "lib.rmeta" {
+            return Some(crate::sha256::digest(&bytes[data_start..data_end]));
+        }
+        if let Some(ext_len_str) = raw_name.strip_prefix("#1/")
+            && let Ok(ext_len) = ext_len_str.trim().parse::<usize>()
+            && ext_len <= size
+        {
+            let ext_name = std::str::from_utf8(&bytes[data_start..data_start + ext_len])
+                .ok()?
+                .trim_end_matches('\0');
+            if ext_name == "lib.rmeta" {
+                return Some(crate::sha256::digest(&bytes[data_start + ext_len..data_end]));
+            }
+        }
+        pos = data_end.checked_add(size & 1)?;
+    }
+    None
+}
+
+fn hash_exact_stream(file: &mut std::fs::File, mut remaining: u64) -> Option<Digest> {
+    use std::io::Read;
+    let mut hasher = crate::sha256::Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    while remaining > 0 {
+        let want = usize::try_from(remaining.min(buf.len() as u64)).ok()?;
+        file.read_exact(&mut buf[..want]).ok()?;
+        hasher.update(&buf[..want]);
+        remaining -= want as u64;
+    }
+    Some(hasher.finish())
+}
+
+pub fn rlib_rmeta_digest(path: &str) -> Option<Digest> {
     use std::io::{Read, Seek, SeekFrom};
     let mut file = std::fs::File::open(path).ok()?;
     let file_len = file.metadata().ok()?.len();
@@ -569,9 +622,7 @@ fn rlib_rmeta_digest(path: &str) -> Option<Digest> {
         }
         let name = raw_name.trim_end_matches('/');
         if name == "lib.rmeta" {
-            let mut buf = vec![0u8; usize::try_from(size).ok()?];
-            file.read_exact(&mut buf).ok()?;
-            return Some(crate::sha256::digest(&buf));
+            return hash_exact_stream(&mut file, size);
         }
         if let Some(ext_len_str) = raw_name.strip_prefix("#1/")
             && let Ok(ext_len) = ext_len_str.trim().parse::<u64>()
@@ -581,9 +632,7 @@ fn rlib_rmeta_digest(path: &str) -> Option<Digest> {
             file.read_exact(&mut name_buf).ok()?;
             let ext_name = std::str::from_utf8(&name_buf).ok()?.trim_end_matches('\0');
             if ext_name == "lib.rmeta" {
-                let mut buf = vec![0u8; usize::try_from(size - ext_len).ok()?];
-                file.read_exact(&mut buf).ok()?;
-                return Some(crate::sha256::digest(&buf));
+                return hash_exact_stream(&mut file, size - ext_len);
             }
             let rem = (size - ext_len) + (size & 1);
             file.seek(SeekFrom::Current(i64::try_from(rem).ok()?)).ok()?;
@@ -624,7 +673,7 @@ pub fn check_reuse_key(invocation: &Invocation, roots: &Roots, cwd: &str, toolch
     for (name, (path, _)) in extern_paths {
         let real = absolute(cwd, path);
         let digest = if real.ends_with(".rlib") {
-            match rlib_rmeta_digest(&real) {
+            match facts.rlib_rmeta_digest(&real) {
                 Some(digest) => digest,
                 None => facts.digest(&real).map_err(|error| format!("extern {name}: {error}"))?,
             }

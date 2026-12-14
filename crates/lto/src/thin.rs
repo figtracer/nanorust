@@ -838,6 +838,41 @@ fn analyze_body_properties(
     (cost, flags, const_param_mask, unused_param_mask, ret_info)
 }
 
+static ANALYZE_SCRATCH_POOL: std::sync::Mutex<Vec<AnalyzeScratch>> = std::sync::Mutex::new(Vec::new());
+
+struct PooledAnalyzeScratch(Option<AnalyzeScratch>);
+
+impl PooledAnalyzeScratch {
+    fn take() -> Self {
+        let sc = ANALYZE_SCRATCH_POOL.lock().ok().and_then(|mut pool| pool.pop()).unwrap_or_default();
+        Self(Some(sc))
+    }
+}
+
+impl std::ops::Deref for PooledAnalyzeScratch {
+    type Target = AnalyzeScratch;
+    fn deref(&self) -> &AnalyzeScratch {
+        self.0.as_ref().expect("pooled analyze scratch")
+    }
+}
+
+impl std::ops::DerefMut for PooledAnalyzeScratch {
+    fn deref_mut(&mut self) -> &mut AnalyzeScratch {
+        self.0.as_mut().expect("pooled analyze scratch")
+    }
+}
+
+impl Drop for PooledAnalyzeScratch {
+    fn drop(&mut self) {
+        if let Some(sc) = self.0.take()
+            && let Ok(mut pool) = ANALYZE_SCRATCH_POOL.lock()
+            && pool.len() < 8
+        {
+            pool.push(sc);
+        }
+    }
+}
+
 #[derive(Default)]
 struct AnalyzeScratch {
     param_of_val: Vec<u64>,
@@ -1404,7 +1439,7 @@ pub fn extract_summaries(module: &Module, threads: usize) -> (Vec<Signature>, Ve
         }
     }
     let summaries = if threads <= 1 || work.len() < 16 {
-        let mut scratch = AnalyzeScratch::default();
+        let mut scratch = PooledAnalyzeScratch::take();
         let mut out = Vec::new();
         for &(index, _) in &work {
             if let Some(summary) = extract_one_summary(module, datas_ref, index, attrs_ref[index], nocapture_ref[index], &mut scratch) {
@@ -1424,7 +1459,7 @@ pub fn extract_summaries(module: &Module, threads: usize) -> (Vec<Signature>, Ve
             let workers: Vec<_> = (0..worker_count)
                 .map(|_| {
                     scope.spawn(|| {
-                        let mut scratch = AnalyzeScratch::default();
+                        let mut scratch = PooledAnalyzeScratch::take();
                         let mut done: Vec<(usize, ThinSummary)> = Vec::new();
                         loop {
                             let (start, stop) = {
@@ -1759,7 +1794,7 @@ fn extract_own_summaries(
         }
     }
     let pairs: Vec<(ThinSummary, Option<Body>)> = if threads <= 1 || work.len() < 16 {
-        let mut scratch = AnalyzeScratch::default();
+        let mut scratch = PooledAnalyzeScratch::take();
         let mut out = Vec::new();
         for &(pos, _) in &work {
             let body = taken_bodies[pos].as_ref().expect("body exists");
@@ -1781,7 +1816,7 @@ fn extract_own_summaries(
             let workers: Vec<_> = (0..worker_count)
                 .map(|_| {
                     scope.spawn(|| {
-                        let mut scratch = AnalyzeScratch::default();
+                        let mut scratch = PooledAnalyzeScratch::take();
                         let mut done: Vec<(usize, (ThinSummary, Option<Body>))> = Vec::new();
                         loop {
                             let (start, stop) = {
@@ -1847,6 +1882,41 @@ pub(crate) struct CrossCguInput<'a> {
     pub summary_sigs: &'a [Signature],
     pub upstream_active: &'a [bool],
     pub threads: usize,
+}
+
+static INLINE_SCRATCH_POOL: std::sync::Mutex<Vec<InlineScratch>> = std::sync::Mutex::new(Vec::new());
+
+struct PooledInlineScratch(Option<InlineScratch>);
+
+impl PooledInlineScratch {
+    fn take() -> Self {
+        let sc = INLINE_SCRATCH_POOL.lock().ok().and_then(|mut pool| pool.pop()).unwrap_or_default();
+        Self(Some(sc))
+    }
+}
+
+impl std::ops::Deref for PooledInlineScratch {
+    type Target = InlineScratch;
+    fn deref(&self) -> &InlineScratch {
+        self.0.as_ref().expect("pooled inline scratch")
+    }
+}
+
+impl std::ops::DerefMut for PooledInlineScratch {
+    fn deref_mut(&mut self) -> &mut InlineScratch {
+        self.0.as_mut().expect("pooled inline scratch")
+    }
+}
+
+impl Drop for PooledInlineScratch {
+    fn drop(&mut self) {
+        if let Some(sc) = self.0.take()
+            && let Ok(mut pool) = INLINE_SCRATCH_POOL.lock()
+            && pool.len() < 8
+        {
+            pool.push(sc);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -4042,7 +4112,7 @@ pub(crate) fn optimize_cross_cgu_with_profile(input: CrossCguInput<'_>, profile:
         }
     }
     if input.threads <= 1 || inline_work.len() < 4 {
-        let mut scratch = InlineScratch::default();
+        let mut scratch = PooledInlineScratch::take();
         for pos in 0..own_count {
             let Some(body) = own_bodies[pos].as_mut() else {
                 continue;
@@ -4068,7 +4138,7 @@ pub(crate) fn optimize_cross_cgu_with_profile(input: CrossCguInput<'_>, profile:
             let workers: Vec<_> = (0..worker_count)
                 .map(|_| {
                     scope.spawn(|| {
-                        let mut scratch = InlineScratch::default();
+                        let mut scratch = PooledInlineScratch::take();
                         let mut local = Vec::new();
                         loop {
                             let (start, stop) = {

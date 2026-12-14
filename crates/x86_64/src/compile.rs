@@ -243,6 +243,32 @@ struct PeepholeScratch {
     ops: Vec<Operand>,
     seen_use: Vec<u32>,
     chain: Vec<usize>,
+    succs_start: Vec<u32>,
+    succs: Vec<u32>,
+    preds_start: Vec<u32>,
+    preds: Vec<u32>,
+    visited: Vec<u8>,
+    dfs_stack: Vec<(u32, u32)>,
+    rpo: Vec<u32>,
+    rpo_pos: Vec<u32>,
+    idom: Vec<u32>,
+    def_block: Vec<u32>,
+    in_loop: Vec<u32>,
+    loop_epoch: u32,
+    bfs: Vec<u32>,
+    live_in: Vec<u16>,
+    live_out: Vec<u16>,
+    hoist_dst: Vec<u32>,
+    hoist_count: Vec<u32>,
+    hoist_start: Vec<u32>,
+    hoist_insts: Vec<MInst>,
+    new_insts: Vec<MInst>,
+    first_use_blk: Vec<u32>,
+    multi_blk: Vec<u8>,
+    local_def_pos: Vec<u32>,
+    local_last_use: Vec<u32>,
+    local_seen: Vec<u32>,
+    block_loop_hdr: Vec<u32>,
 }
 
 impl PeepholeScratch {
@@ -358,8 +384,16 @@ fn peephole_minst(func: &mut MachFunction<MInst>, ps: &mut PeepholeScratch) {
                 | MInst::Lea { dst: Reg::Virtual(v), .. }
                 | MInst::Lea32 { dst: Reg::Virtual(v), .. }
                 | MInst::Extend { dst: Reg::Virtual(v), .. }
-                    if ps.uses(v.index()) == 0 =>
-                {
+                | MInst::FloatZero { dst: Reg::Virtual(v) }
+                | MInst::VexOnesYmm { dst: Reg::Virtual(v) }
+                | MInst::VectorLoad {
+                    dst: Reg::Virtual(v),
+                    src: crate::minst::Amode::Label { .. },
+                }
+                | MInst::VexBroadcastI128 {
+                    dst: Reg::Virtual(v),
+                    src: crate::minst::Amode::Label { .. },
+                } if ps.uses(v.index()) == 0 => {
                     ps.mark_dead(i);
                     any_dead = true;
                     continue;
@@ -547,6 +581,1123 @@ fn peephole_minst(func: &mut MachFunction<MInst>, ps: &mut PeepholeScratch) {
         block.insts_end = write as u32;
     }
     func.insts.truncate(write);
+}
+
+const BLK_NONE: u32 = u32::MAX;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MemWriteKind {
+    None,
+    SafeLocal,
+    ParamBase(nanorust_codegen::VReg),
+    Unknown,
+}
+
+fn classify_mem_write(
+    inst: &MInst,
+    param_sret: Option<nanorust_codegen::VReg>,
+    param_noalias: &[(nanorust_codegen::VReg, u32)],
+) -> MemWriteKind {
+    let classify_amode = |dst: &crate::minst::Amode| -> MemWriteKind {
+        match *dst {
+            crate::minst::Amode::Slot { .. } | crate::minst::Amode::SlotIndexed { .. } => MemWriteKind::SafeLocal,
+            crate::minst::Amode::Base { base: Reg::Virtual(b), .. }
+                if param_sret == Some(b) || param_noalias.iter().any(|&(p, _)| p == b) =>
+            {
+                MemWriteKind::ParamBase(b)
+            }
+            _ => MemWriteKind::Unknown,
+        }
+    };
+    match inst {
+        MInst::Alu { .. }
+        | MInst::AluImm { .. }
+        | MInst::AluMem { .. }
+        | MInst::CmpMemImm { .. }
+        | MInst::Lea32 { .. }
+        | MInst::ImulMem { .. }
+        | MInst::Test { .. }
+        | MInst::TestImm { .. }
+        | MInst::TestMemImm { .. }
+        | MInst::BtImm { .. }
+        | MInst::Bt { .. }
+        | MInst::BitImm { .. }
+        | MInst::Copy { .. }
+        | MInst::MovImm { .. }
+        | MInst::Load { .. }
+        | MInst::Extend { .. }
+        | MInst::Lea { .. }
+        | MInst::Shift { .. }
+        | MInst::ShiftCl { .. }
+        | MInst::DoubleShift { .. }
+        | MInst::DoubleShiftCl { .. }
+        | MInst::Unary { .. }
+        | MInst::MulDiv { .. }
+        | MInst::Imul { .. }
+        | MInst::ImulImm { .. }
+        | MInst::ImulMemImm { .. }
+        | MInst::SignExtendAccumulator { .. }
+        | MInst::Setcc { .. }
+        | MInst::Cmov { .. }
+        | MInst::CmovMem { .. }
+        | MInst::BitScan { .. }
+        | MInst::Bswap { .. }
+        | MInst::Jmp { .. }
+        | MInst::Jcc { .. }
+        | MInst::Ret { .. }
+        | MInst::Trap
+        | MInst::Unreachable
+        | MInst::Sse { .. }
+        | MInst::SseMem { .. }
+        | MInst::FloatLoad { .. }
+        | MInst::MovToXmm { .. }
+        | MInst::MovFromXmm { .. }
+        | MInst::Ucomi { .. }
+        | MInst::UcomiMem { .. }
+        | MInst::CvtIntToFloat { .. }
+        | MInst::CvtFloatToInt { .. }
+        | MInst::CvtFloatToFloat { .. }
+        | MInst::FloatRound { .. }
+        | MInst::RoundScalarVec { .. }
+        | MInst::RoundPacked { .. }
+        | MInst::CvtFloatToIntRound { .. }
+        | MInst::CvtPackedFloatToInt { .. }
+        | MInst::VexVarShift { .. }
+        | MInst::VexFma { .. }
+        | MInst::VexLoadDquYmm { .. }
+        | MInst::VexMovYmm { .. }
+        | MInst::VexMovToXmm { .. }
+        | MInst::VexMovFromXmm { .. }
+        | MInst::VexBroadcast { .. }
+        | MInst::VexBroadcastI128 { .. }
+        | MInst::VexInsertI128 { .. }
+        | MInst::VexExtractI128 { .. }
+        | MInst::VexPackedRR { .. }
+        | MInst::VexPackedRM { .. }
+        | MInst::VexPackedImmRR { .. }
+        | MInst::VexPackedImmRM { .. }
+        | MInst::VexShuffleImm { .. }
+        | MInst::VexShuffleImmRM { .. }
+        | MInst::VexShiftImm { .. }
+        | MInst::VexPblendvb { .. }
+        | MInst::VexMovmsk { .. }
+        | MInst::VexPtest { .. }
+        | MInst::VexOnesYmm { .. }
+        | MInst::Logic { .. }
+        | MInst::CmpScalar { .. }
+        | MInst::FloatZero { .. }
+        | MInst::Punpcklqdq { .. }
+        | MInst::Movhlps { .. }
+        | MInst::Packed { .. }
+        | MInst::PackedImm { .. }
+        | MInst::PackedShiftImm { .. }
+        | MInst::Pextrw { .. }
+        | MInst::Pinsrw { .. }
+        | MInst::Pextr { .. }
+        | MInst::Pinsr { .. }
+        | MInst::Movmsk { .. }
+        | MInst::Crc32 { .. }
+        | MInst::VectorLoad { .. }
+        | MInst::JumpTable { .. } => MemWriteKind::None,
+        MInst::Store { dst, .. }
+        | MInst::StoreImm { dst, .. }
+        | MInst::FloatStore { dst, .. }
+        | MInst::VectorStore { dst, .. }
+        | MInst::VexStoreDquYmm { dst, .. } => classify_amode(dst),
+        MInst::AluMemImm { .. }
+        | MInst::AluMemReg { .. }
+        | MInst::Xchg { .. }
+        | MInst::LockXadd { .. }
+        | MInst::LockCmpxchg { .. }
+        | MInst::LockAlu { .. }
+        | MInst::LockCmpxchg16b { .. }
+        | MInst::Mfence
+        | MInst::Call { .. }
+        | MInst::TailCall { .. }
+        | MInst::TlsGetAddr { .. }
+        | MInst::Vex256FmaMem { .. }
+        | MInst::Vex256VarShiftMem { .. }
+        | MInst::RepMovsb
+        | MInst::RepStosb
+        | MInst::Std
+        | MInst::Cld => MemWriteKind::Unknown,
+    }
+}
+
+fn build_mach_cfg_and_dom(func: &MachFunction<MInst>, tables: &[Vec<u32>], ps: &mut PeepholeScratch) {
+    let block_count = func.blocks.len();
+    ps.succs_start.clear();
+    ps.succs_start.resize(block_count + 1, 0);
+    ps.succs.clear();
+    for b in 0..block_count {
+        ps.succs_start[b] = ps.succs.len() as u32;
+        let blk = func.blocks[b];
+        for e in &func.edges[blk.edges_start as usize..blk.edges_end as usize] {
+            ps.succs.push(e.block);
+        }
+        if blk.insts_end > blk.insts_start
+            && let MInst::JumpTable { table, .. } = func.insts[(blk.insts_end - 1) as usize]
+            && let Some(t) = tables.get(table as usize)
+        {
+            for &tgt in t {
+                if !ps.succs[ps.succs_start[b] as usize..].contains(&tgt) {
+                    ps.succs.push(tgt);
+                }
+            }
+        }
+    }
+    ps.succs_start[block_count] = ps.succs.len() as u32;
+
+    ps.preds_start.clear();
+    ps.preds_start.resize(block_count + 1, 0);
+    for &t in &ps.succs {
+        ps.preds_start[t as usize + 1] += 1;
+    }
+    for b in 0..block_count {
+        ps.preds_start[b + 1] += ps.preds_start[b];
+    }
+    ps.preds.clear();
+    ps.preds.resize(ps.succs.len(), 0);
+    for b in 0..block_count {
+        let s0 = ps.succs_start[b] as usize;
+        let s1 = ps.succs_start[b + 1] as usize;
+        for k in s0..s1 {
+            let t = ps.succs[k] as usize;
+            let slot = ps.preds_start[t] as usize;
+            ps.preds[slot] = b as u32;
+            ps.preds_start[t] += 1;
+        }
+    }
+    for b in (1..=block_count).rev() {
+        ps.preds_start[b] = ps.preds_start[b - 1];
+    }
+    ps.preds_start[0] = 0;
+
+    ps.visited.clear();
+    ps.visited.resize(block_count, 0);
+    ps.dfs_stack.clear();
+    ps.rpo.clear();
+    ps.visited[0] = 1;
+    ps.dfs_stack.push((0, ps.succs_start[0]));
+    while let Some((b, idx)) = ps.dfs_stack.last_mut() {
+        let bi = *b as usize;
+        let end = ps.succs_start[bi + 1];
+        if *idx < end {
+            let next = ps.succs[*idx as usize];
+            *idx += 1;
+            if ps.visited[next as usize] == 0 {
+                ps.visited[next as usize] = 1;
+                ps.dfs_stack.push((next, ps.succs_start[next as usize]));
+            }
+        } else {
+            ps.rpo.push(*b);
+            ps.dfs_stack.pop();
+        }
+    }
+    ps.rpo.reverse();
+    ps.rpo_pos.clear();
+    ps.rpo_pos.resize(block_count, BLK_NONE);
+    for (pos, &b) in ps.rpo.iter().enumerate() {
+        ps.rpo_pos[b as usize] = pos as u32;
+    }
+
+    ps.idom.clear();
+    ps.idom.resize(block_count, BLK_NONE);
+    ps.idom[0] = 0;
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for idx in 1..ps.rpo.len() {
+            let b = ps.rpo[idx];
+            let p0 = ps.preds_start[b as usize] as usize;
+            let p1 = ps.preds_start[b as usize + 1] as usize;
+            let mut new_idom = BLK_NONE;
+            for k in p0..p1 {
+                let p = ps.preds[k];
+                if ps.idom[p as usize] == BLK_NONE {
+                    continue;
+                }
+                if new_idom == BLK_NONE {
+                    new_idom = p;
+                } else {
+                    let mut f1 = p;
+                    let mut f2 = new_idom;
+                    while f1 != f2 {
+                        while ps.rpo_pos[f1 as usize] > ps.rpo_pos[f2 as usize] {
+                            f1 = ps.idom[f1 as usize];
+                        }
+                        while ps.rpo_pos[f2 as usize] > ps.rpo_pos[f1 as usize] {
+                            f2 = ps.idom[f2 as usize];
+                        }
+                    }
+                    new_idom = f1;
+                }
+            }
+            if new_idom != BLK_NONE && ps.idom[b as usize] != new_idom {
+                ps.idom[b as usize] = new_idom;
+                changed = true;
+            }
+        }
+    }
+}
+
+fn mach_dominates(rpo_pos: &[u32], idom: &[u32], a: u32, b: u32) -> bool {
+    if a == b {
+        return true;
+    }
+    let pa = rpo_pos[a as usize];
+    let pb = rpo_pos[b as usize];
+    if pa == BLK_NONE || pb == BLK_NONE || pa > pb {
+        return false;
+    }
+    let mut cur = b;
+    while cur != a && cur != 0 && cur != BLK_NONE {
+        let next = idom[cur as usize];
+        if next == cur || next == BLK_NONE {
+            return false;
+        }
+        cur = next;
+    }
+    cur == a
+}
+
+fn eliminate_dead_sret_stores(
+    func: &mut MachFunction<MInst>,
+    tables: &[Vec<u32>],
+    param_sret: Option<nanorust_codegen::VReg>,
+    has_landing_pads: bool,
+    ps: &mut PeepholeScratch,
+) {
+    let Some(sret) = param_sret else {
+        return;
+    };
+    if has_landing_pads || func.blocks.len() <= 1 || func.blocks.len() > 4096 || func.insts.is_empty() {
+        return;
+    }
+    if func.edge_args.contains(&sret) {
+        return;
+    }
+    let mut sret_store_count = 0u32;
+    for inst in &func.insts {
+        match *inst {
+            MInst::Call { .. }
+            | MInst::TailCall { .. }
+            | MInst::TlsGetAddr { .. }
+            | MInst::RepMovsb
+            | MInst::RepStosb
+            | MInst::Xchg { .. }
+            | MInst::LockXadd { .. }
+            | MInst::LockCmpxchg { .. }
+            | MInst::LockAlu { .. }
+            | MInst::LockCmpxchg16b { .. } => return,
+            MInst::Copy {
+                dst: Reg::Virtual(d),
+                src: Reg::Physical(_),
+                ..
+            } if d == sret => continue,
+            MInst::Copy {
+                dst: Reg::Physical(_),
+                src: Reg::Virtual(s),
+                ..
+            } if s == sret => continue,
+            MInst::Store {
+                width: Width::W64,
+                src,
+                dst:
+                    crate::minst::Amode::Base {
+                        base: Reg::Virtual(b),
+                        index: None,
+                        disp,
+                    },
+            } if b == sret && src != Reg::Virtual(sret) && (0..128).contains(&disp) && (disp & 7) == 0 => {
+                sret_store_count += 1;
+                continue;
+            }
+            MInst::StoreImm {
+                width: Width::W64,
+                dst:
+                    crate::minst::Amode::Base {
+                        base: Reg::Virtual(b),
+                        index: None,
+                        disp,
+                    },
+                ..
+            } if b == sret && (0..128).contains(&disp) && (disp & 7) == 0 => {
+                sret_store_count += 1;
+                continue;
+            }
+            _ => {}
+        }
+        ps.ops.clear();
+        inst.collect_operands(&mut ps.ops);
+        for op in &ps.ops {
+            if op.reg == Reg::Virtual(sret) {
+                return;
+            }
+        }
+    }
+    if sret_store_count < 2 {
+        return;
+    }
+    let block_count = func.blocks.len();
+    ps.live_in.clear();
+    ps.live_in.resize(block_count, 0);
+    ps.live_out.clear();
+    ps.live_out.resize(block_count, 0);
+    let sret_slot = |inst: &MInst| -> Option<u32> {
+        match *inst {
+            MInst::Store {
+                width: Width::W64,
+                dst:
+                    crate::minst::Amode::Base {
+                        base: Reg::Virtual(b),
+                        index: None,
+                        disp,
+                    },
+                ..
+            }
+            | MInst::StoreImm {
+                width: Width::W64,
+                dst:
+                    crate::minst::Amode::Base {
+                        base: Reg::Virtual(b),
+                        index: None,
+                        disp,
+                    },
+                ..
+            } if b == sret && (0..128).contains(&disp) && (disp & 7) == 0 => Some((disp / 8) as u32),
+            _ => None,
+        }
+    };
+
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for b in (0..block_count).rev() {
+            let blk = func.blocks[b];
+            let out = if blk.insts_end > blk.insts_start {
+                match func.insts[(blk.insts_end - 1) as usize] {
+                    MInst::Ret { .. } => u16::MAX,
+                    MInst::Trap | MInst::Unreachable => 0,
+                    MInst::JumpTable { table, .. } => {
+                        let mut m = 0u16;
+                        for e in &func.edges[blk.edges_start as usize..blk.edges_end as usize] {
+                            m |= ps.live_in[e.block as usize];
+                        }
+                        if let Some(t) = tables.get(table as usize) {
+                            for &tgt in t {
+                                m |= ps.live_in[tgt as usize];
+                            }
+                        }
+                        m
+                    }
+                    _ => {
+                        let mut m = 0u16;
+                        for e in &func.edges[blk.edges_start as usize..blk.edges_end as usize] {
+                            m |= ps.live_in[e.block as usize];
+                        }
+                        m
+                    }
+                }
+            } else {
+                let mut m = 0u16;
+                for e in &func.edges[blk.edges_start as usize..blk.edges_end as usize] {
+                    m |= ps.live_in[e.block as usize];
+                }
+                m
+            };
+            let mut cur = out;
+            for i in (blk.insts_start as usize..blk.insts_end as usize).rev() {
+                if let Some(slot) = sret_slot(&func.insts[i]) {
+                    cur &= !(1u16 << slot);
+                }
+            }
+            if ps.live_out[b] != out || ps.live_in[b] != cur {
+                ps.live_out[b] = out;
+                ps.live_in[b] = cur;
+                changed = true;
+            }
+        }
+    }
+
+    ps.reset(func.vreg_classes.len(), func.insts.len());
+    let mut any_dead = false;
+    for b in 0..block_count {
+        let blk = func.blocks[b];
+        let mut live = ps.live_out[b];
+        for i in (blk.insts_start as usize..blk.insts_end as usize).rev() {
+            if let Some(slot) = sret_slot(&func.insts[i]) {
+                let bit = 1u16 << slot;
+                if (live & bit) == 0 {
+                    ps.mark_dead(i);
+                    any_dead = true;
+                } else {
+                    live &= !bit;
+                }
+            }
+        }
+    }
+    if !any_dead {
+        return;
+    }
+    let mut write = 0usize;
+    for block in &mut func.blocks {
+        let old_start = block.insts_start as usize;
+        let old_end = block.insts_end as usize;
+        block.insts_start = write as u32;
+        for read in old_start..old_end {
+            if !ps.is_dead(read) {
+                if write != read {
+                    func.insts[write] = func.insts[read];
+                }
+                write += 1;
+            }
+        }
+        block.insts_end = write as u32;
+    }
+    func.insts.truncate(write);
+}
+
+fn hoist_loop_invariants(
+    func: &mut MachFunction<MInst>,
+    tables: &[Vec<u32>],
+    param_noalias: &[(nanorust_codegen::VReg, u32)],
+    param_sret: Option<nanorust_codegen::VReg>,
+    ps: &mut PeepholeScratch,
+) {
+    let block_count = func.blocks.len();
+    let vreg_count = func.vreg_classes.len();
+    ps.block_loop_hdr.clear();
+    ps.block_loop_hdr.resize(block_count, BLK_NONE);
+    if block_count <= 2 || block_count > 4096 || vreg_count == 0 || func.insts.is_empty() {
+        return;
+    }
+    build_mach_cfg_and_dom(func, tables, ps);
+
+    let mut headers: Vec<(u32, Vec<u32>)> = Vec::new();
+    for b in 0..block_count {
+        let s0 = ps.succs_start[b] as usize;
+        let s1 = ps.succs_start[b + 1] as usize;
+        for k in s0..s1 {
+            let h = ps.succs[k];
+            if mach_dominates(&ps.rpo_pos, &ps.idom, h, b as u32) {
+                if let Some((_, latches)) = headers.iter_mut().find(|(hdr, _)| *hdr == h) {
+                    if !latches.contains(&(b as u32)) {
+                        latches.push(b as u32);
+                    }
+                } else {
+                    headers.push((h, vec![b as u32]));
+                }
+            }
+        }
+    }
+    if headers.is_empty() {
+        return;
+    }
+
+    ps.reset(vreg_count, func.insts.len());
+    ps.def_block.clear();
+    ps.def_block.resize(vreg_count, BLK_NONE);
+    for (b_idx, blk) in func.blocks.iter().enumerate() {
+        for &p in &func.params[blk.params_start as usize..blk.params_end as usize] {
+            let vi = p.index();
+            ps.touch(vi);
+            ps.def_count[vi] = ps.def_count[vi].saturating_add(1);
+            ps.def_block[vi] = b_idx as u32;
+        }
+        for inst in &func.insts[blk.insts_start as usize..blk.insts_end as usize] {
+            ps.ops.clear();
+            inst.collect_operands(&mut ps.ops);
+            for k in 0..ps.ops.len() {
+                let op = ps.ops[k];
+                if let Reg::Virtual(v) = op.reg
+                    && op.kind != OperandKind::Use
+                {
+                    let vi = v.index();
+                    ps.touch(vi);
+                    ps.def_count[vi] = ps.def_count[vi].saturating_add(1);
+                    ps.def_block[vi] = b_idx as u32;
+                }
+            }
+        }
+    }
+
+    ps.in_loop.clear();
+    ps.in_loop.resize(block_count, 0);
+    let mut loops: Vec<(u32, u32, Vec<u32>, Vec<u32>)> = Vec::new();
+    for (header, latches) in headers {
+        ps.loop_epoch = ps.loop_epoch.wrapping_add(1);
+        if ps.loop_epoch == 0 {
+            ps.in_loop.fill(0);
+            ps.loop_epoch = 1;
+        }
+        let ep = ps.loop_epoch;
+        ps.in_loop[header as usize] = ep;
+        ps.bfs.clear();
+        let mut body = vec![header];
+        for &l in &latches {
+            if ps.in_loop[l as usize] != ep {
+                ps.in_loop[l as usize] = ep;
+                ps.bfs.push(l);
+                body.push(l);
+            }
+        }
+        while let Some(cur) = ps.bfs.pop() {
+            let p0 = ps.preds_start[cur as usize] as usize;
+            let p1 = ps.preds_start[cur as usize + 1] as usize;
+            for k in p0..p1 {
+                let pred = ps.preds[k];
+                if ps.in_loop[pred as usize] != ep {
+                    ps.in_loop[pred as usize] = ep;
+                    ps.bfs.push(pred);
+                    body.push(pred);
+                }
+            }
+        }
+        let p0 = ps.preds_start[header as usize] as usize;
+        let p1 = ps.preds_start[header as usize + 1] as usize;
+        let mut preheader = BLK_NONE;
+        let mut outside_count = 0u32;
+        for k in p0..p1 {
+            let pred = ps.preds[k];
+            if ps.in_loop[pred as usize] != ep {
+                preheader = pred;
+                outside_count += 1;
+            }
+        }
+        if outside_count != 1 || preheader == BLK_NONE {
+            continue;
+        }
+        let ph_s0 = ps.succs_start[preheader as usize];
+        let ph_s1 = ps.succs_start[preheader as usize + 1];
+        if ph_s1 - ph_s0 != 1 || ps.succs[ph_s0 as usize] != header {
+            continue;
+        }
+        let ph_blk = func.blocks[preheader as usize];
+        if ph_blk.insts_end <= ph_blk.insts_start {
+            continue;
+        }
+        if !matches!(func.insts[(ph_blk.insts_end - 1) as usize], MInst::Jmp { target } if target == header) {
+            continue;
+        }
+        body.sort_unstable_by_key(|&b| ps.rpo_pos[b as usize]);
+        for &b in &body {
+            if ps.block_loop_hdr[b as usize] == BLK_NONE {
+                ps.block_loop_hdr[b as usize] = header;
+            }
+        }
+        loops.push((header, preheader, body, latches));
+    }
+    if loops.is_empty() {
+        return;
+    }
+    loops.sort_unstable_by_key(|(h, _, body, _)| (body.len(), *h));
+
+    ps.hoist_dst.clear();
+    ps.hoist_dst.resize(func.insts.len(), BLK_NONE);
+    ps.hoist_count.clear();
+    ps.hoist_count.resize(block_count, 0);
+    let mut total_hoisted = 0usize;
+
+    for (_header, preheader, body, latches) in &loops {
+        ps.loop_epoch = ps.loop_epoch.wrapping_add(1);
+        if ps.loop_epoch == 0 {
+            ps.in_loop.fill(0);
+            ps.loop_epoch = 1;
+        }
+        let ep = ps.loop_epoch;
+        for &b in body {
+            ps.in_loop[b as usize] = ep;
+        }
+        let mut has_unknown_write = false;
+        let mut written_params: Vec<nanorust_codegen::VReg> = Vec::new();
+        for &b in body {
+            let blk = func.blocks[b as usize];
+            for i in blk.insts_start as usize..blk.insts_end as usize {
+                if ps.hoist_dst[i] != BLK_NONE {
+                    continue;
+                }
+                match classify_mem_write(&func.insts[i], param_sret, param_noalias) {
+                    MemWriteKind::None | MemWriteKind::SafeLocal => {}
+                    MemWriteKind::ParamBase(p) => {
+                        if !written_params.contains(&p) {
+                            written_params.push(p);
+                        }
+                    }
+                    MemWriteKind::Unknown => {
+                        has_unknown_write = true;
+                        break;
+                    }
+                }
+            }
+            if has_unknown_write {
+                break;
+            }
+        }
+
+        let mut gpr_budget = 4u32;
+        let mut ymm_budget = 10u32;
+
+        for &b in body {
+            if !latches.iter().all(|&l| mach_dominates(&ps.rpo_pos, &ps.idom, b, l)) {
+                continue;
+            }
+            let blk = func.blocks[b as usize];
+            for i in blk.insts_start as usize..blk.insts_end as usize {
+                if ps.hoist_dst[i] != BLK_NONE {
+                    continue;
+                }
+                let inst = func.insts[i];
+                let (dst_vreg, is_ymm) = match inst {
+                    MInst::Lea {
+                        dst: Reg::Virtual(d),
+                        src: crate::minst::Amode::Base { .. },
+                    } if gpr_budget > 0 => (d, false),
+                    MInst::VexBroadcastI128 {
+                        dst: Reg::Virtual(d),
+                        src: crate::minst::Amode::Label { .. },
+                    } if ymm_budget > 0 => (d, true),
+                    MInst::VexLoadDquYmm {
+                        dst: Reg::Virtual(d),
+                        src:
+                            crate::minst::Amode::Base {
+                                base: Reg::Virtual(p),
+                                index: None,
+                                disp,
+                            },
+                    } if ymm_budget > 0 && !has_unknown_write && disp >= 0 => {
+                        let ok = param_noalias.iter().any(|&(np, bytes)| {
+                            np == p && !written_params.contains(&np) && (disp as u64).saturating_add(32) <= u64::from(bytes)
+                        });
+                        if !ok {
+                            continue;
+                        }
+                        (d, true)
+                    }
+                    MInst::VexBroadcastI128 {
+                        dst: Reg::Virtual(d),
+                        src:
+                            crate::minst::Amode::Base {
+                                base: Reg::Virtual(p),
+                                index: None,
+                                disp,
+                            },
+                    }
+                    | MInst::VectorLoad {
+                        dst: Reg::Virtual(d),
+                        src:
+                            crate::minst::Amode::Base {
+                                base: Reg::Virtual(p),
+                                index: None,
+                                disp,
+                            },
+                    } if ymm_budget > 0 && !has_unknown_write && disp >= 0 => {
+                        let ok = param_noalias.iter().any(|&(np, bytes)| {
+                            np == p && !written_params.contains(&np) && (disp as u64).saturating_add(16) <= u64::from(bytes)
+                        });
+                        if !ok {
+                            continue;
+                        }
+                        (d, true)
+                    }
+                    _ => continue,
+                };
+                if ps.defs(dst_vreg.index()) != 1 {
+                    continue;
+                }
+                ps.ops.clear();
+                inst.collect_operands(&mut ps.ops);
+                let mut inv_ok = true;
+                for k in 0..ps.ops.len() {
+                    let op = ps.ops[k];
+                    match op.kind {
+                        OperandKind::Def => {
+                            if op.reg != Reg::Virtual(dst_vreg) {
+                                inv_ok = false;
+                                break;
+                            }
+                        }
+                        OperandKind::Mod => {
+                            inv_ok = false;
+                            break;
+                        }
+                        OperandKind::Use => {
+                            let Reg::Virtual(u) = op.reg else {
+                                inv_ok = false;
+                                break;
+                            };
+                            if ps.defs(u.index()) != 1 {
+                                inv_ok = false;
+                                break;
+                            }
+                            let db = ps.def_block[u.index()];
+                            if db == BLK_NONE || ps.in_loop[db as usize] == ep || !mach_dominates(&ps.rpo_pos, &ps.idom, db, *preheader) {
+                                inv_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if !inv_ok {
+                    continue;
+                }
+                ps.hoist_dst[i] = *preheader;
+                ps.hoist_count[*preheader as usize] += 1;
+                ps.def_block[dst_vreg.index()] = *preheader;
+                total_hoisted += 1;
+                if is_ymm {
+                    ymm_budget -= 1;
+                } else {
+                    gpr_budget -= 1;
+                }
+            }
+        }
+    }
+
+    if total_hoisted == 0 {
+        return;
+    }
+
+    ps.hoist_start.clear();
+    ps.hoist_start.resize(block_count + 1, 0);
+    for b in 0..block_count {
+        ps.hoist_start[b + 1] = ps.hoist_start[b] + ps.hoist_count[b];
+    }
+    ps.hoist_insts.clear();
+    ps.hoist_insts.resize(total_hoisted, MInst::Trap);
+    for i in 0..func.insts.len() {
+        let ph = ps.hoist_dst[i];
+        if ph != BLK_NONE {
+            let slot = ps.hoist_start[ph as usize] as usize;
+            ps.hoist_insts[slot] = func.insts[i];
+            ps.hoist_start[ph as usize] += 1;
+        }
+    }
+    for b in (1..=block_count).rev() {
+        ps.hoist_start[b] = ps.hoist_start[b - 1];
+    }
+    ps.hoist_start[0] = 0;
+
+    ps.new_insts.clear();
+    ps.new_insts.reserve(func.insts.len());
+    for b in 0..block_count {
+        let old_start = func.blocks[b].insts_start as usize;
+        let old_end = func.blocks[b].insts_end as usize;
+        let new_start = ps.new_insts.len() as u32;
+        let h0 = ps.hoist_start[b] as usize;
+        let h1 = ps.hoist_start[b + 1] as usize;
+        if h0 < h1 && old_end > old_start {
+            for i in old_start..(old_end - 1) {
+                if ps.hoist_dst[i] == BLK_NONE {
+                    ps.new_insts.push(func.insts[i]);
+                }
+            }
+            for k in h0..h1 {
+                ps.new_insts.push(ps.hoist_insts[k]);
+            }
+            if ps.hoist_dst[old_end - 1] == BLK_NONE {
+                ps.new_insts.push(func.insts[old_end - 1]);
+            }
+        } else {
+            for i in old_start..old_end {
+                if ps.hoist_dst[i] == BLK_NONE {
+                    ps.new_insts.push(func.insts[i]);
+                }
+            }
+        }
+        func.blocks[b].insts_start = new_start;
+        func.blocks[b].insts_end = ps.new_insts.len() as u32;
+    }
+    std::mem::swap(&mut func.insts, &mut ps.new_insts);
+}
+
+fn schedule_ymm_pressure(func: &mut MachFunction<MInst>, ps: &mut PeepholeScratch) {
+    let vreg_count = func.vreg_classes.len();
+    if vreg_count == 0 || func.insts.len() < 16 {
+        return;
+    }
+    if !func.vreg_classes.contains(&RegClass::Float) {
+        return;
+    }
+    ps.reset(vreg_count, func.insts.len());
+    ps.first_use_blk.clear();
+    ps.first_use_blk.resize(vreg_count, BLK_NONE);
+    ps.multi_blk.clear();
+    ps.multi_blk.resize(vreg_count, 0);
+    ps.def_block.clear();
+    ps.def_block.resize(vreg_count, BLK_NONE);
+    for (b_idx, blk) in func.blocks.iter().enumerate() {
+        for &p in &func.params[blk.params_start as usize..blk.params_end as usize] {
+            let vi = p.index();
+            ps.touch(vi);
+            ps.def_count[vi] = ps.def_count[vi].saturating_add(1);
+            ps.def_block[vi] = b_idx as u32;
+        }
+    }
+    for &a in &func.edge_args {
+        let vi = a.index();
+        if func.vreg_classes[vi] == RegClass::Float {
+            ps.multi_blk[vi] = 1;
+        }
+    }
+    for (b_idx, blk) in func.blocks.iter().enumerate() {
+        let b = b_idx as u32;
+        for inst in &func.insts[blk.insts_start as usize..blk.insts_end as usize] {
+            ps.ops.clear();
+            inst.collect_operands(&mut ps.ops);
+            for k in 0..ps.ops.len() {
+                let op = ps.ops[k];
+                if let Reg::Virtual(v) = op.reg {
+                    let vi = v.index();
+                    ps.touch(vi);
+                    if op.kind != OperandKind::Use {
+                        ps.def_count[vi] = ps.def_count[vi].saturating_add(1);
+                        ps.def_block[vi] = b;
+                    }
+                    if func.vreg_classes[vi] == RegClass::Float && op.kind != OperandKind::Def {
+                        if ps.first_use_blk[vi] == BLK_NONE {
+                            ps.first_use_blk[vi] = b;
+                        } else if ps.first_use_blk[vi] != b {
+                            ps.multi_blk[vi] = 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if ps.block_loop_hdr.len() == func.blocks.len() && ps.rpo_pos.len() == func.blocks.len() {
+        for vi in 0..vreg_count {
+            if func.vreg_classes[vi] != RegClass::Float || ps.multi_blk[vi] != 0 {
+                continue;
+            }
+            let ub = ps.first_use_blk[vi];
+            let db = ps.def_block[vi];
+            if ub != BLK_NONE && db != BLK_NONE && db != ub {
+                let hdr = ps.block_loop_hdr[ub as usize];
+                if hdr != BLK_NONE && !mach_dominates(&ps.rpo_pos, &ps.idom, hdr, db) {
+                    ps.multi_blk[vi] = 1;
+                }
+            }
+        }
+    }
+
+    ps.local_def_pos.clear();
+    ps.local_def_pos.resize(vreg_count, BLK_NONE);
+    ps.local_last_use.clear();
+    ps.local_last_use.resize(vreg_count, BLK_NONE);
+
+    for blk_idx in 0..func.blocks.len() {
+        let start = func.blocks[blk_idx].insts_start as usize;
+        let end = func.blocks[blk_idx].insts_end as usize;
+        let len = end.saturating_sub(start);
+        if len < 14 {
+            continue;
+        }
+        ps.local_seen.clear();
+        for rel in 0..len {
+            ps.ops.clear();
+            func.insts[start + rel].collect_operands(&mut ps.ops);
+            for k in 0..ps.ops.len() {
+                if let Reg::Virtual(v) = ps.ops[k].reg
+                    && func.vreg_classes[v.index()] == RegClass::Float
+                {
+                    let vi = v.index();
+                    if ps.local_def_pos[vi] == BLK_NONE && ps.local_last_use[vi] == BLK_NONE {
+                        ps.local_seen.push(vi as u32);
+                    }
+                    if ps.ops[k].kind != OperandKind::Use {
+                        ps.local_def_pos[vi] = rel as u32;
+                    }
+                    if ps.ops[k].kind != OperandKind::Def {
+                        ps.local_last_use[vi] = rel as u32;
+                    }
+                }
+            }
+        }
+        let mut live_in = 0u32;
+        for &vi_u32 in &ps.local_seen {
+            let vi = vi_u32 as usize;
+            if ps.local_def_pos[vi] == BLK_NONE {
+                live_in += 1;
+            }
+        }
+        let mut live = live_in;
+        let mut peak = live;
+        for rel in 0..len {
+            let r = rel as u32;
+            ps.ops.clear();
+            func.insts[start + rel].collect_operands(&mut ps.ops);
+            let mut defs = 0u32;
+            let mut kills = 0u32;
+            ps.seen_use.clear();
+            for k in 0..ps.ops.len() {
+                if let Reg::Virtual(v) = ps.ops[k].reg
+                    && func.vreg_classes[v.index()] == RegClass::Float
+                {
+                    let vi = v.index();
+                    if ps.ops[k].kind == OperandKind::Def {
+                        defs += 1;
+                    } else if !ps.seen_use.contains(&v.0) {
+                        ps.seen_use.push(v.0);
+                        if ps.multi_blk[vi] == 0 && ps.local_last_use[vi] == r {
+                            kills += 1;
+                        }
+                    }
+                }
+            }
+            live = live.saturating_add(defs);
+            if live > peak {
+                peak = live;
+            }
+            live = live.saturating_sub(kills);
+        }
+
+        if peak > 16 {
+            for _pass in 0..2 {
+                let mut moved = false;
+                for &vi_u32 in &ps.local_seen {
+                    let vi = vi_u32 as usize;
+                    ps.local_def_pos[vi] = BLK_NONE;
+                    ps.local_last_use[vi] = BLK_NONE;
+                }
+                for rel in 0..len {
+                    ps.ops.clear();
+                    func.insts[start + rel].collect_operands(&mut ps.ops);
+                    for k in 0..ps.ops.len() {
+                        if let Reg::Virtual(v) = ps.ops[k].reg
+                            && func.vreg_classes[v.index()] == RegClass::Float
+                        {
+                            let vi = v.index();
+                            if ps.ops[k].kind != OperandKind::Use {
+                                ps.local_def_pos[vi] = rel as u32;
+                            }
+                            if ps.ops[k].kind != OperandKind::Def {
+                                ps.local_last_use[vi] = rel as u32;
+                            }
+                        }
+                    }
+                }
+                for j in 1..len {
+                    let inst = func.insts[start + j];
+                    let dst_v = match inst {
+                        MInst::VexPackedRR { dst: Reg::Virtual(d), .. }
+                        | MInst::VexPackedImmRR { dst: Reg::Virtual(d), .. }
+                        | MInst::VexShiftImm { dst: Reg::Virtual(d), .. }
+                        | MInst::VexShuffleImm { dst: Reg::Virtual(d), .. }
+                        | MInst::VexPblendvb { dst: Reg::Virtual(d), .. }
+                            if func.vreg_classes[d.index()] == RegClass::Float && ps.defs(d.index()) == 1 =>
+                        {
+                            d
+                        }
+                        _ => continue,
+                    };
+                    ps.ops.clear();
+                    inst.collect_operands(&mut ps.ops);
+                    let mut earliest = 0usize;
+                    let mut kills = 0u32;
+                    let mut ok = true;
+                    ps.seen_use.clear();
+                    for k in 0..ps.ops.len() {
+                        let op = ps.ops[k];
+                        match op.kind {
+                            OperandKind::Def => {
+                                if op.reg != Reg::Virtual(dst_v) {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            OperandKind::Mod => {
+                                ok = false;
+                                break;
+                            }
+                            OperandKind::Use => {
+                                let Reg::Virtual(u) = op.reg else {
+                                    ok = false;
+                                    break;
+                                };
+                                if func.vreg_classes[u.index()] != RegClass::Float {
+                                    ok = false;
+                                    break;
+                                }
+                                let dp = ps.local_def_pos[u.index()];
+                                if dp != BLK_NONE {
+                                    earliest = earliest.max(dp as usize + 1);
+                                }
+                                if !ps.seen_use.contains(&u.0) {
+                                    ps.seen_use.push(u.0);
+                                    if ps.multi_blk[u.index()] == 0 && ps.local_last_use[u.index()] == j as u32 {
+                                        kills += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !ok || earliest >= j || kills == 0 {
+                        continue;
+                    }
+                    let mut true_kills = 0u32;
+                    for &u_raw in &ps.seen_use {
+                        let ui = u_raw as usize;
+                        if ps.multi_blk[ui] == 0 && ps.local_last_use[ui] == j as u32 {
+                            let mut used_between = false;
+                            for mid in earliest..j {
+                                ps.ops.clear();
+                                func.insts[start + mid].collect_operands(&mut ps.ops);
+                                for m_op in &ps.ops {
+                                    if m_op.kind != OperandKind::Def && m_op.reg == Reg::Virtual(nanorust_codegen::VReg(u_raw)) {
+                                        used_between = true;
+                                        break;
+                                    }
+                                }
+                                if used_between {
+                                    break;
+                                }
+                            }
+                            if !used_between {
+                                true_kills += 1;
+                            }
+                        }
+                    }
+                    if true_kills == 0 {
+                        continue;
+                    }
+                    func.insts[start + earliest..=start + j].rotate_right(1);
+                    moved = true;
+                    for &vi_u32 in &ps.local_seen {
+                        let vi = vi_u32 as usize;
+                        ps.local_def_pos[vi] = BLK_NONE;
+                        ps.local_last_use[vi] = BLK_NONE;
+                    }
+                    for rel in 0..len {
+                        ps.ops.clear();
+                        func.insts[start + rel].collect_operands(&mut ps.ops);
+                        for k in 0..ps.ops.len() {
+                            if let Reg::Virtual(v) = ps.ops[k].reg
+                                && func.vreg_classes[v.index()] == RegClass::Float
+                            {
+                                let vi = v.index();
+                                if ps.ops[k].kind != OperandKind::Use {
+                                    ps.local_def_pos[vi] = rel as u32;
+                                }
+                                if ps.ops[k].kind != OperandKind::Def {
+                                    ps.local_last_use[vi] = rel as u32;
+                                }
+                            }
+                        }
+                    }
+                }
+                if !moved {
+                    break;
+                }
+            }
+        }
+
+        for &vi_u32 in &ps.local_seen {
+            let vi = vi_u32 as usize;
+            ps.local_def_pos[vi] = BLK_NONE;
+            ps.local_last_use[vi] = BLK_NONE;
+        }
+    }
 }
 
 fn written_registers(func: &MachFunction<MInst>, allocation: &Allocation, env: &MachineEnv) -> PRegSet {
@@ -808,6 +1959,23 @@ impl Compiler {
         }
         if !use_local {
             peephole_minst(&mut lowered.func, &mut s.peephole_scratch);
+            if stencil.is_none() {
+                eliminate_dead_sret_stores(
+                    &mut lowered.func,
+                    &lowered.tables,
+                    lowered.param_sret,
+                    lowered.has_landing_pads,
+                    &mut s.peephole_scratch,
+                );
+                hoist_loop_invariants(
+                    &mut lowered.func,
+                    &lowered.tables,
+                    &lowered.param_noalias,
+                    lowered.param_sret,
+                    &mut s.peephole_scratch,
+                );
+                schedule_ymm_pressure(&mut lowered.func, &mut s.peephole_scratch);
+            }
         }
         let reserve_rbp = realigned && !nanorust_sim_core::armed(nanorust_sim_core::Canary::X86RbpUnderFramePointer);
         let env = if reserve_rbp {
@@ -852,7 +2020,7 @@ impl Compiler {
         }
         s.frame.preserve_none = module.func(func).sig.call_conv == nanorust_ir::CallConv::PreserveNone;
         if let Some(markers) = slot_markers {
-            if !lowered.constants.is_empty() {
+            if !lowered.constants.is_empty() || !lowered.constants256.is_empty() {
                 s.scratch.reclaim(lowered);
                 return unsupported("stencil needs a vector constant pool");
             }

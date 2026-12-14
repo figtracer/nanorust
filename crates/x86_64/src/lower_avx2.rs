@@ -156,6 +156,11 @@ pub enum PairKind {
         commutative: bool,
         folded_load: Option<u32>,
     },
+    BinaryConst {
+        op: VexPackedOp,
+        src: PairOperand,
+        imm: u128,
+    },
     ShiftImm {
         op: VexShiftImmOp,
         src: PairOperand,
@@ -196,6 +201,7 @@ pub struct YmmPair {
     pub hi: Value,
     pub kind: PairKind,
     pub hi_needs_extract: bool,
+    pub hi_extract_block: u32,
     pub folded_away: bool,
     pub reg: Option<VReg>,
 }
@@ -223,6 +229,13 @@ pub enum InstAction {
         pair_idx: u32,
         hit_dest: BlockCall,
         miss_dest: BlockCall,
+    },
+    EmitPtestBrif {
+        a: PairOperand,
+        b: PairOperand,
+        zero_dest: BlockCall,
+        nonzero_dest: BlockCall,
+        defer_and_pair: u32,
     },
     EmitI64PairBind {
         slot_idx: u32,
@@ -294,6 +307,12 @@ pub struct Avx2Plan {
     bcast_epoch: u32,
     bcast_user_count: Vec<u32>,
     bcast_order: Vec<(u32, Value, Inst)>,
+    pub defer_pair_start: Vec<u32>,
+    pub defer_pair_list: Vec<u32>,
+    pub hi_extract_start: Vec<u32>,
+    pub hi_extract_pairs: Vec<u32>,
+    const_bcasts: Vec<(u32, u128, u32)>,
+    bcast_still_used: Vec<bool>,
 }
 
 impl Avx2Plan {
@@ -312,6 +331,21 @@ impl Avx2Plan {
         self.param_skip.clear();
         self.param_skip_ranges.clear();
         self.edge_entries.clear();
+        self.defer_pair_start.clear();
+        self.defer_pair_list.clear();
+        self.hi_extract_start.clear();
+        self.hi_extract_pairs.clear();
+        self.const_bcasts.clear();
+        self.bcast_still_used.clear();
+    }
+
+    pub fn block_has_prefix(&self, block: Block) -> bool {
+        if !self.active {
+            return false;
+        }
+        let bi = block.index();
+        (!self.defer_pair_start.is_empty() && self.defer_pair_start[bi] < self.defer_pair_start[bi + 1])
+            || (!self.hi_extract_start.is_empty() && self.hi_extract_start[bi] < self.hi_extract_start[bi + 1])
     }
 
     pub fn is_block_skipped(&self, block: Block) -> bool {
@@ -1241,6 +1275,7 @@ impl Lower<'_> {
                 hi,
                 kind,
                 hi_needs_extract: false,
+                hi_extract_block: crate::lower::BLOCK_NONE,
                 folded_away: false,
                 reg: None,
             });
@@ -2418,7 +2453,8 @@ impl Lower<'_> {
                     count_op(lhs, &mut plan.pair_uses, &mut plan.scalar_uses, &plan.value_pair);
                     count_op(rhs, &mut plan.pair_uses, &mut plan.scalar_uses, &plan.value_pair);
                 }
-                PairKind::ShiftImm { src, .. }
+                PairKind::BinaryConst { src, .. }
+                | PairKind::ShiftImm { src, .. }
                 | PairKind::ShiftReg { src, .. }
                 | PairKind::ShuffleImm { src, .. }
                 | PairKind::ShuffleBytes { src, .. } => {
@@ -2773,22 +2809,580 @@ impl Lower<'_> {
             }
         }
 
-        for p in &mut plan.pairs {
-            if p.lo != p.hi && plan.scalar_uses[p.hi.index()] > 0 {
-                p.hi_needs_extract = true;
+        let const_pair_op = |plan_ref: &Avx2Plan, op: PairOperand| -> Option<u128> {
+            match op {
+                PairOperand::Broadcast(v) => self.const_v128_of(v, 0),
+                PairOperand::Pair(idx) => {
+                    let p = plan_ref.pairs[idx as usize];
+                    match p.kind {
+                        PairKind::Broadcast { v } => self.const_v128_of(v, 0),
+                        _ => None,
+                    }
+                }
+                PairOperand::Assemble(_, _) => None,
+            }
+        };
+
+        if !self.fast {
+            for i in 0..plan.pairs.len() {
+                if plan.pairs[i].folded_away {
+                    continue;
+                }
+                let PairKind::Binary {
+                    op: op @ (VexPackedOp::Vpand | VexPackedOp::Vpor),
+                    lhs,
+                    rhs,
+                    folded_load: None,
+                    ..
+                } = plan.pairs[i].kind
+                else {
+                    continue;
+                };
+                if lhs == rhs
+                    && let PairOperand::Pair(base) = lhs
+                {
+                    plan.pairs[i].kind = PairKind::Alias(base);
+                    plan.pair_uses[base as usize] = plan.pair_uses[base as usize].saturating_sub(1);
+                    continue;
+                }
+                let try_idem = |cand: PairOperand, other: PairOperand| -> Option<u32> {
+                    let PairOperand::Pair(inner_idx) = cand else {
+                        return None;
+                    };
+                    let c2 = const_pair_op(&plan, other)?;
+                    let PairKind::Binary {
+                        op: inner_op,
+                        lhs: il,
+                        rhs: ir,
+                        folded_load: None,
+                        ..
+                    } = plan.pairs[inner_idx as usize].kind
+                    else {
+                        return None;
+                    };
+                    if inner_op != op {
+                        return None;
+                    }
+                    let c1 = const_pair_op(&plan, ir).or_else(|| const_pair_op(&plan, il))?;
+                    let ok = match op {
+                        VexPackedOp::Vpand => (c1 & c2) == c1,
+                        VexPackedOp::Vpor => (c1 | c2) == c1,
+                        _ => false,
+                    };
+                    if ok { Some(inner_idx) } else { None }
+                };
+                if let Some(inner_idx) = try_idem(lhs, rhs).or_else(|| try_idem(rhs, lhs)) {
+                    plan.pairs[i].kind = PairKind::Alias(inner_idx);
+                }
+            }
+
+            let effective_block = |inst: Inst, ib: &[u32]| -> u32 {
+                if !self.s.sunk_to_block.is_empty() {
+                    let s = self.s.sunk_to_block[inst.index()];
+                    if s != crate::lower::BLOCK_NONE {
+                        return s;
+                    }
+                }
+                ib[inst.index()]
+            };
+
+            let all_scalar_uses_in = |plan_ref: &Avx2Plan, vals: &[Value], def_blk: u32, target_blk: u32, term_inst: Inst| -> bool {
+                for &v in vals {
+                    if plan_ref.scalar_uses[v.index()] == 0 {
+                        continue;
+                    }
+                    for &blk in &body.layout {
+                        if plan_ref.block_skip[blk.index()] {
+                            continue;
+                        }
+                        for &inst in &body.blocks[blk.index()].insts {
+                            if inst == term_inst {
+                                let mut used_in_term = false;
+                                body.for_each_arg(inst, |arg| {
+                                    if body.resolve(arg) == v {
+                                        used_in_term = true;
+                                    }
+                                });
+                                if used_in_term {
+                                    return false;
+                                }
+                                continue;
+                            }
+                            if !matches!(plan_ref.inst_action[inst.index()], InstAction::Normal) {
+                                continue;
+                            }
+                            let mut used = false;
+                            body.for_each_arg(inst, |arg| {
+                                if body.resolve(arg) == v {
+                                    used = true;
+                                }
+                            });
+                            if used {
+                                let eb = effective_block(inst, &plan_ref.inst_block);
+                                if eb == def_blk || !self.dominates_block(target_blk, eb) {
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+                    for e in &plan_ref.edge_entries {
+                        if let I64EdgeSource::ScalarVec(sv) = e.src
+                            && body.resolve(sv) == v
+                        {
+                            return false;
+                        }
+                    }
+                }
+                true
+            };
+
+            let mut defer_pairs: Vec<(u32, u32)> = Vec::new();
+            for &block in &body.layout {
+                if plan.block_skip[block.index()] {
+                    continue;
+                }
+                let bi = block.index() as u32;
+                let Some(term) = body.terminator(block) else {
+                    continue;
+                };
+                if plan.inst_action[term.index()] != InstAction::Normal {
+                    continue;
+                }
+                let InstData::Brif {
+                    cond,
+                    then_dest,
+                    else_dest,
+                } = body.insts[term.index()]
+                else {
+                    continue;
+                };
+                let cond_v = body.resolve(cond);
+                if self.s.use_counts[cond_v.index()] != 1 {
+                    continue;
+                }
+                let ValueDef::Result(cmp_inst, 0) = body.values[cond_v.index()].def else {
+                    continue;
+                };
+                if plan.inst_block[cmp_inst.index()] != bi || plan.inst_action[cmp_inst.index()] != InstAction::Normal {
+                    continue;
+                }
+                let InstData::Icmp {
+                    cond: icc @ (nanorust_ir::IntCC::Eq | nanorust_ir::IntCC::Ne),
+                    args: cmp_args,
+                } = body.insts[cmp_inst.index()]
+                else {
+                    continue;
+                };
+                let ca0 = body.resolve(cmp_args[0]);
+                let ca1 = body.resolve(cmp_args[1]);
+                let mm_v = if body.value_type(ca0) == Type::I32 && self.const_of(ca1).is_some_and(|c| (c & 0xffff_ffff) == 0xffff_ffff) {
+                    ca0
+                } else if body.value_type(ca1) == Type::I32 && self.const_of(ca0).is_some_and(|c| (c & 0xffff_ffff) == 0xffff_ffff) {
+                    ca1
+                } else {
+                    continue;
+                };
+                if self.s.use_counts[mm_v.index()] != 1 {
+                    continue;
+                }
+                let ValueDef::Result(mm_inst, 0) = body.values[mm_v.index()].def else {
+                    continue;
+                };
+                if plan.inst_block[mm_inst.index()] != bi {
+                    continue;
+                }
+                let InstAction::EmitMovemask {
+                    op: MovmskOp::Pmovmskb,
+                    pair_idx: cmp_pair,
+                } = plan.inst_action[mm_inst.index()]
+                else {
+                    continue;
+                };
+                let cp = plan.pairs[cmp_pair as usize];
+                if cp.folded_away
+                    || plan.pair_uses[cmp_pair as usize] != 1
+                    || plan.scalar_uses[cp.lo.index()] != 0
+                    || plan.scalar_uses[cp.hi.index()] != 0
+                {
+                    continue;
+                }
+                let PairKind::Binary {
+                    op: VexPackedOp::Vpcmpeqb | VexPackedOp::Vpcmpeqw | VexPackedOp::Vpcmpeqd | VexPackedOp::Vpcmpeqq,
+                    lhs,
+                    rhs,
+                    folded_load: None,
+                    ..
+                } = cp.kind
+                else {
+                    continue;
+                };
+                let x_op = if const_pair_op(&plan, rhs) == Some(0) {
+                    lhs
+                } else if const_pair_op(&plan, lhs) == Some(0) {
+                    rhs
+                } else {
+                    continue;
+                };
+                let (zero_dest, nonzero_dest) = if icc == nanorust_ir::IntCC::Eq {
+                    (then_dest, else_dest)
+                } else {
+                    (else_dest, then_dest)
+                };
+                plan.pairs[cmp_pair as usize].folded_away = true;
+                if let ValueDef::Result(def_i, 0) = body.values[cp.hi.index()].def
+                    && plan.inst_action[def_i.index()] == InstAction::EmitPair(cmp_pair)
+                {
+                    plan.inst_action[def_i.index()] = InstAction::Skip;
+                }
+                plan.inst_action[mm_inst.index()] = InstAction::Skip;
+                plan.inst_action[cmp_inst.index()] = InstAction::Skip;
+                if let PairOperand::Pair(xi) = x_op {
+                    plan.pair_uses[xi as usize] = plan.pair_uses[xi as usize].saturating_sub(1);
+                }
+
+                let mut pt_a = x_op;
+                let mut pt_b = x_op;
+                let mut defer_and_pair = PAIR_NONE;
+                if let PairOperand::Pair(x_idx) = x_op {
+                    let xp = plan.pairs[x_idx as usize];
+                    if !xp.folded_away
+                        && plan.pair_uses[x_idx as usize] == 0
+                        && let PairKind::Binary {
+                            op: VexPackedOp::Vpand,
+                            lhs: xa @ PairOperand::Pair(pa),
+                            rhs: xb @ PairOperand::Pair(pb),
+                            folded_load: None,
+                            ..
+                        } = xp.kind
+                        && !plan.pairs[pa as usize].folded_away
+                        && !plan.pairs[pb as usize].folded_away
+                        && let ValueDef::Result(x_def, 0) = body.values[xp.hi.index()].def
+                        && plan.inst_block[x_def.index()] == bi
+                    {
+                        if plan.scalar_uses[xp.lo.index()] == 0 && plan.scalar_uses[xp.hi.index()] == 0 {
+                            plan.pairs[x_idx as usize].folded_away = true;
+                            plan.inst_action[x_def.index()] = InstAction::Skip;
+                            pt_a = xa;
+                            pt_b = xb;
+                        } else if self.s.dom_valid {
+                            let nz_blk = body.block_call(nonzero_dest).block.index() as u32;
+                            if nz_blk != bi
+                                && self.s.incoming[nz_blk as usize] == 1
+                                && self.s.layout_pos[bi as usize] < self.s.layout_pos[nz_blk as usize]
+                                && !body.blocks[nz_blk as usize].catch
+                                && !(self.has_invoke && self.s.cleanup_targets[nz_blk as usize])
+                                && all_scalar_uses_in(&plan, &[xp.lo, xp.hi], bi, nz_blk, term)
+                            {
+                                plan.pairs[x_idx as usize].folded_away = true;
+                                plan.inst_action[x_def.index()] = InstAction::Skip;
+                                pt_a = xa;
+                                pt_b = xb;
+                                defer_and_pair = x_idx;
+                                defer_pairs.push((nz_blk, x_idx));
+                            }
+                        }
+                    }
+                    if defer_and_pair == PAIR_NONE && pt_a == x_op {
+                        plan.pair_uses[x_idx as usize] += 1;
+                    }
+                }
+                plan.inst_action[term.index()] = InstAction::EmitPtestBrif {
+                    a: pt_a,
+                    b: pt_b,
+                    zero_dest,
+                    nonzero_dest,
+                    defer_and_pair,
+                };
+            }
+
+            if !defer_pairs.is_empty() {
+                plan.defer_pair_start.clear();
+                plan.defer_pair_start.resize(num_blocks + 1, 0);
+                for &(blk, _) in &defer_pairs {
+                    plan.defer_pair_start[blk as usize + 1] += 1;
+                }
+                for b in 0..num_blocks {
+                    plan.defer_pair_start[b + 1] += plan.defer_pair_start[b];
+                }
+                plan.defer_pair_list.clear();
+                plan.defer_pair_list.resize(defer_pairs.len(), 0);
+                for &(blk, pidx) in &defer_pairs {
+                    let slot = &mut plan.defer_pair_start[blk as usize];
+                    plan.defer_pair_list[*slot as usize] = pidx;
+                    *slot += 1;
+                }
+                for b in (1..=num_blocks).rev() {
+                    plan.defer_pair_start[b] = plan.defer_pair_start[b - 1];
+                }
+                plan.defer_pair_start[0] = 0;
+            }
+
+            for i in 0..plan.pairs.len() {
+                if plan.pairs[i].folded_away {
+                    continue;
+                }
+                let PairKind::Binary {
+                    op: op @ (VexPackedOp::Vpand | VexPackedOp::Vpor | VexPackedOp::Vpxor),
+                    lhs,
+                    rhs,
+                    commutative: true,
+                    folded_load: None,
+                } = plan.pairs[i].kind
+                else {
+                    continue;
+                };
+                if let Some(imm) = const_pair_op(&plan, rhs)
+                    && imm != 0
+                    && imm != u128::MAX
+                {
+                    plan.pairs[i].kind = PairKind::BinaryConst { op, src: lhs, imm };
+                } else if let Some(imm) = const_pair_op(&plan, lhs)
+                    && imm != 0
+                    && imm != u128::MAX
+                {
+                    plan.pairs[i].kind = PairKind::BinaryConst { op, src: rhs, imm };
+                }
             }
         }
 
+        let mut hi_extracts: Vec<(u32, u32)> = Vec::new();
+        for p_idx in 0..plan.pairs.len() {
+            let p = plan.pairs[p_idx];
+            if p.lo != p.hi && plan.scalar_uses[p.hi.index()] > 0 {
+                plan.pairs[p_idx].hi_needs_extract = true;
+                if !self.fast && self.s.dom_valid {
+                    let def_blk = if let ValueDef::Result(def_i, 0) = body.values[p.hi.index()].def {
+                        plan.inst_block[def_i.index()]
+                    } else {
+                        crate::lower::BLOCK_NONE
+                    };
+                    if def_blk != crate::lower::BLOCK_NONE
+                        && let Some(term) = body.terminator(Block(def_blk))
+                        && let InstData::Brif { then_dest, else_dest, .. } = body.insts[term.index()]
+                    {
+                        let t0 = body.block_call(then_dest).block.index() as u32;
+                        let t1 = body.block_call(else_dest).block.index() as u32;
+                        if t0 != t1 {
+                            let mut chosen = crate::lower::BLOCK_NONE;
+                            let mut rejected = false;
+                            let v_hi = p.hi;
+                            for &blk in &body.layout {
+                                if plan.block_skip[blk.index()] {
+                                    continue;
+                                }
+                                for &inst in &body.blocks[blk.index()].insts {
+                                    let is_use_inst = match plan.inst_action[inst.index()] {
+                                        InstAction::Normal => true,
+                                        InstAction::EmitSplitBrif { .. } | InstAction::EmitPtestBrif { .. } => inst == term,
+                                        _ => false,
+                                    };
+                                    if !is_use_inst {
+                                        continue;
+                                    }
+                                    let mut used = false;
+                                    body.for_each_arg(inst, |arg| {
+                                        if body.resolve(arg) == v_hi {
+                                            used = true;
+                                        }
+                                    });
+                                    if !used {
+                                        continue;
+                                    }
+                                    let eb = if !self.s.sunk_to_block.is_empty()
+                                        && self.s.sunk_to_block[inst.index()] != crate::lower::BLOCK_NONE
+                                    {
+                                        self.s.sunk_to_block[inst.index()]
+                                    } else {
+                                        plan.inst_block[inst.index()]
+                                    };
+                                    if eb == def_blk {
+                                        rejected = true;
+                                        break;
+                                    }
+                                    let hit = if self.dominates_block(t0, eb) {
+                                        t0
+                                    } else if self.dominates_block(t1, eb) {
+                                        t1
+                                    } else {
+                                        rejected = true;
+                                        break;
+                                    };
+                                    if chosen == crate::lower::BLOCK_NONE {
+                                        chosen = hit;
+                                    } else if chosen != hit {
+                                        rejected = true;
+                                        break;
+                                    }
+                                }
+                                if rejected {
+                                    break;
+                                }
+                            }
+                            if !rejected && chosen != crate::lower::BLOCK_NONE {
+                                for e in &plan.edge_entries {
+                                    if let I64EdgeSource::ScalarVec(sv) = e.src
+                                        && body.resolve(sv) == v_hi
+                                    {
+                                        rejected = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if !rejected
+                                && chosen != crate::lower::BLOCK_NONE
+                                && chosen != def_blk
+                                && self.s.incoming[chosen as usize] == 1
+                                && self.s.layout_pos[def_blk as usize] < self.s.layout_pos[chosen as usize]
+                                && !body.blocks[chosen as usize].catch
+                                && !(self.has_invoke && self.s.cleanup_targets[chosen as usize])
+                            {
+                                plan.pairs[p_idx].hi_extract_block = chosen;
+                                hi_extracts.push((chosen, p_idx as u32));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !hi_extracts.is_empty() {
+            plan.hi_extract_start.clear();
+            plan.hi_extract_start.resize(num_blocks + 1, 0);
+            for &(blk, _) in &hi_extracts {
+                plan.hi_extract_start[blk as usize + 1] += 1;
+            }
+            for b in 0..num_blocks {
+                plan.hi_extract_start[b + 1] += plan.hi_extract_start[b];
+            }
+            plan.hi_extract_pairs.clear();
+            plan.hi_extract_pairs.resize(hi_extracts.len(), 0);
+            for &(blk, pidx) in &hi_extracts {
+                let slot = &mut plan.hi_extract_start[blk as usize];
+                plan.hi_extract_pairs[*slot as usize] = pidx;
+                *slot += 1;
+            }
+            for b in (1..=num_blocks).rev() {
+                plan.hi_extract_start[b] = plan.hi_extract_start[b - 1];
+            }
+            plan.hi_extract_start[0] = 0;
+        }
+
+        plan.bcast_still_used.clear();
+        plan.bcast_still_used.resize(num_values, false);
+        let mark_bcast_op = |op: PairOperand, used: &mut [bool]| {
+            if let PairOperand::Broadcast(v) = op {
+                used[body.resolve(v).index()] = true;
+            }
+        };
+        for p_idx in 0..plan.pairs.len() {
+            let p = plan.pairs[p_idx];
+            if p.folded_away && !plan.defer_pair_list.contains(&(p_idx as u32)) {
+                continue;
+            }
+            match p.kind {
+                PairKind::Binary { lhs, rhs, .. } | PairKind::PackedImm { lhs, rhs, .. } => {
+                    mark_bcast_op(lhs, &mut plan.bcast_still_used);
+                    mark_bcast_op(rhs, &mut plan.bcast_still_used);
+                }
+                PairKind::BinaryConst { src, .. }
+                | PairKind::ShiftImm { src, .. }
+                | PairKind::ShiftReg { src, .. }
+                | PairKind::ShuffleImm { src, .. }
+                | PairKind::ShuffleBytes { src, .. } => {
+                    mark_bcast_op(src, &mut plan.bcast_still_used);
+                }
+                PairKind::Pblendvb { a, b, mask } => {
+                    mark_bcast_op(a, &mut plan.bcast_still_used);
+                    mark_bcast_op(b, &mut plan.bcast_still_used);
+                    mark_bcast_op(mask, &mut plan.bcast_still_used);
+                }
+                _ => {}
+            }
+        }
+        for i in 0..plan.inst_action.len() {
+            match plan.inst_action[i] {
+                InstAction::EmitStore32 { src, .. } => mark_bcast_op(src, &mut plan.bcast_still_used),
+                InstAction::EmitPtestBrif { a, b, .. } => {
+                    mark_bcast_op(a, &mut plan.bcast_still_used);
+                    mark_bcast_op(b, &mut plan.bcast_still_used);
+                }
+                InstAction::Normal => {
+                    if let InstData::Call {
+                        callee: nanorust_ir::Callee::Direct(func),
+                        args,
+                    } = body.insts[i]
+                        && matches!(
+                            self.module.func(func).name.as_str(),
+                            "__nanorust_x86_vptestz256" | "__nanorust_x86_vptestc256" | "__nanorust_x86_vptestnzc256"
+                        )
+                    {
+                        let list = body.list(args);
+                        if list.len() == 4 {
+                            let a0 = body.resolve(list[0]);
+                            let a1 = body.resolve(list[1]);
+                            let b0 = body.resolve(list[2]);
+                            let b1 = body.resolve(list[3]);
+                            if a0 == a1 {
+                                plan.bcast_still_used[a0.index()] = true;
+                            }
+                            if b0 == b1 {
+                                plan.bcast_still_used[b0.index()] = true;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        for e in &plan.edge_entries {
+            match e.src {
+                I64EdgeSource::HiLaneConst(v) => plan.bcast_still_used[body.resolve(v).index()] = true,
+                I64EdgeSource::YmmOperand(op) => mark_bcast_op(op, &mut plan.bcast_still_used),
+                _ => {}
+            }
+        }
+
+        plan.const_bcasts.clear();
         let bcast_count = plan.broadcast_needed.len();
         for bi in 0..bcast_count {
             let v = plan.broadcast_needed[bi];
             if plan.lookup_pair(v, v).is_some() {
                 continue;
             }
+            let const_imm = self.const_v128_of(v, 0);
+            let is_const_v128 = const_imm.is_some();
+            if !plan.bcast_still_used[v.index()] {
+                if is_const_v128
+                    && plan.scalar_uses[v.index()] == 0
+                    && let ValueDef::Result(def_inst, 0) = body.values[v.index()].def
+                    && plan.inst_action[def_inst.index()] == InstAction::Normal
+                {
+                    plan.inst_action[def_inst.index()] = InstAction::Skip;
+                    self.skip_const_v128_chain(v, &mut plan.inst_action, 0);
+                }
+                continue;
+            }
             let (vp, _) = plan.value_pair[v.index()];
-            let is_const_v128 = self.const_v128_of(v, 0).is_some();
             if vp != PAIR_NONE && !is_const_v128 {
                 continue;
+            }
+            if !self.fast
+                && let Some(imm) = const_imm
+                && let ValueDef::Result(def_inst, 0) = body.values[v.index()].def
+                && plan.inst_action[def_inst.index()] == InstAction::Normal
+            {
+                let def_blk = plan.inst_block[def_inst.index()];
+                if let Some(&(_, _, existing_pair)) = plan
+                    .const_bcasts
+                    .iter()
+                    .find(|&&(cb, ci, _)| ci == imm && (cb == def_blk || (self.s.dom_valid && self.dominates_block(cb, def_blk))))
+                {
+                    plan.pair_lookup.insert((v.0, v.0), existing_pair);
+                    if plan.scalar_uses[v.index()] == 0 {
+                        plan.inst_action[def_inst.index()] = InstAction::Skip;
+                        self.skip_const_v128_chain(v, &mut plan.inst_action, 0);
+                    }
+                    continue;
+                }
             }
             let pair_idx = plan.pairs.len() as u32;
             plan.pairs.push(YmmPair {
@@ -2796,6 +3390,7 @@ impl Lower<'_> {
                 hi: v,
                 kind: PairKind::Broadcast { v },
                 hi_needs_extract: false,
+                hi_extract_block: crate::lower::BLOCK_NONE,
                 folded_away: false,
                 reg: None,
             });
@@ -2819,7 +3414,8 @@ impl Lower<'_> {
                         pair_idx,
                         skip_scalar_def: true,
                     };
-                    if is_const_v128 {
+                    if let Some(imm) = const_imm {
+                        plan.const_bcasts.push((plan.inst_block[def_inst.index()], imm, pair_idx));
                         self.skip_const_v128_chain(v, &mut plan.inst_action, 0);
                     }
                 } else if is_load16 && plan.scalar_uses[v.index()] == 0 {
@@ -3155,6 +3751,51 @@ impl Lower<'_> {
         Ok(())
     }
 
+    fn const256_label(&mut self, imm: u128) -> crate::inst::Label {
+        let index = match self.s.constants256.iter().position(|c| *c == imm) {
+            Some(index) => index,
+            None => {
+                self.s.constants256.push(imm);
+                self.s.constants256.len() - 1
+            }
+        };
+        crate::inst::Label(crate::lower_inst::VECTOR_CONSTANT256_LABEL_BASE + index as u32)
+    }
+
+    pub fn lower_avx2_block_prefix(&mut self, block: Block) -> Lowered<()> {
+        if !self.s.avx2.active {
+            return Ok(());
+        }
+        let bi = block.index();
+        if !self.s.avx2.defer_pair_start.is_empty() {
+            let d0 = self.s.avx2.defer_pair_start[bi] as usize;
+            let d1 = self.s.avx2.defer_pair_start[bi + 1] as usize;
+            for k in d0..d1 {
+                let pair_idx = self.s.avx2.defer_pair_list[k];
+                let kind = self.s.avx2.pairs[pair_idx as usize].kind;
+                let dst = self.float();
+                self.emit_pair_into(pair_idx, kind, dst)?;
+            }
+        }
+        if !self.s.avx2.hi_extract_start.is_empty() {
+            let h0 = self.s.avx2.hi_extract_start[bi] as usize;
+            let h1 = self.s.avx2.hi_extract_start[bi + 1] as usize;
+            for k in h0..h1 {
+                let pair_idx = self.s.avx2.hi_extract_pairs[k];
+                let p = self.s.avx2.pairs[pair_idx as usize];
+                let src_reg = self.get_ymm_operand(PairOperand::Pair(pair_idx))?;
+                let hi_reg = self.float();
+                self.push(MInst::VexExtractI128 {
+                    dst: virt(hi_reg),
+                    src: virt(src_reg),
+                    imm: 1,
+                });
+                self.s.vals[p.hi.index()] = Some(Vals::One(hi_reg));
+            }
+        }
+        Ok(())
+    }
+
     fn emit_ymm_const_broadcast(&mut self, dst: VReg, imm: u128) {
         if imm == 0 {
             self.push(MInst::FloatZero { dst: virt(dst) });
@@ -3473,6 +4114,17 @@ impl Lower<'_> {
                     });
                 }
             }
+            PairKind::BinaryConst { op, src, imm } => {
+                let a = self.get_ymm_operand(src)?;
+                let label = self.const256_label(imm);
+                self.push(MInst::VexPackedRM {
+                    op,
+                    wide: true,
+                    dst: virt(dst),
+                    src1: virt(a),
+                    src2: Amode::Label { label, addend: 0 },
+                });
+            }
             PairKind::ShiftImm { op, src, imm } => {
                 let a = self.get_ymm_operand(src)?;
                 self.push(MInst::VexShiftImm {
@@ -3584,7 +4236,7 @@ impl Lower<'_> {
         self.s.avx2.pairs[pair_idx as usize].reg = Some(final_dst);
         if p.lo != p.hi {
             self.s.vals[p.lo.index()] = Some(Vals::One(final_dst));
-            if p.hi_needs_extract {
+            if p.hi_needs_extract && p.hi_extract_block == crate::lower::BLOCK_NONE {
                 let hi_reg = self.float();
                 self.push(MInst::VexExtractI128 {
                     dst: virt(hi_reg),
@@ -3691,6 +4343,36 @@ impl Lower<'_> {
                 self.s.deferred_sunk.clear();
                 self.push(MInst::Jcc {
                     cond: Cond::Ne,
+                    taken,
+                    not_taken,
+                });
+                self.end();
+                Ok(true)
+            }
+            InstAction::EmitPtestBrif {
+                a,
+                b,
+                zero_dest,
+                nonzero_dest,
+                ..
+            } => {
+                let ra = self.get_ymm_operand(a)?;
+                let rb = if a == b { ra } else { self.get_ymm_operand(b)? };
+                let taken = self.block_target(zero_dest, false)?;
+                let not_taken = self.block_target(nonzero_dest, false)?;
+                let deferred = std::mem::take(&mut self.s.deferred_sunk);
+                self.push(MInst::VexPtest {
+                    wide: true,
+                    a: virt(ra),
+                    b: virt(rb),
+                });
+                for &sunk_inst in &deferred {
+                    self.lower_sunk_add(sunk_inst)?;
+                }
+                self.s.deferred_sunk = deferred;
+                self.s.deferred_sunk.clear();
+                self.push(MInst::Jcc {
+                    cond: Cond::E,
                     taken,
                     not_taken,
                 });

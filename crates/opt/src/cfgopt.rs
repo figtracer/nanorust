@@ -113,6 +113,9 @@ impl ColdScratch {
 struct SinkScratch {
     pred_count: Vec<u32>,
     total_uses: Vec<u32>,
+    def_block: Vec<u32>,
+    same_uses: Vec<u32>,
+    out_lca: Vec<u32>,
     c_uses: Vec<u32>,
     c_stamp: Vec<u32>,
     epoch: u32,
@@ -125,6 +128,9 @@ impl SinkScratch {
         Self {
             pred_count: Vec::new(),
             total_uses: Vec::new(),
+            def_block: Vec::new(),
+            same_uses: Vec::new(),
+            out_lca: Vec::new(),
             c_uses: Vec::new(),
             c_stamp: Vec::new(),
             epoch: 0,
@@ -318,14 +324,51 @@ fn sink_impl(body: &mut Body, allow_hot: bool) -> bool {
         if !has_pair {
             return false;
         }
+        let cfg = allow_hot.then(|| crate::cfg::borrow_cfg(body));
         let nv = body.values.len();
         sc.total_uses.clear();
         sc.total_uses.resize(nv, 0);
-        for &block in &body.layout {
-            for &inst in &body.blocks[block.index()].insts {
-                body.for_each_arg(inst, |v| {
-                    sc.total_uses[v.index()] = sc.total_uses[v.index()].saturating_add(1);
-                });
+        if let Some(cfg) = cfg.as_deref() {
+            sc.def_block.clear();
+            sc.def_block.resize(nv, u32::MAX);
+            sc.same_uses.clear();
+            sc.same_uses.resize(nv, 0);
+            sc.out_lca.clear();
+            sc.out_lca.resize(nv, u32::MAX);
+            for &block in &cfg.rpo {
+                let b0 = block.0;
+                let bd = &body.blocks[block.index()];
+                for &p in &bd.params {
+                    sc.def_block[p.index()] = b0;
+                }
+                for &inst in &bd.insts {
+                    for &r in body.inst_results(inst) {
+                        sc.def_block[r.index()] = b0;
+                    }
+                }
+            }
+            for &block in &cfg.rpo {
+                let b0 = block.0;
+                for &inst in &body.blocks[block.index()].insts {
+                    body.for_each_arg(inst, |v| {
+                        let vi = v.index();
+                        sc.total_uses[vi] = sc.total_uses[vi].saturating_add(1);
+                        if sc.def_block[vi] == b0 {
+                            sc.same_uses[vi] = sc.same_uses[vi].saturating_add(1);
+                        } else {
+                            let cur = sc.out_lca[vi];
+                            sc.out_lca[vi] = if cur == u32::MAX { b0 } else { cfg.lca(Block(cur), block).0 };
+                        }
+                    });
+                }
+            }
+        } else {
+            for &block in &body.layout {
+                for &inst in &body.blocks[block.index()].insts {
+                    body.for_each_arg(inst, |v| {
+                        sc.total_uses[v.index()] = sc.total_uses[v.index()].saturating_add(1);
+                    });
+                }
             }
         }
         if sc.c_uses.len() < nv {
@@ -372,6 +415,11 @@ fn sink_impl(body: &mut Body, allow_hot: bool) -> bool {
                     sc.epoch = 1;
                 }
                 let epoch = sc.epoch;
+                if let Some(cfg) = cfg.as_deref()
+                    && !cfg.reachable(target)
+                {
+                    continue;
+                }
                 for &inst in &body.blocks[target.index()].insts {
                     body.for_each_arg(inst, |v| {
                         let vi = v.index();
@@ -429,19 +477,46 @@ fn sink_impl(body: &mut Body, allow_hot: bool) -> bool {
                         && !crate::util::can_trap(body, &data)
                         && results.iter().all(|r| {
                             let ri = r.index();
-                            sc.total_uses[ri] > 0 && sc.c_stamp[ri] == epoch && sc.c_uses[ri] == sc.total_uses[ri]
+                            if sc.total_uses[ri] == 0 {
+                                return false;
+                            }
+                            if let Some(cfg) = cfg.as_deref() {
+                                sc.same_uses[ri] == 0 && sc.out_lca[ri] != u32::MAX && cfg.dominates(target, Block(sc.out_lca[ri]))
+                            } else {
+                                sc.c_stamp[ri] == epoch && sc.c_uses[ri] == sc.total_uses[ri]
+                            }
                         });
                     if sinkable {
                         sc.sunk.push(inst);
-                        body.for_each_arg(inst, |v| {
-                            let vi = v.index();
-                            if sc.c_stamp[vi] != epoch {
-                                sc.c_stamp[vi] = epoch;
-                                sc.c_uses[vi] = 1;
-                            } else {
-                                sc.c_uses[vi] = sc.c_uses[vi].saturating_add(1);
+                        if let Some(cfg) = cfg.as_deref() {
+                            for &r in results {
+                                sc.def_block[r.index()] = target.0;
                             }
-                        });
+                            body.for_each_arg(inst, |v| {
+                                let vi = v.index();
+                                if sc.c_stamp[vi] != epoch {
+                                    sc.c_stamp[vi] = epoch;
+                                    sc.c_uses[vi] = 1;
+                                } else {
+                                    sc.c_uses[vi] = sc.c_uses[vi].saturating_add(1);
+                                }
+                                if sc.def_block[vi] == block.0 {
+                                    sc.same_uses[vi] = sc.same_uses[vi].saturating_sub(1);
+                                    let cur = sc.out_lca[vi];
+                                    sc.out_lca[vi] = if cur == u32::MAX { target.0 } else { cfg.lca(Block(cur), target).0 };
+                                }
+                            });
+                        } else {
+                            body.for_each_arg(inst, |v| {
+                                let vi = v.index();
+                                if sc.c_stamp[vi] != epoch {
+                                    sc.c_stamp[vi] = epoch;
+                                    sc.c_uses[vi] = 1;
+                                } else {
+                                    sc.c_uses[vi] = sc.c_uses[vi].saturating_add(1);
+                                }
+                            });
+                        }
                     } else {
                         sc.keep.push(inst);
                     }
@@ -936,6 +1011,17 @@ struct CfgOptScratch {
     apply_types: Vec<Type>,
     apply_mapped: Vec<Value>,
     apply_params: Vec<Value>,
+    demote_local_stamp: Vec<u32>,
+    demote_esc_stamp: Vec<u32>,
+    demote_epoch: u32,
+    demote_escaping: Vec<Value>,
+    demote_slot_of: Vec<u32>,
+    demote_out: Vec<nanorust_ir::Inst>,
+    demote_used: Vec<Value>,
+    demote_map: Vec<(Value, Value)>,
+    demote_calls: Vec<BlockCall>,
+    demote_slots: Vec<(Value, StackSlot)>,
+    demote_layout: Vec<Block>,
 }
 
 impl CfgOptScratch {
@@ -966,6 +1052,17 @@ impl CfgOptScratch {
             apply_types: Vec::new(),
             apply_mapped: Vec::new(),
             apply_params: Vec::new(),
+            demote_local_stamp: Vec::new(),
+            demote_esc_stamp: Vec::new(),
+            demote_epoch: 0,
+            demote_escaping: Vec::new(),
+            demote_slot_of: Vec::new(),
+            demote_out: Vec::new(),
+            demote_used: Vec::new(),
+            demote_map: Vec::new(),
+            demote_calls: Vec::new(),
+            demote_slots: Vec::new(),
+            demote_layout: Vec::new(),
         }
     }
 }
@@ -1014,26 +1111,42 @@ fn run_with(module: Option<&nanorust_ir::Module>, body: &mut Body, noalias: &[Op
     let mut sc = borrow_cfgopt_scratch();
     let mut changed = remove_unreachable(body);
     let mut edges_valid = false;
+    let mut incoming_valid = false;
     let mut cfg_cache: Option<crate::cfg::PooledCfg> = None;
+    let mut any_demoted = false;
     let rounds_max = if repair { THREAD_ROUNDS_MAX } else { ROUNDS_MAX };
     for round_idx in 0..rounds_max {
         let mut round = false;
-        if if_convert(module, body, noalias, &mut sc, &mut cfg_cache, &mut edges_valid) {
+        if (!repair || round_idx == 0) && if_convert(module, body, noalias, &mut sc, &mut cfg_cache, &mut edges_valid) {
             round = true;
             edges_valid = false;
+            incoming_valid = false;
             cfg_cache = None;
             remove_unreachable(body);
         }
         {
             let mut demoted_round = false;
-            if has_forwarders(body, allow_thread) && thread_mode(body, repair, allow_thread, &mut demoted_round, &mut sc, &mut cfg_cache) {
-                round = true;
-                edges_valid = false;
-                cfg_cache = None;
-                remove_unreachable(body);
-                if demoted_round {
-                    crate::sroa::run(body);
-                    crate::dce::run(body);
+            let slots_before = body.slots.len();
+            if has_forwarders(body, allow_thread) {
+                let tm = thread_mode(
+                    body,
+                    repair,
+                    allow_thread,
+                    &mut demoted_round,
+                    &mut sc,
+                    &mut cfg_cache,
+                    &mut incoming_valid,
+                );
+                if tm {
+                    round = true;
+                    edges_valid = false;
+                    incoming_valid = false;
+                    cfg_cache = None;
+                    remove_unreachable(body);
+                    if demoted_round {
+                        any_demoted = true;
+                        crate::sroa::promote_slots_from(body, slots_before);
+                    }
                 }
             }
         }
@@ -1043,6 +1156,7 @@ fn run_with(module: Option<&nanorust_ir::Module>, body: &mut Body, noalias: &[Op
         if merge(body, &mut sc, &mut edges_valid) {
             round = true;
             edges_valid = false;
+            incoming_valid = false;
             cfg_cache = None;
         }
         if !round {
@@ -1050,8 +1164,18 @@ fn run_with(module: Option<&nanorust_ir::Module>, body: &mut Body, noalias: &[Op
         }
         changed = true;
     }
+    if repair && changed && if_convert(module, body, noalias, &mut sc, &mut cfg_cache, &mut edges_valid) {
+        edges_valid = false;
+        incoming_valid = false;
+        cfg_cache = None;
+        remove_unreachable(body);
+    }
     drop(cfg_cache);
-    if forward_params(body, &mut sc) {
+    if any_demoted {
+        crate::dce::run(body);
+        incoming_valid = false;
+    }
+    if forward_params(body, &mut sc, &mut incoming_valid) {
         changed = true;
         edges_valid = false;
     }
@@ -2658,6 +2782,7 @@ fn if_convert(
             }
         }
         if has_chain_cand
+            && (chain_arm_plausible(body, &sc.edges_in, entry, tb) || chain_arm_plausible(body, &sc.edges_in, entry, eb))
             && try_flatten_chain(
                 module,
                 body,
@@ -2905,7 +3030,13 @@ enum Known {
     NonZero,
 }
 
-fn known_nonzero(body: &Body, cfg_slot: Option<&mut Option<crate::cfg::PooledCfg>>, value: Value, from: Block) -> bool {
+fn known_nonzero(
+    body: &Body,
+    inc: &crate::util::Incoming,
+    cfg_slot: Option<&mut Option<crate::cfg::PooledCfg>>,
+    value: Value,
+    from: Block,
+) -> bool {
     let Some(cfg_slot) = cfg_slot else { return false };
     let is_ptr = body.value_type(value) == Type::Ptr;
     if matches!(
@@ -2914,7 +3045,7 @@ fn known_nonzero(body: &Body, cfg_slot: Option<&mut Option<crate::cfg::PooledCfg
     ) {
         return true;
     }
-    let cfg = cfg_slot.get_or_insert_with(|| crate::cfg::borrow_cfg(body));
+    let entry = body.entry();
     let mut block = from;
     for _ in 0..FACT_DEPTH_MAX {
         if is_ptr {
@@ -2929,20 +3060,31 @@ fn known_nonzero(body: &Body, cfg_slot: Option<&mut Option<crate::cfg::PooledCfg
                 }
             }
         }
-        if cfg.edges_in[block.index()] == 1
-            && let Some(pred) = cfg.preds(block).first()
-            && let Some(term) = body.terminator(*pred)
-            && let InstData::Brif {
-                cond,
-                then_dest,
-                else_dest,
-            } = body.insts[term.index()]
-            && cond == value
-            && body.block_call(then_dest).block == block
-            && body.block_call(else_dest).block != block
-        {
-            return true;
+        let preds = &inc[block.index()];
+        if block == entry {
+            return false;
         }
+        if preds.len() == 1 {
+            let pred = preds[0].from;
+            if pred == block {
+                return false;
+            }
+            if let Some(term) = body.terminator(pred)
+                && let InstData::Brif {
+                    cond,
+                    then_dest,
+                    else_dest,
+                } = body.insts[term.index()]
+                && cond == value
+                && body.block_call(then_dest).block == block
+                && body.block_call(else_dest).block != block
+            {
+                return true;
+            }
+            block = pred;
+            continue;
+        }
+        let cfg = cfg_slot.get_or_insert_with(|| crate::cfg::borrow_cfg(body));
         match cfg.idom_of(block) {
             Some(up) => block = up,
             None => return false,
@@ -3169,6 +3311,7 @@ fn incoming(
     edge_args: &[Value],
     edge: &crate::util::Edge,
     depth: u32,
+    need_nonzero: bool,
 ) -> Option<Known> {
     if depth > FACT_DEPTH_MAX {
         return None;
@@ -3185,7 +3328,7 @@ fn incoming(
         if let Some(k) = edge_known(body, edge.from, edge.call, block, value) {
             return Some(k);
         }
-        if body.value_type(value).is_int() && known_nonzero(body, cfg.as_deref_mut(), value, edge.from) {
+        if need_nonzero && body.value_type(value).is_int() && known_nonzero(body, inc, cfg.as_deref_mut(), value, edge.from) {
             return Some(Known::NonZero);
         }
         return None;
@@ -3209,8 +3352,9 @@ fn incoming(
                     return Some(Known::Const(u128::from(res)));
                 }
             }
-            let a = incoming(body, inc, cfg.as_deref_mut(), block, args[0], edge_args, edge, depth + 1)?;
-            let b = incoming(body, inc, cfg.as_deref_mut(), block, args[1], edge_args, edge, depth + 1)?;
+            let eq_ne = matches!(cond, IntCC::Eq | IntCC::Ne);
+            let a = incoming(body, inc, cfg.as_deref_mut(), block, args[0], edge_args, edge, depth + 1, eq_ne)?;
+            let b = incoming(body, inc, cfg.as_deref_mut(), block, args[1], edge_args, edge, depth + 1, eq_ne)?;
             let ty = body.value_type(args[0]);
             match (a, b, cond) {
                 (Known::Const(x), Known::Const(y), _) => Some(Known::Const(u128::from(crate::fold::eval_icmp(ty, cond, x, y)))),
@@ -3219,20 +3363,59 @@ fn incoming(
                 _ => None,
             }
         }
-        InstData::Select { args } => match incoming(body, inc, cfg.as_deref_mut(), block, args[0], edge_args, edge, depth + 1) {
-            Some(Known::Const(0)) => incoming(body, inc, cfg.as_deref_mut(), block, args[2], edge_args, edge, depth + 1),
-            Some(Known::Const(_)) | Some(Known::NonZero) => {
-                incoming(body, inc, cfg.as_deref_mut(), block, args[1], edge_args, edge, depth + 1)
-            }
+        InstData::Select { args } => match incoming(body, inc, cfg.as_deref_mut(), block, args[0], edge_args, edge, depth + 1, true) {
+            Some(Known::Const(0)) => incoming(
+                body,
+                inc,
+                cfg.as_deref_mut(),
+                block,
+                args[2],
+                edge_args,
+                edge,
+                depth + 1,
+                need_nonzero,
+            ),
+            Some(Known::Const(_)) | Some(Known::NonZero) => incoming(
+                body,
+                inc,
+                cfg.as_deref_mut(),
+                block,
+                args[1],
+                edge_args,
+                edge,
+                depth + 1,
+                need_nonzero,
+            ),
             None => {
-                let t = incoming(body, inc, cfg.as_deref_mut(), block, args[1], edge_args, edge, depth + 1)?;
-                let f = incoming(body, inc, cfg.as_deref_mut(), block, args[2], edge_args, edge, depth + 1)?;
+                let t = incoming(
+                    body,
+                    inc,
+                    cfg.as_deref_mut(),
+                    block,
+                    args[1],
+                    edge_args,
+                    edge,
+                    depth + 1,
+                    need_nonzero,
+                )?;
+                let f = incoming(
+                    body,
+                    inc,
+                    cfg.as_deref_mut(),
+                    block,
+                    args[2],
+                    edge_args,
+                    edge,
+                    depth + 1,
+                    need_nonzero,
+                )?;
                 if t == f { Some(t) } else { None }
             }
         },
         InstData::Cast { op, to, arg } => {
             let from_ty = body.value_type(arg);
-            if let Some(inner) = incoming(body, inc, cfg.as_deref_mut(), block, arg, edge_args, edge, depth + 1) {
+            let nz = need_nonzero && matches!(op, CastOp::Zext | CastOp::Sext);
+            if let Some(inner) = incoming(body, inc, cfg.as_deref_mut(), block, arg, edge_args, edge, depth + 1, nz) {
                 return match (op, inner) {
                     (CastOp::Zext, Known::Const(v)) => Some(Known::Const(v & to.mask())),
                     (CastOp::Sext, Known::Const(v)) => Some(Known::Const(from_ty.sign_extend(v) as u128 & to.mask())),
@@ -3259,8 +3442,9 @@ fn incoming(
             None
         }
         InstData::Binary { op, args } => {
-            let a = incoming(body, inc, cfg.as_deref_mut(), block, args[0], edge_args, edge, depth + 1)?;
-            let b = incoming(body, inc, cfg.as_deref_mut(), block, args[1], edge_args, edge, depth + 1)?;
+            let nz = need_nonzero && op == BinaryOp::Bor;
+            let a = incoming(body, inc, cfg.as_deref_mut(), block, args[0], edge_args, edge, depth + 1, nz)?;
+            let b = incoming(body, inc, cfg.as_deref_mut(), block, args[1], edge_args, edge, depth + 1, nz)?;
             match (a, b) {
                 (Known::Const(x), Known::Const(y)) => {
                     crate::fold::eval_binary(body.value_type(args[0]), body.value_type(args[1]), op, x, y).map(Known::Const)
@@ -3269,7 +3453,7 @@ fn incoming(
                 _ => None,
             }
         }
-        InstData::Unary { op, arg } => match incoming(body, inc, cfg, block, arg, edge_args, edge, depth + 1)? {
+        InstData::Unary { op, arg } => match incoming(body, inc, cfg, block, arg, edge_args, edge, depth + 1, false)? {
             Known::Const(x) => crate::fold::eval_unary(body.value_type(value), op, x).map(Known::Const),
             Known::NonZero => None,
         },
@@ -3291,8 +3475,12 @@ fn thread_mode(
     demoted_any: &mut bool,
     sc: &mut CfgOptScratch,
     cfg_cache: &mut Option<crate::cfg::PooledCfg>,
+    incoming_valid: &mut bool,
 ) -> bool {
-    sc.incoming.rebuild(body);
+    if !*incoming_valid {
+        sc.incoming.rebuild(body);
+        *incoming_valid = true;
+    }
     let entry = body.entry();
     sc.decisions.clear();
     for &block in &body.layout {
@@ -3325,7 +3513,7 @@ fn thread_mode(
                     else_dest,
                 } => {
                     let cfg_arg = if repair { Some(&mut *cfg_cache) } else { None };
-                    match incoming(body, &sc.incoming, cfg_arg, block, cond, edge_args, edge, 0) {
+                    match incoming(body, &sc.incoming, cfg_arg, block, cond, edge_args, edge, 0, true) {
                         Some(Known::Const(imm)) => Some(if (imm != 0) != armed(Canary::OptThread) {
                             then_dest
                         } else {
@@ -3335,19 +3523,16 @@ fn thread_mode(
                         None => None,
                     }
                 }
-                InstData::Switch { arg, table } => {
-                    let cfg_arg = if repair { Some(&mut *cfg_cache) } else { None };
-                    match incoming(body, &sc.incoming, cfg_arg, block, arg, edge_args, edge, 0) {
-                        Some(Known::Const(key)) => {
-                            let jt = &body.jump_tables[table.index()];
-                            Some(match jt.cases.binary_search_by_key(&key, |case| case.0) {
-                                Ok(index) => jt.cases[index].1,
-                                Err(_) => jt.default,
-                            })
-                        }
-                        _ => None,
+                InstData::Switch { arg, table } => match incoming(body, &sc.incoming, None, block, arg, edge_args, edge, 0, false) {
+                    Some(Known::Const(key)) => {
+                        let jt = &body.jump_tables[table.index()];
+                        Some(match jt.cases.binary_search_by_key(&key, |case| case.0) {
+                            Ok(index) => jt.cases[index].1,
+                            Err(_) => jt.default,
+                        })
                     }
-                }
+                    _ => None,
+                },
                 _ => None,
             };
             let Some(target) = target else { continue };
@@ -3375,14 +3560,21 @@ fn thread_mode(
         let jump_only = insts.len() == 1 && matches!(body.insts[insts[0].index()], InstData::Jump { .. });
         !sc.used_elsewhere[block.index()] || (repair && !jump_only)
     });
-    if let Some(first) = sc
+    let has_non_escaping = sc.decisions.iter().any(|decision| !sc.used_elsewhere[decision.block.index()]);
+    let demote_block = if has_non_escaping {
+        sc.decisions.retain(|decision| !sc.used_elsewhere[decision.block.index()]);
+        None
+    } else if let Some(first) = sc
         .decisions
         .iter()
         .find(|decision| sc.used_elsewhere[decision.block.index()])
         .map(|decision| decision.block)
     {
         sc.decisions.retain(|decision| decision.block == first);
-    }
+        Some(first)
+    } else {
+        None
+    };
     sc.mutated_calls.clear();
     sc.mutated_calls.resize(body.block_calls.len(), false);
     sc.read_targets.clear();
@@ -3398,14 +3590,15 @@ fn thread_mode(
         true
     });
     let changed = !sc.decisions.is_empty();
-    let mut demoted: Vec<(Block, Vec<(Value, StackSlot)>)> = Vec::new();
-    for di in 0..sc.decisions.len() {
-        let dblock = sc.decisions[di].block;
-        if sc.used_elsewhere[dblock.index()] && !demoted.iter().any(|(block, _)| *block == dblock) {
-            let slots = demote(body, dblock);
-            demoted.push((dblock, slots));
-        }
-    }
+    sc.demote_slots.clear();
+    let demoted_blk = if let Some(dblock) = demote_block
+        && changed
+    {
+        demote_into(body, dblock, sc);
+        Some(dblock)
+    } else {
+        None
+    };
     sc.orig_insts.clear();
     sc.orig_ranges.clear();
     for di in 0..sc.decisions.len() {
@@ -3417,11 +3610,11 @@ fn thread_mode(
     for di in 0..sc.decisions.len() {
         let decision = sc.decisions[di];
         let (s, e) = sc.orig_ranges[di];
-        let slots = demoted
-            .iter()
-            .find(|(block, _)| *block == decision.block)
-            .map(|(_, slots)| slots.as_slice())
-            .unwrap_or(&[]);
+        let slots: &[(Value, StackSlot)] = if demoted_blk == Some(decision.block) {
+            &sc.demote_slots
+        } else {
+            &[]
+        };
         apply_with_scratch(
             body,
             &decision,
@@ -3435,40 +3628,55 @@ fn thread_mode(
             &mut sc.apply_params,
         );
     }
-    *demoted_any |= !demoted.is_empty();
+    *demoted_any |= demoted_blk.is_some();
     changed
 }
 
-fn demote(body: &mut Body, block: Block) -> Vec<(Value, StackSlot)> {
-    let mut is_local = vec![false; body.values.len()];
+fn demote_into(body: &mut Body, block: Block, sc: &mut CfgOptScratch) {
+    let nv = body.values.len();
+    if sc.demote_local_stamp.len() < nv {
+        sc.demote_local_stamp.resize(nv, 0);
+        sc.demote_esc_stamp.resize(nv, 0);
+        sc.demote_slot_of.resize(nv, u32::MAX);
+    }
+    sc.demote_epoch = sc.demote_epoch.wrapping_add(1);
+    if sc.demote_epoch == 0 {
+        sc.demote_local_stamp.fill(0);
+        sc.demote_esc_stamp.fill(0);
+        sc.demote_epoch = 1;
+    }
+    let epoch = sc.demote_epoch;
     for &p in &body.blocks[block.index()].params {
-        is_local[p.index()] = true;
+        sc.demote_local_stamp[p.index()] = epoch;
     }
     for inst in &body.blocks[block.index()].insts {
         for &r in body.inst_results(*inst) {
-            is_local[r.index()] = true;
+            sc.demote_local_stamp[r.index()] = epoch;
         }
     }
-    let mut is_escaping = vec![false; body.values.len()];
-    let mut escaping: Vec<Value> = Vec::new();
+    sc.demote_escaping.clear();
     for other in &body.layout {
         if *other == block {
             continue;
         }
         for inst in &body.blocks[other.index()].insts {
             body.for_each_arg(*inst, |value| {
-                if is_local[value.index()] && !is_escaping[value.index()] {
-                    is_escaping[value.index()] = true;
-                    escaping.push(value);
+                let vi = value.index();
+                if vi < nv && sc.demote_local_stamp[vi] == epoch && sc.demote_esc_stamp[vi] != epoch {
+                    sc.demote_esc_stamp[vi] = epoch;
+                    sc.demote_escaping.push(value);
                 }
             });
         }
     }
-    let mut slots: Vec<(Value, StackSlot)> = Vec::with_capacity(escaping.len());
-    let mut slot_of_val: Vec<u32> = vec![u32::MAX; is_local.len()];
+    sc.demote_slots.clear();
+    if sc.demote_escaping.is_empty() {
+        return;
+    }
     let term = body.blocks[block.index()].insts.pop().expect("block has a terminator");
-    for value in &escaping {
-        let ty = body.value_type(*value);
+    for ei in 0..sc.demote_escaping.len() {
+        let value = sc.demote_escaping[ei];
+        let ty = body.value_type(value);
         let slot = body.make_slot(ty.bytes(), ty.bytes());
         let addr = body.append_inst(block, InstData::StackAddr { slot, offset: 0 }, &[nanorust_ir::Type::Ptr]);
         let addr = body.inst_results(addr)[0];
@@ -3477,31 +3685,52 @@ fn demote(body: &mut Body, block: Block) -> Vec<(Value, StackSlot)> {
             InstData::Store {
                 flags: nanorust_ir::MemFlags::aligned(ty.bytes()),
                 offset: 0,
-                args: [*value, addr],
+                args: [value, addr],
             },
             &[],
         );
-        slot_of_val[value.index()] = slot.0;
-        slots.push((*value, slot));
+        sc.demote_slot_of[value.index()] = slot.0;
+        sc.demote_slots.push((value, slot));
     }
     body.blocks[block.index()].insts.push(term);
-    for other in body.layout.clone() {
+    sc.demote_layout.clear();
+    sc.demote_layout.extend_from_slice(&body.layout);
+    for li in 0..sc.demote_layout.len() {
+        let other = sc.demote_layout[li];
         if other == block {
             continue;
         }
-        let insts = body.blocks[other.index()].insts.clone();
-        let mut out: Vec<nanorust_ir::Inst> = Vec::with_capacity(insts.len());
-        for inst in insts {
-            let mut used: Vec<Value> = Vec::new();
+        let mut touches = false;
+        'check_blk: for &inst in &body.blocks[other.index()].insts {
             body.for_each_arg(inst, |value| {
-                if value.index() < is_escaping.len() && is_escaping[value.index()] && !used.contains(&value) {
-                    used.push(value);
+                let vi = value.index();
+                if vi < nv && sc.demote_esc_stamp[vi] == epoch {
+                    touches = true;
                 }
             });
-            let mut map: Vec<(Value, Value)> = Vec::new();
-            for value in used {
+            if touches {
+                break 'check_blk;
+            }
+        }
+        if !touches {
+            continue;
+        }
+        let mut insts = std::mem::take(&mut body.blocks[other.index()].insts);
+        sc.demote_out.clear();
+        sc.demote_out.reserve(insts.len());
+        for &inst in &insts {
+            sc.demote_used.clear();
+            body.for_each_arg(inst, |value| {
+                let vi = value.index();
+                if vi < nv && sc.demote_esc_stamp[vi] == epoch && !sc.demote_used.contains(&value) {
+                    sc.demote_used.push(value);
+                }
+            });
+            sc.demote_map.clear();
+            for ui in 0..sc.demote_used.len() {
+                let value = sc.demote_used[ui];
                 let ty = body.value_type(value);
-                let slot = StackSlot(slot_of_val[value.index()]);
+                let slot = StackSlot(sc.demote_slot_of[value.index()]);
                 let addr = body.make_inst(
                     InstData::StackAddr {
                         slot: nanorust_ir::StackSlot(slot.0),
@@ -3509,7 +3738,7 @@ fn demote(body: &mut Body, block: Block) -> Vec<(Value, StackSlot)> {
                     },
                     &[nanorust_ir::Type::Ptr],
                 );
-                out.push(addr);
+                sc.demote_out.push(addr);
                 let addr = body.inst_results(addr)[0];
                 let load = body.make_inst(
                     InstData::Load {
@@ -3520,12 +3749,13 @@ fn demote(body: &mut Body, block: Block) -> Vec<(Value, StackSlot)> {
                     },
                     &[ty],
                 );
-                out.push(load);
-                map.push((value, body.inst_results(load)[0]));
+                sc.demote_out.push(load);
+                sc.demote_map.push((value, body.inst_results(load)[0]));
             }
-            if !map.is_empty() {
+            if !sc.demote_map.is_empty() {
+                let map_slice = sc.demote_map.as_slice();
                 let lookup = |v: Value| -> Value {
-                    for &(from, to) in &map {
+                    for &(from, to) in map_slice {
                         if v == from {
                             return to;
                         }
@@ -3550,9 +3780,9 @@ fn demote(body: &mut Body, block: Block) -> Vec<(Value, StackSlot)> {
                     }
                 }
                 if data.is_terminator() {
-                    let mut calls: Vec<BlockCall> = Vec::new();
-                    crate::cfg::for_each_successor(body, inst, |c| calls.push(c));
-                    for call in calls {
+                    sc.demote_calls.clear();
+                    crate::cfg::for_each_successor(body, inst, |c| sc.demote_calls.push(c));
+                    for &call in &sc.demote_calls {
                         let range = body.block_calls[call.index()].args.range();
                         for slot in &mut body.pool[range] {
                             *slot = lookup(*slot);
@@ -3560,11 +3790,12 @@ fn demote(body: &mut Body, block: Block) -> Vec<(Value, StackSlot)> {
                     }
                 }
             }
-            out.push(inst);
+            sc.demote_out.push(inst);
         }
-        body.blocks[other.index()].insts = out;
+        insts.clear();
+        insts.extend_from_slice(&sc.demote_out);
+        body.blocks[other.index()].insts = insts;
     }
-    slots
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3678,12 +3909,16 @@ fn merge(body: &mut Body, sc: &mut CfgOptScratch, edges_valid: &mut bool) -> boo
                 break;
             }
             let params: Vec<Value> = std::mem::take(&mut body.blocks[next.index()].params);
-            let mut args: Vec<Value> = body.block_call_args(dest).to_vec();
-            if armed(Canary::OptCfg) && args.len() >= 2 && body.value_type(args[0]) == body.value_type(args[args.len() - 1]) {
-                let last = args[args.len() - 1];
-                args[0] = last;
+            sc.fp_args.clear();
+            sc.fp_args.extend_from_slice(body.block_call_args(dest));
+            if armed(Canary::OptCfg)
+                && sc.fp_args.len() >= 2
+                && body.value_type(sc.fp_args[0]) == body.value_type(sc.fp_args[sc.fp_args.len() - 1])
+            {
+                let last = sc.fp_args[sc.fp_args.len() - 1];
+                sc.fp_args[0] = last;
             }
-            for (param, arg) in params.into_iter().zip(args) {
+            for (param, &arg) in params.into_iter().zip(sc.fp_args.iter()) {
                 repl.set(param, arg);
                 body.values[param.index()].def = ValueDef::Unused;
             }
@@ -3714,7 +3949,7 @@ fn fill_edge_counts(body: &Body, counts: &mut Vec<usize>) {
     }
 }
 
-fn forward_params(body: &mut Body, sc: &mut CfgOptScratch) -> bool {
+fn forward_params(body: &mut Body, sc: &mut CfgOptScratch, incoming_valid: &mut bool) -> bool {
     let entry = body.entry();
     let has_non_entry_params = body
         .layout
@@ -3723,7 +3958,10 @@ fn forward_params(body: &mut Body, sc: &mut CfgOptScratch) -> bool {
     if !has_non_entry_params {
         return false;
     }
-    sc.incoming.rebuild(body);
+    if !*incoming_valid {
+        sc.incoming.rebuild(body);
+        *incoming_valid = true;
+    }
     let mut repl = crate::util::borrow_repl(body);
     let mut changed = false;
     sc.layout_buf.clear();
@@ -4094,6 +4332,22 @@ fn fold_eq_chains_to_switch(body: &mut Body, sc: &mut CfgOptScratch, edges_valid
         let Some((arg, first_keys, first_hit, mut cur_next)) = extract_brif_eq_set(body, cond, then_dest, else_dest) else {
             continue;
         };
+        {
+            let first_next = body.block_call(cur_next);
+            let nb = first_next.block;
+            if !body.list(first_next.args).is_empty()
+                || nb == entry
+                || nb == block
+                || sc.consumed[nb.index()]
+                || sc.edges_in[nb.index()] != 1
+                || !body.blocks[nb.index()].params.is_empty()
+                || body.blocks[nb.index()].cold
+                || body.blocks[nb.index()].catch
+                || !pure_eq_chain_block(body, nb)
+            {
+                continue;
+            }
+        }
         let ty = body.value_type(arg);
         let mask = ty.mask();
         let mut map: std::collections::BTreeMap<u128, BlockCall> = std::collections::BTreeMap::new();

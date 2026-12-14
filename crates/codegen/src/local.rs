@@ -50,7 +50,8 @@ pub struct LocalScratch {
     global_vregs: Vec<u32>,
     occupant: [u32; PREG_COUNT],
     pending: Vec<PRegSet>,
-    block_has_phys: Vec<bool>,
+    block_phys_stamp: Vec<u32>,
+    block_phys_epoch: u32,
     sole_pred: Vec<u32>,
     ranked: Vec<(u32, u32)>,
     order_sets: [PRegSet; REG_CLASSES.len()],
@@ -86,7 +87,8 @@ impl Default for LocalScratch {
             global_vregs: Vec::new(),
             occupant: [NONE; PREG_COUNT],
             pending: Vec::new(),
-            block_has_phys: Vec::new(),
+            block_phys_stamp: Vec::new(),
+            block_phys_epoch: 0,
             sole_pred: Vec::new(),
             ranked: Vec::new(),
             order_sets: [PRegSet::EMPTY; REG_CLASSES.len()],
@@ -127,8 +129,19 @@ impl LocalScratch {
     }
 }
 
+const LOCAL_SCRATCH_POOL_CAP_MAX: usize = 4;
+
+#[inline(always)]
+fn ensure_cap<T>(v: &mut Vec<T>, need: usize, floor: usize) {
+    if v.capacity() < need {
+        let target = need.max(floor);
+        v.reserve(target - v.len());
+    }
+}
+
 thread_local! {
-    static LOCAL_SCRATCH_POOL: RefCell<Option<Box<LocalScratch>>> = const { RefCell::new(None) };
+    #[allow(clippy::vec_box)]
+    static LOCAL_SCRATCH_POOL: RefCell<Vec<Box<LocalScratch>>> = const { RefCell::new(Vec::new()) };
 }
 
 pub struct LocalAllocator {
@@ -147,10 +160,18 @@ impl Drop for LocalAllocator {
             && scratch.approx_bytes() <= LOCAL_SCRATCH_POOL_MAX_BYTES
         {
             let _ = LOCAL_SCRATCH_POOL.try_with(|cell| {
-                let mut slot = cell.borrow_mut();
-                let replace = slot.as_ref().is_none_or(|cur| scratch.approx_bytes() > cur.approx_bytes());
-                if replace {
-                    *slot = Some(scratch);
+                if let Ok(mut pool) = cell.try_borrow_mut() {
+                    if pool.len() < LOCAL_SCRATCH_POOL_CAP_MAX {
+                        pool.push(scratch);
+                    } else if let Some(min_pos) = pool
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|(_, item)| item.approx_bytes())
+                        .map(|(idx, _)| idx)
+                        && scratch.approx_bytes() > pool[min_pos].approx_bytes()
+                    {
+                        pool[min_pos] = scratch;
+                    }
                 }
             });
         }
@@ -160,7 +181,7 @@ impl Drop for LocalAllocator {
 impl LocalAllocator {
     pub fn new() -> LocalAllocator {
         let scratch = LOCAL_SCRATCH_POOL
-            .try_with(|cell| cell.borrow_mut().take())
+            .try_with(|cell| cell.try_borrow_mut().ok().and_then(|mut pool| pool.pop()))
             .ok()
             .flatten()
             .unwrap_or_else(|| Box::new(LocalScratch::new()));
@@ -253,9 +274,8 @@ impl LocalScratch {
             }
             self.occupied = PRegSet::EMPTY;
         }
-        if out.operand_pregs.capacity() < self.operands.len() {
-            out.operand_pregs.reserve(self.operands.len());
-        }
+        ensure_cap(&mut out.operand_pregs, self.operands.len(), 256);
+        ensure_cap(&mut out.edits, 64, 64);
         for block in 0..func.blocks.len() as u32 {
             self.allocate_block(func, env, block, out);
         }
@@ -367,15 +387,12 @@ impl LocalScratch {
     fn collect_and_scan<I: MachInst>(&mut self, func: &MachFunction<I>) {
         let inst_count = func.insts.len();
         self.operands.clear();
-        if self.operands.capacity() < inst_count.saturating_mul(3) {
-            self.operands.reserve(inst_count.saturating_mul(3));
-        }
+        ensure_cap(&mut self.operands, inst_count.saturating_mul(3), 256);
         self.starts.clear();
-        if self.starts.capacity() < inst_count + 1 {
-            self.starts.reserve(inst_count + 1);
-        }
+        ensure_cap(&mut self.starts, inst_count + 1, 128);
         let vregs = func.vreg_classes.len();
         if self.vregs.len() < vregs {
+            ensure_cap(&mut self.vregs, vregs, 128);
             self.vregs.resize(vregs, LocalVReg::EMPTY);
         }
         if self.vreg_epoch == u32::MAX {
@@ -385,7 +402,16 @@ impl LocalScratch {
         self.vreg_epoch += 1;
         let epoch = self.vreg_epoch;
         self.global_vregs.clear();
-        reset(&mut self.block_has_phys, func.blocks.len(), false);
+        let blocks = func.blocks.len();
+        if self.block_phys_stamp.len() < blocks {
+            ensure_cap(&mut self.block_phys_stamp, blocks, 32);
+            self.block_phys_stamp.resize(blocks, 0);
+        }
+        if self.block_phys_epoch == u32::MAX {
+            self.block_phys_stamp.fill(0);
+            self.block_phys_epoch = 0;
+        }
+        self.block_phys_epoch += 1;
         let multi_block = func.blocks.len() > 1;
         if multi_block {
             reset(&mut self.sole_pred, func.blocks.len(), NONE);
@@ -459,7 +485,7 @@ impl LocalScratch {
                 }
             }
             if block_has_phys {
-                self.block_has_phys[index as usize] = true;
+                self.block_phys_stamp[index as usize] = self.block_phys_epoch;
                 if self.pending.len() < func.insts.len() {
                     self.pending.resize(func.insts.len(), PRegSet::EMPTY);
                 }
@@ -645,7 +671,7 @@ impl LocalScratch {
         let scratch = PRegSet::EMPTY
             .with(env.scratch[0].expect("the local allocator needs scratch registers"))
             .with(env.scratch[1].expect("the local allocator needs scratch registers"));
-        let has_phys = self.block_has_phys[block as usize];
+        let has_phys = self.block_phys_stamp[block as usize] == self.block_phys_epoch;
         for inst in data.insts_start..data.insts_end {
             if inst == terminator && (multi_block || self.any_global) {
                 self.edge_moves(func, env, block, inst, out);

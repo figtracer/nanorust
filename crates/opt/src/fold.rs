@@ -802,11 +802,7 @@ pub fn run(module: &Module, body: &mut Body) -> bool {
             body.blocks[block.index()].insts = out;
             return;
         }
-        {
-            let cfg = crate::cfg::borrow_cfg(body);
-            rpo.clear();
-            rpo.extend_from_slice(&cfg.rpo);
-        }
+        crate::cfg::fill_rpo(body, rpo);
         for &block in rpo.iter() {
             let mut out = std::mem::take(&mut body.blocks[block.index()].insts);
             scratch.clear();
@@ -1051,6 +1047,8 @@ fn is_pure_no_mem(data: &InstData) -> bool {
             | InstData::Movemask { .. }
             | InstData::Vector { .. }
             | InstData::VectorShift { .. }
+            | InstData::X86 { .. }
+            | InstData::Arm { .. }
     )
 }
 
@@ -1342,6 +1340,152 @@ impl Folder<'_> {
                 }
                 Action::Keep
             }
+            InstData::Splat { lanes, arg } if !lanes.is_float() => {
+                if let Some(imm) = iconst_of(body, arg) {
+                    let lane_bits = lanes.lane_bits();
+                    let lane_val = imm & lanes.lane().mask();
+                    let mut out_val = 0u128;
+                    for i in 0..lanes.count() {
+                        out_val |= lane_val << (i * lane_bits);
+                    }
+                    return self.mutate(
+                        body,
+                        inst,
+                        InstData::Iconst {
+                            ty: Type::V128,
+                            imm: out_val,
+                        },
+                    );
+                }
+                Action::Keep
+            }
+            InstData::Vector { op, lanes: _, args } => match op {
+                VectorOp::And => {
+                    let a = body.resolve(args[0]);
+                    let b = body.resolve(args[1]);
+                    if a == b {
+                        return self.replace(body, inst, a);
+                    }
+                    if let Some(ia) = iconst_of(body, a) {
+                        if ia == 0 {
+                            return self.mutate(body, inst, InstData::Iconst { ty: Type::V128, imm: 0 });
+                        }
+                        if ia == u128::MAX {
+                            return self.replace(body, inst, b);
+                        }
+                    }
+                    if let Some(ib) = iconst_of(body, b) {
+                        if ib == 0 {
+                            return self.mutate(body, inst, InstData::Iconst { ty: Type::V128, imm: 0 });
+                        }
+                        if ib == u128::MAX {
+                            return self.replace(body, inst, a);
+                        }
+                    }
+                    if let Some(InstData::Vector {
+                        op: VectorOp::And,
+                        args: [x, y],
+                        ..
+                    }) = def_data(body, a)
+                        && (body.resolve(x) == b || body.resolve(y) == b)
+                    {
+                        return self.replace(body, inst, a);
+                    }
+                    if let Some(InstData::Vector {
+                        op: VectorOp::And,
+                        args: [x, y],
+                        ..
+                    }) = def_data(body, b)
+                        && (body.resolve(x) == a || body.resolve(y) == a)
+                    {
+                        return self.replace(body, inst, b);
+                    }
+                    Action::Keep
+                }
+                VectorOp::Or => {
+                    let a = body.resolve(args[0]);
+                    let b = body.resolve(args[1]);
+                    if a == b {
+                        return self.replace(body, inst, a);
+                    }
+                    if let Some(ia) = iconst_of(body, a) {
+                        if ia == 0 {
+                            return self.replace(body, inst, b);
+                        }
+                        if ia == u128::MAX {
+                            return self.replace(body, inst, a);
+                        }
+                    }
+                    if let Some(ib) = iconst_of(body, b) {
+                        if ib == 0 {
+                            return self.replace(body, inst, a);
+                        }
+                        if ib == u128::MAX {
+                            return self.replace(body, inst, b);
+                        }
+                    }
+                    if let Some(InstData::Vector {
+                        op: VectorOp::Or,
+                        args: [x, y],
+                        ..
+                    }) = def_data(body, a)
+                        && (body.resolve(x) == b || body.resolve(y) == b)
+                    {
+                        return self.replace(body, inst, a);
+                    }
+                    if let Some(InstData::Vector {
+                        op: VectorOp::Or,
+                        args: [x, y],
+                        ..
+                    }) = def_data(body, b)
+                        && (body.resolve(x) == a || body.resolve(y) == a)
+                    {
+                        return self.replace(body, inst, b);
+                    }
+                    Action::Keep
+                }
+                VectorOp::Xor => {
+                    let a = body.resolve(args[0]);
+                    let b = body.resolve(args[1]);
+                    if a == b {
+                        return self.mutate(body, inst, InstData::Iconst { ty: Type::V128, imm: 0 });
+                    }
+                    if iconst_of(body, a) == Some(0) {
+                        return self.replace(body, inst, b);
+                    }
+                    if iconst_of(body, b) == Some(0) {
+                        return self.replace(body, inst, a);
+                    }
+                    if let Some(InstData::Vector {
+                        op: VectorOp::Xor,
+                        args: [x, y],
+                        ..
+                    }) = def_data(body, a)
+                    {
+                        if body.resolve(x) == b {
+                            return self.replace(body, inst, y);
+                        }
+                        if body.resolve(y) == b {
+                            return self.replace(body, inst, x);
+                        }
+                    }
+                    if let Some(InstData::Vector {
+                        op: VectorOp::Xor,
+                        args: [x, y],
+                        ..
+                    }) = def_data(body, b)
+                    {
+                        if body.resolve(x) == a {
+                            return self.replace(body, inst, y);
+                        }
+                        if body.resolve(y) == a {
+                            return self.replace(body, inst, x);
+                        }
+                    }
+                    Action::Keep
+                }
+                _ => Action::Keep,
+            },
             InstData::Movemask { lanes, arg } => {
                 if let Some(InstData::Vector {
                     op: VectorOp::CmpGtS,

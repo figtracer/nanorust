@@ -22,6 +22,8 @@ pub const MANIFESTS_PER_KEY_MAX: usize = 64;
 pub const WS_ALIAS_HEX: usize = 32;
 pub const WS_SENTINEL_TAG: &str = "________________________________";
 pub const BLOB_COMPRESS_IN_MEM_MAX_BYTES: u64 = 64 * 1024 * 1024;
+#[cfg(target_os = "linux")]
+const RLIB_RMETA_STAT_AUX: u64 = 0x524d_4554_415f_0001;
 
 #[cfg(target_os = "linux")]
 const PROT_READ: i32 = 1;
@@ -2083,6 +2085,69 @@ impl Store {
         Ok(digest)
     }
 
+    pub fn note_rlib_rmeta(&self, path: &Path, digest: &Digest) {
+        #[cfg(target_os = "linux")]
+        {
+            if !self.root_intact() {
+                return;
+            }
+            if let Ok(metadata) = fs::metadata(path)
+                && let Some(table) = self.stat_mmap()
+            {
+                table.put(
+                    metadata.dev(),
+                    metadata.ino(),
+                    metadata.size(),
+                    mtime_nanos(&metadata),
+                    RLIB_RMETA_STAT_AUX,
+                    1,
+                    digest,
+                );
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (path, digest);
+        }
+    }
+
+    pub fn rlib_rmeta_digest(&self, path: &Path) -> Option<Digest> {
+        let path_str = path.to_str()?;
+        #[cfg(target_os = "linux")]
+        {
+            let metadata = fs::metadata(path).ok()?;
+            let dev = metadata.dev();
+            let ino = metadata.ino();
+            let size = metadata.size();
+            let mtime = mtime_nanos(&metadata);
+            if let Some(table) = self.stat_mmap()
+                && let Some((1, digest)) = table.get(dev, ino, size, mtime, RLIB_RMETA_STAT_AUX)
+            {
+                return Some(digest);
+            }
+            let digest = nanorust::derive::rlib_rmeta_digest(path_str)?;
+            if let Ok(after) = fs::metadata(path)
+                && after.size() == size
+                && mtime_nanos(&after) == mtime
+                && let Some(table) = self.stat_mmap()
+            {
+                let settled = metadata
+                    .modified()
+                    .ok()
+                    .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+                    .is_some_and(|age| age >= STAT_SETTLED);
+                if settled {
+                    table.put(dev, ino, size, mtime, RLIB_RMETA_STAT_AUX, 1, &digest);
+                }
+            }
+            Some(digest)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            nanorust::derive::rlib_rmeta_digest(path_str)
+        }
+    }
+
     pub fn note_written(&self, path: &Path, digest: &Digest) {
         if !self.root_intact() {
             return;
@@ -2466,11 +2531,57 @@ impl Store {
         alias: Option<&str>,
     ) -> Result<(Digest, u64), StoreError> {
         self.ensure_intact(&self.layout.root)?;
-        let (temporary, mut output) = create_temp_file(&self.layout.tmp(), "ingest", 0o600).map_err(io_at(path))?;
         let sentinel = self.ws_sentinel();
+        let meta = fs::metadata(path).map_err(io_at(path))?;
+        if meta.len() <= BLOB_COMPRESS_IN_MEM_MAX_BYTES && nanorust::lz4::compression_enabled() {
+            if self.existing_only && !self.root_intact() {
+                return Err(StoreError::Io(path.to_path_buf(), io::Error::from(io::ErrorKind::NotFound)));
+            }
+            let mut raw = fs::read(path).map_err(io_at(path))?;
+            let rmeta_digest = path
+                .extension()
+                .is_some_and(|ext| ext == "rlib")
+                .then(|| nanorust::derive::rlib_rmeta_digest_bytes(&raw))
+                .flatten();
+            let alias_bytes = alias.map(str::as_bytes);
+            let sentinel_bytes = sentinel.as_bytes();
+            if let Some(from) = alias_bytes {
+                assert_eq!(from.len(), sentinel_bytes.len());
+            }
+            let mut offsets: Vec<u64> = Vec::new();
+            if let Some(from) = alias_bytes
+                && !from.is_empty()
+            {
+                let table = bmh_table(from);
+                replace_fixed_offsets_with(&mut raw, from, sentinel_bytes, &table, 0, &mut offsets);
+            }
+            roots.held_in(&raw, held);
+            let digest = nanorust::sha256::digest(&raw);
+            let total = raw.len() as u64;
+            if !offsets.is_empty() {
+                self.write_offsets(&digest, &offsets)?;
+            }
+            let blob = self.layout.blob(&digest);
+            if !blob.is_file() {
+                let encoded = nanorust::lz4::maybe_compress(&raw);
+                self.write_immutable_atomic_checked(&blob, &encoded, 0o444)?;
+                self.note_stored_bytes(encoded.len() as u64);
+            }
+            if let Some(alias) = alias {
+                self.note_written_relocated(path, &digest, alias);
+            }
+            if offsets.is_empty() {
+                self.note_written(path, &digest);
+            }
+            if let Some(rmeta) = rmeta_digest {
+                self.note_rlib_rmeta(path, &rmeta);
+            }
+            return Ok((digest, total));
+        }
+        let (temporary, mut output) = create_temp_file(&self.layout.tmp(), "ingest", 0o600).map_err(io_at(path))?;
         let result = (|| -> Result<(Digest, u64, Vec<u64>), StoreError> {
             let mut input = fs::File::open(path).map_err(io_at(path))?;
-            let file_size = input.metadata().map_or(HASH_CHUNK_BYTES as u64, |meta| meta.len());
+            let file_size = meta.len();
             let mut hasher = Sha256::new();
             let alias_bytes = alias.map(str::as_bytes);
             let sentinel_bytes = sentinel.as_bytes();

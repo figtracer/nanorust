@@ -557,6 +557,19 @@ fn hash_block_call_raw(
     }
 }
 
+static KEYER_POOL: std::sync::Mutex<Vec<Keyer>> = std::sync::Mutex::new(Vec::new());
+
+pub fn with_pooled_keyer<R>(f: impl FnOnce(&mut Keyer) -> R) -> R {
+    let mut keyer = KEYER_POOL.lock().ok().and_then(|mut pool| pool.pop()).unwrap_or_default();
+    let out = f(&mut keyer);
+    if let Ok(mut pool) = KEYER_POOL.lock()
+        && pool.len() < 8
+    {
+        pool.push(keyer);
+    }
+    out
+}
+
 pub struct Keyer {
     refs: RefTable,
     block_map: Vec<u64>,

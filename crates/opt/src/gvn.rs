@@ -4,7 +4,7 @@ use crate::util::{borrow_repl, can_trap, iconst_of, is_pure, remove_unreachable,
 use nanorust_ir::{BinaryOp, Block, Body, CastOp, Inst, InstData, MemFlags, Module, Type, Value, ValueDef};
 use nanorust_sim_core::{Canary, armed};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::hash::BuildHasher;
 
 pub const AVAILABLE_MAX: usize = 96;
 const PHI_PROMOTE_MAX: usize = 24;
@@ -133,9 +133,151 @@ fn canonical(body: &Body, data: InstData) -> InstData {
     }
 }
 
+const EMPTY_INST: Inst = Inst(u32::MAX);
+
+#[derive(Clone, Copy)]
+struct GvnSlot {
+    stamp: u32,
+    hash: u64,
+    key: InstData,
+    inst: Inst,
+}
+
+struct GvnTable {
+    slots: Vec<GvnSlot>,
+    stamp: u32,
+    used: usize,
+}
+
+impl GvnTable {
+    const fn new() -> Self {
+        Self {
+            slots: Vec::new(),
+            stamp: 0,
+            used: 0,
+        }
+    }
+
+    fn clear_for(&mut self, expected: usize) {
+        if self.slots.len() > 8192 && expected < 256 {
+            self.slots.clear();
+            self.slots.shrink_to(512);
+            self.stamp = 0;
+        }
+        let want = (expected.saturating_mul(2)).max(32).next_power_of_two();
+        if self.slots.len() < want {
+            self.slots.resize(
+                want,
+                GvnSlot {
+                    stamp: 0,
+                    hash: 0,
+                    key: InstData::Trap,
+                    inst: EMPTY_INST,
+                },
+            );
+        }
+        self.used = 0;
+        self.stamp = self.stamp.wrapping_add(1);
+        if self.stamp == 0 {
+            for slot in &mut self.slots {
+                slot.stamp = 0;
+            }
+            self.stamp = 1;
+        }
+    }
+
+    #[inline(always)]
+    fn hash_key(key: &InstData) -> u64 {
+        crate::util::FxBuild::default().hash_one(key)
+    }
+
+    fn grow(&mut self) {
+        let new_len = (self.slots.len() * 2).max(64);
+        let stamp = self.stamp;
+        let mut next = vec![
+            GvnSlot {
+                stamp: 0,
+                hash: 0,
+                key: InstData::Trap,
+                inst: EMPTY_INST,
+            };
+            new_len
+        ];
+        let mask = new_len - 1;
+        for &slot in &self.slots {
+            if slot.stamp == stamp && slot.inst != EMPTY_INST {
+                let mut idx = (slot.hash as usize) & mask;
+                while next[idx].stamp == stamp {
+                    idx = (idx + 1) & mask;
+                }
+                next[idx] = slot;
+            }
+        }
+        self.slots = next;
+        self.used = self.slots.iter().filter(|s| s.stamp == stamp).count();
+    }
+
+    #[inline(always)]
+    fn get_or_insert(&mut self, key: InstData, inst: Inst) -> Result<Inst, (u32, Inst)> {
+        if self.used.saturating_mul(2) >= self.slots.len() {
+            self.grow();
+        }
+        let hash = Self::hash_key(&key);
+        let stamp = self.stamp;
+        let mask = self.slots.len() - 1;
+        let mut idx = (hash as usize) & mask;
+        loop {
+            let slot = &mut self.slots[idx];
+            if slot.stamp != stamp {
+                *slot = GvnSlot { stamp, hash, key, inst };
+                self.used += 1;
+                return Err((idx as u32, EMPTY_INST));
+            }
+            if slot.hash == hash && slot.key == key {
+                if slot.inst != EMPTY_INST {
+                    return Ok(slot.inst);
+                }
+                slot.inst = inst;
+                return Err((idx as u32, EMPTY_INST));
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    #[inline(always)]
+    fn undo_set(&mut self, idx: u32, prev: Inst) {
+        let i = idx as usize;
+        if i < self.slots.len() && self.slots[i].stamp == self.stamp {
+            self.slots[i].inst = prev;
+        }
+    }
+
+    fn undo_remove_key(&mut self, key: &InstData, prev: Inst) {
+        if self.slots.is_empty() {
+            return;
+        }
+        let hash = Self::hash_key(key);
+        let stamp = self.stamp;
+        let mask = self.slots.len() - 1;
+        let mut idx = (hash as usize) & mask;
+        loop {
+            let slot = &mut self.slots[idx];
+            if slot.stamp != stamp {
+                return;
+            }
+            if slot.hash == hash && slot.key == *key {
+                slot.inst = prev;
+                return;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+}
+
 struct GvnScratch {
-    table: HashMap<InstData, Inst, crate::util::FxBuild>,
-    undo: Vec<(InstData, Option<Inst>)>,
+    table: GvnTable,
+    undo: Vec<(u32, InstData, Inst)>,
+    undo_table_len: usize,
     marks: Vec<usize>,
     avail_pool: Vec<Avail>,
     exit_avail_start: Vec<u32>,
@@ -170,8 +312,9 @@ struct GvnScratch {
 impl GvnScratch {
     fn new() -> Self {
         Self {
-            table: HashMap::default(),
+            table: GvnTable::new(),
             undo: Vec::new(),
+            undo_table_len: 0,
             marks: Vec::new(),
             avail_pool: Vec::new(),
             exit_avail_start: Vec::new(),
@@ -204,8 +347,9 @@ impl GvnScratch {
         }
     }
 
-    fn reset(&mut self, block_count: usize) {
-        self.table.clear();
+    fn reset(&mut self, block_count: usize, expected_insts: usize) {
+        self.table.clear_for(expected_insts);
+        self.undo_table_len = self.table.slots.len();
         self.undo.clear();
         self.marks.clear();
         self.avail_pool.clear();
@@ -517,31 +661,127 @@ pub fn run_with_facts(module: &Module, body: &mut Body, noalias: &[Option<u32>],
     if crate::inline::is_stub(body) {
         return false;
     }
-    remove_unreachable(body);
-    GVN_SCRATCH.with(|cell| {
-        let mut st = cell.borrow_mut();
-        hoist_constants(body, &mut st.constants);
-    });
-    let cfg = crate::cfg::borrow_cfg(body);
+    let mut cfg = crate::cfg::borrow_cfg(body);
+    if cfg.rpo.len() < body.layout.len() {
+        remove_unreachable(body);
+        cfg.rebuild(body);
+    }
+    if body.layout.len() > 1 {
+        GVN_SCRATCH.with(|cell| {
+            let mut st = cell.borrow_mut();
+            hoist_constants(body, &mut st.constants);
+        });
+    }
+    let mut load_count = 0u32;
+    let mut needs_memory = false;
+    'mem_scan: for &block in &cfg.rpo {
+        for &inst in &body.blocks[block.index()].insts {
+            match body.insts[inst.index()] {
+                InstData::Load { flags, .. } if !flags.volatile => {
+                    load_count += 1;
+                    if load_count >= 2 {
+                        needs_memory = true;
+                        break 'mem_scan;
+                    }
+                }
+                InstData::Store { .. } | InstData::Memcpy { .. } | InstData::Memmove { .. } | InstData::Memset { .. } => {
+                    needs_memory = true;
+                    break 'mem_scan;
+                }
+                _ => {}
+            }
+        }
+    }
+    if !needs_memory {
+        let mut repl = borrow_repl(body);
+        let mut changed = false;
+        let single_block = body.layout.len() == 1;
+        GVN_SCRATCH.with(|cell| {
+            let mut st = cell.borrow_mut();
+            st.table.clear_for(body.insts.len());
+            st.undo_table_len = st.table.slots.len();
+            st.undo.clear();
+            st.marks.clear();
+            st.stack.clear();
+            st.stack.push((body.entry(), false));
+            while let Some((block, leaving)) = st.stack.pop() {
+                if leaving {
+                    let mark = st.marks.pop().expect("scope mark");
+                    let direct = st.table.slots.len() == st.undo_table_len;
+                    while st.undo.len() > mark {
+                        let (slot_idx, key, prev) = st.undo.pop().expect("undo entry");
+                        if direct {
+                            st.table.undo_set(slot_idx, prev);
+                        } else {
+                            st.table.undo_remove_key(&key, prev);
+                        }
+                    }
+                    continue;
+                }
+                let undo_len = st.undo.len();
+                if !single_block {
+                    st.marks.push(undo_len);
+                }
+                let mut out = std::mem::take(&mut body.blocks[block.index()].insts);
+                st.scratch.clear();
+                st.scratch.extend_from_slice(&out);
+                out.clear();
+                let scratch_len = st.scratch.len();
+                for s_idx in 0..scratch_len {
+                    let inst = st.scratch[s_idx];
+                    repl.rewrite_inst(body, inst);
+                    let data = canonical(body, body.insts[inst.index()]);
+                    body.insts[inst.index()] = data;
+                    if is_pure(&data) {
+                        match st.table.get_or_insert(data, inst) {
+                            Ok(existing) => {
+                                let old = body.inst_results(inst);
+                                let new = body.inst_results(existing);
+                                for i in 0..old.len().min(new.len()) {
+                                    repl.set(old[i], new[i]);
+                                }
+                                changed = true;
+                                continue;
+                            }
+                            Err((slot_idx, prev)) => {
+                                if !single_block {
+                                    st.undo.push((slot_idx, data, prev));
+                                }
+                            }
+                        }
+                    }
+                    out.push(inst);
+                }
+                body.blocks[block.index()].insts = out;
+                if !single_block {
+                    st.stack.push((block, true));
+                    for &child in cfg.children(block).iter().rev() {
+                        st.stack.push((child, false));
+                    }
+                }
+            }
+        });
+        repl.apply(body);
+        return changed;
+    }
     let memory = borrow_memory(module, body, &cfg, noalias, nocapture);
     let mut repl = borrow_repl(body);
     let mut changed = false;
+    let single_block = body.layout.len() == 1;
     GVN_SCRATCH.with(|cell| {
         let mut st = cell.borrow_mut();
-        st.reset(body.blocks.len());
+        st.reset(body.blocks.len(), body.insts.len());
         st.stack.push((body.entry(), false));
         while let Some((block, leaving)) = st.stack.pop() {
             if leaving {
                 let mark = st.marks.pop().expect("scope mark");
+                let direct = st.table.slots.len() == st.undo_table_len;
                 while st.undo.len() > mark {
-                    let (key, previous) = st.undo.pop().expect("undo entry");
-                    match previous {
-                        Some(inst) => {
-                            st.table.insert(key, inst);
-                        }
-                        None => {
-                            st.table.remove(&key);
-                        }
+                    let (slot_idx, key, prev) = st.undo.pop().expect("undo entry");
+                    if direct {
+                        st.table.undo_set(slot_idx, prev);
+                    } else {
+                        st.table.undo_remove_key(&key, prev);
                     }
                 }
                 continue;
@@ -589,17 +829,22 @@ pub fn run_with_facts(module: &Module, body: &mut Body, noalias: &[Option<u32>],
                 let data = canonical(body, body.insts[inst.index()]);
                 body.insts[inst.index()] = data;
                 if is_pure(&data) {
-                    if let Some(existing) = st.table.get(&data).copied() {
-                        let old = body.inst_results(inst).to_vec();
-                        let new = body.inst_results(existing).to_vec();
-                        for (from, to) in old.iter().zip(&new) {
-                            repl.set(*from, *to);
+                    match st.table.get_or_insert(data, inst) {
+                        Ok(existing) => {
+                            let old = body.inst_results(inst);
+                            let new = body.inst_results(existing);
+                            for i in 0..old.len().min(new.len()) {
+                                repl.set(old[i], new[i]);
+                            }
+                            changed = true;
+                            continue;
                         }
-                        changed = true;
-                        continue;
+                        Err((slot_idx, prev)) => {
+                            if !single_block {
+                                st.undo.push((slot_idx, data, prev));
+                            }
+                        }
                     }
-                    let previous = st.table.insert(data, inst);
-                    st.undo.push((data, previous));
                     out.push(inst);
                     continue;
                 }
@@ -612,13 +857,6 @@ pub fn run_with_facts(module: &Module, body: &mut Body, noalias: &[Option<u32>],
                             size: ty.bytes(),
                         };
                         if memory.is_readonly_data(loc) {
-                            if let Some(existing) = st.table.get(&data).copied() {
-                                let old = body.inst_results(inst)[0];
-                                let new = body.inst_results(existing)[0];
-                                repl.set(old, new);
-                                changed = true;
-                                continue;
-                            }
                             if let Some(entry) = st
                                 .cur_avail
                                 .iter()
@@ -634,8 +872,20 @@ pub fn run_with_facts(module: &Module, body: &mut Body, noalias: &[Option<u32>],
                                 changed = true;
                                 continue;
                             }
-                            let previous = st.table.insert(data, inst);
-                            st.undo.push((data, previous));
+                            match st.table.get_or_insert(data, inst) {
+                                Ok(existing) => {
+                                    let old = body.inst_results(inst)[0];
+                                    let new = body.inst_results(existing)[0];
+                                    repl.set(old, new);
+                                    changed = true;
+                                    continue;
+                                }
+                                Err((slot_idx, prev)) => {
+                                    if !single_block {
+                                        st.undo.push((slot_idx, data, prev));
+                                    }
+                                }
+                            }
                             push_avail(
                                 &mut st.cur_avail,
                                 Avail {

@@ -1652,6 +1652,10 @@ impl Facts for Machine<'_> {
             .map(|metadata| mtime_nanos(&metadata))
             .map_err(|error| format!("{path}: {error}"))
     }
+
+    fn rlib_rmeta_digest(&self, path: &str) -> Option<Digest> {
+        self.store.rlib_rmeta_digest(Path::new(path))
+    }
 }
 
 pub(crate) struct EnvMachine<'a> {
@@ -1733,6 +1737,10 @@ impl Facts for EnvMachine<'_> {
 
     fn modified_nanos(&self, path: &str) -> Result<i128, String> {
         self.inner.modified_nanos(path)
+    }
+
+    fn rlib_rmeta_digest(&self, path: &str) -> Option<Digest> {
+        self.inner.rlib_rmeta_digest(path)
     }
 }
 
@@ -2855,9 +2863,9 @@ fn note_unit(rustc: &str, args: &[String]) {
 
 pub fn run(rustc: &str, args: &[String]) -> i32 {
     crate::driver::disable_thp();
-    note_unit(rustc, args);
     let host_args = host_speed(args);
     let args = host_args.as_deref().unwrap_or(args);
+    note_unit(rustc, args);
     let invocation = match invocation::parse(args) {
         Ok(invocation) => invocation,
         Err(_) if args.iter().any(|arg| arg == "-vV") => return version_with_backend(rustc, args),

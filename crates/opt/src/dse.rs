@@ -254,22 +254,35 @@ pub fn run_with_nocapture(module: &Module, body: &mut Body, noalias: &[Option<u3
     if crate::inline::is_stub(body) {
         return false;
     }
-    let mut has_store = false;
+    let has_slots = !body.slots.is_empty();
+    let mut candidate = false;
     for &block in &body.layout {
+        let mut writes_in_block = 0u32;
+        let mut has_load_in_block = false;
         for &inst in &body.blocks[block.index()].insts {
-            if matches!(
-                body.insts[inst.index()],
-                InstData::Store { .. } | InstData::Memset { .. } | InstData::Memcpy { .. } | InstData::Memmove { .. }
-            ) {
-                has_store = true;
-                break;
+            match body.insts[inst.index()] {
+                InstData::Store { .. } => {
+                    writes_in_block += 1;
+                    if has_slots || writes_in_block >= 2 || has_load_in_block {
+                        candidate = true;
+                        break;
+                    }
+                }
+                InstData::Memset { .. } | InstData::Memcpy { .. } | InstData::Memmove { .. } => {
+                    candidate = true;
+                    break;
+                }
+                InstData::Load { .. } => {
+                    has_load_in_block = true;
+                }
+                _ => {}
             }
         }
-        if has_store {
+        if candidate {
             break;
         }
     }
-    if !has_store {
+    if !candidate {
         return false;
     }
     let cfg = crate::cfg::borrow_cfg(body);

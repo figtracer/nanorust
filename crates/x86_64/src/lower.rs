@@ -574,6 +574,26 @@ pub struct LowerScratch {
     pub(crate) rmw_stores: Vec<(u32, crate::inst::AluOp, Value)>,
     pub(crate) coalesced_stores: Vec<(u32, i32, u8, i32)>,
     pub constants: Vec<u128>,
+    pub constants256: Vec<u128>,
+    pub param_sret: Option<VReg>,
+    pub param_noalias: Vec<(VReg, u32)>,
+    pub(crate) dom_valid: bool,
+    pub(crate) layout_pos: Vec<u32>,
+    dom_rpo: Vec<u32>,
+    dom_rpo_pos: Vec<u32>,
+    dom_idom: Vec<u32>,
+    dom_preds_start: Vec<u32>,
+    dom_preds: Vec<u32>,
+    dom_succs_start: Vec<u32>,
+    dom_succs: Vec<u32>,
+    dom_stack: Vec<(u32, u32)>,
+    dom_visited: Vec<u8>,
+    pub(crate) sunk_to_block: Vec<u32>,
+    pub(crate) sunk_prefix_start: Vec<u32>,
+    pub(crate) sunk_prefix_insts: Vec<Inst>,
+    sink_cand_blk: Vec<u32>,
+    sink_cand_target: Vec<u32>,
+    sink_brif_targets: Vec<(u32, u32)>,
     pub(crate) vals: Vec<Option<Vals>>,
     pub(crate) use_counts: Vec<u32>,
     pub(crate) incoming: Vec<u32>,
@@ -647,6 +667,8 @@ impl LowerScratch {
         }
         self.tables = tables;
         self.constants = lowered.constants;
+        self.constants256 = lowered.constants256;
+        self.param_noalias = lowered.param_noalias;
         self.catch_pads = lowered.catch_pads;
         self.cold_blocks = lowered.cold_blocks;
     }
@@ -695,6 +717,13 @@ impl<'a> Lower<'a> {
             scratch.table_pool.push(entry);
         }
         scratch.constants.clear();
+        scratch.constants256.clear();
+        scratch.param_sret = None;
+        scratch.param_noalias.clear();
+        scratch.dom_valid = false;
+        scratch.sunk_to_block.clear();
+        scratch.sunk_prefix_start.clear();
+        scratch.sunk_prefix_insts.clear();
         refill(&mut scratch.vals, body.values.len(), None);
         refill(&mut scratch.use_counts, body.values.len(), 0);
         refill(&mut scratch.incoming, body.blocks.len(), 0);
@@ -828,6 +857,7 @@ impl<'a> Lower<'a> {
                 }
             }
         }
+        lower.compute_dom_and_cold_extract_sinks();
         lower.build_avx2_plan();
         lower.assign_block_ids();
         if !body.slots.is_empty() && !stack_addrs.is_empty() {
@@ -1602,6 +1632,316 @@ impl<'a> Lower<'a> {
         self.s.hc_def_block = def_block;
     }
 
+    pub(crate) fn dominates_block(&self, a: u32, b: u32) -> bool {
+        if a == b {
+            return true;
+        }
+        if !self.s.dom_valid {
+            return false;
+        }
+        let pa = self.s.dom_rpo_pos[a as usize];
+        let pb = self.s.dom_rpo_pos[b as usize];
+        if pa == BLOCK_NONE || pb == BLOCK_NONE || pa > pb {
+            return false;
+        }
+        let entry = self.body.entry().index() as u32;
+        let mut cur = b;
+        while cur != a && cur != entry && cur != BLOCK_NONE {
+            let next = self.s.dom_idom[cur as usize];
+            if next == cur || next == BLOCK_NONE {
+                return false;
+            }
+            cur = next;
+        }
+        cur == a
+    }
+
+    fn compute_dom_and_cold_extract_sinks(&mut self) {
+        let body = self.body;
+        let block_count = body.blocks.len();
+        if self.fast || block_count <= 2 || block_count > 4096 || body.insts.is_empty() {
+            return;
+        }
+        let mut layout_pos = std::mem::take(&mut self.s.layout_pos);
+        refill(&mut layout_pos, block_count, BLOCK_NONE);
+        for (pos, &b) in body.layout.iter().enumerate() {
+            layout_pos[b.index()] = pos as u32;
+        }
+        let mut succs_start = std::mem::take(&mut self.s.dom_succs_start);
+        let mut succs = std::mem::take(&mut self.s.dom_succs);
+        succs_start.clear();
+        succs_start.resize(block_count + 1, 0);
+        succs.clear();
+        for (b, slot) in succs_start.iter_mut().enumerate().take(block_count) {
+            *slot = succs.len() as u32;
+            if let Some(term) = body.terminator(Block(b as u32)) {
+                body.for_each_successor(term, |call| {
+                    succs.push(body.block_call(call).block.index() as u32);
+                });
+            }
+        }
+        succs_start[block_count] = succs.len() as u32;
+
+        let mut preds_start = std::mem::take(&mut self.s.dom_preds_start);
+        let mut preds = std::mem::take(&mut self.s.dom_preds);
+        refill(&mut preds_start, block_count + 1, 0);
+        for &t in &succs {
+            preds_start[t as usize + 1] += 1;
+        }
+        for b in 0..block_count {
+            preds_start[b + 1] += preds_start[b];
+        }
+        refill(&mut preds, succs.len(), 0);
+        for b in 0..block_count {
+            let s0 = succs_start[b] as usize;
+            let s1 = succs_start[b + 1] as usize;
+            for &t in &succs[s0..s1] {
+                let slot = &mut preds_start[t as usize];
+                preds[*slot as usize] = b as u32;
+                *slot += 1;
+            }
+        }
+        for b in (1..=block_count).rev() {
+            preds_start[b] = preds_start[b - 1];
+        }
+        preds_start[0] = 0;
+
+        let mut visited = std::mem::take(&mut self.s.dom_visited);
+        let mut stack = std::mem::take(&mut self.s.dom_stack);
+        let mut rpo = std::mem::take(&mut self.s.dom_rpo);
+        let mut rpo_pos = std::mem::take(&mut self.s.dom_rpo_pos);
+        refill(&mut visited, block_count, 0);
+        stack.clear();
+        rpo.clear();
+        let entry = body.entry().index() as u32;
+        visited[entry as usize] = 1;
+        stack.push((entry, succs_start[entry as usize]));
+        while let Some((b, idx)) = stack.last_mut() {
+            let b_idx = *b as usize;
+            let end = succs_start[b_idx + 1];
+            if *idx < end {
+                let next = succs[*idx as usize];
+                *idx += 1;
+                if visited[next as usize] == 0 {
+                    visited[next as usize] = 1;
+                    stack.push((next, succs_start[next as usize]));
+                }
+            } else {
+                rpo.push(*b);
+                stack.pop();
+            }
+        }
+        rpo.reverse();
+        refill(&mut rpo_pos, block_count, BLOCK_NONE);
+        for (pos, &b) in rpo.iter().enumerate() {
+            rpo_pos[b as usize] = pos as u32;
+        }
+
+        let mut idom = std::mem::take(&mut self.s.dom_idom);
+        refill(&mut idom, block_count, BLOCK_NONE);
+        idom[entry as usize] = entry;
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &b in rpo.iter().skip(1) {
+                let p0 = preds_start[b as usize] as usize;
+                let p1 = preds_start[b as usize + 1] as usize;
+                let mut new_idom = BLOCK_NONE;
+                for &p in &preds[p0..p1] {
+                    if idom[p as usize] == BLOCK_NONE {
+                        continue;
+                    }
+                    if new_idom == BLOCK_NONE {
+                        new_idom = p;
+                    } else {
+                        let mut f1 = p;
+                        let mut f2 = new_idom;
+                        while f1 != f2 {
+                            while rpo_pos[f1 as usize] > rpo_pos[f2 as usize] {
+                                f1 = idom[f1 as usize];
+                            }
+                            while rpo_pos[f2 as usize] > rpo_pos[f1 as usize] {
+                                f2 = idom[f2 as usize];
+                            }
+                        }
+                        new_idom = f1;
+                    }
+                }
+                if new_idom != BLOCK_NONE && idom[b as usize] != new_idom {
+                    idom[b as usize] = new_idom;
+                    changed = true;
+                }
+            }
+        }
+
+        self.s.layout_pos = layout_pos;
+        self.s.dom_succs_start = succs_start;
+        self.s.dom_succs = succs;
+        self.s.dom_preds_start = preds_start;
+        self.s.dom_preds = preds;
+        self.s.dom_visited = visited;
+        self.s.dom_stack = stack;
+        self.s.dom_rpo = rpo;
+        self.s.dom_rpo_pos = rpo_pos;
+        self.s.dom_idom = idom;
+        self.s.dom_valid = true;
+
+        let mut brif_targets = std::mem::take(&mut self.s.sink_brif_targets);
+        refill(&mut brif_targets, block_count, (BLOCK_NONE, BLOCK_NONE));
+        let mut cand_blk = std::mem::take(&mut self.s.sink_cand_blk);
+        let mut cand_target = std::mem::take(&mut self.s.sink_cand_target);
+        refill(&mut cand_blk, body.values.len(), BLOCK_NONE);
+        refill(&mut cand_target, body.values.len(), BLOCK_NONE);
+        let mut any_cand = false;
+
+        for &block in &body.layout {
+            let bi = block.index();
+            let Some(term) = body.terminator(block) else {
+                continue;
+            };
+            let InstData::Brif { then_dest, else_dest, .. } = body.insts[term.index()] else {
+                continue;
+            };
+            let t0 = body.block_call(then_dest).block.index() as u32;
+            let t1 = body.block_call(else_dest).block.index() as u32;
+            if t0 == t1 {
+                continue;
+            }
+            let valid = |t: u32| -> u32 {
+                let ti = t as usize;
+                if t != bi as u32
+                    && self.s.incoming[ti] == 1
+                    && self.s.layout_pos[bi] < self.s.layout_pos[ti]
+                    && !body.blocks[ti].catch
+                    && !(self.has_invoke && self.s.cleanup_targets[ti])
+                {
+                    t
+                } else {
+                    BLOCK_NONE
+                }
+            };
+            let v0 = valid(t0);
+            let v1 = valid(t1);
+            if v0 == BLOCK_NONE && v1 == BLOCK_NONE {
+                continue;
+            }
+            brif_targets[bi] = (v0, v1);
+            for &inst in &body.blocks[bi].insts {
+                if matches!(body.insts[inst.index()], InstData::ExtractLane { .. }) {
+                    let res = body.resolve(body.inst_results(inst)[0]);
+                    if self.s.use_counts[res.index()] > 0 {
+                        cand_blk[res.index()] = bi as u32;
+                        any_cand = true;
+                    }
+                }
+            }
+        }
+
+        if any_cand {
+            let sink_reject = BLOCK_NONE - 1;
+            for &block in &body.layout {
+                let ui = block.index() as u32;
+                for &inst in &body.blocks[block.index()].insts {
+                    body.for_each_arg(inst, |arg| {
+                        let v = body.resolve(arg);
+                        let def_b = cand_blk[v.index()];
+                        if def_b == BLOCK_NONE {
+                            return;
+                        }
+                        if cand_target[v.index()] == sink_reject {
+                            return;
+                        }
+                        if ui == def_b {
+                            cand_target[v.index()] = sink_reject;
+                            return;
+                        }
+                        let (t0, t1) = brif_targets[def_b as usize];
+                        let hit = if t0 != BLOCK_NONE && self.dominates_block(t0, ui) {
+                            t0
+                        } else if t1 != BLOCK_NONE && self.dominates_block(t1, ui) {
+                            t1
+                        } else {
+                            sink_reject
+                        };
+                        if cand_target[v.index()] == BLOCK_NONE {
+                            cand_target[v.index()] = hit;
+                        } else if cand_target[v.index()] != hit {
+                            cand_target[v.index()] = sink_reject;
+                        }
+                    });
+                }
+            }
+
+            let mut sunk_to = std::mem::take(&mut self.s.sunk_to_block);
+            refill(&mut sunk_to, body.insts.len(), BLOCK_NONE);
+            let mut prefix_start = std::mem::take(&mut self.s.sunk_prefix_start);
+            refill(&mut prefix_start, block_count + 1, 0);
+            let mut total_sunk = 0usize;
+            for &block in &body.layout {
+                let bi = block.index();
+                if brif_targets[bi] == (BLOCK_NONE, BLOCK_NONE) {
+                    continue;
+                }
+                for &inst in &body.blocks[bi].insts {
+                    if matches!(body.insts[inst.index()], InstData::ExtractLane { .. }) {
+                        let res = body.resolve(body.inst_results(inst)[0]);
+                        let tgt = cand_target[res.index()];
+                        if tgt != BLOCK_NONE && tgt != sink_reject {
+                            sunk_to[inst.index()] = tgt;
+                            prefix_start[tgt as usize + 1] += 1;
+                            total_sunk += 1;
+                        }
+                    }
+                }
+            }
+            if total_sunk > 0 {
+                for b in 0..block_count {
+                    prefix_start[b + 1] += prefix_start[b];
+                }
+                let mut prefix_insts = std::mem::take(&mut self.s.sunk_prefix_insts);
+                refill(&mut prefix_insts, total_sunk, Inst(0));
+                for &block in &body.layout {
+                    let bi = block.index();
+                    if brif_targets[bi] == (BLOCK_NONE, BLOCK_NONE) {
+                        continue;
+                    }
+                    for &inst in &body.blocks[bi].insts {
+                        let tgt = sunk_to[inst.index()];
+                        if tgt != BLOCK_NONE {
+                            let slot = &mut prefix_start[tgt as usize];
+                            prefix_insts[*slot as usize] = inst;
+                            *slot += 1;
+                        }
+                    }
+                }
+                for b in (1..=block_count).rev() {
+                    prefix_start[b] = prefix_start[b - 1];
+                }
+                prefix_start[0] = 0;
+                self.s.sunk_prefix_insts = prefix_insts;
+                self.s.sunk_prefix_start = prefix_start;
+                self.s.sunk_to_block = sunk_to;
+            } else {
+                sunk_to.clear();
+                prefix_start.clear();
+                self.s.sunk_to_block = sunk_to;
+                self.s.sunk_prefix_start = prefix_start;
+            }
+        }
+
+        self.s.sink_brif_targets = brif_targets;
+        self.s.sink_cand_blk = cand_blk;
+        self.s.sink_cand_target = cand_target;
+    }
+
+    fn block_has_sunk_work(&self, block: Block) -> bool {
+        let bi = block.index();
+        if !self.s.sunk_prefix_start.is_empty() && self.s.sunk_prefix_start[bi] < self.s.sunk_prefix_start[bi + 1] {
+            return true;
+        }
+        self.s.avx2.block_has_prefix(block)
+    }
+
     fn forwards_to(&self, block: Block) -> Option<Block> {
         let data = &self.body.blocks[block.index()];
         if block == self.body.entry()
@@ -1609,6 +1949,7 @@ impl<'a> Lower<'a> {
             || data.catch
             || data.insts.len() != 1
             || (self.has_invoke && self.s.cleanup_targets[block.index()])
+            || self.block_has_sunk_work(block)
         {
             return None;
         }
@@ -2298,6 +2639,9 @@ impl<'a> Lower<'a> {
             outgoing_align: self.outgoing_align,
             tables: std::mem::take(&mut self.s.tables),
             constants: std::mem::take(&mut self.s.constants),
+            constants256: std::mem::take(&mut self.s.constants256),
+            param_sret: self.s.param_sret,
+            param_noalias: std::mem::take(&mut self.s.param_noalias),
             cold_blocks: std::mem::take(&mut self.s.cold_blocks),
         })
     }
@@ -2363,6 +2707,15 @@ impl<'a> Lower<'a> {
         {
             self.copy_params_in(call)?;
         }
+        self.lower_avx2_block_prefix(block)?;
+        if !self.s.sunk_prefix_start.is_empty() {
+            let s0 = self.s.sunk_prefix_start[block.index()] as usize;
+            let s1 = self.s.sunk_prefix_start[block.index() + 1] as usize;
+            for k in s0..s1 {
+                let sunk_inst = self.s.sunk_prefix_insts[k];
+                self.lower_inst(sunk_inst)?;
+            }
+        }
         let insts = &body.blocks[block.index()].insts;
         self.s.block_insts.clone_from(insts);
         let mut sunk = std::mem::take(&mut self.s.sunk);
@@ -2404,6 +2757,9 @@ impl<'a> Lower<'a> {
             }
         }
         for (index, inst) in insts.iter().enumerate() {
+            if !self.s.sunk_to_block.is_empty() && self.s.sunk_to_block[inst.index()] != BLOCK_NONE {
+                continue;
+            }
             self.inst_index = index;
             self.next_inst = insts.get(index + 1).copied();
             self.prev_inst = if index > 0 { Some(insts[index - 1]) } else { None };
@@ -3837,8 +4193,15 @@ impl<'a> Lower<'a> {
         let body = self.body;
         let params = body.block_params(block);
         assert!(params.len() == locs.len());
-        for (param, loc) in params.iter().zip(locs.iter()) {
+        for ((param, loc), abi) in params.iter().zip(locs.iter()).zip(self.sig.params.iter()) {
             let vals = self.result_vals(*param);
+            if let Vals::One(vreg) = vals {
+                match abi.kind {
+                    nanorust_ir::ParamKind::Sret => self.s.param_sret = Some(vreg),
+                    nanorust_ir::ParamKind::NoAlias { bytes } if bytes > 0 => self.s.param_noalias.push((vreg, bytes)),
+                    _ => {}
+                }
+            }
             match (*loc, vals) {
                 (ArgLoc::Int(gpr), Vals::One(dst)) => self.push(MInst::Copy {
                     class: RegClass::Int,
@@ -4288,5 +4651,8 @@ pub struct LoweredFunction {
     pub outgoing_align: u32,
     pub tables: Vec<Vec<u32>>,
     pub constants: Vec<u128>,
+    pub constants256: Vec<u128>,
+    pub param_sret: Option<VReg>,
+    pub param_noalias: Vec<(VReg, u32)>,
     pub cold_blocks: Vec<bool>,
 }

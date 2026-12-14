@@ -20,6 +20,9 @@ const NOCAPTURE_ITERS_MAX: usize = 32;
 pub struct EscapeNocapture {
     pub shallow: Vec<u64>,
     pub deep_readonly: Vec<u64>,
+    pub(crate) func_flags: Vec<u8>,
+    pub(crate) has_any_alloc: bool,
+    pub(crate) has_any_shim: bool,
 }
 
 impl EscapeNocapture {
@@ -27,7 +30,36 @@ impl EscapeNocapture {
         Self {
             shallow: shallow.to_vec(),
             deep_readonly: Vec::new(),
+            func_flags: Vec::new(),
+            has_any_alloc: true,
+            has_any_shim: true,
         }
+    }
+
+    pub(crate) fn has_alloc_call_fast(&self, module: &Module, body: &Body) -> bool {
+        if !self.has_any_alloc {
+            return false;
+        }
+        if self.func_flags.len() == module.funcs.len() {
+            for &block in &body.layout {
+                for &inst in &body.blocks[block.index()].insts {
+                    let callee = match body.insts[inst.index()] {
+                        InstData::Call {
+                            callee: Callee::Direct(f), ..
+                        }
+                        | InstData::Invoke {
+                            callee: Callee::Direct(f), ..
+                        } => f,
+                        _ => continue,
+                    };
+                    if (self.func_flags[callee.index()] & 1) != 0 {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+        has_alloc_call(module, body)
     }
 }
 
@@ -127,6 +159,30 @@ fn compute_local_slot_escaped(body: &Body, escaped: &mut Vec<bool>) {
 
 pub fn compute_escape_nocapture(module: &Module, ext_nocapture: &[u64]) -> EscapeNocapture {
     let count = module.funcs.len();
+    let mut func_flags = vec![0u8; count];
+    let mut has_any_alloc = false;
+    let mut has_any_shim = false;
+    for (idx, func) in module.funcs.iter().enumerate() {
+        let mut fl = 0u8;
+        if alloc_kind(module, nanorust_ir::FuncId::new(idx)).is_some() {
+            fl |= 1;
+            has_any_alloc = true;
+        }
+        if func.sig.returns.is_empty() && is_alloc_shim_marker(&func.name) {
+            fl |= 2;
+            has_any_shim = true;
+        }
+        func_flags[idx] = fl;
+    }
+    if !has_any_alloc {
+        return EscapeNocapture {
+            shallow: Vec::new(),
+            deep_readonly: Vec::new(),
+            func_flags,
+            has_any_alloc: false,
+            has_any_shim,
+        };
+    }
     let mut shallow: Vec<u64> = vec![0; count];
     let mut deep_readonly: Vec<u64> = vec![0; count];
     let mut deps_shallow: Vec<(u32, u64, u32, u8)> = Vec::new();
@@ -526,7 +582,13 @@ pub fn compute_escape_nocapture(module: &Module, ext_nocapture: &[u64]) -> Escap
         }
     }
 
-    EscapeNocapture { shallow, deep_readonly }
+    EscapeNocapture {
+        shallow,
+        deep_readonly,
+        func_flags,
+        has_any_alloc,
+        has_any_shim,
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1715,8 +1777,16 @@ pub fn run(module: &Module, body: &mut Body, nocapture: &[u64]) -> bool {
 }
 
 pub fn run_with_facts(module: &Module, body: &mut Body, nocapture: &EscapeNocapture) -> bool {
-    let mut changed = strip_alloc_shim_markers(module, body);
-    if !has_alloc_call(module, body) {
+    let fast_valid = nocapture.func_flags.len() == module.funcs.len();
+    if fast_valid && !nocapture.has_any_alloc && !nocapture.has_any_shim {
+        return false;
+    }
+    let mut changed = if !fast_valid || nocapture.has_any_shim {
+        strip_alloc_shim_markers(module, body)
+    } else {
+        false
+    };
+    if !nocapture.has_alloc_call_fast(module, body) {
         return changed;
     }
 

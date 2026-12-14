@@ -3336,8 +3336,14 @@ thread_local! {
 }
 
 pub fn run_with_noalias(body: &mut Body, noalias: &[Option<u32>]) -> bool {
-    remove_unreachable(body);
-    let cfg = crate::cfg::borrow_cfg(body);
+    if body.layout.len() <= 1 && !noalias.iter().any(|x| matches!(x, Some(bytes) if *bytes > 0)) {
+        return false;
+    }
+    let mut cfg = crate::cfg::borrow_cfg(body);
+    if cfg.rpo.len() < body.layout.len() {
+        remove_unreachable(body);
+        cfg.rebuild(body);
+    }
     let mut repl = crate::util::borrow_repl(body);
     let mut changed = false;
     COND_SCRATCH.with(|cell| {

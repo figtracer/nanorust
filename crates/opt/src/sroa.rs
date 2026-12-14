@@ -1512,6 +1512,117 @@ pub fn run(body: &mut Body) -> bool {
             slot_var_end,
             var_types,
             promotable,
+            false,
+            rsc,
+        );
+        true
+    })
+}
+
+pub(crate) fn promote_slots_from(body: &mut Body, first_slot: usize) -> bool {
+    let slot_count = body.slots.len();
+    if first_slot >= slot_count {
+        return false;
+    }
+    let mut cfg = crate::cfg::borrow_cfg(body);
+    if cfg.rpo.len() < body.layout.len() {
+        remove_unreachable(body);
+        cfg.rebuild(body);
+    }
+    SROA_RUN_SCRATCH.with(|cell| {
+        let mut sc = cell.borrow_mut();
+        sc.a.reset(body.values.len(), slot_count);
+        sc.a.escaped[..first_slot].fill(true);
+        sc.promotable.clear();
+        sc.promotable.resize(slot_count, false);
+        sc.var_entries.clear();
+        sc.slot_var_start.clear();
+        sc.slot_var_start.resize(slot_count, 0);
+        sc.slot_var_end.clear();
+        sc.slot_var_end.resize(slot_count, 0);
+        sc.var_types.clear();
+        for &block in &cfg.rpo {
+            for &inst in &body.blocks[block.index()].insts {
+                let data = body.insts[inst.index()];
+                match data {
+                    InstData::StackAddr { slot, offset } if (slot.0 as usize) >= first_slot && offset == 0 => {
+                        let res = body.inst_results(inst)[0];
+                        sc.a.set_addr(res, (slot.0, 0));
+                    }
+                    InstData::Store { offset: 0, args, .. } => {
+                        if let Some((slot, 0)) = sc.a.addr_of(args[1]) {
+                            let s = slot as usize;
+                            let ty = body.value_type(args[0]);
+                            let fields = &mut sc.a.fields[s];
+                            if fields.is_empty() {
+                                fields.push(Field {
+                                    offset: 0,
+                                    size: ty.bytes(),
+                                    ty,
+                                    stored: true,
+                                });
+                            } else if fields[0].ty != ty {
+                                sc.a.escaped[s] = true;
+                            }
+                        }
+                    }
+                    InstData::Load { ty, offset: 0, addr, .. } => {
+                        if let Some((slot, 0)) = sc.a.addr_of(addr) {
+                            let s = slot as usize;
+                            let fields = &mut sc.a.fields[s];
+                            if fields.is_empty() {
+                                fields.push(Field {
+                                    offset: 0,
+                                    size: ty.bytes(),
+                                    ty,
+                                    stored: false,
+                                });
+                            } else if fields[0].ty != ty {
+                                sc.a.escaped[s] = true;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut var_count = 0usize;
+        for slot in first_slot..slot_count {
+            let start = sc.var_entries.len() as u32;
+            sc.slot_var_start[slot] = start;
+            if !sc.a.escaped[slot] && sc.a.fields[slot].len() == 1 {
+                let field = sc.a.fields[slot][0];
+                sc.promotable[slot] = true;
+                let var_idx = sc.var_types.len();
+                sc.var_entries.push((field.offset, field.size, var_idx));
+                sc.var_types.push(field.ty);
+                var_count += 1;
+            }
+            sc.slot_var_end[slot] = sc.var_entries.len() as u32;
+        }
+        if var_count == 0 {
+            return false;
+        }
+        let SroaRunScratch {
+            a,
+            promotable,
+            var_entries,
+            slot_var_start,
+            slot_var_end,
+            var_types,
+            rename: rsc,
+            ..
+        } = &mut *sc;
+        rename(
+            body,
+            &cfg,
+            a,
+            var_entries,
+            slot_var_start,
+            slot_var_end,
+            var_types,
+            promotable,
+            true,
             rsc,
         );
         true
@@ -3489,6 +3600,7 @@ fn rename(
     slot_var_end: &[u32],
     var_types: &[Type],
     promotable: &[bool],
+    drop_stack_addr: bool,
     sc: &mut RenameScratch,
 ) {
     let var_count = var_types.len();
@@ -3689,6 +3801,9 @@ fn rename(
                     repl.rewrite_inst(body, inst);
                 }
                 match body.insts[inst.index()] {
+                    InstData::StackAddr { slot, .. } if drop_stack_addr && promotable[slot.0 as usize] => {
+                        continue;
+                    }
                     InstData::Load { addr, offset, ty, .. } => {
                         if let Some((var, rel)) = lookup(body, addr, offset, ty.bytes()) {
                             let var_ty = var_types[var];
@@ -3959,7 +4074,21 @@ fn mark_stored(body: &Body, a: &mut Analysis, promotable: &[bool], field_buf: &m
 pub fn coalesce_large_copy_slots(module: &Module, func: nanorust_ir::FuncId, body: &mut Body) -> bool {
     const MIN_BYTES: u32 = 64;
 
-    if body.slots.is_empty() {
+    if !body.slots.iter().any(|s| s.size >= MIN_BYTES) {
+        return false;
+    }
+    let mut has_large_memcpy = false;
+    'scan_mc: for &block in &body.layout {
+        for &inst in &body.blocks[block.index()].insts {
+            if let InstData::Memcpy { args: [_, _, len_val] } = body.insts[inst.index()]
+                && iconst_of(body, len_val).is_some_and(|l| l >= u128::from(MIN_BYTES))
+            {
+                has_large_memcpy = true;
+                break 'scan_mc;
+            }
+        }
+    }
+    if !has_large_memcpy {
         return false;
     }
 

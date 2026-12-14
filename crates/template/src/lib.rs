@@ -557,6 +557,7 @@ struct Emitter {
     block_start: Vec<u32>,
     block_end: Vec<u32>,
     live_list: Vec<(u32, Value)>,
+    call_sites_buf: Vec<CallSite>,
     fast_leaf: fast_x86::FastLeafState,
 }
 
@@ -694,6 +695,7 @@ impl Emitter {
             block_start: Vec::new(),
             block_end: Vec::new(),
             live_list: Vec::new(),
+            call_sites_buf: Vec::new(),
             fast_leaf: fast_x86::FastLeafState::new(),
         }
     }
@@ -3942,11 +3944,31 @@ pub fn prewarm_hot_stencils() {
     stencil::prewarm_hot_stencils();
 }
 
+const STANDARD_CFI: [(u32, Cfi); 3] = [
+    (1, Cfi::DefCfaOffset(16)),
+    (
+        1,
+        Cfi::Offset {
+            register: DWARF_RBP,
+            cfa_offset: -16,
+        },
+    ),
+    (4, Cfi::DefCfaRegister(DWARF_RBP)),
+];
+
+#[inline(always)]
+fn ensure_cap<T>(v: &mut Vec<T>, need: usize, floor: usize) {
+    if v.capacity() < need {
+        let target = need.max(floor);
+        v.reserve(target - v.len());
+    }
+}
+
 pub fn compile_function(module: &Module, func: FuncId) -> Result<CompiledCode> {
     EMITTER.with(|emitter| {
         let mut e = emitter.borrow_mut();
         compile_into_emitter(&mut e, module, func)?;
-        Ok(finish_compiled(&e, module, func))
+        Ok(finish_compiled(&mut e, module, func))
     })
 }
 
@@ -3954,7 +3976,7 @@ pub fn compile_function_debug(module: &Module, func: FuncId) -> Result<CompiledC
     EMITTER.with(|emitter| {
         let mut e = emitter.borrow_mut();
         compile_into_emitter_debug(&mut e, module, func)?;
-        Ok(finish_compiled(&e, module, func))
+        Ok(finish_compiled(&mut e, module, func))
     })
 }
 
@@ -3971,8 +3993,26 @@ pub fn compile_function_with<R>(
         } else {
             compile_into_emitter(&mut e, module, func)?;
         }
-        let (cfi, call_sites, personality) = finish_metadata(&e, module, func);
-        Ok(f(&e.code, &e.relocs, cfi, call_sites, personality))
+        let (cfi, personality) = fill_metadata(&mut e, module, func);
+        Ok(f(&e.code, &e.relocs, cfi.to_vec(), e.call_sites_buf.clone(), personality))
+    })
+}
+
+pub fn compile_function_borrowed_meta<R>(
+    module: &Module,
+    func: FuncId,
+    debug: bool,
+    f: impl FnOnce(&[u8], &[CodeReloc], &[(u32, Cfi)], &[CallSite], Option<RelocTarget>) -> R,
+) -> Result<R> {
+    EMITTER.with(|emitter| {
+        let mut e = emitter.borrow_mut();
+        if debug {
+            compile_into_emitter_debug(&mut e, module, func)?;
+        } else {
+            compile_into_emitter(&mut e, module, func)?;
+        }
+        let (cfi, personality) = fill_metadata(&mut e, module, func);
+        Ok(f(&e.code, &e.relocs, cfi, &e.call_sites_buf, personality))
     })
 }
 
@@ -3984,56 +4024,39 @@ pub fn compile_function_borrowed<R>(module: &Module, func: FuncId, f: impl FnOnc
     })
 }
 
-fn finish_metadata(e: &Emitter, module: &Module, func: FuncId) -> (Vec<(u32, Cfi)>, Vec<CallSite>, Option<RelocTarget>) {
+fn fill_metadata(e: &mut Emitter, module: &Module, func: FuncId) -> (&'static [(u32, Cfi)], Option<RelocTarget>) {
     let body = module.func(func).body.as_ref().expect("checked body");
-    let cfi = if e.frameless {
-        Vec::new()
-    } else {
-        vec![
-            (1, Cfi::DefCfaOffset(16)),
-            (
-                1,
-                Cfi::Offset {
-                    register: DWARF_RBP,
-                    cfa_offset: -16,
-                },
-            ),
-            (4, Cfi::DefCfaRegister(DWARF_RBP)),
-        ]
-    };
+    let cfi: &'static [(u32, Cfi)] = if e.frameless { &[] } else { &STANDARD_CFI };
     let landing = !e.pads.is_empty();
-    let call_sites = if landing {
-        e.calls
-            .iter()
-            .map(|&(start, end, pad)| {
-                let (landing_pad, action) = if pad == u32::MAX {
-                    (None, Action::Cleanup)
-                } else {
-                    let (offset, call) = e.pads[pad as usize];
-                    let catch = body.blocks[body.block_call(call).block.index()].catch;
-                    (Some(offset), if catch { Action::CatchAll } else { Action::Cleanup })
-                };
-                CallSite {
-                    start,
-                    length: end - start,
-                    landing_pad,
-                    action,
-                }
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
-    (cfi, call_sites, landing.then_some(RelocTarget::Extern(PERSONALITY)))
+    e.call_sites_buf.clear();
+    if landing {
+        ensure_cap(&mut e.call_sites_buf, e.calls.len(), 32);
+        for &(start, end, pad) in &e.calls {
+            let (landing_pad, action) = if pad == u32::MAX {
+                (None, Action::Cleanup)
+            } else {
+                let (offset, call) = e.pads[pad as usize];
+                let catch = body.blocks[body.block_call(call).block.index()].catch;
+                (Some(offset), if catch { Action::CatchAll } else { Action::Cleanup })
+            };
+            e.call_sites_buf.push(CallSite {
+                start,
+                length: end - start,
+                landing_pad,
+                action,
+            });
+        }
+    }
+    (cfi, landing.then_some(RelocTarget::Extern(PERSONALITY)))
 }
 
-fn finish_compiled(e: &Emitter, module: &Module, func: FuncId) -> CompiledCode {
-    let (cfi, call_sites, personality) = finish_metadata(e, module, func);
+fn finish_compiled(e: &mut Emitter, module: &Module, func: FuncId) -> CompiledCode {
+    let (cfi, personality) = fill_metadata(e, module, func);
     CompiledCode {
         code: e.code.clone(),
         relocs: e.relocs.clone(),
-        cfi,
-        call_sites,
+        cfi: cfi.to_vec(),
+        call_sites: e.call_sites_buf.clone(),
         personality,
     }
 }
@@ -4082,28 +4105,39 @@ fn compile_into_emitter_debug(e: &mut Emitter, module: &Module, func: FuncId) ->
     }
     let serial = e.serial;
     if e.defs.len() < value_count {
+        let cap = value_count.max(128);
+        ensure_cap(&mut e.defs, value_count, cap);
+        ensure_cap(&mut e.def_stamps, value_count, cap);
+        ensure_cap(&mut e.stored, value_count, cap);
         e.defs.resize(value_count, Def::None);
         e.def_stamps.resize(value_count, 0);
         e.stored.resize(value_count, 0);
     }
     if e.born.len() < value_count {
+        ensure_cap(&mut e.born, value_count, 128);
         e.born.resize(value_count, u32::MAX);
     }
     if e.last.len() < value_count {
+        ensure_cap(&mut e.last, value_count, 128);
         e.last.resize(value_count, 0);
     }
     if e.def_pos.len() < value_count {
+        ensure_cap(&mut e.def_pos, value_count, 128);
         e.def_pos.resize(value_count, u32::MAX);
     }
     if e.def_block.len() < value_count {
+        ensure_cap(&mut e.def_block, value_count, 128);
         e.def_block.resize(value_count, u32::MAX);
     }
     if e.last_use_blk.len() < value_count {
+        ensure_cap(&mut e.last_use_blk, value_count, 128);
         e.last_use_blk.resize(value_count, u32::MAX);
     }
     if e.may_mat.len() < value_count {
+        ensure_cap(&mut e.may_mat, value_count, 128);
         e.may_mat.resize(value_count, 0);
     }
+    ensure_cap(&mut e.code, inst_count.saturating_mul(16) + 64, 1024);
     e.born[..value_count].fill(u32::MAX);
     e.last[..value_count].fill(0);
     e.def_pos[..value_count].fill(u32::MAX);

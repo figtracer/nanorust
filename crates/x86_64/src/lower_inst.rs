@@ -22,6 +22,7 @@ pub const JUMP_TABLE_DENSITY: u128 = 4;
 pub const JUMP_TABLE_ENTRIES_MAX: u32 = 4096;
 pub const BLOCK_LABEL_TABLE_BASE: u32 = 1 << 28;
 pub const VECTOR_CONSTANT_LABEL_BASE: u32 = 1 << 29;
+pub const VECTOR_CONSTANT256_LABEL_BASE: u32 = 1 << 30;
 use crate::{RelocTarget, SymbolAccess};
 use nanorust_codegen::{PRegSet, Reg, RegClass, VReg};
 use nanorust_ir::{AtomicOrdering, Inst, InstData, IntCC, ParamKind, RmwOp, SymbolRef, Type, UnaryOp, Value};

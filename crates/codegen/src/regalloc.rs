@@ -239,6 +239,153 @@ impl BlockInfo {
     };
 }
 
+const UNION_INLINE_CAP: usize = 8;
+const SCRATCH_POOL_CAP_MAX: usize = 4;
+
+struct UnionBuf {
+    inline: [(u32, u32, u32); UNION_INLINE_CAP],
+    len: u32,
+    on_heap: bool,
+    heap: Vec<(u32, u32, u32)>,
+}
+
+impl UnionBuf {
+    const fn new() -> UnionBuf {
+        UnionBuf {
+            inline: [(0, 0, 0); UNION_INLINE_CAP],
+            len: 0,
+            on_heap: false,
+            heap: Vec::new(),
+        }
+    }
+
+    #[inline(always)]
+    fn as_slice(&self) -> &[(u32, u32, u32)] {
+        if self.on_heap {
+            self.heap.as_slice()
+        } else {
+            &self.inline[..self.len as usize]
+        }
+    }
+
+    #[inline(always)]
+    fn clear(&mut self) {
+        self.len = 0;
+        self.on_heap = false;
+        self.heap.clear();
+    }
+
+    #[inline(always)]
+    fn spill_to_heap(&mut self, extra: usize) {
+        if !self.on_heap {
+            let cur = self.len as usize;
+            self.heap.clear();
+            let target = (cur + extra).max(UNION_INLINE_CAP * 2);
+            if self.heap.capacity() < target {
+                self.heap.reserve(target);
+            }
+            self.heap.extend_from_slice(&self.inline[..cur]);
+            self.on_heap = true;
+        }
+    }
+
+    #[inline(always)]
+    fn reserve(&mut self, extra: usize) {
+        if self.on_heap {
+            self.heap.reserve(extra);
+        } else if (self.len as usize) + extra > UNION_INLINE_CAP {
+            self.spill_to_heap(extra);
+        }
+    }
+
+    #[inline(always)]
+    fn push(&mut self, item: (u32, u32, u32)) {
+        if !self.on_heap && (self.len as usize) < UNION_INLINE_CAP {
+            self.inline[self.len as usize] = item;
+            self.len += 1;
+        } else {
+            self.spill_to_heap(1);
+            self.heap.push(item);
+        }
+    }
+
+    #[inline(always)]
+    fn insert(&mut self, at: usize, item: (u32, u32, u32)) {
+        if !self.on_heap && (self.len as usize) < UNION_INLINE_CAP {
+            let cur = self.len as usize;
+            self.inline.copy_within(at..cur, at + 1);
+            self.inline[at] = item;
+            self.len += 1;
+        } else {
+            self.spill_to_heap(1);
+            self.heap.insert(at, item);
+        }
+    }
+
+    #[inline(always)]
+    fn drain_prefix(&mut self, n: usize) {
+        if self.on_heap {
+            self.heap.drain(..n);
+        } else {
+            let cur = self.len as usize;
+            self.inline.copy_within(n..cur, 0);
+            self.len = (cur - n) as u32;
+        }
+    }
+
+    #[inline(always)]
+    fn resize_zero(&mut self, new_len: usize) {
+        if !self.on_heap && new_len <= UNION_INLINE_CAP {
+            let cur = self.len as usize;
+            if new_len > cur {
+                self.inline[cur..new_len].fill((0, 0, 0));
+            }
+            self.len = new_len as u32;
+        } else {
+            let cur = if self.on_heap { self.heap.len() } else { self.len as usize };
+            self.spill_to_heap(new_len.saturating_sub(cur));
+            self.heap.resize(new_len, (0, 0, 0));
+        }
+    }
+
+    #[inline(always)]
+    fn truncate(&mut self, new_len: usize) {
+        if self.on_heap {
+            self.heap.truncate(new_len);
+        } else if new_len < self.len as usize {
+            self.len = new_len as u32;
+        }
+    }
+}
+
+impl std::ops::Deref for UnionBuf {
+    type Target = [(u32, u32, u32)];
+
+    #[inline(always)]
+    fn deref(&self) -> &[(u32, u32, u32)] {
+        self.as_slice()
+    }
+}
+
+impl std::ops::DerefMut for UnionBuf {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut [(u32, u32, u32)] {
+        if self.on_heap {
+            self.heap.as_mut_slice()
+        } else {
+            &mut self.inline[..self.len as usize]
+        }
+    }
+}
+
+#[inline(always)]
+fn ensure_cap<T>(v: &mut Vec<T>, need: usize, floor: usize) {
+    if v.capacity() < need {
+        let target = need.max(floor);
+        v.reserve(target - v.len());
+    }
+}
+
 pub struct RegallocScratch {
     operands: Vec<Operand>,
     operand_inst: Vec<u32>,
@@ -250,6 +397,7 @@ pub struct RegallocScratch {
     multi_vregs: Vec<u32>,
     multi_range_vregs: Vec<u32>,
     hint_dirty: Vec<u32>,
+    primed: bool,
     multi_block: bool,
     preds_built: bool,
     all_single_range: bool,
@@ -349,7 +497,7 @@ pub struct RegallocScratch {
     homes: Vec<Home>,
     regular: Vec<(u32, u32)>,
     tiny: BinaryHeap<Reverse<(u32, u32, u32)>>,
-    union: [Vec<(u32, u32, u32)>; PREG_COUNT],
+    union: [UnionBuf; PREG_COUNT],
     union_touched: PRegSet,
     active_end: [u32; PREG_COUNT],
     active_owner: [u32; PREG_COUNT],
@@ -406,44 +554,45 @@ pub struct RegallocScratch {
 impl Default for RegallocScratch {
     fn default() -> RegallocScratch {
         RegallocScratch {
-            operands: Vec::with_capacity(256),
+            operands: Vec::new(),
             operand_inst: Vec::new(),
-            operand_starts: Vec::with_capacity(128),
+            operand_starts: Vec::new(),
             operand_pregs: Vec::new(),
-            physical: Vec::with_capacity(32),
-            clobber_insts: Vec::with_capacity(16),
-            copy_insts: Vec::with_capacity(64),
-            multi_vregs: Vec::with_capacity(64),
-            multi_range_vregs: Vec::with_capacity(32),
-            hint_dirty: Vec::with_capacity(64),
+            physical: Vec::new(),
+            clobber_insts: Vec::new(),
+            copy_insts: Vec::new(),
+            multi_vregs: Vec::new(),
+            multi_range_vregs: Vec::new(),
+            hint_dirty: Vec::new(),
+            primed: false,
             multi_block: false,
             preds_built: false,
             all_single_range: true,
             has_hints: false,
             has_any_remat: false,
             has_loop_depths: false,
-            inst_block: Vec::with_capacity(128),
-            block_pos: Vec::with_capacity(32),
-            block_marks: Vec::with_capacity(32),
-            block_info: Vec::with_capacity(32),
-            preds_start: Vec::with_capacity(32),
-            preds: Vec::with_capacity(64),
+            inst_block: Vec::new(),
+            block_pos: Vec::new(),
+            block_marks: Vec::new(),
+            block_info: Vec::new(),
+            preds_start: Vec::new(),
+            preds: Vec::new(),
             has_backward_edge: false,
-            span: Vec::with_capacity(128),
-            track: Vec::with_capacity(128),
-            exposed: Vec::with_capacity(64),
+            span: Vec::new(),
+            track: Vec::new(),
+            exposed: Vec::new(),
             any_multi_def: false,
             def_blocks: Vec::new(),
-            group_start: Vec::with_capacity(64),
-            group: Vec::with_capacity(64),
+            group_start: Vec::new(),
+            group: Vec::new(),
             def_group_start: Vec::new(),
             def_group: Vec::new(),
             liveness_stamp: 0,
-            vreg_live_in: Vec::with_capacity(32),
-            worklist: Vec::with_capacity(32),
-            bit_slab: Vec::with_capacity(256),
-            chunk_closed: Vec::with_capacity(64),
-            chunk_midx: Vec::with_capacity(64),
+            vreg_live_in: Vec::new(),
+            worklist: Vec::new(),
+            bit_slab: Vec::new(),
+            chunk_closed: Vec::new(),
+            chunk_midx: Vec::new(),
             save_runs: Vec::new(),
             save_sub_runs: Vec::new(),
             refs_start: Vec::new(),
@@ -451,19 +600,19 @@ impl Default for RegallocScratch {
             vreg_has_mod: Vec::new(),
             refs_built: false,
             weights_built: false,
-            hint_gen: Vec::with_capacity(128),
+            hint_gen: Vec::new(),
             hint_epoch: 0,
             preg_vregs_built: false,
             preg_vregs_start: [0; PREG_COUNT + 1],
             preg_vregs: Vec::new(),
-            fixed_raw: Vec::with_capacity(32),
-            fixed_data: Vec::with_capacity(32),
+            fixed_raw: Vec::new(),
+            fixed_data: Vec::new(),
             fixed_span: [(0, 0); PREG_COUNT],
             clobber_raw: Vec::new(),
             clobber_data: Vec::new(),
             clobber_span: [(0, 0); PREG_COUNT],
             call_clobber_set: PRegSet::EMPTY,
-            call_clobbers: Vec::with_capacity(16),
+            call_clobbers: Vec::new(),
             invoke_pads: Vec::new(),
             pad_safe_built: false,
             non_uniform_pad: false,
@@ -493,30 +642,30 @@ impl Default for RegallocScratch {
             call_saves: Vec::new(),
             use_weight: Vec::new(),
             fixed_open: [(POSITION_NONE, 0); PREG_COUNT],
-            hints: Vec::with_capacity(128),
+            hints: Vec::new(),
             avoid_vreg: Vec::new(),
             avoid_dirty: Vec::new(),
             has_avoid_hints: false,
-            dyn_hint: Vec::with_capacity(128),
-            dyn_hint_dirty: Vec::with_capacity(64),
+            dyn_hint: Vec::new(),
+            dyn_hint_dirty: Vec::new(),
             hint_reserve_vreg: [VREG_NONE; PREG_COUNT],
             hint_reserve_from: [POSITION_NONE; PREG_COUNT],
             hint_reserve_to: [0; PREG_COUNT],
             hint_reserve_mask: 0,
-            copy_edges: Vec::with_capacity(64),
+            copy_edges: Vec::new(),
             copy_adj_start: Vec::new(),
             copy_adj: Vec::new(),
             has_copy_adj: false,
 
             dfs_epoch: 0,
-            dfs_stack: Vec::with_capacity(32),
-            back_edges: Vec::with_capacity(16),
+            dfs_stack: Vec::new(),
+            back_edges: Vec::new(),
             loop_stamp: 0,
-            loop_queue: Vec::with_capacity(32),
-            homes: Vec::with_capacity(128),
-            regular: Vec::with_capacity(128),
+            loop_queue: Vec::new(),
+            homes: Vec::new(),
+            regular: Vec::new(),
             tiny: BinaryHeap::new(),
-            union: [const { Vec::new() }; PREG_COUNT],
+            union: [const { UnionBuf::new() }; PREG_COUNT],
             union_touched: PRegSet::EMPTY,
             active_end: [0; PREG_COUNT],
             active_owner: [VREG_NONE; PREG_COUNT],
@@ -532,17 +681,17 @@ impl Default for RegallocScratch {
             now: 0,
             victims: Vec::new(),
             best_victims: Vec::new(),
-            occurrences: Vec::with_capacity(64),
-            occurrence_start: Vec::with_capacity(64),
-            occurrence_list: Vec::with_capacity(64),
-            ranges: Vec::with_capacity(64),
-            range_span: Vec::with_capacity(128),
+            occurrences: Vec::new(),
+            occurrence_start: Vec::new(),
+            occurrence_list: Vec::new(),
+            ranges: Vec::new(),
+            range_span: Vec::new(),
             cur_start: 0,
             cur_end: 0,
             cur_tiny: [(0, 0)],
             cur_is_tiny: false,
-            cursor: Vec::with_capacity(64),
-            pairs: Vec::with_capacity(64),
+            cursor: Vec::new(),
+            pairs: Vec::new(),
             #[cfg(debug_assertions)]
             verify_targets: Vec::new(),
             #[cfg(debug_assertions)]
@@ -550,14 +699,14 @@ impl Default for RegallocScratch {
             targets: Vec::new(),
             slot_ends: Vec::new(),
             slot_extra_ivs: Vec::new(),
-            remat_def: Vec::with_capacity(128),
-            remat_dirty: Vec::with_capacity(32),
+            remat_def: Vec::new(),
+            remat_dirty: Vec::new(),
             vreg_max_depth: Vec::new(),
-            edge_pending: Vec::with_capacity(16),
+            edge_pending: Vec::new(),
             edge_remat_stamp: Vec::new(),
             edge_remat_epoch: 0,
             weight: Vec::new(),
-            edge_out: Vec::with_capacity(16),
+            edge_out: Vec::new(),
             compact_used: Vec::new(),
             compact_raw: Vec::new(),
             compact_slot_ivs: Vec::new(),
@@ -592,7 +741,8 @@ impl RegallocScratch {
 }
 
 thread_local! {
-    static REGALLOC_SCRATCH_POOL: RefCell<Option<Box<RegallocScratch>>> = const { RefCell::new(None) };
+    #[allow(clippy::vec_box)]
+    static REGALLOC_SCRATCH_POOL: RefCell<Vec<Box<RegallocScratch>>> = const { RefCell::new(Vec::new()) };
 }
 
 pub struct Allocator {
@@ -611,10 +761,18 @@ impl Drop for Allocator {
             && scratch.approx_bytes() <= SCRATCH_POOL_MAX_BYTES
         {
             let _ = REGALLOC_SCRATCH_POOL.try_with(|cell| {
-                let mut slot = cell.borrow_mut();
-                let replace = slot.as_ref().is_none_or(|cur| scratch.approx_bytes() > cur.approx_bytes());
-                if replace {
-                    *slot = Some(scratch);
+                if let Ok(mut pool) = cell.try_borrow_mut() {
+                    if pool.len() < SCRATCH_POOL_CAP_MAX {
+                        pool.push(scratch);
+                    } else if let Some(min_pos) = pool
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|(_, item)| item.approx_bytes())
+                        .map(|(idx, _)| idx)
+                        && scratch.approx_bytes() > pool[min_pos].approx_bytes()
+                    {
+                        pool[min_pos] = scratch;
+                    }
                 }
             });
         }
@@ -624,7 +782,7 @@ impl Drop for Allocator {
 impl Allocator {
     pub fn new() -> Allocator {
         let scratch = REGALLOC_SCRATCH_POOL
-            .try_with(|cell| cell.borrow_mut().take())
+            .try_with(|cell| cell.try_borrow_mut().ok().and_then(|mut pool| pool.pop()))
             .ok()
             .flatten()
             .unwrap_or_else(|| Box::new(RegallocScratch::new()));
@@ -723,7 +881,64 @@ impl RegallocScratch {
         self.span[vreg.index()]
     }
 
+    #[cold]
+    #[inline(never)]
+    fn prime(&mut self) {
+        self.primed = true;
+        ensure_cap(&mut self.operands, 256, 256);
+        ensure_cap(&mut self.operand_starts, 128, 128);
+        ensure_cap(&mut self.physical, 32, 32);
+        ensure_cap(&mut self.clobber_insts, 16, 16);
+        ensure_cap(&mut self.copy_insts, 64, 64);
+        ensure_cap(&mut self.multi_vregs, 64, 64);
+        ensure_cap(&mut self.multi_range_vregs, 32, 32);
+        ensure_cap(&mut self.hint_dirty, 64, 64);
+        ensure_cap(&mut self.inst_block, 128, 128);
+        ensure_cap(&mut self.block_pos, 32, 32);
+        ensure_cap(&mut self.block_marks, 32, 32);
+        ensure_cap(&mut self.block_info, 32, 32);
+        ensure_cap(&mut self.preds_start, 32, 32);
+        ensure_cap(&mut self.preds, 64, 64);
+        ensure_cap(&mut self.span, 128, 128);
+        ensure_cap(&mut self.track, 128, 128);
+        ensure_cap(&mut self.exposed, 64, 64);
+        ensure_cap(&mut self.group_start, 64, 64);
+        ensure_cap(&mut self.group, 64, 64);
+        ensure_cap(&mut self.vreg_live_in, 32, 32);
+        ensure_cap(&mut self.worklist, 32, 32);
+        ensure_cap(&mut self.bit_slab, 256, 256);
+        ensure_cap(&mut self.chunk_closed, 64, 64);
+        ensure_cap(&mut self.chunk_midx, 64, 64);
+        ensure_cap(&mut self.hint_gen, 128, 128);
+        ensure_cap(&mut self.fixed_raw, 32, 32);
+        ensure_cap(&mut self.fixed_data, 32, 32);
+        ensure_cap(&mut self.call_clobbers, 16, 16);
+        ensure_cap(&mut self.hints, 128, 128);
+        ensure_cap(&mut self.dyn_hint, 128, 128);
+        ensure_cap(&mut self.dyn_hint_dirty, 64, 64);
+        ensure_cap(&mut self.copy_edges, 64, 64);
+        ensure_cap(&mut self.dfs_stack, 32, 32);
+        ensure_cap(&mut self.back_edges, 16, 16);
+        ensure_cap(&mut self.loop_queue, 32, 32);
+        ensure_cap(&mut self.homes, 128, 128);
+        ensure_cap(&mut self.regular, 128, 128);
+        ensure_cap(&mut self.occurrences, 64, 64);
+        ensure_cap(&mut self.occurrence_start, 64, 64);
+        ensure_cap(&mut self.occurrence_list, 64, 64);
+        ensure_cap(&mut self.ranges, 64, 64);
+        ensure_cap(&mut self.range_span, 128, 128);
+        ensure_cap(&mut self.cursor, 64, 64);
+        ensure_cap(&mut self.pairs, 64, 64);
+        ensure_cap(&mut self.remat_def, 128, 128);
+        ensure_cap(&mut self.remat_dirty, 32, 32);
+        ensure_cap(&mut self.edge_pending, 16, 16);
+        ensure_cap(&mut self.edge_out, 16, 16);
+    }
+
     pub fn allocate<I: MachInst>(&mut self, func: &MachFunction<I>, env: &MachineEnv, out: &mut Allocation) {
+        if !self.primed {
+            self.prime();
+        }
         assert!(func.vreg_classes.len() < OWNER_TINY as usize);
         #[cfg(debug_assertions)]
         func.verify_edges_with(&mut self.verify_targets, &mut self.verify_successors);
@@ -876,6 +1091,7 @@ impl RegallocScratch {
             return false;
         }
         let vreg_count = func.vreg_classes.len();
+        ensure_cap(&mut self.homes, vreg_count, 128);
         reset(&mut self.homes, vreg_count, Home::Unassigned);
         let has_edge_args = self.multi_block && !func.edge_args.is_empty();
         let has_cold = self.multi_block && func.cold.iter().any(|&c| c);
@@ -1331,17 +1547,14 @@ impl RegallocScratch {
         let allocatable = self.allocatable_mask;
         let mut phys_used = 0u64;
         self.operands.clear();
-        if self.operands.capacity() < inst_count.saturating_mul(3) {
-            self.operands.reserve(inst_count.saturating_mul(3));
-        }
+        ensure_cap(&mut self.operands, inst_count.saturating_mul(3), 256);
         self.operand_starts.clear();
-        if self.operand_starts.capacity() < inst_count + 1 {
-            self.operand_starts.reserve(inst_count + 1);
-        }
+        ensure_cap(&mut self.operand_starts, inst_count + 1, 128);
         self.physical.clear();
         self.clobber_insts.clear();
         self.copy_insts.clear();
         self.block_pos.clear();
+        ensure_cap(&mut self.span, vreg_count, 128);
         reset(&mut self.span, vreg_count, (POSITION_NONE, 0));
         if self.has_any_remat {
             for &v in &self.remat_dirty {
@@ -4362,7 +4575,7 @@ impl RegallocScratch {
             cur = 0;
             self.union_end[p_idx] = 0;
         } else if cur >= 64 && cur * 2 >= list.len() {
-            list.drain(..cur);
+            list.drain_prefix(cur);
             cur = 0;
         }
         let add_slice = &self.ranges[ranges];
@@ -4416,7 +4629,7 @@ impl RegallocScratch {
             if first_at < cur {
                 cur = first_at;
             }
-            list.resize(old_len + k, (0, 0, 0));
+            list.resize_zero(old_len + k);
             let mut r_old = old_len;
             let mut r_new = k;
             let mut w = old_len + k;
@@ -5105,6 +5318,7 @@ impl RegallocScratch {
 
     fn scan<I: MachInst>(&mut self, func: &MachFunction<I>, env: &MachineEnv, out: &mut Allocation) {
         let vreg_count = func.vreg_classes.len();
+        ensure_cap(&mut self.homes, vreg_count, 128);
         reset(&mut self.homes, vreg_count, Home::Unassigned);
         if self.has_hints {
             if self.dyn_hint.len() < vreg_count {

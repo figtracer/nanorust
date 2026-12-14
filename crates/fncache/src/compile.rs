@@ -172,6 +172,27 @@ struct KeyedBatch {
     dups: Vec<usize>,
 }
 
+static WORKER_SCRATCH_POOL: std::sync::Mutex<Vec<(RefLookup, Vec<u8>)>> = std::sync::Mutex::new(Vec::new());
+
+fn take_worker_scratch() -> (RefLookup, Vec<u8>) {
+    if let Ok(mut pool) = WORKER_SCRATCH_POOL.lock()
+        && let Some(mut s) = pool.pop()
+    {
+        s.1.clear();
+        return s;
+    }
+    (RefLookup::new(), Vec::with_capacity(4096))
+}
+
+fn return_worker_scratch(mut s: (RefLookup, Vec<u8>)) {
+    s.1.clear();
+    if let Ok(mut pool) = WORKER_SCRATCH_POOL.lock()
+        && pool.len() < 8
+    {
+        pool.push(s);
+    }
+}
+
 std::thread_local! {
     static LOCAL_KEYER: std::cell::RefCell<Keyer> = std::cell::RefCell::new(Keyer::new());
     static LOCAL_WORKER_SCRATCH: std::cell::RefCell<(RefLookup, Vec<u8>)> = std::cell::RefCell::new((RefLookup::new(), Vec::new()));
@@ -184,8 +205,7 @@ fn with_thread_keyer<R>(keep_local: bool, f: impl FnOnce(&mut Keyer) -> R) -> R 
             f(&mut keyer)
         })
     } else {
-        let mut keyer = Keyer::new();
-        f(&mut keyer)
+        crate::key::with_pooled_keyer(f)
     }
 }
 
@@ -677,9 +697,9 @@ pub fn generate_functions_threads(
                         run_loop(ref_lookup, record);
                     });
                 } else {
-                    let mut ref_lookup = RefLookup::new();
-                    let mut record = Vec::new();
-                    run_loop(&mut ref_lookup, &mut record);
+                    let mut sc = take_worker_scratch();
+                    run_loop(&mut sc.0, &mut sc.1);
+                    return_worker_scratch(sc);
                 }
             });
             *worker_parts[worker_id].lock().expect("codegen worker result lock") = (done, local_stats);

@@ -7442,6 +7442,7 @@ fn preg_xmm(preg: PReg) -> Xmm {
 pub struct Emitter<'a> {
     pub blocks: u32,
     pub tables: u32,
+    pub constants_len: u32,
     pub encoder: &'a mut Encoder,
     pub cfi: &'a mut Vec<(u32, Cfi)>,
     pub cfa_offset: i64,
@@ -7526,6 +7527,10 @@ impl Emitter<'_> {
             }
             Amode::Outgoing { offset } => Mem::base(Gpr::Rsp, offset),
             Amode::Symbol { symbol, addend, access } => Mem::Symbol { symbol, addend, access },
+            Amode::Label { label, addend } if label.0 >= crate::lower_inst::VECTOR_CONSTANT256_LABEL_BASE => Mem::Label {
+                label: Label(self.blocks + self.tables + self.constants_len + label.0 - crate::lower_inst::VECTOR_CONSTANT256_LABEL_BASE),
+                addend,
+            },
             Amode::Label { label, addend } if label.0 >= crate::lower_inst::VECTOR_CONSTANT_LABEL_BASE => Mem::Label {
                 label: Label(self.blocks + self.tables + label.0 - crate::lower_inst::VECTOR_CONSTANT_LABEL_BASE),
                 addend,
@@ -10846,6 +10851,8 @@ pub fn emit_function(
     let func = &lowered.func;
     let tables = &lowered.tables;
     let constants = &lowered.constants;
+    let constants256 = &lowered.constants256;
+    let constants_total = constants.len() as u32 + constants256.len() as u32;
     let saved_pop_bytes: usize = frame.saved.iter().map(|r| if r.number() >= 8 { 2 } else { 1 }).sum();
     let epilogue_est = if frame.frame_pointer {
         3 + saved_pop_bytes + 2
@@ -10862,18 +10869,19 @@ pub fn emit_function(
         frame_add + saved_pop_bytes + 1
     };
     let epilogue_label = if !scratch.stencil && (epilogue_est >= 5 || (epilogue_est >= 3 && func.insts.len() <= 48)) {
-        Some(Label(func.blocks.len() as u32 + tables.len() as u32 + constants.len() as u32))
+        Some(Label(func.blocks.len() as u32 + tables.len() as u32 + constants_total))
     } else {
         None
     };
     let extra_labels = u32::from(epilogue_label.is_some()) + 1;
-    let base_extra_labels = func.blocks.len() as u32 + tables.len() as u32 + constants.len() as u32 + extra_labels;
+    let base_extra_labels = func.blocks.len() as u32 + tables.len() as u32 + constants_total + extra_labels;
     let mut calls = std::mem::take(&mut scratch.calls);
     calls.clear();
     let mut emitter = Emitter {
         stencil: scratch.stencil,
         blocks: func.blocks.len() as u32,
         tables: tables.len() as u32,
+        constants_len: constants.len() as u32,
         encoder,
         cfi,
         cfa_offset: 8,
@@ -10900,7 +10908,7 @@ pub fn emit_function(
         emitter.epilogue_label = None;
         emitter
             .encoder
-            .labels_reserve(block_count as u32 + tables.len() as u32 + constants.len() as u32);
+            .labels_reserve(block_count as u32 + tables.len() as u32 + constants_total);
         emitter.prologue();
         let edits = &allocation.edits;
         let mut edit_cursor = 0usize;
@@ -10960,6 +10968,17 @@ pub fn emit_function(
             emitter.encoder.bind(Label(block_count as u32 + tables.len() as u32 + index as u32));
             let constant = if drop_high { constant & u128::from(u64::MAX) } else { constant };
             emitter.encoder.put_data(&constant.to_le_bytes());
+        }
+        if !constants256.is_empty() {
+            emitter.encoder.pad_to(32);
+        }
+        for (index, &constant) in constants256.iter().enumerate() {
+            emitter.encoder.bind(Label(
+                block_count as u32 + tables.len() as u32 + constants.len() as u32 + index as u32,
+            ));
+            let bytes = constant.to_le_bytes();
+            emitter.encoder.put_data(&bytes);
+            emitter.encoder.put_data(&bytes);
         }
         scratch.calls = calls;
         return;
@@ -11021,6 +11040,17 @@ pub fn emit_function(
                 *constant
             };
             emitter.encoder.put_data(&constant.to_le_bytes());
+        }
+        if !constants256.is_empty() {
+            emitter.encoder.pad_to(32);
+        }
+        for (index, &constant) in constants256.iter().enumerate() {
+            emitter
+                .encoder
+                .bind(Label(1 + tables.len() as u32 + constants.len() as u32 + index as u32));
+            let bytes = constant.to_le_bytes();
+            emitter.encoder.put_data(&bytes);
+            emitter.encoder.put_data(&bytes);
         }
         scratch.calls = calls;
         return;
@@ -11412,6 +11442,17 @@ pub fn emit_function(
             *constant
         };
         emitter.encoder.put_data(&constant.to_le_bytes());
+    }
+    if !constants256.is_empty() {
+        emitter.encoder.pad_to(32);
+    }
+    for (index, &constant) in constants256.iter().enumerate() {
+        emitter.encoder.bind(Label(
+            func.blocks.len() as u32 + tables.len() as u32 + constants.len() as u32 + index as u32,
+        ));
+        let bytes = constant.to_le_bytes();
+        emitter.encoder.put_data(&bytes);
+        emitter.encoder.put_data(&bytes);
     }
     scratch.mirrors = mirrors;
     scratch.block_liveness = block_liveness;

@@ -256,6 +256,13 @@ fn flag_takes_value(arg: &str) -> bool {
             | "--target-dir"
             | "-p"
             | "--package"
+            | "-F"
+            | "--features"
+            | "--bin"
+            | "--example"
+            | "--test"
+            | "--bench"
+            | "--exclude"
             | "--profile"
             | "-E"
             | "--filter-expr"
@@ -909,16 +916,24 @@ fn host_crates(config: &Config, cargo: &Path, rustc: &Path, toolchain: &str, man
     if manifest_has_no_deps(manifest_dir) {
         return Some(String::new());
     }
-    let lock = fs::read(manifest_dir.join("Cargo.lock"))
-        .ok()
-        .or_else(|| fs::read(manifest_dir.join("Cargo.toml")).ok());
-    let cached = lock.as_ref().map(|lock| {
+    let manifest_bytes = fs::read(manifest_dir.join("Cargo.toml")).ok();
+    let lock_bytes = fs::read(manifest_dir.join("Cargo.lock")).ok();
+    let hostset_cache_path = |lock_opt: Option<&[u8]>, toml_opt: Option<&[u8]>| -> Option<PathBuf> {
         let mut hasher = nanorust::sha256::Sha256::new();
-        hasher.field("ws", manifest_dir.as_os_str().as_encoded_bytes());
         hasher.field("toolchain", toolchain.as_bytes());
-        hasher.field("lock", lock);
-        config.home.join("hostsets").join(hasher.finish().hex())
-    });
+        if let Some(lock) = lock_opt {
+            hasher.field("lock", lock);
+            if let Some(toml) = toml_opt {
+                hasher.field("toml", toml);
+            }
+        } else {
+            let toml = toml_opt?;
+            hasher.field("ws", manifest_dir.as_os_str().as_encoded_bytes());
+            hasher.field("toml", toml);
+        }
+        Some(config.home.join("hostsets").join(hasher.finish().hex()))
+    };
+    let cached = hostset_cache_path(lock_bytes.as_deref(), manifest_bytes.as_deref());
     if let Some(cached) = &cached
         && let Ok(text) = fs::read_to_string(cached)
     {
@@ -945,11 +960,20 @@ fn host_crates(config: &Config, cargo: &Path, rustc: &Path, toolchain: &str, man
     let names = nanorust::hostset::host_crates(&String::from_utf8_lossy(&output.stdout))
         .ok()?
         .join(",");
+    let payload = format!("{names}\n");
     if let Some(cached) = &cached
         && let Some(parent) = cached.parent()
     {
         let _ = fs::create_dir_all(parent);
-        let _ = crate::store::write_atomic(cached, format!("{names}\n").as_bytes(), 0o644);
+        let _ = crate::store::write_atomic(cached, payload.as_bytes(), 0o644);
+    }
+    if lock_bytes.is_none()
+        && let Ok(post_lock) = fs::read(manifest_dir.join("Cargo.lock"))
+        && let Some(post_cached) = hostset_cache_path(Some(&post_lock), manifest_bytes.as_deref())
+        && let Some(parent) = post_cached.parent()
+    {
+        let _ = fs::create_dir_all(parent);
+        let _ = crate::store::write_atomic(&post_cached, payload.as_bytes(), 0o644);
     }
     Some(names)
 }
@@ -970,7 +994,7 @@ fn backend_delegates(config: &Config, backend: &Path) -> bool {
         return text.trim() == "1";
     }
     let marker = b"NANORUST_DELEGATE_LLVM";
-    let found = fs::read(backend).is_ok_and(|bytes| bytes.windows(marker.len()).any(|window| window == marker));
+    let found = fs::read(backend).is_ok_and(|bytes| crate::store::contains_bytes(&bytes, marker));
     let _ = fs::create_dir_all(config.home.join("backend"));
     let _ = crate::store::write_atomic(&cached, if found { b"1\n" } else { b"0\n" }, 0o644);
     found
@@ -1652,6 +1676,11 @@ pub fn cargo(args: &[String]) -> i32 {
         }
     }
 
+    let pre_lock: Option<PathBuf> = journal
+        .as_ref()
+        .and_then(|plan| plan.worktree())
+        .map(|(_, manifest, _)| manifest.join("Cargo.lock"))
+        .filter(|path| !path.exists());
     let ir_marker = ir_marker(&parsed.cargo_args, llvm);
     let ir_off = ir_marker.as_ref().is_some_and(|marker| marker.is_file());
     let mut prepared = match prepare_cargo_command(&parsed, &cwd, &selected_toolchain, llvm, no_store, None, !ir_off) {
@@ -1848,7 +1877,8 @@ pub fn cargo(args: &[String]) -> i32 {
     if let Some(plan) = &journal
         && status.success()
     {
-        match crate::noop::record(plan, &units, started_nanos, units_dir.as_deref(), driver_env) {
+        let generated_lock = pre_lock.as_deref().filter(|path| path.is_file());
+        match crate::noop::record(plan, &units, started_nanos, units_dir.as_deref(), driver_env, generated_lock) {
             Ok(count) if Config::from_env().debug => eprintln!("nanorust: debug: journal of {count} inputs and outputs"),
             Ok(_) => {}
             Err(reason) if Config::from_env().debug => eprintln!("nanorust: debug: no journal: {reason}"),

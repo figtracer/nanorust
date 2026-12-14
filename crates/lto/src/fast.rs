@@ -199,6 +199,40 @@ impl Final<'_> {
     }
 }
 
+type FastWorkerScratch = (MiniScratch, Vec<u8>, Vec<SymbolRef>, Vec<u8>, Vec<SymbolRef>);
+static MINI_SCRATCH_POOL: std::sync::Mutex<Vec<FastWorkerScratch>> = std::sync::Mutex::new(Vec::new());
+
+fn take_fast_worker_scratch() -> FastWorkerScratch {
+    if let Ok(mut pool) = MINI_SCRATCH_POOL.lock()
+        && let Some(mut item) = pool.pop()
+    {
+        item.1.clear();
+        item.2.clear();
+        item.3.clear();
+        item.4.clear();
+        return item;
+    }
+    (
+        MiniScratch::new(),
+        Vec::with_capacity(4096),
+        Vec::with_capacity(32),
+        Vec::new(),
+        Vec::new(),
+    )
+}
+
+fn return_fast_worker_scratch(mut item: FastWorkerScratch) {
+    item.1.clear();
+    item.2.clear();
+    item.3.clear();
+    item.4.clear();
+    if let Ok(mut pool) = MINI_SCRATCH_POOL.lock()
+        && pool.len() < 8
+    {
+        pool.push(item);
+    }
+}
+
 struct MiniScratch {
     mini: Module,
     refs: Vec<SymbolRef>,
@@ -1827,19 +1861,18 @@ pub fn generate(prepared: &mut Prepared<'_>, input: &LtoInput<'_>) -> Result<Gen
         let workers: Vec<_> = (0..worker_count)
             .map(|_| {
                 scope.spawn(|| {
+                    let (mini_sc, rec_buf, refs_buf, mut scratch, mut dup_refs) = take_fast_worker_scratch();
                     let mut worker = Worker {
-                        record: Vec::with_capacity(4096),
-                        refs: Vec::with_capacity(32),
+                        record: rec_buf,
+                        refs: refs_buf,
                         generator: None,
-                        mini: MiniScratch::new(),
+                        mini: mini_sc,
                         hits: 0,
                         own_misses: 0,
                         image_misses: 0,
                         pack_hits: 0,
                         pack_misses: 0,
                     };
-                    let mut scratch: Vec<u8> = Vec::new();
-                    let mut dup_refs: Vec<SymbolRef> = Vec::new();
                     let mut done: Vec<Done> = Vec::new();
                     loop {
                         let (start, stop) = {
@@ -1864,16 +1897,15 @@ pub fn generate(prepared: &mut Prepared<'_>, input: &LtoInput<'_>) -> Result<Gen
                             worker.generate_group(fin, input, &groups[gid], &dups, &mut scratch, &mut dup_refs, &mut done);
                         }
                     }
-                    (
-                        done,
-                        [
-                            worker.hits,
-                            worker.own_misses,
-                            worker.pack_hits,
-                            worker.pack_misses,
-                            worker.image_misses,
-                        ],
-                    )
+                    let counts = [
+                        worker.hits,
+                        worker.own_misses,
+                        worker.pack_hits,
+                        worker.pack_misses,
+                        worker.image_misses,
+                    ];
+                    return_fast_worker_scratch((worker.mini, worker.record, worker.refs, scratch, dup_refs));
+                    (done, counts)
                 })
             })
             .collect();

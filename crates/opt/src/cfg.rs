@@ -197,6 +197,75 @@ impl Drop for PooledCfg {
     }
 }
 
+pub fn fill_rpo(body: &Body, out: &mut Vec<Block>) {
+    out.clear();
+    if body.layout.is_empty() {
+        return;
+    }
+    let entry = body.entry();
+    if body.layout.len() == 1 {
+        out.push(entry);
+        return;
+    }
+    let count = body.blocks.len();
+    CFG_BUILD.with(|cell| {
+        let mut sc = cell.borrow_mut();
+        sc.succ_start.clear();
+        sc.succ_start.resize(count, 0);
+        sc.succ_end.clear();
+        sc.succ_end.resize(count, 0);
+        sc.succ_list.clear();
+        if sc.seen_succ.len() < count {
+            sc.seen_succ.resize(count, 0);
+        }
+        for &b in &body.layout {
+            let bi = b.index();
+            sc.succ_start[bi] = sc.succ_list.len() as u32;
+            sc.seen_gen = sc.seen_gen.wrapping_add(1);
+            if sc.seen_gen == 0 {
+                sc.seen_succ.fill(0);
+                sc.seen_gen = 1;
+            }
+            let stamp = sc.seen_gen;
+            for_each_successor_block(body, b, |succ| {
+                let s = succ.index();
+                if sc.seen_succ[s] != stamp {
+                    sc.seen_succ[s] = stamp;
+                    sc.succ_list.push(succ);
+                }
+            });
+            sc.succ_end[bi] = sc.succ_list.len() as u32;
+        }
+        if sc.visited.len() < count {
+            sc.visited.resize(count, 0);
+        }
+        sc.visit_gen = sc.visit_gen.wrapping_add(1);
+        if sc.visit_gen == 0 {
+            sc.visited.fill(0);
+            sc.visit_gen = 1;
+        }
+        let vgen = sc.visit_gen;
+        sc.stack.clear();
+        sc.stack.push((entry, 0));
+        sc.visited[entry.index()] = vgen;
+        while let Some((block, next)) = sc.stack.pop() {
+            let s = sc.succ_start[block.index()] as usize;
+            let e = sc.succ_end[block.index()] as usize;
+            if (next as usize) < e - s {
+                sc.stack.push((block, next + 1));
+                let succ = sc.succ_list[s + next as usize];
+                if sc.visited[succ.index()] != vgen {
+                    sc.visited[succ.index()] = vgen;
+                    sc.stack.push((succ, 0));
+                }
+            } else {
+                out.push(block);
+            }
+        }
+        out.reverse();
+    });
+}
+
 pub fn borrow_cfg(body: &Body) -> PooledCfg {
     let mut cfg = CFG_POOL.with(|pool| pool.borrow_mut().pop()).unwrap_or_else(Cfg::empty);
     if !cfg.matches(body) {
@@ -484,6 +553,10 @@ impl Cfg {
     pub fn idom_of(&self, block: Block) -> Option<Block> {
         let up = self.idom[block.index()];
         if up == NONE || up == block.0 { None } else { Some(Block(up)) }
+    }
+
+    pub fn lca(&self, a: Block, b: Block) -> Block {
+        Block(intersect(&self.idom, &self.order, a.0, b.0))
     }
 
     pub fn frontiers(&self) -> PooledFrontiers {

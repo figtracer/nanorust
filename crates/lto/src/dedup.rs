@@ -34,14 +34,28 @@ pub(crate) struct DedupResult {
     pub stats: DedupStats,
 }
 
+type DedupBufs = (Vec<(Key, u32)>, Vec<u32>, Vec<u32>);
+thread_local! {
+    static STUB_SCRATCH: std::cell::RefCell<(Vec<Value>, Vec<Type>, Vec<Value>)> =
+        const { std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new())) };
+    static DEDUP_SCRATCH: std::cell::RefCell<DedupBufs> =
+        const { std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new())) };
+}
+
 pub(crate) fn build_tail_call_stub(sig: &Signature, target: FuncId) -> Body {
-    let mut builder = FunctionBuilder::new(sig);
-    let entry = builder.entry_block();
-    let params: Vec<Value> = builder.block_params(entry).to_vec();
-    let ret_types: Vec<Type> = sig.returns.iter().map(|r| r.ty).collect();
-    let results = builder.call(target, &params, &ret_types);
-    builder.ret(&results);
-    builder.finish()
+    STUB_SCRATCH.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let (params, ret_types, results) = &mut *guard;
+        let mut builder = FunctionBuilder::new(sig);
+        let entry = builder.entry_block();
+        params.clear();
+        params.extend_from_slice(builder.block_params(entry));
+        ret_types.clear();
+        ret_types.extend(sig.returns.iter().map(|r| r.ty));
+        builder.call_with_into(Callee::Direct(target), params, ret_types, results);
+        builder.ret(results);
+        builder.finish()
+    })
 }
 
 struct CallerLists {
@@ -724,9 +738,18 @@ pub(crate) fn deduplicate(
         })
         .collect();
 
-    let mut entries: Vec<(Key, u32)> = Vec::with_capacity(funcs.len().max(datas.len()));
-    let mut reps: Vec<u32> = Vec::with_capacity(32);
-    let mut bucket: Vec<u32> = Vec::with_capacity(32);
+    let (mut entries, mut reps, mut bucket) = DEDUP_SCRATCH.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        guard.0.clear();
+        guard.1.clear();
+        guard.2.clear();
+        (
+            std::mem::take(&mut guard.0),
+            std::mem::take(&mut guard.1),
+            std::mem::take(&mut guard.2),
+        )
+    });
+    entries.reserve(funcs.len().max(datas.len()));
 
     for outer in 0..OUTER_ROUNDS_MAX {
         let r = dedup_rodata(
@@ -778,6 +801,15 @@ pub(crate) fn deduplicate(
     stats.funcs_merged += funcs_stubbed;
 
     let _ = FxBuild;
+    DEDUP_SCRATCH.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        entries.clear();
+        reps.clear();
+        bucket.clear();
+        guard.0 = entries;
+        guard.1 = reps;
+        guard.2 = bucket;
+    });
     DedupResult {
         func_alias,
         data_alias,

@@ -253,6 +253,10 @@ impl Facts for Neutral<'_> {
     fn identity(&self, digest: &Digest) -> Digest {
         self.inner.identity(digest)
     }
+
+    fn rlib_rmeta_digest(&self, path: &str) -> Option<Digest> {
+        self.inner.rlib_rmeta_digest(path)
+    }
 }
 
 struct CachingDisk {

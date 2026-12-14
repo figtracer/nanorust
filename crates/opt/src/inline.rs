@@ -997,51 +997,118 @@ fn module_has_invoke(module: &Module) -> bool {
     false
 }
 
+fn lower_nounwind_invokes_inner(module: &mut Module, resume: Option<FuncId>, nounwind: &[bool], threads: usize) -> bool {
+    if threads <= 1 || module.funcs.len() < 32 {
+        let mut any = false;
+        for function in &mut module.funcs {
+            let Some(body) = &mut function.body else {
+                continue;
+            };
+            if is_stub(body) {
+                continue;
+            }
+            if simplify_invokes(body, resume, nounwind) {
+                crate::dce::run(body);
+                crate::cfgopt::run(body);
+                crate::compact::run(body);
+                any = true;
+            }
+        }
+        return any;
+    }
+    let mut work: Vec<usize> = Vec::new();
+    for (idx, function) in module.funcs.iter().enumerate() {
+        if let Some(body) = &function.body
+            && !is_stub(body)
+            && body.layout.iter().any(|&b| {
+                body.terminator(b)
+                    .is_some_and(|t| matches!(body.insts[t.index()], InstData::Invoke { .. }))
+            })
+        {
+            work.push(idx);
+        }
+    }
+    if work.is_empty() {
+        return false;
+    }
+    if work.len() < 8 {
+        let mut any = false;
+        for idx in work {
+            if let Some(body) = &mut module.funcs[idx].body
+                && simplify_invokes(body, resume, nounwind)
+            {
+                crate::dce::run(body);
+                crate::cfgopt::run(body);
+                crate::compact::run(body);
+                any = true;
+            }
+        }
+        return any;
+    }
+    let cells: Vec<std::cell::UnsafeCell<Option<Body>>> =
+        module.funcs.iter_mut().map(|f| std::cell::UnsafeCell::new(f.body.take())).collect();
+    struct SyncCells(Vec<std::cell::UnsafeCell<Option<Body>>>);
+    unsafe impl Sync for SyncCells {}
+    let sync_cells = SyncCells(cells);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let any = std::sync::atomic::AtomicBool::new(false);
+    let workers = threads.min(work.len());
+    let work_ref = work.as_slice();
+    let cells_ref = &sync_cells;
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                let mut local_any = false;
+                loop {
+                    let pos = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if pos >= work_ref.len() {
+                        break;
+                    }
+                    let idx = work_ref[pos];
+                    let body = unsafe { (&mut *cells_ref.0[idx].get()).as_mut().expect("invoke body") };
+                    if simplify_invokes(body, resume, nounwind) {
+                        crate::dce::run(body);
+                        crate::cfgopt::run(body);
+                        crate::compact::run(body);
+                        local_any = true;
+                    }
+                }
+                if local_any {
+                    any.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            });
+        }
+    });
+    for (function, cell) in module.funcs.iter_mut().zip(sync_cells.0) {
+        function.body = cell.into_inner();
+    }
+    any.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub(crate) fn lower_nounwind_invokes_with_external(module: &mut Module, ext_nounwind: &[bool]) -> bool {
+    lower_nounwind_invokes_with_external_threads(module, ext_nounwind, 1)
+}
+
+pub(crate) fn lower_nounwind_invokes_with_external_threads(module: &mut Module, ext_nounwind: &[bool], threads: usize) -> bool {
     if !module_has_invoke(module) {
         return false;
     }
     let nounwind = compute_nounwind_with_external(module, ext_nounwind);
     let resume = resume_func(module);
-    let mut any = false;
-    for function in &mut module.funcs {
-        let Some(body) = &mut function.body else {
-            continue;
-        };
-        if is_stub(body) {
-            continue;
-        }
-        if simplify_invokes(body, resume, &nounwind) {
-            crate::dce::run(body);
-            crate::cfgopt::run(body);
-            crate::compact::run(body);
-            any = true;
-        }
-    }
-    any
+    lower_nounwind_invokes_inner(module, resume, &nounwind, threads)
 }
 
 pub(crate) fn lower_nounwind_invokes_keep(module: &mut Module, ext_nounwind: &[bool]) -> (bool, Vec<bool>) {
+    lower_nounwind_invokes_keep_threads(module, ext_nounwind, 1)
+}
+
+pub(crate) fn lower_nounwind_invokes_keep_threads(module: &mut Module, ext_nounwind: &[bool], threads: usize) -> (bool, Vec<bool>) {
     let nounwind = compute_nounwind_with_external(module, ext_nounwind);
     if !module_has_invoke(module) {
         return (false, nounwind);
     }
     let resume = resume_func(module);
-    let mut any = false;
-    for function in &mut module.funcs {
-        let Some(body) = &mut function.body else {
-            continue;
-        };
-        if is_stub(body) {
-            continue;
-        }
-        if simplify_invokes(body, resume, &nounwind) {
-            crate::dce::run(body);
-            crate::cfgopt::run(body);
-            crate::compact::run(body);
-            any = true;
-        }
-    }
+    let any = lower_nounwind_invokes_inner(module, resume, &nounwind, threads);
     if any {
         (true, compute_nounwind_with_external(module, ext_nounwind))
     } else {
@@ -2064,9 +2131,18 @@ pub(crate) fn run_parallel_with_profile_and_facts(
     };
     use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
     assert!(threads >= 1);
-    let graph = call_graph(module);
     let resume = resume_func(module);
-    let nounwind = compute_nounwind_with_external(module, ext_nounwind);
+    let (graph, nounwind) = if threads > 1 && module.funcs.len() >= 64 {
+        std::thread::scope(|scope| {
+            let shared: &Module = module;
+            let nw_handle = scope.spawn(|| compute_nounwind_with_external(shared, ext_nounwind));
+            let cg = call_graph(shared);
+            let nw = nw_handle.join().expect("nounwind thread");
+            (cg, nw)
+        })
+    } else {
+        (call_graph(module), compute_nounwind_with_external(module, ext_nounwind))
+    };
     let scc_count = graph.order.len();
     let pending: Vec<AtomicU32> = (0..scc_count).map(|_| AtomicU32::new(0)).collect();
     let mut dependents: Vec<Vec<u32>> = vec![Vec::new(); scc_count];
@@ -4327,28 +4403,21 @@ fn funcs_structurally_equal(
 }
 
 pub fn dedup_local_funcs(module: &mut Module, match_inline: bool) -> bool {
+    dedup_local_funcs_threads(module, match_inline, 1)
+}
+
+pub(crate) fn dedup_local_funcs_threads(module: &mut Module, match_inline: bool, threads: usize) -> bool {
     let count = module.funcs.len();
     if count < 2 {
         return false;
     }
     let mut any_merged = false;
+    let mut addr_taken = vec![false; count];
+    let mut buckets: Vec<(u64, usize)> = Vec::new();
+    let mut remap: Vec<FuncId> = Vec::with_capacity(count);
+    let mut reps: Vec<usize> = Vec::new();
     for _round in 0..3 {
-        let mut addr_taken = vec![false; count];
-        for function in &module.funcs {
-            let Some(body) = &function.body else {
-                continue;
-            };
-            if is_stub(body) {
-                continue;
-            }
-            for &block in &body.layout {
-                for &inst in &body.blocks[block.index()].insts {
-                    if let InstData::FuncAddr { func } = body.insts[inst.index()] {
-                        addr_taken[func.index()] = true;
-                    }
-                }
-            }
-        }
+        addr_taken.fill(false);
         for data in &module.datas {
             if let Some(nanorust_ir::DataInit::Bytes { relocs, .. }) = &data.init {
                 for reloc in relocs {
@@ -4358,27 +4427,103 @@ pub fn dedup_local_funcs(module: &mut Module, match_inline: bool) -> bool {
                 }
             }
         }
-        let mut buckets: Vec<(u64, usize)> = Vec::new();
-        for (index, function) in module.funcs.iter().enumerate() {
-            if function.linkage != Linkage::Local {
-                continue;
+        buckets.clear();
+        if threads <= 1 || count < 512 {
+            for function in &module.funcs {
+                let Some(body) = &function.body else {
+                    continue;
+                };
+                if is_stub(body) {
+                    continue;
+                }
+                for &block in &body.layout {
+                    for &inst in &body.blocks[block.index()].insts {
+                        if let InstData::FuncAddr { func } = body.insts[inst.index()] {
+                            addr_taken[func.index()] = true;
+                        }
+                    }
+                }
             }
-            let Some(body) = &function.body else {
-                continue;
-            };
-            if is_stub(body) {
-                continue;
+            for (index, function) in module.funcs.iter().enumerate() {
+                if function.linkage != Linkage::Local {
+                    continue;
+                }
+                let Some(body) = &function.body else {
+                    continue;
+                };
+                if is_stub(body) {
+                    continue;
+                }
+                if addr_taken[index] && strip_lto_suffix(&function.name).is_none() {
+                    continue;
+                }
+                let fp = body_fingerprint(function, FuncId::new(index), body);
+                buckets.push((fp, index));
             }
-            if addr_taken[index] && strip_lto_suffix(&function.name).is_none() {
-                continue;
+        } else {
+            let taken_atomic: Vec<std::sync::atomic::AtomicBool> =
+                addr_taken.iter().map(|&v| std::sync::atomic::AtomicBool::new(v)).collect();
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let workers = threads.min(count.div_ceil(16));
+            let chunk = (count / (workers * 4)).clamp(8, 64);
+            let funcs_ref = module.funcs.as_slice();
+            let taken_ref = taken_atomic.as_slice();
+            let mut local_fps: Vec<Vec<(u64, usize)>> = Vec::with_capacity(workers);
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..workers)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            let mut fps: Vec<(u64, usize)> = Vec::new();
+                            loop {
+                                let start = next.fetch_add(chunk, std::sync::atomic::Ordering::Relaxed);
+                                if start >= count {
+                                    break;
+                                }
+                                let end = (start + chunk).min(count);
+                                for (index, function) in funcs_ref[start..end].iter().enumerate() {
+                                    let index = start + index;
+                                    let Some(body) = &function.body else {
+                                        continue;
+                                    };
+                                    if is_stub(body) {
+                                        continue;
+                                    }
+                                    for &block in &body.layout {
+                                        for &inst in &body.blocks[block.index()].insts {
+                                            if let InstData::FuncAddr { func } = body.insts[inst.index()] {
+                                                taken_ref[func.index()].store(true, std::sync::atomic::Ordering::Relaxed);
+                                            }
+                                        }
+                                    }
+                                    if function.linkage == Linkage::Local {
+                                        let fp = body_fingerprint(function, FuncId::new(index), body);
+                                        fps.push((fp, index));
+                                    }
+                                }
+                            }
+                            fps
+                        })
+                    })
+                    .collect();
+                for h in handles {
+                    local_fps.push(h.join().expect("dedup worker panicked"));
+                }
+            });
+            for (i, a) in taken_atomic.into_iter().enumerate() {
+                addr_taken[i] = a.into_inner();
             }
-            let fp = body_fingerprint(function, FuncId::new(index), body);
-            buckets.push((fp, index));
+            for fps in local_fps {
+                for (fp, index) in fps {
+                    if !addr_taken[index] || strip_lto_suffix(&module.funcs[index].name).is_some() {
+                        buckets.push((fp, index));
+                    }
+                }
+            }
         }
         buckets.sort_unstable();
-        let mut remap: Vec<FuncId> = (0..count).map(FuncId::new).collect();
+        remap.clear();
+        remap.extend((0..count).map(FuncId::new));
         let mut merged_any_round = false;
-        let mut reps: Vec<usize> = Vec::new();
         let mut start = 0;
         while start < buckets.len() {
             let fp = buckets[start].0;
