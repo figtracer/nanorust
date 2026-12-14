@@ -9,12 +9,11 @@ use std::arch::x86_64::*;
 
 // CHECK-LABEL: <avx512_pshufb_add_pack>:
 // CHECK-NOT: callq
-// CHECK: pshufb
-// CHECK: pshufb
-// CHECK: pshufb
-// CHECK: pshufb
-// CHECK: paddd
-// CHECK: packuswb
+// CHECK: vpshufb
+// CHECK: vpshufb
+// CHECK: vpaddd
+// CHECK: vpackuswb
+// CHECK: vzeroupper
 // CHECK: retq
 #[unsafe(no_mangle)]
 #[target_feature(enable = "avx512f,avx512bw")]

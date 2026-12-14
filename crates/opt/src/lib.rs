@@ -157,18 +157,23 @@ impl Observer for Quiet {
     fn after(&mut self, _pass: Pass, _changed: bool) {}
 }
 
+pub fn noalias_params_into(module: &Module, func: FuncId, out: &mut Vec<Option<u32>>) {
+    out.clear();
+    out.extend(module.func(func).sig.params.iter().map(|param| match param.kind {
+        ParamKind::NoAlias { bytes } => Some(bytes),
+        ParamKind::Sret => Some(0),
+        _ => None,
+    }));
+}
+
 pub fn noalias_params(module: &Module, func: FuncId) -> Vec<Option<u32>> {
-    module
-        .func(func)
-        .sig
-        .params
-        .iter()
-        .map(|param| match param.kind {
-            ParamKind::NoAlias { bytes } => Some(bytes),
-            ParamKind::Sret => Some(0),
-            _ => None,
-        })
-        .collect()
+    let mut out = Vec::with_capacity(module.func(func).sig.params.len());
+    noalias_params_into(module, func, &mut out);
+    out
+}
+
+thread_local! {
+    static NOALIAS_SCRATCH: std::cell::RefCell<Vec<Option<u32>>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 fn sret_param_of(module: &Module, func: FuncId, body: &Body) -> Option<nanorust_ir::Value> {
@@ -211,11 +216,12 @@ pub fn run_pass(module: &mut Module, pass: Pass) {
     } else {
         escape::EscapeNocapture::default()
     };
+    let mut noalias = Vec::new();
     for index in 0..module.funcs.len() {
         let Some(mut body) = module.funcs[index].body.take() else {
             continue;
         };
-        let noalias = noalias_params(module, FuncId::new(index));
+        noalias_params_into(module, FuncId::new(index), &mut noalias);
         if pass == Pass::Escape {
             body.resolve_aliases();
             escape::run_with_facts(module, &mut body, &escape_nc);
@@ -952,22 +958,25 @@ pub fn optimize_threads_marked_with_profile_and_facts(
         &facts.nounwind,
         cold_ref,
         &|module: &Module, func: FuncId, body: &mut Body, nounwind: &[bool]| {
-            let noalias = noalias_params(module, func);
-            enter(&module.func(func).name);
-            early(
-                module,
-                func,
-                body,
-                &mut Quiet,
-                &noalias,
-                resume,
-                nounwind,
-                ext_readonly,
-                ext_nocapture,
-                early_escape_ref,
-                cold_ref,
-                profile,
-            );
+            NOALIAS_SCRATCH.with(|cell| {
+                let mut noalias = cell.borrow_mut();
+                noalias_params_into(module, func, &mut noalias);
+                enter(&module.func(func).name);
+                early(
+                    module,
+                    func,
+                    body,
+                    &mut Quiet,
+                    &noalias,
+                    resume,
+                    nounwind,
+                    ext_readonly,
+                    ext_nocapture,
+                    early_escape_ref,
+                    cold_ref,
+                    profile,
+                );
+            });
         },
     );
     ipcp::run(module);
@@ -1013,6 +1022,7 @@ pub fn optimize_threads_marked_with_profile_and_facts(
         std::thread::scope(|scope| {
             for _ in 0..workers {
                 scope.spawn(|| {
+                    let mut noalias = Vec::new();
                     loop {
                         let pos = next_heavy.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         if pos >= heavy_end {
@@ -1021,7 +1031,7 @@ pub fn optimize_threads_marked_with_profile_and_facts(
                         let idx = work_slice[pos].0 as usize;
                         let body = unsafe { (&mut *cells_ref.0[idx].get()).as_mut().expect("defined body") };
                         let func = FuncId::new(idx);
-                        let noalias = noalias_params(shared, func);
+                        noalias_params_into(shared, func, &mut noalias);
                         enter(&shared.func(func).name);
                         late(
                             shared,
@@ -1054,7 +1064,7 @@ pub fn optimize_threads_marked_with_profile_and_facts(
                             let idx = idx_u32 as usize;
                             let body = unsafe { (&mut *cells_ref.0[idx].get()).as_mut().expect("defined body") };
                             let func = FuncId::new(idx);
-                            let noalias = noalias_params(shared, func);
+                            noalias_params_into(shared, func, &mut noalias);
                             enter(&shared.func(func).name);
                             late(
                                 shared,
@@ -1114,22 +1124,25 @@ pub fn optimize_observed_with_profile_and_facts(
         &facts.nounwind,
         &cold_funcs,
         &mut |module: &Module, func: FuncId, body: &mut Body, nounwind: &[bool]| {
-            let noalias = noalias_params(module, func);
-            enter(&module.func(func).name);
-            early(
-                module,
-                func,
-                body,
-                observer,
-                &noalias,
-                resume,
-                nounwind,
-                ext_readonly,
-                ext_nocapture,
-                &early_escape_nc,
-                &cold_funcs,
-                profile,
-            );
+            NOALIAS_SCRATCH.with(|cell| {
+                let mut noalias = cell.borrow_mut();
+                noalias_params_into(module, func, &mut noalias);
+                enter(&module.func(func).name);
+                early(
+                    module,
+                    func,
+                    body,
+                    observer,
+                    &noalias,
+                    resume,
+                    nounwind,
+                    ext_readonly,
+                    ext_nocapture,
+                    &early_escape_nc,
+                    &cold_funcs,
+                    profile,
+                );
+            });
         },
     );
     ipcp::run(module);
@@ -1139,11 +1152,12 @@ pub fn optimize_observed_with_profile_and_facts(
     let late_readonly = alias::compute_readonly_with_external(module, ext_readonly);
     let late_nocapture = alias::compute_nocapture_with_external(module, ext_nocapture);
     let late_escape_nc = escape::compute_escape_nocapture(module, ext_nocapture);
+    let mut noalias = Vec::new();
     for index in 0..module.funcs.len() {
         let Some(mut body) = module.funcs[index].body.take() else {
             continue;
         };
-        let noalias = noalias_params(module, FuncId::new(index));
+        noalias_params_into(module, FuncId::new(index), &mut noalias);
         enter(&module.funcs[index].name);
         late(
             module,

@@ -1,3 +1,5 @@
+use std::cell::RefCell;
+
 use crate::function::{MachFunction, MachInst, Operand, OperandKind};
 use crate::moves::{Location, Move, resolve_parallel};
 use crate::reg::{PREG_COUNT, PReg, PRegSet, REG_CLASSES, Reg, RegClass};
@@ -11,6 +13,7 @@ const PIN_WEIGHT_SAVED_MIN: u32 = 4;
 const USE_HINT_DISTANCE_MAX: u32 = 16;
 const LOCAL_REGISTERS_MIN: usize = 8;
 const LOCAL_REGISTERS_MARGIN: usize = 2;
+const LOCAL_SCRATCH_POOL_MAX_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Clone, Copy)]
 struct LocalVReg {
@@ -19,6 +22,7 @@ struct LocalVReg {
     slot: u32,
     weight: u32,
     use_blocks: [u32; 2],
+    epoch: u32,
     home: u8,
     pin: u8,
     dirty: bool,
@@ -31,16 +35,19 @@ impl LocalVReg {
         slot: NONE,
         weight: 0,
         use_blocks: [NONE; 2],
+        epoch: 0,
         home: HOME_NONE,
         pin: HOME_NONE,
         dirty: false,
     };
 }
 
-pub struct LocalAllocator {
+pub struct LocalScratch {
     operands: Vec<Operand>,
     starts: Vec<u32>,
     vregs: Vec<LocalVReg>,
+    vreg_epoch: u32,
+    global_vregs: Vec<u32>,
     occupant: [u32; PREG_COUNT],
     pending: Vec<PRegSet>,
     block_has_phys: Vec<bool>,
@@ -69,12 +76,14 @@ pub struct LocalAllocator {
     next_slot: u32,
 }
 
-impl Default for LocalAllocator {
-    fn default() -> LocalAllocator {
-        LocalAllocator {
+impl Default for LocalScratch {
+    fn default() -> LocalScratch {
+        LocalScratch {
             operands: Vec::new(),
             starts: Vec::new(),
             vregs: Vec::new(),
+            vreg_epoch: 0,
+            global_vregs: Vec::new(),
             occupant: [NONE; PREG_COUNT],
             pending: Vec::new(),
             block_has_phys: Vec::new(),
@@ -105,11 +114,69 @@ impl Default for LocalAllocator {
     }
 }
 
-impl LocalAllocator {
-    pub fn new() -> LocalAllocator {
-        LocalAllocator::default()
+impl LocalScratch {
+    pub fn new() -> LocalScratch {
+        LocalScratch::default()
     }
 
+    fn approx_bytes(&self) -> usize {
+        self.operands.capacity() * std::mem::size_of::<Operand>()
+            + self.starts.capacity() * std::mem::size_of::<u32>()
+            + self.vregs.capacity() * std::mem::size_of::<LocalVReg>()
+            + self.pending.capacity() * std::mem::size_of::<PRegSet>()
+    }
+}
+
+thread_local! {
+    static LOCAL_SCRATCH_POOL: RefCell<Option<Box<LocalScratch>>> = const { RefCell::new(None) };
+}
+
+pub struct LocalAllocator {
+    scratch: Option<Box<LocalScratch>>,
+}
+
+impl Default for LocalAllocator {
+    fn default() -> LocalAllocator {
+        LocalAllocator::new()
+    }
+}
+
+impl Drop for LocalAllocator {
+    fn drop(&mut self) {
+        if let Some(scratch) = self.scratch.take()
+            && scratch.approx_bytes() <= LOCAL_SCRATCH_POOL_MAX_BYTES
+        {
+            let _ = LOCAL_SCRATCH_POOL.try_with(|cell| {
+                let mut slot = cell.borrow_mut();
+                let replace = slot.as_ref().is_none_or(|cur| scratch.approx_bytes() > cur.approx_bytes());
+                if replace {
+                    *slot = Some(scratch);
+                }
+            });
+        }
+    }
+}
+
+impl LocalAllocator {
+    pub fn new() -> LocalAllocator {
+        let scratch = LOCAL_SCRATCH_POOL
+            .try_with(|cell| cell.borrow_mut().take())
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| Box::new(LocalScratch::new()));
+        LocalAllocator { scratch: Some(scratch) }
+    }
+
+    pub fn allocate<I: MachInst>(&mut self, func: &MachFunction<I>, env: &MachineEnv, out: &mut Allocation) {
+        self.scratch.as_mut().expect("local scratch present").allocate(func, env, out);
+    }
+
+    pub fn allocate_with_scratch<I: MachInst>(func: &MachFunction<I>, env: &MachineEnv, out: &mut Allocation, scratch: &mut LocalScratch) {
+        scratch.allocate(func, env, out);
+    }
+}
+
+impl LocalScratch {
     pub fn allocate<I: MachInst>(&mut self, func: &MachFunction<I>, env: &MachineEnv, out: &mut Allocation) {
         let mut cache_hit = true;
         for class in REG_CLASSES {
@@ -171,7 +238,9 @@ impl LocalAllocator {
         self.free_slots.clear();
         if self.any_global {
             self.choose_pins(func, env);
-            for v in &mut self.vregs {
+            for i in 0..self.global_vregs.len() {
+                let vreg = self.global_vregs[i] as usize;
+                let v = &mut self.vregs[vreg];
                 if v.block_of == BLOCK_MANY && v.pin == HOME_NONE {
                     v.slot = self.next_slot;
                     self.next_slot += 1;
@@ -219,14 +288,23 @@ impl LocalAllocator {
 
     #[inline(always)]
     fn note(&mut self, vreg: u32, block: u32, inst: u32, defines: bool, track_uses: bool) {
+        let epoch = self.vreg_epoch;
         let v = &mut self.vregs[vreg as usize];
+        if v.epoch != epoch {
+            *v = LocalVReg::EMPTY;
+            v.epoch = epoch;
+        }
         let seen = v.block_of;
         let next_block = if seen == NONE && !defines {
             self.any_global = true;
+            self.global_vregs.push(vreg);
             BLOCK_MANY
         } else if seen == NONE || seen == block {
             block
         } else {
+            if seen != BLOCK_MANY {
+                self.global_vregs.push(vreg);
+            }
             self.any_global = true;
             BLOCK_MANY
         };
@@ -261,9 +339,11 @@ impl LocalAllocator {
         }
         let weight_min = if self.calls { PIN_WEIGHT_SAVED_MIN } else { PIN_WEIGHT_MIN };
         self.ranked.clear();
-        for (vreg, v) in self.vregs.iter().enumerate() {
+        for &vreg_u32 in &self.global_vregs {
+            let vreg = vreg_u32 as usize;
+            let v = &self.vregs[vreg];
             if v.block_of == BLOCK_MANY && v.weight >= weight_min && func.vreg_classes[vreg] == class {
-                self.ranked.push((u32::MAX - v.weight, vreg as u32));
+                self.ranked.push((u32::MAX - v.weight, vreg_u32));
             }
         }
         if self.ranked.len() > limit.saturating_mul(2) {
@@ -295,7 +375,16 @@ impl LocalAllocator {
             self.starts.reserve(inst_count + 1);
         }
         let vregs = func.vreg_classes.len();
-        reset(&mut self.vregs, vregs, LocalVReg::EMPTY);
+        if self.vregs.len() < vregs {
+            self.vregs.resize(vregs, LocalVReg::EMPTY);
+        }
+        if self.vreg_epoch == u32::MAX {
+            self.vregs.fill(LocalVReg::EMPTY);
+            self.vreg_epoch = 0;
+        }
+        self.vreg_epoch += 1;
+        let epoch = self.vreg_epoch;
+        self.global_vregs.clear();
         reset(&mut self.block_has_phys, func.blocks.len(), false);
         let multi_block = func.blocks.len() > 1;
         if multi_block {
@@ -313,6 +402,13 @@ impl LocalAllocator {
             let index = index as u32;
             for param in func.block_params(index) {
                 let v = &mut self.vregs[param.index()];
+                if v.epoch != epoch {
+                    *v = LocalVReg::EMPTY;
+                    v.epoch = epoch;
+                }
+                if v.block_of != BLOCK_MANY {
+                    self.global_vregs.push(param.0);
+                }
                 v.block_of = BLOCK_MANY;
                 v.weight += 1;
                 self.any_global = true;

@@ -521,6 +521,7 @@ pub fn action_blobs(bytes: &[u8]) -> Option<Vec<Digest>> {
 
 pub fn check_reuse_args(args: &[String]) -> Vec<String> {
     let mut out = Vec::with_capacity(args.len());
+    let mut extern_names: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
     let mut index = 0usize;
     while index < args.len() {
         let arg = args[index].as_str();
@@ -573,16 +574,15 @@ pub fn check_reuse_args(args: &[String]) -> Vec<String> {
             continue;
         }
         if arg == "--extern" && index + 1 < args.len() {
-            out.push(args[index].clone());
             let spec = args[index + 1].as_str();
             let name = spec.split_once('=').map_or(spec, |(name, _)| name);
-            out.push(name.to_string());
+            extern_names.insert(name);
             index += 2;
             continue;
         }
         if let Some(spec) = arg.strip_prefix("--extern=") {
             let name = spec.split_once('=').map_or(spec, |(name, _)| name);
-            out.push(format!("--extern={name}"));
+            extern_names.insert(name);
             index += 1;
             continue;
         }
@@ -602,6 +602,10 @@ pub fn check_reuse_args(args: &[String]) -> Vec<String> {
         }
         out.push(args[index].clone());
         index += 1;
+    }
+    for name in extern_names {
+        out.push("--extern".to_string());
+        out.push(name.to_string());
     }
     out
 }

@@ -8295,7 +8295,6 @@ impl<'a> Cx<'a> {
                     }
                 }
             }
-            return Ok(false);
         }
         if kind == K::Alias {
             let assoc = self.world.tys.a(self_ty);
@@ -8547,6 +8546,50 @@ impl<'a> Cx<'a> {
         rc
     }
 
+    fn dyn_receiver_score(&mut self, xs: Ty, receiver: Ty) -> Option<usize> {
+        let xs_s = self.shallow(xs);
+        let recv_s = self.shallow(receiver);
+        let xk = self.world.tys.kind(xs_s);
+        let rk = self.world.tys.kind(recv_s);
+        let (dx, dr) = if xk == K::Dyn && rk == K::Dyn {
+            (xs_s, recv_s)
+        } else if (xk == K::Ref && rk == K::Ref) || (xk == K::RefMut && rk == K::RefMut) {
+            let xi = self.shallow(self.world.tys.inner(xs_s));
+            let ri = self.shallow(self.world.tys.inner(recv_s));
+            if self.world.tys.kind(xi) == K::Dyn && self.world.tys.kind(ri) == K::Dyn {
+                (xi, ri)
+            } else {
+                return None;
+            }
+        } else {
+            return None;
+        };
+        let da = self.world.tys.a(dx);
+        let db = self.world.tys.a(dr);
+        let (ta, args_a) = self.world.dyn_principal_trait(da)?;
+        let (tb, args_b) = self.world.dyn_principal_trait(db)?;
+        if ta != tb || args_a.len() != args_b.len() {
+            return None;
+        }
+        let pa = self.world.dyn_preds_of(da).map(|p| p.to_vec())?;
+        let pb = self.world.dyn_preds_of(db).map(|p| p.to_vec())?;
+        let mut auto_count = 0usize;
+        for (pkind, phash, _, _) in &pa {
+            if *pkind == 0 {
+                if !pb.iter().any(|(kb, hb, _, _)| kb == pkind && hb == phash) {
+                    return None;
+                }
+                auto_count += 1;
+            }
+        }
+        for (&a, &b) in args_a.iter().zip(args_b.iter()) {
+            if !self.unify(a, b) {
+                return None;
+            }
+        }
+        Some(auto_count)
+    }
+
     fn has_inherent_method(&mut self, s: Ty, name: u32) -> bool {
         let skind = self.world.tys.kind(s);
         if skind == K::Param || matches!(skind, K::Ref | K::RefMut) {
@@ -8633,30 +8676,55 @@ impl<'a> Cx<'a> {
                 1 => self.world.tys.reference(s, false),
                 _ => self.world.tys.reference(s, true),
             };
-            let mut picks: Vec<u32> = Vec::new();
+            let mut exact_picks: Vec<u32> = Vec::new();
+            let mut dyn_picks: Vec<(u32, usize)> = Vec::new();
             let mut probe_args = std::mem::take(&mut self.probe_args);
             for method in inherent {
                 let snapshot = self.snapshot();
                 self.fresh_args_into(*method, &mut probe_args)?;
-                let fits = match self.method_xs(*method, &probe_args) {
-                    Some(xs) => self.unify(xs, receiver),
-                    None => false,
+                let (exact, dyn_score) = match self.method_xs(*method, &probe_args) {
+                    Some(xs) => {
+                        if self.unify(xs, receiver) {
+                            (true, None)
+                        } else {
+                            (false, self.dyn_receiver_score(xs, receiver))
+                        }
+                    }
+                    None => (false, None),
                 };
                 self.rollback(snapshot);
-                if fits && !picks.contains(method) {
-                    picks.push(*method);
+                if exact {
+                    if !exact_picks.contains(method) {
+                        exact_picks.push(*method);
+                    }
+                } else if let Some(score) = dyn_score
+                    && !dyn_picks.iter().any(|&(m, _)| m == *method)
+                {
+                    dyn_picks.push((*method, score));
                 }
             }
             self.probe_args = probe_args;
-            if picks.len() > 1 {
+            if exact_picks.len() > 1 {
                 return unsupported("several applicable methods of that name", expr);
             }
-            if let Some(method) = picks.pop() {
+            let picked = if let Some(method) = exact_picks.pop() {
+                Some(method)
+            } else if !dyn_picks.is_empty() {
+                let max_score = dyn_picks.iter().map(|&(_, sc)| sc).max().unwrap_or(0);
+                let best: Vec<u32> = dyn_picks.into_iter().filter(|&(_, sc)| sc == max_score).map(|(m, _)| m).collect();
+                if best.len() > 1 {
+                    return unsupported("several applicable methods of that name", expr);
+                }
+                best.into_iter().next()
+            } else {
+                None
+            };
+            if let Some(method) = picked {
                 let generic = self.fresh_args(method)?;
                 let Some(xs) = self.method_xs(method, &generic) else {
                     return unsupported("method signature", expr);
                 };
-                if !self.unify(xs, receiver) {
+                if !self.unify(xs, receiver) && self.dyn_receiver_score(xs, receiver).is_none() {
                     return unsupported("method receiver", expr);
                 }
                 return Ok(Some((method, generic, mode)));
@@ -8721,22 +8789,50 @@ impl<'a> Cx<'a> {
                     {
                         filtered.push((ts_trait, ts_method, Some(vec![s])));
                     }
-                } else if skind == K::Dyn {
-                    if let Some((trait_def, args)) = self.world.dyn_principal_trait(self.world.tys.a(s))
-                        && let Some(method) = self.world.trait_method_sym(trait_def, name)
-                        && self.world.def_has_self[method as usize]
-                    {
-                        let mut prefix = Vec::with_capacity(args.len() + 1);
-                        prefix.push(s);
-                        prefix.extend(args);
-                        filtered.push((trait_def, method, Some(prefix)));
-                    }
                 } else {
+                    if skind == K::Dyn
+                        && let Some((trait_def, args)) = self.world.dyn_principal_trait(self.world.tys.a(s))
+                    {
+                        let mut base_prefix = Vec::with_capacity(args.len() + 1);
+                        base_prefix.push(s);
+                        base_prefix.extend(args);
+                        let mut dyn_traits = vec![(trait_def, base_prefix.clone())];
+                        for (super_def, super_prefix) in self.world.supertraits(trait_def, &base_prefix) {
+                            if !dyn_traits.iter().any(|(t, _)| *t == super_def) {
+                                dyn_traits.push((super_def, super_prefix));
+                            }
+                        }
+                        let display_def = self.world.path_def("core::fmt::Display");
+                        let to_string_sym = self.world.syms.intern("to_string");
+                        let mut has_display = false;
+                        for (td, prefix) in dyn_traits {
+                            if display_def == Some(td) {
+                                has_display = true;
+                            }
+                            if let Some(method) = self.world.trait_method_sym(td, name)
+                                && self.world.def_has_self[method as usize]
+                                && !filtered.iter().any(|&(t, m, _)| t == td && m == method)
+                            {
+                                filtered.push((td, method, Some(prefix)));
+                            }
+                        }
+                        if has_display
+                            && name == to_string_sym
+                            && let Some(ts_trait) = self.world.path_def("alloc::string::ToString")
+                            && let Some(ts_method) = self.world.trait_method_sym(ts_trait, name)
+                            && self.world.def_has_self[ts_method as usize]
+                            && !filtered.iter().any(|&(t, _, _)| t == ts_trait)
+                        {
+                            filtered.push((ts_trait, ts_method, Some(vec![s])));
+                        }
+                    }
                     let mod_idx = self.scope_trait_method_index();
                     if let Some(hits) = mod_idx.get(&name) {
                         filtered.reserve(hits.len());
                         for &(trait_def, method) in hits {
-                            filtered.push((trait_def, method, None));
+                            if !filtered.iter().any(|&(t, m, _)| t == trait_def && m == method) {
+                                filtered.push((trait_def, method, None));
+                            }
                         }
                     }
                     if !self.local_uses.is_empty() {

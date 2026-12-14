@@ -423,7 +423,6 @@ fn search_layout_recs(world: &mut World, ty: Ty, start: usize) -> Option<u32> {
     if !world.ty_all_hashed(ty) {
         return None;
     }
-    let kind = world.tys.kind(ty);
     if start == 0 {
         let key = world.ty_fp(ty)?;
         world.ensure_layout_index();
@@ -447,12 +446,17 @@ fn search_layout_recs(world: &mut World, ty: Ty, start: usize) -> Option<u32> {
         return None;
     }
     let rec_ids: Vec<u16> = world.ext.layout_recs[start..].to_vec();
+    search_layout_in_recs(world, ty, &rec_ids)
+}
+
+fn search_layout_in_recs(world: &mut World, ty: Ty, rec_ids: &[u16]) -> Option<u32> {
+    let kind = world.tys.kind(ty);
     match kind {
         K::Adt | K::Closure => {
             let def = world.tys.a(ty);
             let hash = *world.def_hash.get(&def)?;
             let want = if kind == K::Adt { schema::Ty::Adt } else { schema::Ty::Closure };
-            for rec_id in rec_ids {
+            for &rec_id in rec_ids {
                 let rec = world.ext.recs[rec_id as usize];
                 let Some(rec_def) = rec.find_def(hash) else {
                     continue;
@@ -477,7 +481,7 @@ fn search_layout_recs(world: &mut World, ty: Ty, start: usize) -> Option<u32> {
         }
         K::Tuple => {
             let want_len = world.tys.args_of(ty).len();
-            for rec_id in rec_ids {
+            for &rec_id in rec_ids {
                 let rec = world.ext.recs[rec_id as usize];
                 for row in 0..rec.rows(S::LayTy) {
                     let ty_id = rec.u32(S::LayTy, row);
@@ -499,7 +503,7 @@ fn search_layout_recs(world: &mut World, ty: Ty, start: usize) -> Option<u32> {
         }
         K::Array => {
             let want_len = world.tys.b(ty);
-            for rec_id in rec_ids {
+            for &rec_id in rec_ids {
                 let rec = world.ext.recs[rec_id as usize];
                 for row in 0..rec.rows(S::LayTy) {
                     let ty_id = rec.u32(S::LayTy, row);
@@ -528,7 +532,7 @@ fn search_layout_recs(world: &mut World, ty: Ty, start: usize) -> Option<u32> {
                 K::FnPtr => Some(schema::Ty::FnPtr),
                 _ => None,
             };
-            for rec_id in rec_ids {
+            for &rec_id in rec_ids {
                 let rec = world.ext.recs[rec_id as usize];
                 for row in 0..rec.rows(S::LayTy) {
                     let ty_id = rec.u32(S::LayTy, row);
@@ -553,6 +557,38 @@ fn search_layout_recs(world: &mut World, ty: Ty, start: usize) -> Option<u32> {
     }
 }
 
+fn search_foreign_nrx_layouts(world: &mut World, ty: Ty) -> Option<u32> {
+    if !world.ty_all_hashed(ty) {
+        return None;
+    }
+    let mut def_rec: Option<u16> = None;
+    if world.tys.kind(ty) == K::Adt {
+        let def = world.tys.a(ty);
+        if let Some(&(rec_id, _)) = world.ext.def_src.get(&def)
+            && world.ext.recs[rec_id as usize].rows(S::LayTy) > 0
+        {
+            def_rec = Some(rec_id);
+            if let Some(id) = search_layout_in_recs(world, ty, &[rec_id]) {
+                return Some(id);
+            }
+        }
+    }
+    let mut extra: Vec<u16> = Vec::new();
+    for (idx, rec) in world.ext.recs.iter().enumerate() {
+        let id = idx as u16;
+        if Some(id) == def_rec || rec.rows(S::LayTy) == 0 {
+            continue;
+        }
+        if !world.ext.layout_recs.contains(&id) {
+            extra.push(id);
+        }
+    }
+    if extra.is_empty() {
+        return None;
+    }
+    search_layout_in_recs(world, ty, &extra)
+}
+
 pub fn lookup_layout(world: &mut World, ty: Ty) -> Option<u32> {
     if let Some(id) = world.layout_id(ty) {
         return Some(id);
@@ -561,6 +597,9 @@ pub fn lookup_layout(world: &mut World, ty: Ty) -> Option<u32> {
         return None;
     }
     if let Some(id) = search_layout_recs(world, ty, 0) {
+        return Some(id);
+    }
+    if let Some(id) = search_foreign_nrx_layouts(world, ty) {
         return Some(id);
     }
     loop {

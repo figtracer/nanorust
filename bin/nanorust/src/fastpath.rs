@@ -1354,7 +1354,13 @@ fn collect_edited_idents(
         let mut matched_any = false;
         for line in text.lines() {
             let trimmed = line.trim_start();
-            if trimmed.starts_with("use ") || trimmed.starts_with("pub use ") || (trimmed.starts_with("pub(") && trimmed.contains(" use "))
+            if trimmed.starts_with("use ")
+                || trimmed.starts_with("pub use ")
+                || (trimmed.starts_with("pub(") && trimmed.contains(" use "))
+                || trimmed.contains("fn ")
+                || trimmed.contains("-> ")
+                || trimmed.starts_with("type ")
+                || trimmed.starts_with("pub type ")
             {
                 scan_idents_into(trimmed, &mut idents);
             }
@@ -2956,6 +2962,23 @@ impl<'a> DeltaCompileCtx<'a> {
         let splice = match full_table {
             Some(table) => compile_bodies_with_upstream(table, &mut DiskSources, target_cfg, upstream_shard_dirs, Some(only_sorted)),
             None => {
+                let need_macro_lib = !only_fn_names.is_empty()
+                    && changed_paths.iter().any(|cp| {
+                        let check =
+                            |text: &str| text.contains("macro_rules!") || text.contains("macro_use") || source_has_custom_macro_call(text);
+                        if let Some(sf) = parsed_cache.get(cp) {
+                            check(&sf.source)
+                        } else {
+                            fs::read_to_string(cp).is_ok_and(|s| check(&s))
+                        }
+                    });
+                let macro_lib = if need_macro_lib {
+                    build_local_macro_library(root_file, prefix_to_path, parsed_cache, edition)
+                } else {
+                    None
+                };
+                let macro_lib_ref = macro_lib.as_ref();
+                let cfg_pairs: Vec<(&str, Option<&str>)> = cfg_ref.iter().map(|(k, v)| (k.as_str(), v.as_deref())).collect();
                 let expand_sf = |sf: SourceFile| -> SourceFile {
                     if only_fn_names.is_empty()
                         || (!changed_paths.is_empty() && !changed_paths.contains(&sf.path))
@@ -2964,9 +2987,39 @@ impl<'a> DeltaCompileCtx<'a> {
                     {
                         return sf;
                     }
+                    let (src_in, file_in) =
+                        if sf.source.contains("macro_rules!") || macro_lib_ref.is_some_and(|lib| lib.any_invoked_in(&sf.source)) {
+                            let options = nanorust_syntax::expand::Options {
+                                edition,
+                                file_name: &sf.path,
+                                crate_name: "",
+                                cfg: &cfg_pairs,
+                                env: None,
+                                library: macro_lib_ref,
+                                read: None,
+                            };
+                            match nanorust_syntax::expand::expand_with(&sf.source, &options) {
+                                Ok(exp) => {
+                                    let expanded = if exp.source.contains("__nanorust_format_args__") {
+                                        exp.source.replace("__nanorust_format_args__", "format_args!")
+                                    } else {
+                                        exp.source
+                                    };
+                                    let mut parsed = nanorust_syntax::File::default();
+                                    if parsed.parse(&expanded, edition).is_none() {
+                                        (expanded, parsed)
+                                    } else {
+                                        (sf.source, sf.file)
+                                    }
+                                }
+                                _ => (sf.source, sf.file),
+                            }
+                        } else {
+                            (sf.source, sf.file)
+                        };
                     let (source, file) = nanorust_front::macros::expand_only_parsed(
-                        sf.source,
-                        sf.file,
+                        src_in,
+                        file_in,
                         &sf.path,
                         edition,
                         overflow_checks,
@@ -3129,12 +3182,149 @@ fn nrx_crate_prefix(path: &Path) -> Option<&str> {
     Some(name)
 }
 
+const LOCAL_MACRO_FILES_MAX: usize = 256;
+const LOCAL_MACRO_FILE_BYTES_MAX: u64 = 256 * 1024;
+
+fn is_builtin_macro_name(name: &str) -> bool {
+    matches!(
+        name,
+        "println"
+            | "eprintln"
+            | "print"
+            | "eprint"
+            | "format"
+            | "format_args"
+            | "write"
+            | "writeln"
+            | "vec"
+            | "assert"
+            | "assert_eq"
+            | "assert_ne"
+            | "debug_assert"
+            | "debug_assert_eq"
+            | "debug_assert_ne"
+            | "panic"
+            | "todo"
+            | "unimplemented"
+            | "unreachable"
+            | "matches"
+            | "dbg"
+            | "cfg"
+            | "concat"
+            | "stringify"
+            | "file"
+            | "line"
+            | "column"
+            | "module_path"
+            | "env"
+            | "option_env"
+            | "include"
+            | "include_str"
+            | "include_bytes"
+            | "compile_error"
+    )
+}
+
+fn source_has_custom_macro_call(source: &str) -> bool {
+    let bytes = source.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'!' && i > 0 {
+            let mut k = i;
+            while k > 0 && (bytes[k - 1].is_ascii_alphanumeric() || bytes[k - 1] == b'_') {
+                k -= 1;
+            }
+            if k < i
+                && (bytes[k].is_ascii_alphabetic() || bytes[k] == b'_')
+                && let Ok(name) = std::str::from_utf8(&bytes[k..i])
+                && !is_builtin_macro_name(name)
+            {
+                let mut j = i + 1;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && matches!(bytes[j], b'(' | b'[' | b'{') {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn build_local_macro_library(
+    root_file: &str,
+    prefix_to_path: &HashMap<String, String>,
+    parsed_cache: &HashMap<String, SourceFile>,
+    edition: Edition,
+) -> Option<nanorust_syntax::expand::Library> {
+    let norm_root = crate_table::normalize(root_file);
+    let root_dir = Path::new(&norm_root).parent().map(Path::to_path_buf);
+    let mut paths: BTreeSet<String> = BTreeSet::new();
+    paths.insert(norm_root);
+    for p in prefix_to_path.values() {
+        paths.insert(p.clone());
+    }
+    let mut lib = nanorust_syntax::expand::Library::default();
+    for path in paths.into_iter().take(LOCAL_MACRO_FILES_MAX) {
+        let owned: String;
+        let text: &str = if let Some(sf) = parsed_cache.get(&path) {
+            sf.source.as_str()
+        } else {
+            let Ok(meta) = fs::metadata(&path) else {
+                continue;
+            };
+            if meta.len() > LOCAL_MACRO_FILE_BYTES_MAX {
+                continue;
+            }
+            let Ok(s) = fs::read_to_string(&path) else {
+                continue;
+            };
+            owned = s;
+            owned.as_str()
+        };
+        if !text.contains("macro_rules!") {
+            continue;
+        }
+        let rel = root_dir
+            .as_deref()
+            .and_then(|dir| Path::new(&path).strip_prefix(dir).ok())
+            .and_then(|p| p.to_str())
+            .unwrap_or(&path);
+        let module = nanorust_syntax::expand::module_of(rel);
+        lib.add_crate_source_edition("crate", &module, text, edition);
+    }
+    (!lib.is_empty()).then_some(lib)
+}
+
+fn has_line_sensitive_tokens(source: &str) -> bool {
+    source.contains("line!")
+        || source.contains("column!")
+        || source.contains("dbg!")
+        || source.contains("Location::caller")
+        || source.contains("track_caller")
+        || source.contains("include!")
+        || source.contains("include_str!")
+        || source.contains("include_bytes!")
+}
+
 fn unsupported_needs_more_records(msg: &str) -> bool {
     msg.contains("did not lower")
         || msg.contains("layout")
         || msg.contains("unresolved")
         || msg.contains("unknown")
         || msg.contains("missing")
+        || msg.contains("not found")
+        || msg.contains("Deref")
+        || msg.contains("deref")
+        || msg.contains("trait")
+        || msg.contains("receiver")
+        || msg.contains("signature")
+        || msg.contains("field")
+        || msg.contains("callee")
+        || msg.contains("vtable")
+        || msg.contains("impl")
 }
 
 fn line_has_fn_decl(line: &str, needle: &str) -> bool {
@@ -3296,6 +3486,8 @@ fn path_is_under(path: &str, prefix: &str) -> bool {
 
 const DELTA_BASE_MARKER: &str = "nanorust-delta-base";
 const TIER1_PATCHED_MARKER: &str = "nanorust-tier1-patched";
+const TIER0_HINTS_FILE: &str = "nanorust-tier0-hints.txt";
+const TIER0_HINTS_MAX: usize = 16;
 
 fn session_lock_name(session_name: &std::ffi::OsStr) -> Option<String> {
     let name = session_name.to_str()?;
@@ -3657,9 +3849,57 @@ struct RustcDeltaCtx<'a> {
     all_dirty_len: usize,
     is_root_bin: bool,
     root_is_elf: bool,
+    only_fn_names: Option<&'a BTreeSet<&'a str>>,
     start: Instant,
     trace: bool,
     strict: bool,
+}
+
+fn sym_matches_fn_name(sym: &[u8], name: &str) -> bool {
+    let len_prefix = format!("{}{name}", name.len());
+    let needle = len_prefix.as_bytes();
+    let mut pos = 0usize;
+    while pos + needle.len() <= sym.len() {
+        if &sym[pos..pos + needle.len()] == needle {
+            let prev_digit = pos > 0 && sym[pos - 1].is_ascii_digit();
+            let after = pos + needle.len();
+            let next_ident = after < sym.len() && (sym[after].is_ascii_lowercase() || sym[after] == b'_');
+            if !prev_digit && !next_ident {
+                return true;
+            }
+        }
+        pos += 1;
+    }
+    false
+}
+
+fn filter_cgu_syms_by_fn_names(obj: &[u8], names: &BTreeSet<&str>) -> Option<HashSet<Vec<u8>>> {
+    let info = parse_elf64_sym_info(obj)?;
+    let symtab = &obj[info.symtab_off..info.symtab_off + info.symtab_size];
+    let strtab = &obj[info.strtab_off..info.strtab_off + info.strtab_size];
+    let sym_count = info.symtab_size / info.symtab_entsize;
+    let mut out = HashSet::new();
+    for idx in 1..sym_count {
+        let base = idx * info.symtab_entsize;
+        let shndx = read_u16_le(symtab, base + 6)?;
+        if shndx == 0 || shndx >= 0xff00 {
+            continue;
+        }
+        let st_info = symtab[base + 4];
+        let st_type = st_info & 0x0f;
+        let st_size = read_u64_le(symtab, base + 16)?;
+        if st_type != 2 && st_size == 0 {
+            continue;
+        }
+        let st_name = read_u32_le(symtab, base)? as usize;
+        let Some(sym_name) = cstr_at(strtab, st_name) else {
+            continue;
+        };
+        if !sym_name.is_empty() && names.iter().any(|n| sym_matches_fn_name(sym_name, n)) {
+            out.insert(sym_name.to_vec());
+        }
+    }
+    Some(out)
 }
 
 fn try_rustc_delta_live_patch(
@@ -3678,6 +3918,7 @@ fn try_rustc_delta_live_patch(
         all_dirty_len,
         is_root_bin,
         root_is_elf,
+        only_fn_names,
         start,
         trace,
         strict,
@@ -3806,6 +4047,7 @@ fn try_rustc_delta_live_patch(
     let mut delta_objs: Vec<Vec<u8>> = Vec::new();
     let mut only_per_obj: Vec<Option<HashSet<Vec<u8>>>> = Vec::new();
     let mut old_globals_per_obj: Vec<Option<HashSet<Vec<u8>>>> = Vec::new();
+    let mut included_names: HashSet<std::ffi::OsString> = HashSet::new();
     for (name, path, had_old) in candidate_paths {
         let Ok(bytes) = fs::read(&path) else {
             return None;
@@ -3833,9 +4075,13 @@ fn try_rustc_delta_live_patch(
                 } else {
                     None
                 };
+                let undiff_only = only_fn_names
+                    .filter(|names| !names.is_empty())
+                    .and_then(|names| filter_cgu_syms_by_fn_names(&bytes, names));
                 delta_objs.push(bytes);
-                only_per_obj.push(None);
+                only_per_obj.push(undiff_only);
                 old_globals_per_obj.push(og);
+                included_names.insert(name.clone());
                 if delta_objs.len() > RUSTC_DELTA_CHANGED_OBJS_MAX {
                     return None;
                 }
@@ -3855,7 +4101,15 @@ fn try_rustc_delta_live_patch(
             } else {
                 None
             };
-            (if changed_funcs.is_empty() { None } else { Some(changed_funcs) }, og)
+            let filtered_funcs = if let Some(names) = only_fn_names.filter(|n| !n.is_empty()) {
+                changed_funcs
+                    .into_iter()
+                    .filter(|sym| names.iter().any(|n| sym_matches_fn_name(sym, n)))
+                    .collect()
+            } else {
+                changed_funcs
+            };
+            (Some(filtered_funcs), og)
         } else {
             if !syntax_verified {
                 if trace {
@@ -3863,11 +4117,15 @@ fn try_rustc_delta_live_patch(
                 }
                 return None;
             }
-            (None, None)
+            let new_only = only_fn_names
+                .filter(|names| !names.is_empty())
+                .and_then(|names| filter_cgu_syms_by_fn_names(&bytes, names));
+            (new_only, None)
         };
         delta_objs.push(bytes);
         only_per_obj.push(only_syms);
         old_globals_per_obj.push(old_globals);
+        included_names.insert(name.clone());
         if delta_objs.len() > RUSTC_DELTA_CHANGED_OBJS_MAX {
             if trace {
                 eprintln!("nanorust-fastpath: rustc-delta declined crate={crate_name}: >{RUSTC_DELTA_CHANGED_OBJS_MAX} changed objs");
@@ -3918,11 +4176,18 @@ fn try_rustc_delta_live_patch(
             !is_root_bin,
         ));
     }
+    let orig_delta_len = delta_objs.len();
     let target_states: Vec<(&Path, &str)> = bin_targets
         .iter()
         .map(|bt| (Path::new(bt.state_path.as_str()), bt.image_path.as_str()))
         .collect();
-    let mut prepared_targets = match elf_patch::validate_rustc_delta_objects(&delta_objs, &only_per_obj, &target_states) {
+    let mut prepared_targets = match elf_patch::validate_rustc_delta_objects(
+        &mut delta_objs,
+        &mut only_per_obj,
+        &session_dir_new,
+        &included_names,
+        &target_states,
+    ) {
         Ok(prepared) => prepared,
         Err(err) => {
             if trace {
@@ -3937,141 +4202,150 @@ fn try_rustc_delta_live_patch(
     let mut total_arch_symbols = 0usize;
     let mut total_bytes = 0usize;
     let mut patched_set: HashSet<PathBuf> = HashSet::new();
-    for (delta_idx, ((delta_obj, only_syms), old_globals_opt)) in delta_objs
+    let delta_inputs: Vec<elf_patch::DeltaInput<'_>> = delta_objs
         .iter()
         .zip(only_per_obj.iter())
-        .zip(old_globals_per_obj.iter())
-        .enumerate()
-    {
-        let only_ref = only_syms.as_ref();
-        let old_globals_ref = old_globals_opt.as_ref();
-        let arch_delta_owned: Option<Vec<u8>> = if !archive_targets.is_empty()
-            && let Some(only_set) = only_ref
-            && collect_elf64_defined_globals(delta_obj).is_none_or(|g| g.is_empty())
-        {
-            let mut cloned = delta_obj.clone();
-            match promote_elf64_locals_to_global(&mut cloned, only_set) {
-                Ok(n) if n > 0 => Some(cloned),
-                _ => None,
-            }
-        } else {
-            None
-        };
-        let arch_delta_ref: &[u8] = arch_delta_owned.as_deref().unwrap_or(delta_obj.as_slice());
-        let reuse_state_map = delta_idx == 0;
-        let (bin_results, arch_res) = std::thread::scope(|scope| {
-            let arch_h = (!archive_targets.is_empty())
-                .then(|| scope.spawn(|| patch_archive_targets_cgu(arch_delta_ref, archive_targets, Some(crate_name), old_globals_ref)));
-            let bin_out: Vec<Result<(usize, usize, usize), String>> = if bin_targets.len() <= 1 {
-                bin_targets
-                    .iter()
-                    .zip(prepared_targets.iter_mut())
-                    .enumerate()
-                    .map(|(pos, (bt, prep))| {
-                        let extra_refs: Vec<&Path> = bt.uplifts.iter().map(PathBuf::as_path).collect();
-                        elf_patch::patch_binary_with_prepared(
-                            prep,
-                            reuse_state_map,
-                            (&bt.state_path, &bt.image_path),
-                            &elf_patch::PatchOptions {
-                                delta_object: delta_obj,
-                                binary: &bt.bin_out,
-                                extra_copies: &extra_refs,
-                                require_all_symbols: require_all,
-                                skip_v0_scan: true,
-                                only_symbols: only_ref,
-                            },
-                        )
-                        .map(|r| (pos, r.patched_symbols, r.bytes_written))
-                    })
-                    .collect()
-            } else {
-                let workers = crate::noop::max_workers().min(bin_targets.len());
-                let next = std::sync::atomic::AtomicUsize::new(0);
-                let prep_slots: Vec<std::sync::Mutex<&mut _>> = prepared_targets.iter_mut().map(std::sync::Mutex::new).collect();
-                type PreparedPatchOutcome = Result<(usize, usize, usize), String>;
-                let mut ordered: Vec<Option<PreparedPatchOutcome>> = (0..bin_targets.len()).map(|_| None).collect();
-                let mut panicked = false;
-                std::thread::scope(|inner| {
-                    let mut handles = Vec::with_capacity(workers);
-                    for _ in 0..workers {
-                        let (next_ref, prep_ref) = (&next, &prep_slots);
-                        handles.push(inner.spawn(move || {
-                            let mut part = Vec::new();
-                            loop {
-                                let pos = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                let Some(bt) = bin_targets.get(pos) else {
-                                    return part;
-                                };
-                                let mut prep = prep_ref[pos].lock().expect("unique prepared target slot");
-                                let extra_refs: Vec<&Path> = bt.uplifts.iter().map(PathBuf::as_path).collect();
-                                let r = elf_patch::patch_binary_with_prepared(
-                                    *prep,
-                                    reuse_state_map,
-                                    (&bt.state_path, &bt.image_path),
-                                    &elf_patch::PatchOptions {
-                                        delta_object: delta_obj,
-                                        binary: &bt.bin_out,
-                                        extra_copies: &extra_refs,
-                                        require_all_symbols: require_all,
-                                        skip_v0_scan: true,
-                                        only_symbols: only_ref,
-                                    },
-                                )
-                                .map(|rep| (pos, rep.patched_symbols, rep.bytes_written));
-                                part.push((pos, r));
-                            }
-                        }));
-                    }
-                    for h in handles {
-                        match h.join() {
-                            Ok(part) => {
-                                for (pos, r) in part {
-                                    ordered[pos] = Some(r);
-                                }
-                            }
-                            Err(_) => {
-                                panicked = true;
-                            }
+        .map(|(obj, only)| (obj.as_slice(), only.as_ref()))
+        .collect();
+    let (bin_results, arch_results) = std::thread::scope(|scope| {
+        let arch_h = (!archive_targets.is_empty()).then(|| {
+            let arch_objs = &delta_objs[..orig_delta_len];
+            let arch_only = &only_per_obj[..orig_delta_len];
+            let arch_old_globals = &old_globals_per_obj[..orig_delta_len];
+            scope.spawn(move || {
+                type ArchivePatchItem = Result<(usize, usize, Vec<PathBuf>), String>;
+                let mut out: Vec<ArchivePatchItem> = Vec::with_capacity(orig_delta_len);
+                for ((delta_obj, only_syms), old_globals_opt) in arch_objs.iter().zip(arch_only.iter()).zip(arch_old_globals.iter()) {
+                    let only_ref = only_syms.as_ref();
+                    let old_globals_ref = old_globals_opt.as_ref();
+                    let arch_delta_owned: Option<Vec<u8>> = if let Some(only_set) = only_ref
+                        && collect_elf64_defined_globals(delta_obj).is_none_or(|g| g.is_empty())
+                    {
+                        let mut cloned = delta_obj.clone();
+                        match promote_elf64_locals_to_global(&mut cloned, only_set) {
+                            Ok(n) if n > 0 => Some(cloned),
+                            _ => None,
                         }
-                    }
-                });
-                let mut merged = Vec::with_capacity(bin_targets.len());
-                for slot in ordered {
-                    if let Some(r) = slot {
-                        merged.push(r);
-                    } else if panicked {
-                        merged.push(Err("binary patch thread panicked".to_string()));
-                    }
+                    } else {
+                        None
+                    };
+                    let arch_delta_ref: &[u8] = arch_delta_owned.as_deref().unwrap_or(delta_obj.as_slice());
+                    out.push(patch_archive_targets_cgu(
+                        arch_delta_ref,
+                        archive_targets,
+                        Some(crate_name),
+                        old_globals_ref,
+                    ));
                 }
-                merged
-            };
-            let arch_out = arch_h.map(|h| h.join().unwrap_or_else(|_| Err("archive patch panicked".to_string())));
-            (bin_out, arch_out)
+                out
+            })
         });
-        for res in bin_results {
-            match res {
-                Ok((pos, syms, bytes)) => {
-                    total_bin_symbols += syms;
-                    total_bytes += bytes;
-                    if syms > 0 {
-                        let bt = &bin_targets[pos];
-                        patched_set.insert(bt.bin_out.clone());
-                        for u in &bt.uplifts {
-                            patched_set.insert(u.clone());
+        let delta_inputs_ref = &delta_inputs;
+        let bin_out: Vec<Result<(usize, usize, usize), String>> = if bin_targets.len() <= 1 {
+            bin_targets
+                .iter()
+                .zip(prepared_targets.iter_mut())
+                .enumerate()
+                .map(|(pos, (bt, prep))| {
+                    let extra_refs: Vec<&Path> = bt.uplifts.iter().map(PathBuf::as_path).collect();
+                    elf_patch::patch_binary_multi_with_prepared(
+                        prep,
+                        true,
+                        (&bt.state_path, &bt.image_path),
+                        delta_inputs_ref,
+                        &bt.bin_out,
+                        &extra_refs,
+                        require_all,
+                        true,
+                    )
+                    .map(|r| (pos, r.patched_symbols, r.bytes_written))
+                })
+                .collect()
+        } else {
+            let workers = crate::noop::max_workers().min(bin_targets.len());
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let prep_slots: Vec<std::sync::Mutex<&mut _>> = prepared_targets.iter_mut().map(std::sync::Mutex::new).collect();
+            type PreparedPatchOutcome = Result<(usize, usize, usize), String>;
+            let mut ordered: Vec<Option<PreparedPatchOutcome>> = (0..bin_targets.len()).map(|_| None).collect();
+            let mut panicked = false;
+            std::thread::scope(|inner| {
+                let mut handles = Vec::with_capacity(workers);
+                for _ in 0..workers {
+                    let (next_ref, prep_ref) = (&next, &prep_slots);
+                    handles.push(inner.spawn(move || {
+                        let mut part = Vec::new();
+                        loop {
+                            let pos = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(bt) = bin_targets.get(pos) else {
+                                return part;
+                            };
+                            let mut prep = prep_ref[pos].lock().expect("unique prepared target slot");
+                            let extra_refs: Vec<&Path> = bt.uplifts.iter().map(PathBuf::as_path).collect();
+                            let r = elf_patch::patch_binary_multi_with_prepared(
+                                *prep,
+                                true,
+                                (&bt.state_path, &bt.image_path),
+                                delta_inputs_ref,
+                                &bt.bin_out,
+                                &extra_refs,
+                                require_all,
+                                true,
+                            )
+                            .map(|rep| (pos, rep.patched_symbols, rep.bytes_written));
+                            part.push((pos, r));
+                        }
+                    }));
+                }
+                for h in handles {
+                    match h.join() {
+                        Ok(part) => {
+                            for (pos, r) in part {
+                                ordered[pos] = Some(r);
+                            }
+                        }
+                        Err(_) => {
+                            panicked = true;
                         }
                     }
                 }
-                Err(err) => {
-                    stages.patch_us += patch_t0.elapsed().as_micros();
-                    if trace {
-                        eprintln!("nanorust-fastpath: rustc-delta bin patch err crate={crate_name}: {err}");
-                    }
-                    return None;
+            });
+            let mut merged = Vec::with_capacity(bin_targets.len());
+            for slot in ordered {
+                if let Some(r) = slot {
+                    merged.push(r);
+                } else if panicked {
+                    merged.push(Err("binary patch thread panicked".to_string()));
                 }
+            }
+            merged
+        };
+        let arch_out = arch_h.map(|h| h.join().unwrap_or_else(|_| vec![Err("archive patch panicked".to_string())]));
+        (bin_out, arch_out)
+    });
+    for res in bin_results {
+        match res {
+            Ok((pos, syms, bytes)) => {
+                total_bin_symbols += syms;
+                total_bytes += bytes;
+                if syms > 0 {
+                    let bt = &bin_targets[pos];
+                    patched_set.insert(bt.bin_out.clone());
+                    for u in &bt.uplifts {
+                        patched_set.insert(u.clone());
+                    }
+                }
+            }
+            Err(err) => {
+                stages.patch_us += patch_t0.elapsed().as_micros();
+                if trace {
+                    eprintln!("nanorust-fastpath: rustc-delta bin patch err crate={crate_name}: {err}");
+                }
+                return None;
             }
         }
-        if let Some(arch) = arch_res {
+    }
+    if let Some(arch_list) = arch_results {
+        for arch in arch_list {
             match arch {
                 Ok((syms, bytes, paths)) => {
                     total_arch_symbols += syms;
@@ -4442,6 +4716,7 @@ fn try_live_patch_root(
                         all_dirty_len: all_dirty.len(),
                         is_root_bin,
                         root_is_elf,
+                        only_fn_names: None,
                         start,
                         trace,
                         strict,
@@ -4472,6 +4747,7 @@ fn try_live_patch_root(
 
     enum FastDiff {
         BodyOnly(HashSet<String>, Vec<u8>, HashMap<String, SourceFile>, bool, bool),
+        Neutral(Vec<u8>),
         NotBodyOnly,
         Fallback,
     }
@@ -4572,6 +4848,8 @@ fn try_live_patch_root(
         let mut parsed_cache: HashMap<String, SourceFile> = HashMap::new();
         let mut all_cfg_off = true;
         let mut rlib_safe = true;
+        let mut any_pos_changed = false;
+        let mut any_line_sensitive = false;
         for (fi, path) in changed_fis {
             let Ok(bytes) = fs::read(&path) else {
                 return FastDiff::Fallback;
@@ -4637,6 +4915,10 @@ fn try_live_patch_root(
                 }
                 if old_e.anchor != anchor {
                     anchor_moved[item_idx] = true;
+                    any_pos_changed = true;
+                }
+                if old_e.layout != layout {
+                    any_pos_changed = true;
                 }
                 if old_e.body != body {
                     if old_e.key.ends_with(crate_table::FILE_KEY) {
@@ -4699,9 +4981,15 @@ fn try_live_patch_root(
                     all_cfg_off = false;
                 }
             }
+            if !any_line_sensitive && has_line_sensitive_tokens(&sf.source) {
+                any_line_sensitive = true;
+            }
             parsed_cache.insert(path, sf);
         }
         if only.is_empty() {
+            if !any_pos_changed || (!strict && !any_line_sensitive) {
+                return FastDiff::Neutral(new_syntax);
+            }
             return FastDiff::NotBodyOnly;
         }
         FastDiff::BodyOnly(only, new_syntax, parsed_cache, all_cfg_off, rlib_safe)
@@ -4709,6 +4997,25 @@ fn try_live_patch_root(
 
     let (only, new_syntax, mut parsed_cache, full_table, all_cfg_off, rlib_safe) = match fast_diff {
         FastDiff::BodyOnly(only, new_syntax, cache, cfg_off_only, rlib_ok) => (only, new_syntax, cache, None, cfg_off_only, rlib_ok),
+        FastDiff::Neutral(new_syntax) => {
+            stages.diff_us = diff_t0.elapsed().as_micros();
+            let _ = crate::store::write_atomic(&syntax_path, &new_syntax, 0o644);
+            let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+            if trace {
+                stages.emit(start.elapsed().as_micros());
+                eprintln!("nanorust-fastpath: neutral no-op ({elapsed_ms:.1} ms)");
+            }
+            return Some((
+                LivePatchReport {
+                    units: all_dirty.len(),
+                    symbols: 0,
+                    bytes: 0,
+                    elapsed_ms,
+                    patched_paths: Vec::new(),
+                },
+                false,
+            ));
+        }
         FastDiff::NotBodyOnly => {
             if trace {
                 eprintln!(
@@ -4763,6 +5070,31 @@ fn try_live_patch_root(
                 }
             }
             if only.is_empty() {
+                let pos_changed = diff_changes.iter().any(|(_, c)| matches!(c, Change::Moved | Change::Layout));
+                let line_sensitive = pos_changed
+                    && changes.iter().any(|path| {
+                        let norm = crate_table::normalize(&resolve_path(path, &root_unit.cwd));
+                        fs::read_to_string(&norm).is_ok_and(|s| has_line_sensitive_tokens(&s))
+                    });
+                if !pos_changed || (!strict && !line_sensitive) {
+                    stages.diff_us = diff_t0.elapsed().as_micros();
+                    let _ = crate::store::write_atomic(&syntax_path, &new_syntax, 0o644);
+                    let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+                    if trace {
+                        stages.emit(start.elapsed().as_micros());
+                        eprintln!("nanorust-fastpath: neutral no-op ({elapsed_ms:.1} ms)");
+                    }
+                    return Some((
+                        LivePatchReport {
+                            units: all_dirty.len(),
+                            symbols: 0,
+                            bytes: 0,
+                            elapsed_ms,
+                            patched_paths: Vec::new(),
+                        },
+                        false,
+                    ));
+                }
                 return None;
             }
             let mut fb_cache: HashMap<String, SourceFile> = HashMap::new();
@@ -4966,6 +5298,7 @@ fn try_live_patch_root(
                 all_dirty_len: all_dirty.len(),
                 is_root_bin,
                 root_is_elf,
+                only_fn_names: None,
                 start,
                 trace,
                 strict,
@@ -4985,6 +5318,47 @@ fn try_live_patch_root(
     let local_krate = local_meta.krate().to_string();
     let local_stable = local_meta.stable_crate_id();
     let only_names = extract_only_fn_names(&only);
+    let prefix_to_path = build_prefix_to_path(&old_rec, &root_unit.cwd);
+    if full_table.is_none()
+        && !only_names.is_empty()
+        && changes.iter().any(|path| {
+            let norm = crate_table::normalize(&resolve_path(path, &root_unit.cwd));
+            parsed_cache.get(&norm).is_some_and(|sf| {
+                sf.source.contains("macro_rules!") || sf.source.contains("macro_use") || source_has_custom_macro_call(&sf.source)
+            })
+        })
+        && let Some(macro_lib) = build_local_macro_library(&root_file, &prefix_to_path, &parsed_cache, edition)
+    {
+        let cfg_pairs: Vec<(&str, Option<&str>)> = cfg.iter().map(|(k, v)| (k.as_str(), v.as_deref())).collect();
+        for path in changes {
+            let norm = crate_table::normalize(&resolve_path(path, &root_unit.cwd));
+            if let Some(sf) = parsed_cache.get_mut(&norm)
+                && (sf.source.contains("macro_rules!") || macro_lib.any_invoked_in(&sf.source))
+            {
+                let options = nanorust_syntax::expand::Options {
+                    edition,
+                    file_name: &sf.path,
+                    crate_name: "",
+                    cfg: &cfg_pairs,
+                    env: None,
+                    library: Some(&macro_lib),
+                    read: None,
+                };
+                if let Ok(exp) = nanorust_syntax::expand::expand_with(&sf.source, &options) {
+                    let expanded = if exp.source.contains("__nanorust_format_args__") {
+                        exp.source.replace("__nanorust_format_args__", "format_args!")
+                    } else {
+                        exp.source
+                    };
+                    let mut parsed = nanorust_syntax::File::default();
+                    if parsed.parse(&expanded, edition).is_none() {
+                        sf.source = expanded;
+                        sf.file = parsed;
+                    }
+                }
+            }
+        }
+    }
     let mut only_hashes: Vec<u64> = only_names.iter().map(|n| fnv1a_bytes(n.as_bytes())).collect();
     only_hashes.sort_unstable();
     only_hashes.dedup();
@@ -5015,7 +5389,15 @@ fn try_live_patch_root(
     }
     std_tags.sort_unstable();
     std_tags.dedup();
-    let file_idents = collect_edited_idents(changes, &parsed_cache, &only_names);
+    let mut file_idents = collect_edited_idents(changes, &parsed_cache, &only_names);
+    if let Ok(hints_txt) = fs::read_to_string(session_dir.join(TIER0_HINTS_FILE)) {
+        for line in hints_txt.lines().take(TIER0_HINTS_MAX) {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                file_idents.insert(trimmed.to_string());
+            }
+        }
+    }
 
     let norm_root_path = crate_table::normalize(&root_file);
     let files_to_preparse: Vec<String> = if full_table.is_none() && old_rec.file_count() <= 1024 {
@@ -5333,7 +5715,6 @@ fn try_live_patch_root(
     let mut total_symbols = 0usize;
     let mut total_bytes = 0usize;
     let mut patched_paths: Vec<PathBuf> = Vec::new();
-    let prefix_to_path = build_prefix_to_path(&old_rec, &root_unit.cwd);
     let upstream_query = UpstreamQuery {
         pending_lookups: &pending_upstream,
         direct_externs: &direct_extern_set,
@@ -5368,6 +5749,7 @@ fn try_live_patch_root(
         all_dirty_len: all_dirty.len(),
         is_root_bin,
         root_is_elf,
+        only_fn_names: Some(&only_names),
         start,
         trace,
         strict,
@@ -5471,7 +5853,116 @@ fn try_live_patch_root(
         }
         let pruned_was_smaller = shards_pruned || !all_deps_loaded || deps_static.len() < all_deps_static.len();
         let local_pruned_any = local_shards_pruned || nrx_tier0_pruned || !all_deps_loaded || !is_root_bin;
-        let mut res = delta_ctx.compile(&mut parsed_cache, deps_static, fast_upstream_dirs, false);
+        let mut res = delta_ctx.compile(&mut parsed_cache, deps_static.clone(), fast_upstream_dirs, false);
+        if let DeltaResult::MissingCallee(ref missing_msgs) = res
+            && nrx_tier0_pruned
+            && !all_deps_loaded
+            && !missing_msgs.is_empty()
+        {
+            let (_, hint_hashes) = extract_missing_callee_hints(missing_msgs);
+            let mut msg_idents: HashSet<String> = HashSet::new();
+            for msg in missing_msgs {
+                let target = msg.split_once("dependencies: ").map_or(msg.as_str(), |(_, r)| r);
+                scan_idents_into(target, &mut msg_idents);
+            }
+            let mut needles: Vec<&[u8]> = msg_idents
+                .iter()
+                .filter(|s| s.len() >= 6 && s.as_bytes()[0].is_ascii_uppercase() && !is_common_std_type(s.as_bytes()))
+                .map(String::as_bytes)
+                .collect();
+            needles.sort_unstable();
+            needles.dedup();
+            let mut targeted_deps = deps_static.clone();
+            let mut targeted_crates = seen_crates.clone();
+            let before_len = targeted_deps.len();
+            if local_shards_pruned && !hint_hashes.is_empty() {
+                let (extra_local, _, _, _) =
+                    map_shards_pruned_ex(&session_dir, &hint_hashes, &hint_hashes, &hint_hashes, LOCAL_SHARD_SEED_FANOUT_MAX);
+                let existing_ptrs: HashSet<usize> = targeted_deps.iter().map(|b| b.as_ptr() as usize).collect();
+                for sh in extra_local {
+                    if !existing_ptrs.contains(&(sh.as_ptr() as usize)) {
+                        targeted_deps.push(sh);
+                    }
+                }
+            }
+            if !needles.is_empty() {
+                let primary = needles.iter().max_by_key(|n| n.len()).copied().unwrap_or(needles[0]);
+                let mut matched_all: Vec<(u64, &'static [u8])> = Vec::new();
+                let mut matched_any: Vec<(u64, &'static [u8])> = Vec::new();
+                for path in &nrx_paths {
+                    if let Some(buf) = map_file(path)
+                        && let Ok(rec) = nanorust_export::Record::open(buf)
+                        && !targeted_crates.contains(&rec.stable_crate_id())
+                    {
+                        let id = rec.stable_crate_id();
+                        let contains_bytes = |hay: &[u8], needle: &[u8]| -> bool {
+                            let Some((&first, rest)) = needle.split_first() else {
+                                return true;
+                            };
+                            let mut pos = 0usize;
+                            while pos + needle.len() <= hay.len() {
+                                let Some(rel) = hay[pos..hay.len() - rest.len()].iter().position(|&b| b == first) else {
+                                    return false;
+                                };
+                                let at = pos + rel;
+                                if &hay[at + 1..at + needle.len()] == rest {
+                                    return true;
+                                }
+                                pos = at + 1;
+                            }
+                            false
+                        };
+                        if contains_bytes(buf, primary) {
+                            if needles.iter().all(|n| *n == primary || contains_bytes(buf, n)) {
+                                matched_all.push((id, buf));
+                            } else {
+                                matched_any.push((id, buf));
+                            }
+                        }
+                    }
+                }
+                let picks = if !matched_all.is_empty() { matched_all } else { matched_any };
+                let mut picked_names: BTreeSet<String> = BTreeSet::new();
+                for (id, buf) in picks {
+                    if targeted_crates.insert(id) {
+                        if let Ok(rec) = nanorust_export::Record::open(buf) {
+                            picked_names.insert(rec.krate().to_string());
+                        }
+                        targeted_deps.push(buf);
+                    }
+                }
+                let up = resolve_upstream_bounded(&upstream_query, missing_msgs, inc_cache);
+                targeted_deps.extend(up.shards.iter().copied());
+                if targeted_deps.len() > before_len {
+                    res = delta_ctx.compile(&mut parsed_cache, targeted_deps, up.fallback_dirs, false);
+                    if matches!(res, DeltaResult::Compiled(_, _)) && !picked_names.is_empty() {
+                        let hints_path = session_dir.join(TIER0_HINTS_FILE);
+                        let mut merged: BTreeSet<String> = fs::read_to_string(&hints_path)
+                            .ok()
+                            .map(|s| s.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect())
+                            .unwrap_or_default();
+                        merged.extend(picked_names);
+                        let body: String = merged
+                            .into_iter()
+                            .take(TIER0_HINTS_MAX)
+                            .map(|s| {
+                                format!(
+                                    "{s}
+"
+                                )
+                            })
+                            .collect();
+                        let _ = crate::store::write_atomic(&hints_path, body.as_bytes(), 0o644);
+                    }
+                }
+            } else {
+                let up = resolve_upstream_bounded(&upstream_query, missing_msgs, inc_cache);
+                targeted_deps.extend(up.shards.iter().copied());
+                if targeted_deps.len() > before_len {
+                    res = delta_ctx.compile(&mut parsed_cache, targeted_deps, up.fallback_dirs, false);
+                }
+            }
+        }
         let retry_missing = match &res {
             DeltaResult::MissingCallee(msgs) if pruned_was_smaller => Some(msgs.clone()),
             DeltaResult::Failed(_) | DeltaResult::HardRefused(_) if local_pruned_any => Some(Vec::new()),
@@ -10065,63 +10556,22 @@ mod elf_patch {
         Some((changed_funcs, data_changed))
     }
 
-    fn reachable_sections_from(obj: &ElfObj<'_>, filter: &HashSet<Vec<u8>>) -> Vec<bool> {
-        let mut rela_for_sec: Vec<Vec<usize>> = vec![Vec::new(); obj.sections.len()];
-        for (ridx, sec) in obj.sections.iter().enumerate() {
-            if sec.kind == SHT_RELA && (sec.info as usize) < obj.sections.len() {
-                rela_for_sec[sec.info as usize].push(ridx);
-            }
-        }
-        let mut live = vec![false; obj.sections.len()];
-        let mut queue: Vec<usize> = Vec::new();
-        for sym in &obj.symbols {
-            if sym.shndx != SHN_UNDEF && sym.shndx != SHN_ABS && filter.contains(sym.name) {
-                let sidx = sym.shndx as usize;
-                if sidx < live.len() && !live[sidx] {
-                    live[sidx] = true;
-                    queue.push(sidx);
-                }
-            }
-        }
-        while let Some(cur) = queue.pop() {
-            for &ridx in &rela_for_sec[cur] {
-                let rela_sec = &obj.sections[ridx];
-                let es = (rela_sec.entsize as usize).max(24);
-                let count = rela_sec.data.len() / es;
-                for r in 0..count {
-                    let rb = r * es;
-                    let r_info = u64_at(rela_sec.data, rb + 8);
-                    let r_type = (r_info & 0xffff_ffff) as u32;
-                    if r_type == R_X86_64_NONE {
-                        continue;
-                    }
-                    let r_sym = (r_info >> 32) as usize;
-                    if let Some(sym) = obj.symbols.get(r_sym)
-                        && sym.shndx != SHN_UNDEF
-                        && sym.shndx != SHN_ABS
-                    {
-                        let ts = sym.shndx as usize;
-                        if ts < live.len() && !live[ts] {
-                            live[ts] = true;
-                            queue.push(ts);
-                        }
-                    }
-                }
-            }
-        }
-        live
-    }
-
     pub(super) struct PreparedTarget {
         state_map: Option<super::MappedArchive>,
         symtab: LocalSymtab,
     }
 
+    const RUSTC_DELTA_PULL_ROUNDS_MAX: usize = 8;
+    const RUSTC_DELTA_BUNDLED_OBJS_MAX: usize = super::RUSTC_DELTA_CHANGED_OBJS_MAX + 16;
+
     pub(super) fn validate_rustc_delta_objects(
-        objs: &[Vec<u8>],
-        only_per_obj: &[Option<HashSet<Vec<u8>>>],
+        objs: &mut Vec<Vec<u8>>,
+        only_per_obj: &mut Vec<Option<HashSet<Vec<u8>>>>,
+        session_dir_new: &Path,
+        included_names: &HashSet<std::ffi::OsString>,
         target_states: &[(&Path, &str)],
     ) -> Result<Vec<PreparedTarget>, String> {
+        assert_eq!(objs.len(), only_per_obj.len());
         let mut mapped_states: Vec<super::MappedArchive> = Vec::with_capacity(target_states.len());
         for (state_path, _) in target_states {
             let file = File::open(state_path).map_err(|e| format!("open {}: {e}", state_path.display()))?;
@@ -10133,89 +10583,165 @@ mod elf_patch {
             states.push(state);
         }
         let mut symtabs: Vec<LocalSymtab> = (0..target_states.len()).map(|_| LocalSymtab::new()).collect();
-        let mut parsed = Vec::with_capacity(objs.len());
-        let mut defined_per_obj: Vec<HashSet<&[u8]>> = Vec::with_capacity(objs.len());
-        let mut undef_per_obj: Vec<HashSet<&[u8]>> = Vec::with_capacity(objs.len());
-        let mut data_needed: Vec<&[u8]> = Vec::new();
-        for (obj_idx, bytes) in objs.iter().enumerate() {
-            let obj = ElfObj::parse(bytes)?;
-            let live_filter = only_per_obj
-                .get(obj_idx)
-                .and_then(|o| o.as_ref())
-                .map(|f| reachable_sections_from(&obj, f));
-            let mut defined = HashSet::new();
-            let mut undef = HashSet::new();
-            for sym in &obj.symbols {
-                if sym.name.is_empty() {
-                    continue;
-                }
-                if sym.shndx == 0 {
-                    if sym.bind != STB_LOCAL {
-                        undef.insert(sym.name);
-                    }
-                    continue;
-                }
-                let shndx = sym.shndx as usize;
-                if shndx >= obj.sections.len() {
-                    continue;
-                }
-                if let Some(live) = &live_filter
-                    && !live[shndx]
-                {
-                    continue;
-                }
-                let flags = obj.sections[shndx].flags;
-                if sym.bind != STB_LOCAL {
-                    if !states.is_empty() && (flags & SHF_ALLOC) != 0 && (flags & SHF_EXECINSTR) == 0 && !sym.name.starts_with(b"DW.ref.") {
-                        data_needed.push(sym.name);
-                    }
-                    if (flags & SHF_EXECINSTR) != 0 && sym.size > 0 {
-                        defined.insert(sym.name);
+        let mut pulled_names: HashSet<std::ffi::OsString> = included_names.clone();
+        let mut candidate_extra_files: Option<Vec<std::ffi::OsString>> = None;
+
+        for _round in 0..=RUSTC_DELTA_PULL_ROUNDS_MAX {
+            let mut parsed = Vec::with_capacity(objs.len());
+            let mut rela_per_obj: Vec<Vec<Vec<usize>>> = Vec::with_capacity(objs.len());
+            let mut global_defs: std::collections::BTreeMap<&[u8], (usize, usize, bool, bool)> = std::collections::BTreeMap::new();
+            for (oi, bytes) in objs.iter().enumerate() {
+                let obj = ElfObj::parse(bytes)?;
+                let mut rela_for_sec: Vec<Vec<usize>> = vec![Vec::new(); obj.sections.len()];
+                for (ridx, sec) in obj.sections.iter().enumerate() {
+                    if sec.kind == SHT_RELA && (sec.info as usize) < obj.sections.len() {
+                        rela_for_sec[sec.info as usize].push(ridx);
                     }
                 }
+                for sym in &obj.symbols {
+                    if sym.bind == STB_LOCAL || sym.shndx == SHN_UNDEF || sym.shndx == SHN_ABS || sym.name.is_empty() {
+                        continue;
+                    }
+                    let shndx = sym.shndx as usize;
+                    if shndx >= obj.sections.len() {
+                        continue;
+                    }
+                    let sec = &obj.sections[shndx];
+                    if (sec.flags & SHF_ALLOC) == 0 || sec.size == 0 || sec.name == b".eh_frame" || sec.name.starts_with(b".debug") {
+                        continue;
+                    }
+                    let is_exec = (sec.flags & SHF_EXECINSTR) != 0;
+                    let is_write = (sec.flags & SHF_WRITE) != 0;
+                    let entry = (oi, shndx, is_exec, is_write);
+                    if sym.bind == STB_WEAK {
+                        global_defs.entry(sym.name).or_insert(entry);
+                    } else {
+                        global_defs.insert(sym.name, entry);
+                    }
+                }
+                rela_per_obj.push(rela_for_sec);
+                parsed.push(obj);
             }
-            defined_per_obj.push(defined);
-            undef_per_obj.push(undef);
-            parsed.push(obj);
-        }
-        if !data_needed.is_empty() {
-            data_needed.sort_unstable();
-            data_needed.dedup();
-            for ((state, (_, image_path)), symtab) in states.iter().zip(target_states.iter()).zip(symtabs.iter_mut()) {
-                let missing: Vec<&[u8]> = data_needed
-                    .iter()
-                    .copied()
-                    .filter(|&name| state.symbol(name, b"").is_none() && state.address(name).is_none())
-                    .collect();
-                if !missing.is_empty() {
-                    let resolved = symtab.resolve_batch(image_path, &missing);
-                    for (name, (exact, v0)) in missing.into_iter().zip(resolved) {
-                        if exact.is_none() && v0.is_empty() {
-                            return Err(format!(
-                                "non-local allocated data symbol missing from link state: {}",
-                                String::from_utf8_lossy(name)
-                            ));
+
+            let mut live: Vec<Vec<bool>> = parsed.iter().map(|o| vec![false; o.sections.len()]).collect();
+            let mut queue: Vec<(usize, usize)> = Vec::new();
+            for (oi, obj) in parsed.iter().enumerate() {
+                match only_per_obj.get(oi).and_then(|o| o.as_ref()) {
+                    Some(filter) => {
+                        for sym in &obj.symbols {
+                            if sym.shndx != SHN_UNDEF && sym.shndx != SHN_ABS && filter.contains(sym.name) {
+                                let sidx = sym.shndx as usize;
+                                if sidx < live[oi].len() && !live[oi][sidx] {
+                                    let sec = &obj.sections[sidx];
+                                    if (sec.flags & SHF_ALLOC) != 0
+                                        && sec.size != 0
+                                        && sec.name != b".eh_frame"
+                                        && !sec.name.starts_with(b".debug")
+                                    {
+                                        live[oi][sidx] = true;
+                                        queue.push((oi, sidx));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    None => {
+                        for (sidx, sec) in obj.sections.iter().enumerate() {
+                            if (sec.flags & SHF_ALLOC) != 0 && sec.size != 0 && sec.name != b".eh_frame" && !sec.name.starts_with(b".debug")
+                            {
+                                live[oi][sidx] = true;
+                                queue.push((oi, sidx));
+                            }
                         }
                     }
                 }
             }
-        }
-        if parsed.len() > 1 && !states.is_empty() {
-            let mut cross_needed: Vec<&[u8]> = Vec::new();
-            for (i, undef) in undef_per_obj.iter().enumerate() {
-                for &name in undef {
-                    if defined_per_obj.iter().enumerate().any(|(j, def)| j != i && def.contains(name)) {
-                        cross_needed.push(name);
+
+            let mut undef_needed: std::collections::BTreeSet<Vec<u8>> = std::collections::BTreeSet::new();
+            while let Some((oi, cur)) = queue.pop() {
+                let obj = &parsed[oi];
+                for &ridx in &rela_per_obj[oi][cur] {
+                    let rela_sec = &obj.sections[ridx];
+                    let es = (rela_sec.entsize as usize).max(24);
+                    let count = rela_sec.data.len() / es;
+                    for r in 0..count {
+                        let rb = r * es;
+                        let r_info = u64_at(rela_sec.data, rb + 8);
+                        let r_type = (r_info & 0xffff_ffff) as u32;
+                        if r_type == R_X86_64_NONE {
+                            continue;
+                        }
+                        let r_sym = (r_info >> 32) as usize;
+                        let Some(sym) = obj.symbols.get(r_sym) else {
+                            continue;
+                        };
+                        if sym.shndx != SHN_UNDEF && sym.shndx != SHN_ABS {
+                            let ts = sym.shndx as usize;
+                            if ts < live[oi].len() && !live[oi][ts] {
+                                let tsec = &obj.sections[ts];
+                                if (tsec.flags & SHF_ALLOC) != 0
+                                    && tsec.size != 0
+                                    && tsec.name != b".eh_frame"
+                                    && !tsec.name.starts_with(b".debug")
+                                {
+                                    live[oi][ts] = true;
+                                    queue.push((oi, ts));
+                                }
+                            }
+                        } else if sym.shndx == SHN_UNDEF && sym.bind != STB_LOCAL && !sym.name.is_empty() {
+                            let (base_name, version) = split_version(sym.name);
+                            if version.is_empty() {
+                                if let Some(&(dj, dsidx, is_exec, is_write)) = global_defs.get(base_name) {
+                                    let in_all_states = !states.is_empty()
+                                        && states
+                                            .iter()
+                                            .all(|st| st.symbol(base_name, b"").is_some() || st.address(base_name).is_some());
+                                    let unchanged_in_dj = only_per_obj
+                                        .get(dj)
+                                        .and_then(|o| o.as_ref())
+                                        .is_some_and(|f| !f.contains(base_name));
+                                    let reuse_existing = in_all_states && (!is_exec || unchanged_in_dj);
+                                    if !reuse_existing && !(is_write && !is_exec) && !live[dj][dsidx] {
+                                        live[dj][dsidx] = true;
+                                        queue.push((dj, dsidx));
+                                    }
+                                } else if sym.bind != STB_WEAK {
+                                    undef_needed.insert(base_name.to_vec());
+                                }
+                            }
+                        }
                     }
                 }
             }
-            if !cross_needed.is_empty() {
-                cross_needed.sort_unstable();
-                cross_needed.dedup();
+
+            let mut writable_data_needed: Vec<Vec<u8>> = Vec::new();
+            for (oi, obj) in parsed.iter().enumerate() {
+                for sym in &obj.symbols {
+                    if sym.bind == STB_LOCAL || sym.shndx == SHN_UNDEF || sym.shndx == SHN_ABS || sym.name.is_empty() {
+                        continue;
+                    }
+                    let shndx = sym.shndx as usize;
+                    if shndx >= obj.sections.len() || !live[oi][shndx] {
+                        continue;
+                    }
+                    let flags = obj.sections[shndx].flags;
+                    if !states.is_empty()
+                        && (flags & SHF_ALLOC) != 0
+                        && (flags & SHF_EXECINSTR) == 0
+                        && (flags & SHF_WRITE) != 0
+                        && !sym.name.starts_with(b"DW.ref.")
+                    {
+                        writable_data_needed.push(sym.name.to_vec());
+                    }
+                }
+            }
+            if !writable_data_needed.is_empty() {
+                writable_data_needed.sort_unstable();
+                writable_data_needed.dedup();
                 for ((state, (_, image_path)), symtab) in states.iter().zip(target_states.iter()).zip(symtabs.iter_mut()) {
-                    let missing: Vec<&[u8]> = cross_needed
+                    let missing: Vec<&[u8]> = writable_data_needed
                         .iter()
-                        .copied()
+                        .map(Vec::as_slice)
                         .filter(|&name| state.symbol(name, b"").is_none() && state.address(name).is_none())
                         .collect();
                     if !missing.is_empty() {
@@ -10223,7 +10749,7 @@ mod elf_patch {
                         for (name, (exact, v0)) in missing.into_iter().zip(resolved) {
                             if exact.is_none() && v0.is_empty() {
                                 return Err(format!(
-                                    "cross-cgu new symbol missing from link state: {}",
+                                    "non-local writable data symbol missing from link state: {}",
                                     String::from_utf8_lossy(name)
                                 ));
                             }
@@ -10231,7 +10757,73 @@ mod elf_patch {
                     }
                 }
             }
+
+            let mut unresolved_external: std::collections::BTreeSet<Vec<u8>> = std::collections::BTreeSet::new();
+            if !undef_needed.is_empty() && !states.is_empty() {
+                for ((state, (_, image_path)), symtab) in states.iter().zip(target_states.iter()).zip(symtabs.iter_mut()) {
+                    let missing: Vec<&[u8]> = undef_needed
+                        .iter()
+                        .map(Vec::as_slice)
+                        .filter(|&name| state.symbol(name, b"").is_none() && state.address(name).is_none())
+                        .collect();
+                    if !missing.is_empty() {
+                        let resolved = symtab.resolve_batch(image_path, &missing);
+                        for (name, (exact, v0)) in missing.into_iter().zip(resolved) {
+                            if exact.is_none() && v0.is_empty() {
+                                unresolved_external.insert(name.to_vec());
+                            }
+                        }
+                    }
+                }
+            }
+
+            drop(parsed);
+            if unresolved_external.is_empty() {
+                break;
+            }
+
+            let extra_list = candidate_extra_files.get_or_insert_with(|| {
+                let mut names: Vec<std::ffi::OsString> = Vec::new();
+                if let Ok(entries) = std::fs::read_dir(session_dir_new) {
+                    for entry in entries.flatten() {
+                        let fname = entry.file_name();
+                        if fname.as_encoded_bytes().ends_with(b".o") && !pulled_names.contains(&fname) {
+                            names.push(fname);
+                        }
+                    }
+                }
+                names.sort();
+                names
+            });
+
+            let mut pulled_any = false;
+            if objs.len() < RUSTC_DELTA_BUNDLED_OBJS_MAX {
+                let want: HashSet<&[u8]> = unresolved_external.iter().map(Vec::as_slice).collect();
+                for fname in extra_list.iter() {
+                    if pulled_names.contains(fname) || objs.len() >= RUSTC_DELTA_BUNDLED_OBJS_MAX {
+                        continue;
+                    }
+                    let path = session_dir_new.join(fname);
+                    let Ok(bytes) = std::fs::read(&path) else {
+                        continue;
+                    };
+                    if super::elf64_contains_any_defined(&bytes, &want) {
+                        pulled_names.insert(fname.clone());
+                        objs.push(bytes);
+                        only_per_obj.push(Some(HashSet::new()));
+                        pulled_any = true;
+                    }
+                }
+            }
+            if !pulled_any {
+                let first = unresolved_external.iter().next().expect("non-empty unresolved");
+                return Err(format!(
+                    "cross-cgu new symbol missing from link state: {}",
+                    String::from_utf8_lossy(first)
+                ));
+            }
         }
+
         drop(states);
         Ok(mapped_states
             .into_iter()
@@ -10260,35 +10852,31 @@ mod elf_patch {
         let mapped_state = super::MappedArchive::open(&state_file)?;
         drop(state_file);
         let mut symtab = LocalSymtab::new();
-        patch_binary_core(
+        let inputs = [(delta_object, only_symbols)];
+        patch_binary_multi_core(
             mapped_state,
             &mut symtab,
             (&state_path, &image_path),
-            &PatchOptions {
-                delta_object,
-                binary,
-                extra_copies,
-                require_all_symbols,
-                skip_v0_scan,
-                only_symbols,
-            },
+            &inputs,
+            binary,
+            extra_copies,
+            require_all_symbols,
+            skip_v0_scan,
         )
     }
 
-    pub(super) struct PatchOptions<'a> {
-        pub(super) delta_object: &'a [u8],
-        pub(super) binary: &'a Path,
-        pub(super) extra_copies: &'a [&'a Path],
-        pub(super) require_all_symbols: bool,
-        pub(super) skip_v0_scan: bool,
-        pub(super) only_symbols: Option<&'a HashSet<Vec<u8>>>,
-    }
+    pub(super) type DeltaInput<'a> = (&'a [u8], Option<&'a HashSet<Vec<u8>>>);
 
-    pub(super) fn patch_binary_with_prepared(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn patch_binary_multi_with_prepared(
         prepared: &mut PreparedTarget,
         reuse_state_map: bool,
         state_override: (&str, &str),
-        opts: &PatchOptions<'_>,
+        inputs: &[DeltaInput<'_>],
+        binary: &Path,
+        extra_copies: &[&Path],
+        require_all_symbols: bool,
+        skip_v0_scan: bool,
     ) -> Result<PatchReport, String> {
         let (state_path, image_path) = state_override;
         let mapped_state = if reuse_state_map && let Some(cached) = prepared.state_map.take() {
@@ -10299,107 +10887,124 @@ mod elf_patch {
             drop(state_file);
             mapped
         };
-        patch_binary_core(mapped_state, &mut prepared.symtab, (state_path, image_path), opts)
-    }
-
-    fn patch_binary_core(
-        mapped_state: super::MappedArchive,
-        symtab: &mut LocalSymtab,
-        state_paths: (&str, &str),
-        opts: &PatchOptions<'_>,
-    ) -> Result<PatchReport, String> {
-        let (state_path, image_path) = state_paths;
-        let PatchOptions {
-            delta_object,
+        patch_binary_multi_core(
+            mapped_state,
+            &mut prepared.symtab,
+            (state_path, image_path),
+            inputs,
             binary,
             extra_copies,
             require_all_symbols,
             skip_v0_scan,
-            only_symbols,
-        } = *opts;
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn patch_binary_multi_core(
+        mapped_state: super::MappedArchive,
+        symtab: &mut LocalSymtab,
+        state_paths: (&str, &str),
+        inputs: &[DeltaInput<'_>],
+        binary: &Path,
+        extra_copies: &[&Path],
+        require_all_symbols: bool,
+        skip_v0_scan: bool,
+    ) -> Result<PatchReport, String> {
+        assert!(!inputs.is_empty());
+        let (state_path, image_path) = state_paths;
         let state_bytes = mapped_state.as_slice();
         let state = LinkState::parse(state_bytes).ok_or_else(|| format!("{state_path}: unreadable NRLINK state"))?;
         let state_len = state_bytes.len();
         let mut header = state.header;
-        let obj = ElfObj::parse(delta_object)?;
 
-        let allocatable: Vec<bool> = obj
-            .sections
-            .iter()
-            .map(|sec| sec.flags & SHF_ALLOC != 0 && sec.size != 0 && sec.name != b".eh_frame" && !sec.name.starts_with(b".debug"))
-            .collect();
-        let mut matched_syms: Vec<(usize, Vec<u64>)> = Vec::new();
-        let mut def_queries: Vec<(usize, &[u8], Vec<u64>)> = Vec::new();
-        for (sym_idx, sym) in obj.symbols.iter().enumerate() {
-            if sym.shndx == SHN_UNDEF || sym.shndx == SHN_ABS || sym.name.is_empty() {
-                continue;
-            }
-            if let Some(filter) = only_symbols
-                && !filter.contains(sym.name)
-            {
-                continue;
-            }
-            if sym.kind != STT_FUNC && sym.size == 0 {
-                continue;
-            }
-            let sec_idx = sym.shndx as usize;
-            if !allocatable.get(sec_idx).copied().unwrap_or(false) {
-                continue;
-            }
-            if sym.bind == STB_LOCAL {
-                let is_exec = (obj.sections[sec_idx].flags & SHF_EXECINSTR) != 0;
-                let allowed_local = is_exec
-                    && !sym.name.starts_with(b".L")
-                    && !sym.name.starts_with(b"__nanorust_")
-                    && (only_symbols.is_some() || sym.name.starts_with(b"_R"));
-                if !allowed_local {
+        let mut objs: Vec<ElfObj<'_>> = Vec::with_capacity(inputs.len());
+        let mut allocatable_per_obj: Vec<Vec<bool>> = Vec::with_capacity(inputs.len());
+        for &(delta_object, _) in inputs {
+            let obj = ElfObj::parse(delta_object)?;
+            let allocatable: Vec<bool> = obj
+                .sections
+                .iter()
+                .map(|sec| sec.flags & SHF_ALLOC != 0 && sec.size != 0 && sec.name != b".eh_frame" && !sec.name.starts_with(b".debug"))
+                .collect();
+            allocatable_per_obj.push(allocatable);
+            objs.push(obj);
+        }
+
+        let mut matched_syms: Vec<(usize, usize, Vec<u64>)> = Vec::new();
+        let mut def_queries: Vec<(usize, usize, &[u8], Vec<u64>)> = Vec::new();
+        for (oi, (obj, &(_, only_symbols))) in objs.iter().zip(inputs.iter()).enumerate() {
+            let allocatable = &allocatable_per_obj[oi];
+            for (sym_idx, sym) in obj.symbols.iter().enumerate() {
+                if sym.shndx == SHN_UNDEF || sym.shndx == SHN_ABS || sym.name.is_empty() {
                     continue;
                 }
-            }
-            if skip_v0_scan && (obj.sections[sec_idx].flags & SHF_EXECINSTR) == 0 {
-                continue;
-            }
-            let mut old_addrs: Vec<u64> = Vec::new();
-            if let Some(rec) = state.symbol(sym.name, b"")
-                && rec.kind == SYMBOL_DEFINED
-                && rec.value != 0
-            {
-                old_addrs.push(rec.value);
-            }
-            if old_addrs.is_empty()
-                && let Some((addr, _, _)) = state.address(sym.name)
-                && addr != 0
-            {
-                old_addrs.push(addr);
-            }
-            if let Some((base, vendor)) = v0_base_and_suffix(sym.name)
-                && vendor.is_empty()
-                && base != sym.name
-            {
-                if let Some(rec) = state.symbol(base, b"")
+                if let Some(filter) = only_symbols
+                    && !filter.contains(sym.name)
+                {
+                    continue;
+                }
+                if sym.kind != STT_FUNC && sym.size == 0 {
+                    continue;
+                }
+                let sec_idx = sym.shndx as usize;
+                if !allocatable.get(sec_idx).copied().unwrap_or(false) {
+                    continue;
+                }
+                if sym.bind == STB_LOCAL {
+                    let is_exec = (obj.sections[sec_idx].flags & SHF_EXECINSTR) != 0;
+                    let allowed_local = is_exec
+                        && !sym.name.starts_with(b".L")
+                        && !sym.name.starts_with(b"__nanorust_")
+                        && (only_symbols.is_some() || sym.name.starts_with(b"_R"));
+                    if !allowed_local {
+                        continue;
+                    }
+                }
+                if skip_v0_scan && (obj.sections[sec_idx].flags & SHF_EXECINSTR) == 0 {
+                    continue;
+                }
+                let mut old_addrs: Vec<u64> = Vec::new();
+                if let Some(rec) = state.symbol(sym.name, b"")
                     && rec.kind == SYMBOL_DEFINED
                     && rec.value != 0
-                    && !old_addrs.contains(&rec.value)
                 {
                     old_addrs.push(rec.value);
-                } else if let Some((addr, _, _)) = state.address(base)
+                }
+                if old_addrs.is_empty()
+                    && let Some((addr, _, _)) = state.address(sym.name)
                     && addr != 0
-                    && !old_addrs.contains(&addr)
                 {
                     old_addrs.push(addr);
                 }
-            }
-            let need_v0_scan = !require_all_symbols && !skip_v0_scan && sym.name.starts_with(b"_R");
-            if old_addrs.is_empty() || need_v0_scan {
-                def_queries.push((sym_idx, sym.name, old_addrs));
-            } else {
-                matched_syms.push((sym_idx, old_addrs));
+                if let Some((base, vendor)) = v0_base_and_suffix(sym.name)
+                    && vendor.is_empty()
+                    && base != sym.name
+                {
+                    if let Some(rec) = state.symbol(base, b"")
+                        && rec.kind == SYMBOL_DEFINED
+                        && rec.value != 0
+                        && !old_addrs.contains(&rec.value)
+                    {
+                        old_addrs.push(rec.value);
+                    } else if let Some((addr, _, _)) = state.address(base)
+                        && addr != 0
+                        && !old_addrs.contains(&addr)
+                    {
+                        old_addrs.push(addr);
+                    }
+                }
+                let need_v0_scan = !require_all_symbols && !skip_v0_scan && sym.name.starts_with(b"_R");
+                if old_addrs.is_empty() || need_v0_scan {
+                    def_queries.push((oi, sym_idx, sym.name, old_addrs));
+                } else {
+                    matched_syms.push((oi, sym_idx, old_addrs));
+                }
             }
         }
         if !def_queries.is_empty() {
-            let query_names: Vec<&[u8]> = def_queries.iter().map(|&(_, n, _)| n).collect();
+            let query_names: Vec<&[u8]> = def_queries.iter().map(|&(_, _, n, _)| n).collect();
             let resolved = symtab.resolve_batch(image_path, &query_names);
-            for ((sym_idx, sym_name, mut old_addrs), (exact, v0_addrs)) in def_queries.into_iter().zip(resolved) {
+            for ((oi, sym_idx, sym_name, mut old_addrs), (exact, v0_addrs)) in def_queries.into_iter().zip(resolved) {
                 if let Some(addr) = exact
                     && addr != 0
                     && !old_addrs.contains(&addr)
@@ -10420,7 +11025,7 @@ mod elf_patch {
                     }
                     continue;
                 }
-                matched_syms.push((sym_idx, old_addrs));
+                matched_syms.push((oi, sym_idx, old_addrs));
             }
         }
 
@@ -10432,35 +11037,49 @@ mod elf_patch {
             });
         }
 
-        let live_sec: Vec<bool> = if require_all_symbols && only_symbols.is_none() {
-            allocatable.clone()
+        let all_unfiltered = inputs.iter().all(|(_, only)| only.is_none());
+        let live_per_obj: Vec<Vec<bool>> = if require_all_symbols && all_unfiltered {
+            allocatable_per_obj.clone()
         } else {
-            let mut def_sec_by_name: HashMap<&[u8], usize> = HashMap::new();
-            for sym in &obj.symbols {
-                if sym.bind != STB_LOCAL && sym.shndx != SHN_UNDEF && sym.shndx != SHN_ABS {
-                    let sidx = sym.shndx as usize;
-                    if allocatable.get(sidx).copied().unwrap_or(false) {
-                        def_sec_by_name.insert(sym.name, sidx);
+            let mut global_def_by_name: std::collections::BTreeMap<&[u8], (usize, usize, bool, bool)> = std::collections::BTreeMap::new();
+            let mut rela_per_obj: Vec<Vec<Vec<usize>>> = Vec::with_capacity(objs.len());
+            for (oi, obj) in objs.iter().enumerate() {
+                let allocatable = &allocatable_per_obj[oi];
+                for sym in &obj.symbols {
+                    if sym.bind != STB_LOCAL && sym.shndx != SHN_UNDEF && sym.shndx != SHN_ABS {
+                        let sidx = sym.shndx as usize;
+                        if allocatable.get(sidx).copied().unwrap_or(false) {
+                            let flags = obj.sections[sidx].flags;
+                            let entry = (oi, sidx, (flags & SHF_EXECINSTR) != 0, (flags & SHF_WRITE) != 0);
+                            if sym.bind == STB_WEAK {
+                                global_def_by_name.entry(sym.name).or_insert(entry);
+                            } else {
+                                global_def_by_name.insert(sym.name, entry);
+                            }
+                        }
                     }
                 }
+                let mut rela_for_sec: Vec<Vec<usize>> = vec![Vec::new(); obj.sections.len()];
+                for (ridx, sec) in obj.sections.iter().enumerate() {
+                    if sec.kind == SHT_RELA && (sec.info as usize) < obj.sections.len() {
+                        rela_for_sec[sec.info as usize].push(ridx);
+                    }
+                }
+                rela_per_obj.push(rela_for_sec);
             }
-            let mut rela_for_sec: Vec<Vec<usize>> = vec![Vec::new(); obj.sections.len()];
-            for (ridx, sec) in obj.sections.iter().enumerate() {
-                if sec.kind == SHT_RELA && (sec.info as usize) < obj.sections.len() {
-                    rela_for_sec[sec.info as usize].push(ridx);
+            let mut live: Vec<Vec<bool>> = objs.iter().map(|o| vec![false; o.sections.len()]).collect();
+            let mut queue: Vec<(usize, usize)> = Vec::new();
+            for &(oi, sym_idx, _) in &matched_syms {
+                let sidx = objs[oi].symbols[sym_idx].shndx as usize;
+                if !live[oi][sidx] {
+                    live[oi][sidx] = true;
+                    queue.push((oi, sidx));
                 }
             }
-            let mut live = vec![false; obj.sections.len()];
-            let mut queue: Vec<usize> = Vec::new();
-            for &(sym_idx, _) in &matched_syms {
-                let sidx = obj.symbols[sym_idx].shndx as usize;
-                if !live[sidx] {
-                    live[sidx] = true;
-                    queue.push(sidx);
-                }
-            }
-            while let Some(cur) = queue.pop() {
-                for &ridx in &rela_for_sec[cur] {
+            while let Some((oi, cur)) = queue.pop() {
+                let obj = &objs[oi];
+                let only_symbols = inputs[oi].1;
+                for &ridx in &rela_per_obj[oi][cur] {
                     let rela_sec = &obj.sections[ridx];
                     let es = (rela_sec.entsize as usize).max(24);
                     let count = rela_sec.data.len() / es;
@@ -10488,26 +11107,34 @@ mod elf_patch {
                             && sym.shndx != SHN_ABS
                             && obj.sections.get(sym.shndx as usize).is_some_and(|s| (s.flags & SHF_EXECINSTR) != 0)
                             && (state.symbol(sym.name, b"").is_some() || state.address(sym.name).is_some());
-                        let target_sidx = if is_existing_global_data || is_existing_unchanged_fn {
+                        let target = if is_existing_global_data || is_existing_unchanged_fn {
                             None
                         } else if sym.shndx != SHN_UNDEF && sym.shndx != SHN_ABS {
-                            Some(sym.shndx as usize)
+                            Some((oi, sym.shndx as usize))
                         } else if sym.shndx == SHN_UNDEF {
                             let (base_name, version) = split_version(sym.name);
-                            if version.is_empty() {
-                                def_sec_by_name.get(base_name).copied()
+                            if version.is_empty()
+                                && let Some(&(dj, dsidx, is_exec, is_write)) = global_def_by_name.get(base_name)
+                            {
+                                let in_state = state.symbol(base_name, b"").is_some() || state.address(base_name).is_some();
+                                let unchanged_in_dj = inputs[dj].1.is_some_and(|filter| !filter.contains(base_name));
+                                if (in_state && (!is_exec || unchanged_in_dj)) || (is_write && !is_exec) {
+                                    None
+                                } else {
+                                    Some((dj, dsidx))
+                                }
                             } else {
                                 None
                             }
                         } else {
                             None
                         };
-                        if let Some(ts) = target_sidx
-                            && allocatable.get(ts).copied().unwrap_or(false)
-                            && !live[ts]
+                        if let Some((to, ts)) = target
+                            && allocatable_per_obj[to].get(ts).copied().unwrap_or(false)
+                            && !live[to][ts]
                         {
-                            live[ts] = true;
-                            queue.push(ts);
+                            live[to][ts] = true;
+                            queue.push((to, ts));
                         }
                     }
                 }
@@ -10515,59 +11142,61 @@ mod elf_patch {
             live
         };
 
-        let mut sec_addrs: Vec<Option<u64>> = vec![None; obj.sections.len()];
+        let mut sec_addrs: Vec<Vec<Option<u64>>> = objs.iter().map(|o| vec![None; o.sections.len()]).collect();
+        let mut sec_write_idx: Vec<Vec<Option<usize>>> = objs.iter().map(|o| vec![None; o.sections.len()]).collect();
+        let mut writable_sec: Vec<Vec<bool>> = objs.iter().map(|o| vec![false; o.sections.len()]).collect();
         let mut grow_writes: Vec<(u64, Vec<u8>)> = Vec::new();
-        let mut writable_sec = vec![false; obj.sections.len()];
-        for (idx, sec) in obj.sections.iter().enumerate() {
-            if !live_sec[idx] {
-                continue;
-            }
-            let class = if sec.flags & SHF_EXECINSTR != 0 {
-                0usize
-            } else if sec.flags & SHF_WRITE == 0 {
-                1usize
-            } else {
-                2usize
-            };
-            writable_sec[idx] = class == 2;
-            let region = match class {
-                0 => &mut header.grow_text,
-                1 => &mut header.grow_rodata,
-                _ => &mut header.grow_data,
-            };
-            let off = align_up(region[2], sec.align.max(1));
-            if off + sec.size > region[1] {
-                return Err(format!("growth region {class} full"));
-            }
-            region[2] = off + sec.size;
-            let addr = region[0] + off;
-            sec_addrs[idx] = Some(addr);
-            let mut buf = if sec.kind == SHT_NOBITS {
-                vec![0u8; sec.size as usize]
-            } else {
-                sec.data.to_vec()
-            };
-            buf.resize(sec.size as usize, 0);
-            grow_writes.push((addr, buf));
-        }
-
-        let mut sec_write_idx: HashMap<usize, usize> = HashMap::new();
-        let mut wi = 0usize;
-        for (idx, addr) in sec_addrs.iter().enumerate() {
-            if addr.is_some() {
-                sec_write_idx.insert(idx, wi);
-                wi += 1;
+        for (oi, obj) in objs.iter().enumerate() {
+            for (idx, sec) in obj.sections.iter().enumerate() {
+                if !live_per_obj[oi][idx] {
+                    continue;
+                }
+                let class = if sec.flags & SHF_EXECINSTR != 0 {
+                    0usize
+                } else if sec.flags & SHF_WRITE == 0 {
+                    1usize
+                } else {
+                    2usize
+                };
+                writable_sec[oi][idx] = class == 2;
+                let region = match class {
+                    0 => &mut header.grow_text,
+                    1 => &mut header.grow_rodata,
+                    _ => &mut header.grow_data,
+                };
+                let off = align_up(region[2], sec.align.max(1));
+                if off + sec.size > region[1] {
+                    return Err(format!("growth region {class} full"));
+                }
+                region[2] = off + sec.size;
+                let addr = region[0] + off;
+                sec_addrs[oi][idx] = Some(addr);
+                sec_write_idx[oi][idx] = Some(grow_writes.len());
+                let mut buf = if sec.kind == SHT_NOBITS {
+                    vec![0u8; sec.size as usize]
+                } else {
+                    sec.data.to_vec()
+                };
+                buf.resize(sec.size as usize, 0);
+                grow_writes.push((addr, buf));
             }
         }
 
-        let mut local_defs: HashMap<&[u8], u64> = HashMap::new();
-        for sym in &obj.symbols {
-            if sym.bind != STB_LOCAL
-                && sym.shndx != SHN_UNDEF
-                && sym.shndx != SHN_ABS
-                && let Some(base) = sec_addrs.get(sym.shndx as usize).copied().flatten()
-            {
-                local_defs.insert(sym.name, base + sym.value);
+        let mut local_defs: std::collections::BTreeMap<&[u8], u64> = std::collections::BTreeMap::new();
+        for (oi, obj) in objs.iter().enumerate() {
+            for sym in &obj.symbols {
+                if sym.bind != STB_LOCAL
+                    && sym.shndx != SHN_UNDEF
+                    && sym.shndx != SHN_ABS
+                    && let Some(base) = sec_addrs[oi].get(sym.shndx as usize).copied().flatten()
+                {
+                    let addr = base + sym.value;
+                    if sym.bind == STB_WEAK {
+                        local_defs.entry(sym.name).or_insert(addr);
+                    } else {
+                        local_defs.insert(sym.name, addr);
+                    }
+                }
             }
         }
 
@@ -10575,9 +11204,9 @@ mod elf_patch {
         let mut patched_symbols = 0usize;
         let mut patched_old_addrs: HashSet<u64> = HashSet::new();
 
-        for (sym_idx, old_addrs) in matched_syms {
-            let sym = &obj.symbols[sym_idx];
-            let Some(new_base) = sec_addrs.get(sym.shndx as usize).copied().flatten() else {
+        for (oi, sym_idx, old_addrs) in matched_syms {
+            let sym = &objs[oi].symbols[sym_idx];
+            let Some(new_base) = sec_addrs[oi].get(sym.shndx as usize).copied().flatten() else {
                 continue;
             };
             let new_addr = new_base + sym.value;
@@ -10685,333 +11314,338 @@ mod elf_patch {
             Ok((header.got_start + slot as u64 * GOT_ENTRY_BYTES) as i64)
         };
 
-        let mut sym_resolve_cache: Vec<Option<(Resolved, Option<SymbolRecord>)>> = vec![None; obj.symbols.len()];
-        let mut sym_seen = vec![false; obj.symbols.len()];
-        let mut reloc_misses: Vec<(usize, &[u8])> = Vec::new();
-        for rela_sec in &obj.sections {
-            if rela_sec.kind != SHT_RELA {
-                continue;
-            }
-            let target_idx = rela_sec.info as usize;
-            if !sec_write_idx.contains_key(&target_idx) {
-                continue;
-            }
-            let es = (rela_sec.entsize as usize).max(24);
-            let count = rela_sec.data.len() / es;
-            for r in 0..count {
-                let rb = r * es;
-                let r_info = u64_at(rela_sec.data, rb + 8);
-                let r_type = (r_info & 0xffff_ffff) as u32;
-                if r_type == R_X86_64_NONE {
+        type SymResolveEntry = Option<(Resolved, Option<SymbolRecord>)>;
+        let mut sym_resolve_cache: Vec<Vec<SymResolveEntry>> = objs.iter().map(|o| vec![None; o.symbols.len()]).collect();
+        let mut sym_seen: Vec<Vec<bool>> = objs.iter().map(|o| vec![false; o.symbols.len()]).collect();
+        let mut reloc_misses: Vec<(usize, usize, &[u8])> = Vec::new();
+        for (oi, obj) in objs.iter().enumerate() {
+            for rela_sec in &obj.sections {
+                if rela_sec.kind != SHT_RELA {
                     continue;
                 }
-                let r_sym = (r_info >> 32) as usize;
-                if r_sym >= obj.symbols.len() {
-                    return Err("reloc sym out of bounds".to_string());
-                }
-                if sym_seen[r_sym] {
+                let target_idx = rela_sec.info as usize;
+                if sec_write_idx[oi].get(target_idx).copied().flatten().is_none() {
                     continue;
                 }
-                sym_seen[r_sym] = true;
-                let sym = &obj.symbols[r_sym];
-                let resolved = if sym.kind == STT_SECTION || (sym.bind == STB_LOCAL && sym.shndx != SHN_UNDEF) {
-                    if sym.shndx == SHN_ABS {
-                        Some((Resolved::Absolute(sym.value), None))
-                    } else if let Some(base) = sec_addrs.get(sym.shndx as usize).copied().flatten() {
-                        Some((Resolved::Address(base + sym.value), None))
-                    } else if let Some(sec) = obj.sections.get(sym.shndx as usize)
-                        && (sec.flags & SHF_ALLOC) != 0
-                        && sec.size == 0
-                    {
-                        let region = if sec.flags & SHF_EXECINSTR != 0 {
-                            header.grow_text
-                        } else if sec.flags & SHF_WRITE == 0 {
-                            header.grow_rodata
+                let es = (rela_sec.entsize as usize).max(24);
+                let count = rela_sec.data.len() / es;
+                for r in 0..count {
+                    let rb = r * es;
+                    let r_info = u64_at(rela_sec.data, rb + 8);
+                    let r_type = (r_info & 0xffff_ffff) as u32;
+                    if r_type == R_X86_64_NONE {
+                        continue;
+                    }
+                    let r_sym = (r_info >> 32) as usize;
+                    if r_sym >= obj.symbols.len() {
+                        return Err("reloc sym out of bounds".to_string());
+                    }
+                    if sym_seen[oi][r_sym] {
+                        continue;
+                    }
+                    sym_seen[oi][r_sym] = true;
+                    let sym = &obj.symbols[r_sym];
+                    let resolved = if sym.kind == STT_SECTION || (sym.bind == STB_LOCAL && sym.shndx != SHN_UNDEF) {
+                        if sym.shndx == SHN_ABS {
+                            Some((Resolved::Absolute(sym.value), None))
+                        } else if let Some(base) = sec_addrs[oi].get(sym.shndx as usize).copied().flatten() {
+                            Some((Resolved::Address(base + sym.value), None))
+                        } else if let Some(sec) = obj.sections.get(sym.shndx as usize)
+                            && (sec.flags & SHF_ALLOC) != 0
+                            && sec.size == 0
+                        {
+                            let region = if sec.flags & SHF_EXECINSTR != 0 {
+                                header.grow_text
+                            } else if sec.flags & SHF_WRITE == 0 {
+                                header.grow_rodata
+                            } else {
+                                header.grow_data
+                            };
+                            Some((Resolved::Address(region[0] + region[2] + sym.value), None))
                         } else {
-                            header.grow_data
-                        };
-                        Some((Resolved::Address(region[0] + region[2] + sym.value), None))
+                            return Err("relocation references unplaced local section".to_string());
+                        }
+                    } else if sym.shndx != SHN_UNDEF
+                        && sym.shndx != SHN_ABS
+                        && let Some(base) = sec_addrs[oi].get(sym.shndx as usize).copied().flatten()
+                    {
+                        Some((Resolved::Address(base + sym.value), None))
                     } else {
-                        return Err("relocation references unplaced local section".to_string());
-                    }
-                } else if sym.shndx != SHN_UNDEF
-                    && sym.shndx != SHN_ABS
-                    && let Some(base) = sec_addrs.get(sym.shndx as usize).copied().flatten()
-                {
-                    Some((Resolved::Address(base + sym.value), None))
-                } else {
-                    let (base_name, version) = split_version(sym.name);
-                    if version.is_empty()
-                        && let Some(&addr) = local_defs.get(base_name)
-                    {
-                        Some((Resolved::Address(addr), None))
-                    } else if let Some(rec) = state.symbol(base_name, version)
-                        && rec.kind != SYMBOL_UNPLACED
-                        && rec.kind != SYMBOL_UNDEFINED
-                    {
-                        let r = match rec.kind {
-                            SYMBOL_DEFINED => Resolved::Address(rec.value),
-                            SYMBOL_ABSOLUTE => Resolved::Absolute(rec.value),
-                            SYMBOL_SHARED => Resolved::Shared {
-                                plt: rec.plt,
-                                dynsym: rec.dynsym,
-                            },
-                            _ => Resolved::Zero,
-                        };
-                        Some((r, Some(rec)))
-                    } else if version.is_empty()
-                        && let Some((addr, got, got_off)) = state.address(base_name)
-                    {
-                        let rec = SymbolRecord {
-                            hash: symbol_key(base_name, b""),
-                            check: symbol_check(base_name, b""),
-                            kind: SYMBOL_DEFINED,
-                            value: addr,
-                            plt: 0,
-                            dynsym: NONE,
-                            got,
-                            tls_gd: NONE,
-                            tp_off: NONE,
-                            got_offset: got_off,
-                        };
-                        Some((Resolved::Address(addr), Some(rec)))
-                    } else if version.is_empty() {
-                        reloc_misses.push((r_sym, base_name));
-                        None
-                    } else if sym.bind == STB_WEAK {
-                        Some((Resolved::Zero, None))
-                    } else {
-                        return Err(format!("unresolved symbol '{}'", String::from_utf8_lossy(sym.name)));
-                    }
-                };
-                sym_resolve_cache[r_sym] = resolved;
+                        let (base_name, version) = split_version(sym.name);
+                        if version.is_empty()
+                            && let Some(&addr) = local_defs.get(base_name)
+                        {
+                            Some((Resolved::Address(addr), None))
+                        } else if let Some(rec) = state.symbol(base_name, version)
+                            && rec.kind != SYMBOL_UNPLACED
+                            && rec.kind != SYMBOL_UNDEFINED
+                        {
+                            let r = match rec.kind {
+                                SYMBOL_DEFINED => Resolved::Address(rec.value),
+                                SYMBOL_ABSOLUTE => Resolved::Absolute(rec.value),
+                                SYMBOL_SHARED => Resolved::Shared {
+                                    plt: rec.plt,
+                                    dynsym: rec.dynsym,
+                                },
+                                _ => Resolved::Zero,
+                            };
+                            Some((r, Some(rec)))
+                        } else if version.is_empty()
+                            && let Some((addr, got, got_off)) = state.address(base_name)
+                        {
+                            let rec = SymbolRecord {
+                                hash: symbol_key(base_name, b""),
+                                check: symbol_check(base_name, b""),
+                                kind: SYMBOL_DEFINED,
+                                value: addr,
+                                plt: 0,
+                                dynsym: NONE,
+                                got,
+                                tls_gd: NONE,
+                                tp_off: NONE,
+                                got_offset: got_off,
+                            };
+                            Some((Resolved::Address(addr), Some(rec)))
+                        } else if version.is_empty() {
+                            reloc_misses.push((oi, r_sym, base_name));
+                            None
+                        } else if sym.bind == STB_WEAK {
+                            Some((Resolved::Zero, None))
+                        } else {
+                            return Err(format!("unresolved symbol '{}'", String::from_utf8_lossy(sym.name)));
+                        }
+                    };
+                    sym_resolve_cache[oi][r_sym] = resolved;
+                }
             }
         }
         if !reloc_misses.is_empty() {
-            let miss_names: Vec<&[u8]> = reloc_misses.iter().map(|&(_, n)| n).collect();
+            let miss_names: Vec<&[u8]> = reloc_misses.iter().map(|&(_, _, n)| n).collect();
             let batch = symtab.resolve_batch(image_path, &miss_names);
-            for ((r_sym, _), (exact, v0_addrs)) in reloc_misses.into_iter().zip(batch) {
-                let sym = &obj.symbols[r_sym];
+            for ((oi, r_sym, _), (exact, v0_addrs)) in reloc_misses.into_iter().zip(batch) {
+                let sym = &objs[oi].symbols[r_sym];
                 if let Some(addr) = exact {
-                    sym_resolve_cache[r_sym] = Some((Resolved::Address(addr), None));
+                    sym_resolve_cache[oi][r_sym] = Some((Resolved::Address(addr), None));
                 } else if let Some(&addr) = v0_addrs.first() {
-                    sym_resolve_cache[r_sym] = Some((Resolved::Address(addr), None));
+                    sym_resolve_cache[oi][r_sym] = Some((Resolved::Address(addr), None));
                 } else if sym.bind == STB_WEAK {
-                    sym_resolve_cache[r_sym] = Some((Resolved::Zero, None));
+                    sym_resolve_cache[oi][r_sym] = Some((Resolved::Zero, None));
                 } else {
                     return Err(format!("unresolved symbol '{}'", String::from_utf8_lossy(sym.name)));
                 }
             }
         }
 
-        for rela_sec in &obj.sections {
-            if rela_sec.kind != SHT_RELA {
-                continue;
-            }
-            let target_idx = rela_sec.info as usize;
-            let Some(&write_idx) = sec_write_idx.get(&target_idx) else {
-                continue;
-            };
-            let target_base = sec_addrs[target_idx].unwrap();
-            let writable = writable_sec[target_idx];
-            let es = (rela_sec.entsize as usize).max(24);
-            let count = rela_sec.data.len() / es;
-
-            for r in 0..count {
-                let rb = r * es;
-                let r_offset = u64_at(rela_sec.data, rb);
-                let r_info = u64_at(rela_sec.data, rb + 8);
-                let r_addend = i64_at(rela_sec.data, rb + 16);
-                let r_sym = (r_info >> 32) as usize;
-                let r_type = (r_info & 0xffff_ffff) as u32;
-                if r_type == R_X86_64_NONE {
+        for (oi, obj) in objs.iter().enumerate() {
+            for rela_sec in &obj.sections {
+                if rela_sec.kind != SHT_RELA {
                     continue;
                 }
-                let (resolved, record) = sym_resolve_cache[r_sym].ok_or("unresolved reloc symbol")?;
+                let target_idx = rela_sec.info as usize;
+                let Some(write_idx) = sec_write_idx[oi].get(target_idx).copied().flatten() else {
+                    continue;
+                };
+                let target_base = sec_addrs[oi][target_idx].unwrap();
+                let writable = writable_sec[oi][target_idx];
+                let es = (rela_sec.entsize as usize).max(24);
+                let count = rela_sec.data.len() / es;
 
-                let place = target_base + r_offset;
-                let at = r_offset as usize;
-                let bytes = &mut grow_writes[write_idx].1;
-                let s = match resolved {
-                    Resolved::Address(v) | Resolved::Absolute(v) => v,
-                    Resolved::Shared { plt, .. } => plt,
-                    Resolved::Zero => 0,
-                } as i64;
-                let a = r_addend;
-                let p = place as i64;
-                let is_shared_sym = matches!(resolved, Resolved::Shared { .. });
-
-                match r_type {
-                    R_X86_64_64 => match resolved {
-                        Resolved::Address(_) => {
-                            if !writable {
-                                return Err("R_X86_64_64 in read-only section".to_string());
-                            }
-                            let val = s.wrapping_add(a);
-                            dyn_relative.push((place, R_X86_64_RELATIVE as u64, val));
-                            put_u64(bytes, at, val as u64);
-                        }
-                        Resolved::Shared { dynsym, .. } => {
-                            if !writable || dynsym == NONE {
-                                return Err("R_X86_64_64 shared in read-only section".to_string());
-                            }
-                            dyn_other.push((place, ((dynsym as u64) << 32) | R_X86_64_64 as u64, a));
-                            put_u64(bytes, at, 0);
-                        }
-                        _ => {
-                            put_u64(bytes, at, s.wrapping_add(a) as u64);
-                        }
-                    },
-                    R_X86_64_PC32 | R_X86_64_PLT32 => {
-                        let target_s = if is_shared_sym && s == 0 {
-                            let Resolved::Shared { dynsym, .. } = resolved else {
-                                return Err("shared symbol without PLT".to_string());
-                            };
-                            if dynsym == NONE {
-                                return Err("shared symbol without PLT or dynsym".to_string());
-                            }
-                            if let Some(&stub) = plt_assigned.get(&dynsym) {
-                                stub as i64
-                            } else {
-                                let got_addr = alloc_got(
-                                    record,
-                                    Resolved::Shared { plt: 0, dynsym },
-                                    &mut got_used,
-                                    &mut assigned_got,
-                                    &mut new_got_slots,
-                                )? as u64;
-                                let off = align_up(header.grow_text[2], PLT_STUB_BYTES);
-                                if off + PLT_STUB_BYTES > header.grow_text[1] {
-                                    return Err("growth text full for PLT stub".to_string());
-                                }
-                                header.grow_text[2] = off + PLT_STUB_BYTES;
-                                let stub = header.grow_text[0] + off;
-                                plt_assigned.insert(dynsym, stub);
-                                new_plts.push((stub, got_addr));
-                                stub as i64
-                            }
-                        } else {
-                            s
-                        };
-                        write_i32(bytes, at, target_s.wrapping_add(a).wrapping_sub(p))?;
+                for r in 0..count {
+                    let rb = r * es;
+                    let r_offset = u64_at(rela_sec.data, rb);
+                    let r_info = u64_at(rela_sec.data, rb + 8);
+                    let r_addend = i64_at(rela_sec.data, rb + 16);
+                    let r_sym = (r_info >> 32) as usize;
+                    let r_type = (r_info & 0xffff_ffff) as u32;
+                    if r_type == R_X86_64_NONE {
+                        continue;
                     }
-                    R_X86_64_GOTPCREL | R_X86_64_GOTPCRELX | R_X86_64_REX_GOTPCRELX => {
-                        let local = matches!(resolved, Resolved::Address(_));
-                        let direct_delta = s.wrapping_add(a).wrapping_sub(p);
-                        if !relax_gotpcrel(r_type, bytes, at, direct_delta, local) {
-                            let got = alloc_got(record, resolved, &mut got_used, &mut assigned_got, &mut new_got_slots)?;
+                    let (resolved, record) = sym_resolve_cache[oi][r_sym].ok_or("unresolved reloc symbol")?;
+
+                    let place = target_base + r_offset;
+                    let at = r_offset as usize;
+                    let bytes = &mut grow_writes[write_idx].1;
+                    let s = match resolved {
+                        Resolved::Address(v) | Resolved::Absolute(v) => v,
+                        Resolved::Shared { plt, .. } => plt,
+                        Resolved::Zero => 0,
+                    } as i64;
+                    let a = r_addend;
+                    let p = place as i64;
+                    let is_shared_sym = matches!(resolved, Resolved::Shared { .. });
+
+                    match r_type {
+                        R_X86_64_64 => match resolved {
+                            Resolved::Address(_) => {
+                                if !writable {
+                                    return Err("R_X86_64_64 in read-only section".to_string());
+                                }
+                                let val = s.wrapping_add(a);
+                                dyn_relative.push((place, R_X86_64_RELATIVE as u64, val));
+                                put_u64(bytes, at, val as u64);
+                            }
+                            Resolved::Shared { dynsym, .. } => {
+                                if !writable || dynsym == NONE {
+                                    return Err("R_X86_64_64 shared in read-only section".to_string());
+                                }
+                                dyn_other.push((place, ((dynsym as u64) << 32) | R_X86_64_64 as u64, a));
+                                put_u64(bytes, at, 0);
+                            }
+                            _ => {
+                                put_u64(bytes, at, s.wrapping_add(a) as u64);
+                            }
+                        },
+                        R_X86_64_PC32 | R_X86_64_PLT32 => {
+                            let target_s = if is_shared_sym && s == 0 {
+                                let Resolved::Shared { dynsym, .. } = resolved else {
+                                    return Err("shared symbol without PLT".to_string());
+                                };
+                                if dynsym == NONE {
+                                    return Err("shared symbol without PLT or dynsym".to_string());
+                                }
+                                if let Some(&stub) = plt_assigned.get(&dynsym) {
+                                    stub as i64
+                                } else {
+                                    let got_addr = alloc_got(
+                                        record,
+                                        Resolved::Shared { plt: 0, dynsym },
+                                        &mut got_used,
+                                        &mut assigned_got,
+                                        &mut new_got_slots,
+                                    )? as u64;
+                                    let off = align_up(header.grow_text[2], PLT_STUB_BYTES);
+                                    if off + PLT_STUB_BYTES > header.grow_text[1] {
+                                        return Err("growth text full for PLT stub".to_string());
+                                    }
+                                    header.grow_text[2] = off + PLT_STUB_BYTES;
+                                    let stub = header.grow_text[0] + off;
+                                    plt_assigned.insert(dynsym, stub);
+                                    new_plts.push((stub, got_addr));
+                                    stub as i64
+                                }
+                            } else {
+                                s
+                            };
+                            write_i32(bytes, at, target_s.wrapping_add(a).wrapping_sub(p))?;
+                        }
+                        R_X86_64_GOTPCREL | R_X86_64_GOTPCRELX | R_X86_64_REX_GOTPCRELX => {
+                            let local = matches!(resolved, Resolved::Address(_));
+                            let direct_delta = s.wrapping_add(a).wrapping_sub(p);
+                            if !relax_gotpcrel(r_type, bytes, at, direct_delta, local) {
+                                let got = alloc_got(record, resolved, &mut got_used, &mut assigned_got, &mut new_got_slots)?;
+                                write_i32(bytes, at, got.wrapping_add(a).wrapping_sub(p))?;
+                            }
+                        }
+                        R_X86_64_32 | R_X86_64_32S => {
+                            if !matches!(resolved, Resolved::Absolute(_) | Resolved::Zero) {
+                                return Err("R_X86_64_32 on non-absolute symbol".to_string());
+                            }
+                            let v = s.wrapping_add(a);
+                            if r_type == R_X86_64_32 {
+                                let u = u32::try_from(v).map_err(|_| "R_X86_64_32 overflow")?;
+                                put_u32(bytes, at, u);
+                            } else {
+                                write_i32(bytes, at, v)?;
+                            }
+                        }
+                        R_X86_64_PC64 if !is_shared_sym => {
+                            put_u64(bytes, at, s.wrapping_add(a).wrapping_sub(p) as u64);
+                        }
+                        R_X86_64_TLSGD => {
+                            let got = if let Some(rec) = record
+                                && rec.tls_gd != NONE
+                                && rec.tls_gd < header.got_slots
+                            {
+                                (header.got_start + rec.tls_gd as u64 * GOT_ENTRY_BYTES) as i64
+                            } else {
+                                let id = match (record, resolved) {
+                                    (Some(rec), _) => (rec.hash, rec.check),
+                                    (None, Resolved::Address(addr)) => (0, addr),
+                                    _ => return Err("TLSGD slot missing".to_string()),
+                                };
+                                let key = (id.0, id.1, true);
+                                let slot = if let Some(&s_idx) = tls_assigned.get(&key) {
+                                    s_idx
+                                } else {
+                                    let s_idx = got_used;
+                                    if s_idx + 2 > header.got_capacity {
+                                        return Err("GOT capacity exhausted for TLSGD".to_string());
+                                    }
+                                    got_used = s_idx + 2;
+                                    tls_assigned.insert(key, s_idx);
+                                    new_tls_slots.push((s_idx, resolved, true));
+                                    s_idx
+                                };
+                                (header.got_start + slot as u64 * GOT_ENTRY_BYTES) as i64
+                            };
                             write_i32(bytes, at, got.wrapping_add(a).wrapping_sub(p))?;
                         }
-                    }
-                    R_X86_64_32 | R_X86_64_32S => {
-                        if !matches!(resolved, Resolved::Absolute(_) | Resolved::Zero) {
-                            return Err("R_X86_64_32 on non-absolute symbol".to_string());
-                        }
-                        let v = s.wrapping_add(a);
-                        if r_type == R_X86_64_32 {
-                            let u = u32::try_from(v).map_err(|_| "R_X86_64_32 overflow")?;
-                            put_u32(bytes, at, u);
-                        } else {
-                            write_i32(bytes, at, v)?;
-                        }
-                    }
-                    R_X86_64_PC64 if !is_shared_sym => {
-                        put_u64(bytes, at, s.wrapping_add(a).wrapping_sub(p) as u64);
-                    }
-                    R_X86_64_TLSGD => {
-                        let got = if let Some(rec) = record
-                            && rec.tls_gd != NONE
-                            && rec.tls_gd < header.got_slots
-                        {
-                            (header.got_start + rec.tls_gd as u64 * GOT_ENTRY_BYTES) as i64
-                        } else {
-                            let id = match (record, resolved) {
-                                (Some(rec), _) => (rec.hash, rec.check),
-                                (None, Resolved::Address(addr)) => (0, addr),
-                                _ => return Err("TLSGD slot missing".to_string()),
-                            };
-                            let key = (id.0, id.1, true);
-                            let slot = if let Some(&s_idx) = tls_assigned.get(&key) {
-                                s_idx
+                        R_X86_64_TLSLD => {
+                            let slot = if tls_ld_slot != NONE {
+                                tls_ld_slot
                             } else {
                                 let s_idx = got_used;
                                 if s_idx + 2 > header.got_capacity {
-                                    return Err("GOT capacity exhausted for TLSGD".to_string());
+                                    return Err("GOT capacity exhausted for TLSLD".to_string());
                                 }
                                 got_used = s_idx + 2;
-                                tls_assigned.insert(key, s_idx);
-                                new_tls_slots.push((s_idx, resolved, true));
+                                tls_ld_slot = s_idx;
+                                new_tls_ld = Some(s_idx);
                                 s_idx
                             };
-                            (header.got_start + slot as u64 * GOT_ENTRY_BYTES) as i64
-                        };
-                        write_i32(bytes, at, got.wrapping_add(a).wrapping_sub(p))?;
-                    }
-                    R_X86_64_TLSLD => {
-                        let slot = if tls_ld_slot != NONE {
-                            tls_ld_slot
-                        } else {
-                            let s_idx = got_used;
-                            if s_idx + 2 > header.got_capacity {
-                                return Err("GOT capacity exhausted for TLSLD".to_string());
-                            }
-                            got_used = s_idx + 2;
-                            tls_ld_slot = s_idx;
-                            new_tls_ld = Some(s_idx);
-                            s_idx
-                        };
-                        let got = (header.got_start + slot as u64 * GOT_ENTRY_BYTES) as i64;
-                        write_i32(bytes, at, got.wrapping_add(a).wrapping_sub(p))?;
-                    }
-                    R_X86_64_GOTTPOFF => {
-                        let got = if let Some(rec) = record
-                            && rec.tp_off != NONE
-                            && rec.tp_off < header.got_slots
-                        {
-                            (header.got_start + rec.tp_off as u64 * GOT_ENTRY_BYTES) as i64
-                        } else {
-                            let id = match (record, resolved) {
-                                (Some(rec), _) => (rec.hash, rec.check),
-                                (None, Resolved::Address(addr)) => (0, addr),
-                                _ => return Err("GOTTPOFF slot missing".to_string()),
-                            };
-                            let key = (id.0, id.1, false);
-                            let slot = if let Some(&s_idx) = tls_assigned.get(&key) {
-                                s_idx
+                            let got = (header.got_start + slot as u64 * GOT_ENTRY_BYTES) as i64;
+                            write_i32(bytes, at, got.wrapping_add(a).wrapping_sub(p))?;
+                        }
+                        R_X86_64_GOTTPOFF => {
+                            let got = if let Some(rec) = record
+                                && rec.tp_off != NONE
+                                && rec.tp_off < header.got_slots
+                            {
+                                (header.got_start + rec.tp_off as u64 * GOT_ENTRY_BYTES) as i64
                             } else {
-                                let s_idx = got_used;
-                                if s_idx + 1 > header.got_capacity {
-                                    return Err("GOT capacity exhausted for GOTTPOFF".to_string());
-                                }
-                                got_used = s_idx + 1;
-                                tls_assigned.insert(key, s_idx);
-                                new_tls_slots.push((s_idx, resolved, false));
-                                s_idx
+                                let id = match (record, resolved) {
+                                    (Some(rec), _) => (rec.hash, rec.check),
+                                    (None, Resolved::Address(addr)) => (0, addr),
+                                    _ => return Err("GOTTPOFF slot missing".to_string()),
+                                };
+                                let key = (id.0, id.1, false);
+                                let slot = if let Some(&s_idx) = tls_assigned.get(&key) {
+                                    s_idx
+                                } else {
+                                    let s_idx = got_used;
+                                    if s_idx + 1 > header.got_capacity {
+                                        return Err("GOT capacity exhausted for GOTTPOFF".to_string());
+                                    }
+                                    got_used = s_idx + 1;
+                                    tls_assigned.insert(key, s_idx);
+                                    new_tls_slots.push((s_idx, resolved, false));
+                                    s_idx
+                                };
+                                (header.got_start + slot as u64 * GOT_ENTRY_BYTES) as i64
                             };
-                            (header.got_start + slot as u64 * GOT_ENTRY_BYTES) as i64
-                        };
-                        write_i32(bytes, at, got.wrapping_add(a).wrapping_sub(p))?;
+                            write_i32(bytes, at, got.wrapping_add(a).wrapping_sub(p))?;
+                        }
+                        R_X86_64_DTPOFF32 => {
+                            write_i32(bytes, at, s.wrapping_add(a).wrapping_sub(header.tls_start as i64))?;
+                        }
+                        R_X86_64_DTPOFF64 => {
+                            put_u64(bytes, at, s.wrapping_add(a).wrapping_sub(header.tls_start as i64) as u64);
+                        }
+                        R_X86_64_TPOFF32 if !is_shared_sym && !header.is_shared() => {
+                            write_i32(bytes, at, s.wrapping_add(a).wrapping_sub(header.tp_base as i64))?;
+                        }
+                        R_X86_64_GOTOFF64 => {
+                            put_u64(bytes, at, s.wrapping_add(a).wrapping_sub(header.got_start as i64) as u64);
+                        }
+                        R_X86_64_GOTPC32 => {
+                            write_i32(bytes, at, (header.got_start as i64).wrapping_add(a).wrapping_sub(p))?;
+                        }
+                        R_X86_64_GOTPC64 => {
+                            put_u64(bytes, at, (header.got_start as i64).wrapping_add(a).wrapping_sub(p) as u64);
+                        }
+                        R_X86_64_GOT32 => return Err("R_X86_64_GOT32 unsupported".to_string()),
+                        other => return Err(format!("unsupported relocation type {other}")),
                     }
-                    R_X86_64_DTPOFF32 => {
-                        write_i32(bytes, at, s.wrapping_add(a).wrapping_sub(header.tls_start as i64))?;
-                    }
-                    R_X86_64_DTPOFF64 => {
-                        put_u64(bytes, at, s.wrapping_add(a).wrapping_sub(header.tls_start as i64) as u64);
-                    }
-                    R_X86_64_TPOFF32 if !is_shared_sym && !header.is_shared() => {
-                        write_i32(bytes, at, s.wrapping_add(a).wrapping_sub(header.tp_base as i64))?;
-                    }
-                    R_X86_64_GOTOFF64 => {
-                        put_u64(bytes, at, s.wrapping_add(a).wrapping_sub(header.got_start as i64) as u64);
-                    }
-                    R_X86_64_GOTPC32 => {
-                        write_i32(bytes, at, (header.got_start as i64).wrapping_add(a).wrapping_sub(p))?;
-                    }
-                    R_X86_64_GOTPC64 => {
-                        put_u64(bytes, at, (header.got_start as i64).wrapping_add(a).wrapping_sub(p) as u64);
-                    }
-                    R_X86_64_GOT32 => return Err("R_X86_64_GOT32 unsupported".to_string()),
-                    other => return Err(format!("unsupported relocation type {other}")),
                 }
             }
         }

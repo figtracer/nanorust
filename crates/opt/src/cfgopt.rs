@@ -3021,8 +3021,120 @@ fn edge_known(body: &Body, from: Block, edge_call: BlockCall, block: Block, valu
     }
 }
 
+fn cond_implies_icmp(body: &Body, cond: Value, truth: bool, query: IntCC, lhs: Value, rhs: Value, depth: u32) -> Option<bool> {
+    if depth > 4 {
+        return None;
+    }
+    match crate::util::def_data(body, cond)? {
+        InstData::Icmp { cond: fc, args: fargs } => {
+            let eff = if truth { fc } else { crate::fold::invert_cond(fc) };
+            if fargs[0] == lhs && fargs[1] == rhs {
+                if let Some(res) = cond_implies(eff, query) {
+                    return Some(res);
+                }
+            } else if fargs[0] == rhs
+                && fargs[1] == lhs
+                && let Some(res) = cond_implies(crate::fold::swap_cond(eff), query)
+            {
+                return Some(res);
+            }
+            if eff == IntCC::Ne && iconst_of(body, fargs[1]) == Some(0) {
+                return cond_implies_icmp(body, fargs[0], true, query, lhs, rhs, depth + 1);
+            }
+            if eff == IntCC::Ne && iconst_of(body, fargs[0]) == Some(0) {
+                return cond_implies_icmp(body, fargs[1], true, query, lhs, rhs, depth + 1);
+            }
+            if eff == IntCC::Eq && iconst_of(body, fargs[1]) == Some(0) {
+                return cond_implies_icmp(body, fargs[0], false, query, lhs, rhs, depth + 1);
+            }
+            if eff == IntCC::Eq && iconst_of(body, fargs[0]) == Some(0) {
+                return cond_implies_icmp(body, fargs[1], false, query, lhs, rhs, depth + 1);
+            }
+            None
+        }
+        InstData::Binary { op: BinaryOp::Band, args } if truth => cond_implies_icmp(body, args[0], true, query, lhs, rhs, depth + 1)
+            .or_else(|| cond_implies_icmp(body, args[1], true, query, lhs, rhs, depth + 1)),
+        InstData::Binary { op: BinaryOp::Bor, args } if !truth => cond_implies_icmp(body, args[0], false, query, lhs, rhs, depth + 1)
+            .or_else(|| cond_implies_icmp(body, args[1], false, query, lhs, rhs, depth + 1)),
+        InstData::Binary { op: BinaryOp::Bxor, args } => {
+            if iconst_of(body, args[1]) == Some(1) {
+                cond_implies_icmp(body, args[0], !truth, query, lhs, rhs, depth + 1)
+            } else if iconst_of(body, args[0]) == Some(1) {
+                cond_implies_icmp(body, args[1], !truth, query, lhs, rhs, depth + 1)
+            } else {
+                None
+            }
+        }
+        InstData::Cast {
+            op: CastOp::Zext | CastOp::Trunc,
+            arg,
+            ..
+        } => cond_implies_icmp(body, arg, truth, query, lhs, rhs, depth + 1),
+        _ => None,
+    }
+}
+
+fn edge_known_icmp(
+    body: &Body,
+    inc: &crate::util::Incoming,
+    mut from: Block,
+    mut edge_call: BlockCall,
+    query: IntCC,
+    mut lhs: Value,
+    mut rhs: Value,
+) -> Option<bool> {
+    let entry = body.entry();
+    for _ in 0..4 {
+        if let Some(term) = body.terminator(from)
+            && let InstData::Brif {
+                cond,
+                then_dest,
+                else_dest,
+            } = body.insts[term.index()]
+        {
+            let is_then = edge_call == then_dest;
+            let is_else = edge_call == else_dest;
+            if is_then != is_else
+                && let Some(res) = cond_implies_icmp(body, cond, is_then, query, lhs, rhs, 0)
+            {
+                return Some(res);
+            }
+        }
+        if from == entry || body.blocks[from.index()].catch {
+            break;
+        }
+        let preds = &inc[from.index()];
+        if preds.len() != 1 {
+            break;
+        }
+        let pe = preds[0];
+        if pe.from == from || pe.invoke {
+            break;
+        }
+        let pargs = body.block_call_args(pe.call);
+        if let Some(idx) = param_index(body, from, lhs) {
+            lhs = pargs[idx];
+        } else if local_result(body, from, lhs) {
+            break;
+        }
+        if let Some(idx) = param_index(body, from, rhs) {
+            rhs = pargs[idx];
+        } else if local_result(body, from, rhs) {
+            break;
+        }
+        if lhs == rhs {
+            return cond_implies(IntCC::Eq, query);
+        }
+        from = pe.from;
+        edge_call = pe.call;
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
 fn incoming(
     body: &Body,
+    inc: &crate::util::Incoming,
     mut cfg: Option<&mut Option<crate::cfg::PooledCfg>>,
     block: Block,
     value: Value,
@@ -3052,8 +3164,25 @@ fn incoming(
     }
     match crate::util::def_data(body, value)? {
         InstData::Icmp { cond, args } => {
-            let a = incoming(body, cfg.as_deref_mut(), block, args[0], edge_args, edge, depth + 1)?;
-            let b = incoming(body, cfg.as_deref_mut(), block, args[1], edge_args, edge, depth + 1)?;
+            let map_arg = |v: Value| -> Option<Value> {
+                match param_index(body, block, v) {
+                    Some(index) => Some(edge_args[index]),
+                    None if !local_result(body, block, v) => Some(v),
+                    None => None,
+                }
+            };
+            if let (Some(ea), Some(eb)) = (map_arg(args[0]), map_arg(args[1])) {
+                if ea == eb
+                    && let Some(res) = cond_implies(IntCC::Eq, cond)
+                {
+                    return Some(Known::Const(u128::from(res)));
+                }
+                if let Some(res) = edge_known_icmp(body, inc, edge.from, edge.call, cond, ea, eb) {
+                    return Some(Known::Const(u128::from(res)));
+                }
+            }
+            let a = incoming(body, inc, cfg.as_deref_mut(), block, args[0], edge_args, edge, depth + 1)?;
+            let b = incoming(body, inc, cfg.as_deref_mut(), block, args[1], edge_args, edge, depth + 1)?;
             let ty = body.value_type(args[0]);
             match (a, b, cond) {
                 (Known::Const(x), Known::Const(y), _) => Some(Known::Const(u128::from(crate::fold::eval_icmp(ty, cond, x, y)))),
@@ -3062,18 +3191,20 @@ fn incoming(
                 _ => None,
             }
         }
-        InstData::Select { args } => match incoming(body, cfg.as_deref_mut(), block, args[0], edge_args, edge, depth + 1) {
-            Some(Known::Const(0)) => incoming(body, cfg.as_deref_mut(), block, args[2], edge_args, edge, depth + 1),
-            Some(Known::Const(_)) | Some(Known::NonZero) => incoming(body, cfg.as_deref_mut(), block, args[1], edge_args, edge, depth + 1),
+        InstData::Select { args } => match incoming(body, inc, cfg.as_deref_mut(), block, args[0], edge_args, edge, depth + 1) {
+            Some(Known::Const(0)) => incoming(body, inc, cfg.as_deref_mut(), block, args[2], edge_args, edge, depth + 1),
+            Some(Known::Const(_)) | Some(Known::NonZero) => {
+                incoming(body, inc, cfg.as_deref_mut(), block, args[1], edge_args, edge, depth + 1)
+            }
             None => {
-                let t = incoming(body, cfg.as_deref_mut(), block, args[1], edge_args, edge, depth + 1)?;
-                let f = incoming(body, cfg.as_deref_mut(), block, args[2], edge_args, edge, depth + 1)?;
+                let t = incoming(body, inc, cfg.as_deref_mut(), block, args[1], edge_args, edge, depth + 1)?;
+                let f = incoming(body, inc, cfg.as_deref_mut(), block, args[2], edge_args, edge, depth + 1)?;
                 if t == f { Some(t) } else { None }
             }
         },
         InstData::Cast { op, to, arg } => {
             let from_ty = body.value_type(arg);
-            if let Some(inner) = incoming(body, cfg.as_deref_mut(), block, arg, edge_args, edge, depth + 1) {
+            if let Some(inner) = incoming(body, inc, cfg.as_deref_mut(), block, arg, edge_args, edge, depth + 1) {
                 return match (op, inner) {
                     (CastOp::Zext, Known::Const(v)) => Some(Known::Const(v & to.mask())),
                     (CastOp::Sext, Known::Const(v)) => Some(Known::Const(from_ty.sign_extend(v) as u128 & to.mask())),
@@ -3100,8 +3231,8 @@ fn incoming(
             None
         }
         InstData::Binary { op, args } => {
-            let a = incoming(body, cfg.as_deref_mut(), block, args[0], edge_args, edge, depth + 1)?;
-            let b = incoming(body, cfg.as_deref_mut(), block, args[1], edge_args, edge, depth + 1)?;
+            let a = incoming(body, inc, cfg.as_deref_mut(), block, args[0], edge_args, edge, depth + 1)?;
+            let b = incoming(body, inc, cfg.as_deref_mut(), block, args[1], edge_args, edge, depth + 1)?;
             match (a, b) {
                 (Known::Const(x), Known::Const(y)) => {
                     crate::fold::eval_binary(body.value_type(args[0]), body.value_type(args[1]), op, x, y).map(Known::Const)
@@ -3110,7 +3241,7 @@ fn incoming(
                 _ => None,
             }
         }
-        InstData::Unary { op, arg } => match incoming(body, cfg, block, arg, edge_args, edge, depth + 1)? {
+        InstData::Unary { op, arg } => match incoming(body, inc, cfg, block, arg, edge_args, edge, depth + 1)? {
             Known::Const(x) => crate::fold::eval_unary(body.value_type(value), op, x).map(Known::Const),
             Known::NonZero => None,
         },
@@ -3165,7 +3296,7 @@ fn thread_mode(
                     else_dest,
                 } => {
                     let cfg_arg = if repair { Some(&mut *cfg_cache) } else { None };
-                    match incoming(body, cfg_arg, block, cond, edge_args, edge, 0) {
+                    match incoming(body, &sc.incoming, cfg_arg, block, cond, edge_args, edge, 0) {
                         Some(Known::Const(imm)) => Some(if (imm != 0) != armed(Canary::OptThread) {
                             then_dest
                         } else {
@@ -3177,7 +3308,7 @@ fn thread_mode(
                 }
                 InstData::Switch { arg, table } => {
                     let cfg_arg = if repair { Some(&mut *cfg_cache) } else { None };
-                    match incoming(body, cfg_arg, block, arg, edge_args, edge, 0) {
+                    match incoming(body, &sc.incoming, cfg_arg, block, arg, edge_args, edge, 0) {
                         Some(Known::Const(key)) => {
                             let jt = &body.jump_tables[table.index()];
                             Some(match jt.cases.binary_search_by_key(&key, |case| case.0) {

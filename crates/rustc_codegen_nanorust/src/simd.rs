@@ -4700,8 +4700,14 @@ fn try_x86_v128<'tcx>(
             let a = load_v128_chunks(fx, values[0], chunks)?;
             let b = load_v128_chunks(fx, values[1], chunks)?;
             let mut out = [Value::new(0); 4];
+            let use_native_pmadd = fx.tcx.sess.target.arch == rustc_target::spec::Arch::X86_64
+                && (function_features(fx) & nanorust_ir::features::AVX2) == nanorust_ir::features::AVX2;
             for c in 0..chunks {
-                out[c] = vpmaddubsw_chunk(fx, a[c], b[c]);
+                out[c] = if use_native_pmadd {
+                    call_x86_intrinsic(fx, "__nanorust_x86_pmaddubsw", &[Type::V128, Type::V128], Type::V128, &[a[c], b[c]])?
+                } else {
+                    vpmaddubsw_chunk(fx, a[c], b[c])
+                };
             }
             store_v128_chunks(fx, dest, chunks, &out)?;
             Ok(true)
@@ -4762,6 +4768,27 @@ fn try_x86_v128<'tcx>(
             let chunks = (bytes / 16) as usize;
             let a = load_v128_chunks(fx, values[0], chunks)?;
             let b = load_v128_chunks(fx, values[1], chunks)?;
+            if chunks == 2
+                && fx.tcx.sess.target.arch == rustc_target::spec::Arch::X86_64
+                && (function_features(fx) & nanorust_ir::features::AVX) == nanorust_ir::features::AVX
+            {
+                let intr = if name.contains("ptestnzc") {
+                    "__nanorust_x86_vptestnzc256"
+                } else if name.contains("ptestc") {
+                    "__nanorust_x86_vptestc256"
+                } else {
+                    "__nanorust_x86_vptestz256"
+                };
+                let result = call_x86_intrinsic(
+                    fx,
+                    intr,
+                    &[Type::V128, Type::V128, Type::V128, Type::V128],
+                    Type::I32,
+                    &[a[0], a[1], b[0], b[1]],
+                )?;
+                write_scalar(fx, dest, result)?;
+                return Ok(true);
+            }
             let zero = vzero(fx);
             let all_set = fx.b.iconst(Type::I32, 0xffff);
             let check_zero = |fx: &mut FunctionCx<'_, '_>, v: Value| {

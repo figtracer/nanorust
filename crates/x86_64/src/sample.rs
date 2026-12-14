@@ -1,12 +1,12 @@
 use crate::encode::Encoder;
 use crate::inst::{
     ALU_OPS, AluOp, BIT_COUNT_OPS, BitImmOp, DoubleShiftOp, ExtendFrom, FLOAT_PREDICATES, Inst, LOGIC_OPS, Label, Mem, SHIFT_OPS, SSE_OPS,
-    Scale, Symbol, SymbolAccess, UNARY_OPS,
+    Scale, Symbol, SymbolAccess, UNARY_OPS, VEX_BROADCAST_OPS, VEX_PACKED_IMM_OPS, VEX_PACKED_OPS, VEX_SHIFT_IMM_OPS, VEX_SHUFFLE_IMM_OPS,
 };
 use crate::regs::{CONDS, GPRS, Gpr, Precision, WIDTHS, Width, Xmm};
 
 pub const SAMPLE_INSTRUCTIONS_MAX: u32 = 1 << 16;
-pub const SAMPLE_INSTRUCTION_KINDS: u64 = 61;
+pub const SAMPLE_INSTRUCTION_KINDS: u64 = 65;
 
 pub struct Rng(u64);
 
@@ -595,6 +595,132 @@ pub fn sample_instruction(rng: &mut Rng, labels: &[Label]) -> Inst {
             },
             _ => Inst::Movhlps {
                 dst: xmm(rng),
+                src: xmm(rng),
+            },
+        },
+        61 => match rng.below(6) {
+            0 => Inst::VexLoadDquYmm {
+                dst: xmm(rng),
+                src: mem(rng),
+            },
+            1 => Inst::VexStoreDquYmm {
+                dst: mem(rng),
+                src: xmm(rng),
+            },
+            2 => Inst::VexLoadDqaYmm {
+                dst: xmm(rng),
+                src: mem(rng),
+            },
+            3 => Inst::VexStoreDqaYmm {
+                dst: mem(rng),
+                src: xmm(rng),
+            },
+            4 => Inst::VexMovYmm {
+                dst: xmm(rng),
+                src: xmm(rng),
+            },
+            _ => Inst::Vzeroupper,
+        },
+        62 => match rng.below(6) {
+            0 => Inst::VexBroadcast {
+                op: rng.pick(&VEX_BROADCAST_OPS),
+                wide: rng.chance(1, 2),
+                dst: xmm(rng),
+                src: xmm(rng),
+            },
+            1 => Inst::VexBroadcastI128 {
+                dst: xmm(rng),
+                src: mem(rng),
+            },
+            2 => Inst::VexInsertI128 {
+                dst: xmm(rng),
+                src1: xmm(rng),
+                src2: xmm(rng),
+                imm: rng.below(2) as u8,
+            },
+            3 => Inst::VexExtractI128 {
+                dst: xmm(rng),
+                src: xmm(rng),
+                imm: rng.below(2) as u8,
+            },
+            4 => Inst::VexMovToXmm {
+                width: rng.pick(&[Width::W32, Width::W64]),
+                dst: xmm(rng),
+                src: gpr(rng),
+            },
+            _ => Inst::VexMovFromXmm {
+                width: rng.pick(&[Width::W32, Width::W64]),
+                dst: gpr(rng),
+                src: xmm(rng),
+            },
+        },
+        63 => match rng.below(4) {
+            0 => Inst::VexPackedRR {
+                op: rng.pick(&VEX_PACKED_OPS),
+                wide: rng.chance(1, 2),
+                dst: xmm(rng),
+                src1: xmm(rng),
+                src2: xmm(rng),
+            },
+            1 => Inst::VexPackedRM {
+                op: rng.pick(&VEX_PACKED_OPS),
+                wide: rng.chance(1, 2),
+                dst: xmm(rng),
+                src1: xmm(rng),
+                src2: mem(rng),
+            },
+            2 => Inst::VexPackedImmRR {
+                op: rng.pick(&VEX_PACKED_IMM_OPS),
+                wide: rng.chance(1, 2),
+                dst: xmm(rng),
+                src1: xmm(rng),
+                src2: xmm(rng),
+                imm: rng.below(256) as u8,
+            },
+            _ => Inst::VexShuffleImm {
+                op: rng.pick(&VEX_SHUFFLE_IMM_OPS),
+                wide: rng.chance(1, 2),
+                dst: xmm(rng),
+                src: xmm(rng),
+                imm: rng.below(256) as u8,
+            },
+        },
+        64 => match rng.below(6) {
+            0 => Inst::VexShiftImm {
+                op: rng.pick(&VEX_SHIFT_IMM_OPS),
+                wide: rng.chance(1, 2),
+                dst: xmm(rng),
+                src: xmm(rng),
+                imm: rng.below(64) as u8,
+            },
+            1 => Inst::VexPblendvb {
+                wide: rng.chance(1, 2),
+                dst: xmm(rng),
+                src1: xmm(rng),
+                src2: xmm(rng),
+                mask: xmm(rng),
+            },
+            2 => Inst::VexMovmsk {
+                op: rng.pick(&[
+                    crate::packed::MovmskOp::Pmovmskb,
+                    crate::packed::MovmskOp::Movmskps,
+                    crate::packed::MovmskOp::Movmskpd,
+                ]),
+                wide: rng.chance(1, 2),
+                dst: gpr(rng),
+                src: xmm(rng),
+            },
+            3 => Inst::VexPtest {
+                wide: rng.chance(1, 2),
+                a: xmm(rng),
+                b: xmm(rng),
+            },
+            4 => Inst::VexLoadXmm {
+                dst: xmm(rng),
+                src: mem(rng),
+            },
+            _ => Inst::VexStoreXmm {
+                dst: mem(rng),
                 src: xmm(rng),
             },
         },

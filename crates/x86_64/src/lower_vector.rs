@@ -435,6 +435,49 @@ impl Lower<'_> {
             return Ok(());
         }
         let scalar = self.get_one(arg)?;
+        if self.has(features::AVX2) {
+            match lanes {
+                Lanes::I8x16 | Lanes::I16x8 | Lanes::I32x4 | Lanes::I64x2 => {
+                    let (w, bop) = match lanes {
+                        Lanes::I8x16 => (Width::W32, crate::inst::VexBroadcastOp::B),
+                        Lanes::I16x8 => (Width::W32, crate::inst::VexBroadcastOp::W),
+                        Lanes::I32x4 => (Width::W32, crate::inst::VexBroadcastOp::D),
+                        _ => (Width::W64, crate::inst::VexBroadcastOp::Q),
+                    };
+                    let moved = self.float();
+                    self.push(MInst::VexMovToXmm {
+                        width: w,
+                        dst: virt(moved),
+                        src: virt(scalar),
+                    });
+                    self.push(MInst::VexBroadcast {
+                        op: bop,
+                        wide: false,
+                        dst: virt(dst),
+                        src: virt(moved),
+                    });
+                    return Ok(());
+                }
+                Lanes::F32x4 => {
+                    self.push(MInst::VexBroadcast {
+                        op: crate::inst::VexBroadcastOp::D,
+                        wide: false,
+                        dst: virt(dst),
+                        src: virt(scalar),
+                    });
+                    return Ok(());
+                }
+                Lanes::F64x2 => {
+                    self.push(MInst::VexBroadcast {
+                        op: crate::inst::VexBroadcastOp::Q,
+                        wide: false,
+                        dst: virt(dst),
+                        src: virt(scalar),
+                    });
+                    return Ok(());
+                }
+            }
+        }
         match lanes {
             Lanes::F32x4 => {
                 self.copy(RegClass::Float, dst, scalar);

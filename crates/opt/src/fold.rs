@@ -155,7 +155,7 @@ fn abi_param_compat(a: nanorust_ir::AbiParam, b: nanorust_ir::AbiParam) -> bool 
         }
 }
 
-fn sigs_abi_compat(a: &nanorust_ir::Signature, b: &nanorust_ir::Signature) -> bool {
+pub(crate) fn sigs_abi_compat(a: &nanorust_ir::Signature, b: &nanorust_ir::Signature) -> bool {
     a.call_conv == b.call_conv
         && a.variadic == b.variadic
         && a.params.len() == b.params.len()

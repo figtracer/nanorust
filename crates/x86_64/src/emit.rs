@@ -10,6 +10,7 @@ use nanorust_sim_core::{Canary, armed};
 
 pub const CALLEE_SAVED: [Gpr; 6] = [Gpr::Rbx, Gpr::Rbp, Gpr::R12, Gpr::R13, Gpr::R14, Gpr::R15];
 pub const SPILL_SLOT_BYTES: u32 = 16;
+pub const YMM_SPILL_SLOT_BYTES: u32 = 32;
 pub const STACK_ALIGN_BYTES: u32 = 16;
 pub const FRAME_BYTES_MAX: u32 = 1 << 30;
 pub const STACK_PROBE_PAGE_BYTES: u32 = 4096;
@@ -826,6 +827,20 @@ impl Mirrors {
             | MInst::CvtPackedFloatToInt { dst: Reg::Physical(d), .. }
             | MInst::VexVarShift { dst: Reg::Physical(d), .. }
             | MInst::VexFma { dst: Reg::Physical(d), .. }
+            | MInst::VexLoadDquYmm { dst: Reg::Physical(d), .. }
+            | MInst::VexMovYmm { dst: Reg::Physical(d), .. }
+            | MInst::VexMovToXmm { dst: Reg::Physical(d), .. }
+            | MInst::VexBroadcast { dst: Reg::Physical(d), .. }
+            | MInst::VexBroadcastI128 { dst: Reg::Physical(d), .. }
+            | MInst::VexInsertI128 { dst: Reg::Physical(d), .. }
+            | MInst::VexExtractI128 { dst: Reg::Physical(d), .. }
+            | MInst::VexPackedRR { dst: Reg::Physical(d), .. }
+            | MInst::VexPackedRM { dst: Reg::Physical(d), .. }
+            | MInst::VexPackedImmRR { dst: Reg::Physical(d), .. }
+            | MInst::VexShuffleImm { dst: Reg::Physical(d), .. }
+            | MInst::VexShiftImm { dst: Reg::Physical(d), .. }
+            | MInst::VexPblendvb { dst: Reg::Physical(d), .. }
+            | MInst::VexOnesYmm { dst: Reg::Physical(d) }
             | MInst::MovToXmm { dst: Reg::Physical(d), .. }
             | MInst::Sse { dst: Reg::Physical(d), .. }
             | MInst::SseMem { dst: Reg::Physical(d), .. }
@@ -879,6 +894,11 @@ impl Mirrors {
                 dst: Reg::Physical(d),
                 ..
             }
+            | MInst::VexMovFromXmm {
+                width,
+                dst: Reg::Physical(d),
+                ..
+            }
             | MInst::CvtFloatToInt {
                 width,
                 dst: Reg::Physical(d),
@@ -898,6 +918,22 @@ impl Mirrors {
                 self.forget(d);
                 self.zext16.insert(d);
                 self.zext32.insert(d);
+            }
+            MInst::VexMovmsk {
+                wide,
+                dst: Reg::Physical(d),
+                ..
+            } => {
+                self.forget(d);
+                if !wide {
+                    self.zext16.insert(d);
+                }
+                self.zext32.insert(d);
+            }
+            MInst::VexPtest { .. } => {
+                self.flags = None;
+                self.cmp_flags = None;
+                self.setcc_flags = None;
             }
             MInst::Pextr {
                 width,
@@ -1502,6 +1538,7 @@ impl BlockLiveness {
                     | MInst::LockCmpxchg16b { .. }
                     | MInst::Ucomi { .. }
                     | MInst::UcomiMem { .. }
+                    | MInst::VexPtest { .. }
                     | MInst::Call { .. }
                     | MInst::TailCall { .. }
                     | MInst::Ret { .. }
@@ -3312,8 +3349,13 @@ fn emit_insts(
                         {
                             let src = emitter.spill_mem_mirrored(from_slot, 0, mirrors);
                             let dst = emitter.spill_mem_mirrored(to_slot, 0, mirrors);
-                            emitter.put(Inst::LoadVector { dst: preg_xmm(xmm), src });
-                            emitter.put(Inst::StoreVector { dst, src: preg_xmm(xmm) });
+                            if emitter.uses_ymm {
+                                emitter.put(Inst::VexLoadDquYmm { dst: preg_xmm(xmm), src });
+                                emitter.put(Inst::VexStoreDquYmm { dst, src: preg_xmm(xmm) });
+                            } else {
+                                emitter.put(Inst::LoadVector { dst: preg_xmm(xmm), src });
+                                emitter.put(Inst::StoreVector { dst, src: preg_xmm(xmm) });
+                            }
                             mirrors.forget(xmm);
                             mirrors.forget_slot(to_slot);
                             mirrors.forget_slot(to2);
@@ -5502,10 +5544,17 @@ fn emit_insts(
             } if mirrors.find_slot_store(slot, offset, StoreKind::Vec128).is_some() => {
                 let held = mirrors.find_slot_store(slot, offset, StoreKind::Vec128).expect("matched");
                 if dst_p != held && !mirrors.is_alias(dst_p, held) {
-                    emitter.put(Inst::MovapsRR {
-                        dst: preg_xmm(dst_p),
-                        src: preg_xmm(held),
-                    });
+                    if emitter.uses_ymm {
+                        emitter.put(Inst::VexMovYmm {
+                            dst: preg_xmm(dst_p),
+                            src: preg_xmm(held),
+                        });
+                    } else {
+                        emitter.put(Inst::MovapsRR {
+                            dst: preg_xmm(dst_p),
+                            src: preg_xmm(held),
+                        });
+                    }
                     if !keeps_defs {
                         mirrors.record_copy(dst_p, held);
                     }
@@ -5518,10 +5567,17 @@ fn emit_insts(
             } if mirrors.find_slot_store(slot, offset, StoreKind::Float(precision)).is_some() => {
                 let held = mirrors.find_slot_store(slot, offset, StoreKind::Float(precision)).expect("matched");
                 if dst_p != held && !mirrors.is_alias(dst_p, held) {
-                    emitter.put(Inst::MovapsRR {
-                        dst: preg_xmm(dst_p),
-                        src: preg_xmm(held),
-                    });
+                    if emitter.uses_ymm {
+                        emitter.put(Inst::VexMovYmm {
+                            dst: preg_xmm(dst_p),
+                            src: preg_xmm(held),
+                        });
+                    } else {
+                        emitter.put(Inst::MovapsRR {
+                            dst: preg_xmm(dst_p),
+                            src: preg_xmm(held),
+                        });
+                    }
                     if !keeps_defs {
                         mirrors.record_copy(dst_p, held);
                     }
@@ -6348,6 +6404,7 @@ pub struct Frame {
     pub slot_offsets: Vec<u32>,
     pub spill_slots: u32,
     pub spill_offsets: Vec<u32>,
+    pub float_spill_bytes: u32,
     pub align_max: u32,
     pub frame_bytes: u32,
     pub frame_pointer: bool,
@@ -6383,6 +6440,7 @@ impl Frame {
             leaf,
             callee_saved,
             &mut wide_slot,
+            SPILL_SLOT_BYTES,
         ) {
             Some(frame)
         } else {
@@ -6401,6 +6459,7 @@ impl Frame {
         used: PRegSet,
         leaf: bool,
         callee_saved: &[Gpr],
+        float_spill_bytes: u32,
         scratch: &mut EmitScratch,
     ) -> bool {
         let mut wide_slot = std::mem::take(&mut scratch.wide_slot);
@@ -6414,6 +6473,7 @@ impl Frame {
             leaf,
             callee_saved,
             &mut wide_slot,
+            float_spill_bytes,
         );
         scratch.wide_slot = wide_slot;
         ok
@@ -6431,7 +6491,9 @@ impl Frame {
         leaf: bool,
         callee_saved: &[Gpr],
         wide_slot: &mut Vec<bool>,
+        float_spill_bytes: u32,
     ) -> bool {
+        self.float_spill_bytes = float_spill_bytes;
         self.saved.clear();
         for &gpr in callee_saved {
             if used.contains(crate::minst::gpr_preg(gpr)) {
@@ -6478,7 +6540,7 @@ impl Frame {
                 if wide {
                     cursor = cursor.next_multiple_of(u64::from(SPILL_SLOT_BYTES));
                     self.spill_offsets[slot] = cursor as u32;
-                    cursor += u64::from(SPILL_SLOT_BYTES);
+                    cursor += u64::from(float_spill_bytes);
                 }
             }
             for (slot, &wide) in wide_slot.iter().enumerate() {
@@ -6496,7 +6558,7 @@ impl Frame {
                 if wide {
                     cursor = cursor.next_multiple_of(u64::from(SPILL_SLOT_BYTES));
                     self.spill_offsets[slot] = cursor as u32;
-                    cursor += u64::from(SPILL_SLOT_BYTES);
+                    cursor += u64::from(float_spill_bytes);
                 }
             }
             for (slot, &wide) in wide_slot.iter().enumerate() {
@@ -6571,7 +6633,13 @@ impl Frame {
                 self.saved.push(gpr);
             }
         }
-        let mut quick_est = u64::from(outgoing_bytes) + u64::from(spill_slots) * u64::from(SPILL_SLOT_BYTES);
+        let float_spill_bytes = if insts.iter().any(MInst::uses_ymm) {
+            YMM_SPILL_SLOT_BYTES
+        } else {
+            SPILL_SLOT_BYTES
+        };
+        self.float_spill_bytes = float_spill_bytes;
+        let mut quick_est = u64::from(outgoing_bytes) + u64::from(spill_slots) * u64::from(float_spill_bytes);
         if !fast {
             for &(size, align) in slots {
                 quick_est = quick_est.next_multiple_of(u64::from(align.max(1))) + u64::from(size);
@@ -6587,6 +6655,7 @@ impl Frame {
                 used,
                 leaf,
                 callee_saved,
+                float_spill_bytes,
                 scratch,
             );
         }
@@ -6644,7 +6713,7 @@ impl Frame {
         }
         items.clear();
         for (slot, &wide) in wide_slot.iter().enumerate() {
-            let size = if wide { SPILL_SLOT_BYTES } else { 8 };
+            let size = if wide { float_spill_bytes } else { 8 };
             let align = if wide { SPILL_SLOT_BYTES } else { 8 };
             items.push((slot as u32, size, align, spill_weights[slot], true));
         }
@@ -7110,7 +7179,7 @@ impl Frame {
 
     pub fn spill_mem_at(&self, slot: u32, offset: u32) -> Mem {
         assert!(slot < self.spill_slots);
-        assert!(offset < SPILL_SLOT_BYTES);
+        assert!(offset < self.float_spill_bytes.max(SPILL_SLOT_BYTES));
         self.rsp_mem((self.spill_offsets[slot as usize] + offset) as i32)
     }
 
@@ -7136,6 +7205,7 @@ fn inst_kills_flags(inst: &MInst) -> bool {
             | MInst::CmpMemImm { .. }
             | MInst::Ucomi { .. }
             | MInst::UcomiMem { .. }
+            | MInst::VexPtest { .. }
             | MInst::Bt { .. }
             | MInst::BtImm { .. }
             | MInst::BitImm { .. }
@@ -7189,6 +7259,26 @@ fn inst_preserves_flags(inst: &Inst) -> bool {
             | Inst::VexFma { .. }
             | Inst::VexLoadYmm { .. }
             | Inst::VexStoreYmm { .. }
+            | Inst::VexLoadDquYmm { .. }
+            | Inst::VexStoreDquYmm { .. }
+            | Inst::VexLoadDqaYmm { .. }
+            | Inst::VexStoreDqaYmm { .. }
+            | Inst::VexLoadXmm { .. }
+            | Inst::VexStoreXmm { .. }
+            | Inst::VexMovYmm { .. }
+            | Inst::VexMovToXmm { .. }
+            | Inst::VexMovFromXmm { .. }
+            | Inst::VexBroadcast { .. }
+            | Inst::VexBroadcastI128 { .. }
+            | Inst::VexInsertI128 { .. }
+            | Inst::VexExtractI128 { .. }
+            | Inst::VexPackedRR { .. }
+            | Inst::VexPackedRM { .. }
+            | Inst::VexPackedImmRR { .. }
+            | Inst::VexShuffleImm { .. }
+            | Inst::VexShiftImm { .. }
+            | Inst::VexPblendvb { .. }
+            | Inst::VexMovmsk { .. }
             | Inst::Vzeroupper
             | Inst::Load { .. }
             | Inst::Store { .. }
@@ -7237,12 +7327,16 @@ fn inst_amode_mut(inst: &mut MInst) -> Option<&mut Amode> {
         | MInst::ImulMem { src, .. }
         | MInst::ImulMemImm { src, .. }
         | MInst::CmovMem { src, .. }
-        | MInst::SseMem { src, .. } => Some(src),
+        | MInst::SseMem { src, .. }
+        | MInst::VexLoadDquYmm { src, .. }
+        | MInst::VexBroadcastI128 { src, .. }
+        | MInst::VexPackedRM { src2: src, .. } => Some(src),
         MInst::UcomiMem { right, .. } => Some(right),
         MInst::Store { dst, .. }
         | MInst::StoreImm { dst, .. }
         | MInst::FloatStore { dst, .. }
         | MInst::VectorStore { dst, .. }
+        | MInst::VexStoreDquYmm { dst, .. }
         | MInst::CmpMemImm { dst, .. }
         | MInst::TestMemImm { dst, .. }
         | MInst::AluMemImm { dst, .. }
@@ -7267,12 +7361,16 @@ fn inst_amode(inst: &MInst) -> Option<&Amode> {
         | MInst::ImulMem { src, .. }
         | MInst::ImulMemImm { src, .. }
         | MInst::CmovMem { src, .. }
-        | MInst::SseMem { src, .. } => Some(src),
+        | MInst::SseMem { src, .. }
+        | MInst::VexLoadDquYmm { src, .. }
+        | MInst::VexBroadcastI128 { src, .. }
+        | MInst::VexPackedRM { src2: src, .. } => Some(src),
         MInst::UcomiMem { right, .. } => Some(right),
         MInst::Store { dst, .. }
         | MInst::StoreImm { dst, .. }
         | MInst::FloatStore { dst, .. }
         | MInst::VectorStore { dst, .. }
+        | MInst::VexStoreDquYmm { dst, .. }
         | MInst::CmpMemImm { dst, .. }
         | MInst::TestMemImm { dst, .. }
         | MInst::AluMemImm { dst, .. }
@@ -7326,6 +7424,7 @@ pub struct Emitter<'a> {
     pub bare_ret: bool,
     pub jcc_remap: Option<(u32, Label)>,
     pub flags_touched: bool,
+    pub uses_ymm: bool,
 }
 
 impl Emitter<'_> {
@@ -7799,6 +7898,9 @@ impl Emitter<'_> {
                     self.cfi.push((self.encoder.offset(), Cfi::Restore(dwarf_register(dst))));
                 }
             }
+            if self.uses_ymm {
+                self.put(Inst::Vzeroupper);
+            }
             self.put(Inst::Ret);
             if track_cfi {
                 self.epilogue_needs_restore = true;
@@ -7806,6 +7908,9 @@ impl Emitter<'_> {
             return;
         }
         self.epilogue_body();
+        if self.uses_ymm {
+            self.put(Inst::Vzeroupper);
+        }
         self.put(Inst::Ret);
         if track_cfi {
             self.epilogue_needs_restore = true;
@@ -7839,7 +7944,13 @@ impl Emitter<'_> {
                         dst: preg_gpr(to),
                         src,
                     }),
-                    RegClass::Float => self.put(Inst::LoadVector { dst: preg_xmm(to), src }),
+                    RegClass::Float => {
+                        if self.uses_ymm {
+                            self.put(Inst::VexLoadDquYmm { dst: preg_xmm(to), src });
+                        } else {
+                            self.put(Inst::LoadVector { dst: preg_xmm(to), src });
+                        }
+                    }
                 }
             }
             (Location::Reg(from), Location::Slot(slot)) => {
@@ -7850,11 +7961,21 @@ impl Emitter<'_> {
                         dst,
                         src: preg_gpr(from),
                     }),
-                    RegClass::Float => self.put(Inst::StoreVector { dst, src: preg_xmm(from) }),
+                    RegClass::Float => {
+                        if self.uses_ymm {
+                            self.put(Inst::VexStoreDquYmm { dst, src: preg_xmm(from) });
+                        } else {
+                            self.put(Inst::StoreVector { dst, src: preg_xmm(from) });
+                        }
+                    }
                 }
             }
             (Location::Slot(from), Location::Slot(to)) => {
-                let words = if class == RegClass::Float { 2 } else { 1 };
+                let words = if class == RegClass::Float {
+                    if self.uses_ymm { 4 } else { 2 }
+                } else {
+                    1
+                };
                 for word in 0..words {
                     let src = self.spill_mem_mirrored(from, 8 * word, mirrors);
                     let dst = self.spill_mem_mirrored(to, 8 * word, mirrors);
@@ -7995,48 +8116,48 @@ impl Emitter<'_> {
                     if mirrors.as_deref().is_some_and(|m| m.zeroed.contains(to_p)) {
                         return;
                     }
-                    self.put(Inst::Logic {
-                        op: LogicOp::Xor,
-                        precision: Precision::F32,
-                        dst: preg_xmm(to_p),
-                        src: preg_xmm(to_p),
-                    });
+                    if self.uses_ymm {
+                        self.put(Inst::VexPackedRR {
+                            op: crate::inst::VexPackedOp::Vpxor,
+                            wide: false,
+                            dst: preg_xmm(to_p),
+                            src1: preg_xmm(to_p),
+                            src2: preg_xmm(to_p),
+                        });
+                    } else {
+                        self.put(Inst::Logic {
+                            op: LogicOp::Xor,
+                            precision: Precision::F32,
+                            dst: preg_xmm(to_p),
+                            src: preg_xmm(to_p),
+                        });
+                    }
                     if let Some(m) = mirrors {
                         m.forget(to_p);
                         m.zeroed.insert(to_p);
                     }
                 }
                 Location::Slot(dst_slot) => {
-                    let dst0 = match mirrors {
-                        Some(ref m) => self.spill_mem_mirrored(dst_slot, 0, m),
-                        None => self.frame.spill_mem(dst_slot),
-                    };
-                    let dst8 = match mirrors {
-                        Some(ref m) => self.spill_mem_mirrored(dst_slot, 8, m),
-                        None => self.frame.spill_mem_at(dst_slot, 8),
-                    };
-                    if let Some(z) = mirrors.as_deref().and_then(|m| m.any_zero_gpr(false)) {
-                        self.put(Inst::Store {
-                            width: Width::W64,
-                            dst: dst0,
-                            src: z,
-                        });
-                        self.put(Inst::Store {
-                            width: Width::W64,
-                            dst: dst8,
-                            src: z,
-                        });
-                    } else {
-                        self.put(Inst::StoreI {
-                            width: Width::W64,
-                            dst: dst0,
-                            imm: 0,
-                        });
-                        self.put(Inst::StoreI {
-                            width: Width::W64,
-                            dst: dst8,
-                            imm: 0,
-                        });
+                    let words = if self.uses_ymm { 4u32 } else { 2u32 };
+                    let z = mirrors.as_deref().and_then(|m| m.any_zero_gpr(false));
+                    for word in 0..words {
+                        let dst = match mirrors {
+                            Some(ref m) => self.spill_mem_mirrored(dst_slot, 8 * word, m),
+                            None => self.frame.spill_mem_at(dst_slot, 8 * word),
+                        };
+                        if let Some(z) = z {
+                            self.put(Inst::Store {
+                                width: Width::W64,
+                                dst,
+                                src: z,
+                            });
+                        } else {
+                            self.put(Inst::StoreI {
+                                width: Width::W64,
+                                dst,
+                                imm: 0,
+                            });
+                        }
                     }
                     if let Some(m) = mirrors {
                         m.forget_slot(dst_slot);
@@ -8250,10 +8371,19 @@ impl Emitter<'_> {
                     dst: preg_gpr(to),
                     src: preg_gpr(from),
                 }),
-                RegClass::Float => self.put(Inst::MovapsRR {
-                    dst: preg_xmm(to),
-                    src: preg_xmm(from),
-                }),
+                RegClass::Float => {
+                    if self.uses_ymm {
+                        self.put(Inst::VexMovYmm {
+                            dst: preg_xmm(to),
+                            src: preg_xmm(from),
+                        });
+                    } else {
+                        self.put(Inst::MovapsRR {
+                            dst: preg_xmm(to),
+                            src: preg_xmm(from),
+                        });
+                    }
+                }
             },
             (Location::Slot(slot), Location::Reg(to)) => {
                 let src = self.frame.spill_mem(slot);
@@ -8263,7 +8393,13 @@ impl Emitter<'_> {
                         dst: preg_gpr(to),
                         src,
                     }),
-                    RegClass::Float => self.put(Inst::LoadVector { dst: preg_xmm(to), src }),
+                    RegClass::Float => {
+                        if self.uses_ymm {
+                            self.put(Inst::VexLoadDquYmm { dst: preg_xmm(to), src });
+                        } else {
+                            self.put(Inst::LoadVector { dst: preg_xmm(to), src });
+                        }
+                    }
                 }
             }
             (Location::Reg(from), Location::Slot(slot)) => {
@@ -8274,11 +8410,21 @@ impl Emitter<'_> {
                         dst,
                         src: preg_gpr(from),
                     }),
-                    RegClass::Float => self.put(Inst::StoreVector { dst, src: preg_xmm(from) }),
+                    RegClass::Float => {
+                        if self.uses_ymm {
+                            self.put(Inst::VexStoreDquYmm { dst, src: preg_xmm(from) });
+                        } else {
+                            self.put(Inst::StoreVector { dst, src: preg_xmm(from) });
+                        }
+                    }
                 }
             }
             (Location::Slot(from), Location::Slot(to)) => {
-                let words = if class == RegClass::Float { 2 } else { 1 };
+                let words = if class == RegClass::Float {
+                    if self.uses_ymm { 4 } else { 2 }
+                } else {
+                    1
+                };
                 for word in 0..words {
                     let src = self.frame.spill_mem_at(from, 8 * word);
                     let dst = self.frame.spill_mem_at(to, 8 * word);
@@ -8447,10 +8593,19 @@ impl Emitter<'_> {
                             dst: gpr(dst),
                             src: gpr(src),
                         }),
-                        RegClass::Float => self.put(Inst::MovapsRR {
-                            dst: xmm(dst),
-                            src: xmm(src),
-                        }),
+                        RegClass::Float => {
+                            if self.uses_ymm {
+                                self.put(Inst::VexMovYmm {
+                                    dst: xmm(dst),
+                                    src: xmm(src),
+                                });
+                            } else {
+                                self.put(Inst::MovapsRR {
+                                    dst: xmm(dst),
+                                    src: xmm(src),
+                                });
+                            }
+                        }
                     }
                 }
             }
@@ -8672,6 +8827,9 @@ impl Emitter<'_> {
                 }
             }
             MInst::Call { target, landing_pad, .. } => {
+                if self.uses_ymm {
+                    self.put(Inst::Vzeroupper);
+                }
                 let start = self.encoder.offset();
                 match target {
                     CallTarget::Symbol(symbol) => self.put(Inst::Call { target: symbol }),
@@ -8715,6 +8873,9 @@ impl Emitter<'_> {
                     } else {
                         self.epilogue_body();
                     }
+                    if self.uses_ymm {
+                        self.put(Inst::Vzeroupper);
+                    }
                     match target {
                         CallTarget::Symbol(target) => self.put(Inst::JmpSym { target }),
                         CallTarget::GotSymbol(symbol) => self.put(Inst::JmpM {
@@ -8734,6 +8895,9 @@ impl Emitter<'_> {
             MInst::Ret { .. } => {
                 if !self.stencil {
                     if self.bare_ret {
+                        if self.uses_ymm {
+                            self.put(Inst::Vzeroupper);
+                        }
                         self.put(Inst::Ret);
                     } else if let Some(label) = self.epilogue_label {
                         if !self.epilogue_bound && self.epilogue_bind_at == 0 {
@@ -8794,16 +8958,36 @@ impl Emitter<'_> {
                     src: xmm(src),
                 });
             }
-            MInst::MovToXmm { width, dst, src } => self.put(Inst::MovToXmm {
-                width,
-                dst: xmm(dst),
-                src: gpr(src),
-            }),
-            MInst::MovFromXmm { width, dst, src } => self.put(Inst::MovFromXmm {
-                width,
-                dst: gpr(dst),
-                src: xmm(src),
-            }),
+            MInst::MovToXmm { width, dst, src } => {
+                if self.uses_ymm {
+                    self.put(Inst::VexMovToXmm {
+                        width,
+                        dst: xmm(dst),
+                        src: gpr(src),
+                    });
+                } else {
+                    self.put(Inst::MovToXmm {
+                        width,
+                        dst: xmm(dst),
+                        src: gpr(src),
+                    });
+                }
+            }
+            MInst::MovFromXmm { width, dst, src } => {
+                if self.uses_ymm {
+                    self.put(Inst::VexMovFromXmm {
+                        width,
+                        dst: gpr(dst),
+                        src: xmm(src),
+                    });
+                } else {
+                    self.put(Inst::MovFromXmm {
+                        width,
+                        dst: gpr(dst),
+                        src: xmm(src),
+                    });
+                }
+            }
             MInst::Ucomi { precision, left, right } => self.put(Inst::Ucomi {
                 precision,
                 left: xmm(left),
@@ -8988,18 +9172,46 @@ impl Emitter<'_> {
             MInst::RepMovsb => self.put(Inst::RepMovsb),
             MInst::RepStosb => self.put(Inst::RepStosb),
             MInst::Std => self.put(Inst::Std),
-            MInst::Packed { op, dst, src } => self.put(Inst::Packed {
-                op,
-                dst: xmm(dst),
-                src: xmm(src),
-            }),
+            MInst::Packed { op, dst, src } => {
+                if self.uses_ymm
+                    && let Some(vop) = packed_op_to_vex(op)
+                {
+                    let d = xmm(dst);
+                    self.put(Inst::VexPackedRR {
+                        op: vop,
+                        wide: false,
+                        dst: d,
+                        src1: d,
+                        src2: xmm(src),
+                    });
+                } else {
+                    self.put(Inst::Packed {
+                        op,
+                        dst: xmm(dst),
+                        src: xmm(src),
+                    });
+                }
+            }
             MInst::PackedImm { op, dst, src, imm } => self.put(Inst::PackedImm {
                 op,
                 dst: xmm(dst),
                 src: xmm(src),
                 imm,
             }),
-            MInst::PackedShiftImm { op, dst, imm } => self.put(Inst::PackedShiftImm { op, dst: xmm(dst), imm }),
+            MInst::PackedShiftImm { op, dst, imm } => {
+                if self.uses_ymm {
+                    let d = xmm(dst);
+                    self.put(Inst::VexShiftImm {
+                        op: packed_shift_op_to_vex(op),
+                        wide: false,
+                        dst: d,
+                        src: d,
+                        imm,
+                    });
+                } else {
+                    self.put(Inst::PackedShiftImm { op, dst: xmm(dst), imm });
+                }
+            }
             MInst::Pextrw { dst, src, imm } => self.put(Inst::Pextrw {
                 dst: gpr(dst),
                 src: xmm(src),
@@ -9022,11 +9234,22 @@ impl Emitter<'_> {
                 src: gpr(src),
                 imm,
             }),
-            MInst::Movmsk { op, dst, src } => self.put(Inst::Movmsk {
-                op,
-                dst: gpr(dst),
-                src: xmm(src),
-            }),
+            MInst::Movmsk { op, dst, src } => {
+                if self.uses_ymm {
+                    self.put(Inst::VexMovmsk {
+                        op,
+                        wide: false,
+                        dst: gpr(dst),
+                        src: xmm(src),
+                    });
+                } else {
+                    self.put(Inst::Movmsk {
+                        op,
+                        dst: gpr(dst),
+                        src: xmm(src),
+                    });
+                }
+            }
             MInst::Crc32 { width, dst, src } => self.put(Inst::Crc32 {
                 width,
                 dst: gpr(dst),
@@ -9034,32 +9257,196 @@ impl Emitter<'_> {
             }),
             MInst::VectorLoad { dst, src } => {
                 let src = self.mem(&src);
-                self.put(Inst::LoadVector { dst: xmm(dst), src });
+                if self.uses_ymm {
+                    self.put(Inst::VexLoadXmm { dst: xmm(dst), src });
+                } else {
+                    self.put(Inst::LoadVector { dst: xmm(dst), src });
+                }
             }
             MInst::VectorStore { src, dst } => {
                 let dst = self.mem(&dst);
-                self.put(Inst::StoreVector { dst, src: xmm(src) });
+                if self.uses_ymm {
+                    self.put(Inst::VexStoreXmm { dst, src: xmm(src) });
+                } else {
+                    self.put(Inst::StoreVector { dst, src: xmm(src) });
+                }
+            }
+            MInst::VexLoadDquYmm { dst, src } => {
+                let src = self.mem(&src);
+                self.put(Inst::VexLoadDquYmm { dst: xmm(dst), src });
+            }
+            MInst::VexStoreDquYmm { src, dst } => {
+                let dst = self.mem(&dst);
+                self.put(Inst::VexStoreDquYmm { dst, src: xmm(src) });
+            }
+            MInst::VexMovYmm { dst, src } => {
+                let d = xmm(dst);
+                let s = xmm(src);
+                if d != s {
+                    self.put(Inst::VexMovYmm { dst: d, src: s });
+                }
+            }
+            MInst::VexMovToXmm { width, dst, src } => self.put(Inst::VexMovToXmm {
+                width,
+                dst: xmm(dst),
+                src: gpr(src),
+            }),
+            MInst::VexMovFromXmm { width, dst, src } => self.put(Inst::VexMovFromXmm {
+                width,
+                dst: gpr(dst),
+                src: xmm(src),
+            }),
+            MInst::VexBroadcast { op, wide, dst, src } => self.put(Inst::VexBroadcast {
+                op,
+                wide,
+                dst: xmm(dst),
+                src: xmm(src),
+            }),
+            MInst::VexBroadcastI128 { dst, src } => {
+                let src = self.mem(&src);
+                self.put(Inst::VexBroadcastI128 { dst: xmm(dst), src });
+            }
+            MInst::VexInsertI128 { dst, src1, src2, imm } => self.put(Inst::VexInsertI128 {
+                dst: xmm(dst),
+                src1: xmm(src1),
+                src2: xmm(src2),
+                imm,
+            }),
+            MInst::VexExtractI128 { dst, src, imm } => self.put(Inst::VexExtractI128 {
+                dst: xmm(dst),
+                src: xmm(src),
+                imm,
+            }),
+            MInst::VexPackedRR { op, wide, dst, src1, src2 } => self.put(Inst::VexPackedRR {
+                op,
+                wide,
+                dst: xmm(dst),
+                src1: xmm(src1),
+                src2: xmm(src2),
+            }),
+            MInst::VexPackedRM { op, wide, dst, src1, src2 } => {
+                let src2 = self.mem(&src2);
+                self.put(Inst::VexPackedRM {
+                    op,
+                    wide,
+                    dst: xmm(dst),
+                    src1: xmm(src1),
+                    src2,
+                });
+            }
+            MInst::VexPackedImmRR {
+                op,
+                wide,
+                dst,
+                src1,
+                src2,
+                imm,
+            } => self.put(Inst::VexPackedImmRR {
+                op,
+                wide,
+                dst: xmm(dst),
+                src1: xmm(src1),
+                src2: xmm(src2),
+                imm,
+            }),
+            MInst::VexShuffleImm { op, wide, dst, src, imm } => self.put(Inst::VexShuffleImm {
+                op,
+                wide,
+                dst: xmm(dst),
+                src: xmm(src),
+                imm,
+            }),
+            MInst::VexShiftImm { op, wide, dst, src, imm } => self.put(Inst::VexShiftImm {
+                op,
+                wide,
+                dst: xmm(dst),
+                src: xmm(src),
+                imm,
+            }),
+            MInst::VexPblendvb {
+                wide,
+                dst,
+                src1,
+                src2,
+                mask,
+            } => self.put(Inst::VexPblendvb {
+                wide,
+                dst: xmm(dst),
+                src1: xmm(src1),
+                src2: xmm(src2),
+                mask: xmm(mask),
+            }),
+            MInst::VexMovmsk { op, wide, dst, src } => self.put(Inst::VexMovmsk {
+                op,
+                wide,
+                dst: gpr(dst),
+                src: xmm(src),
+            }),
+            MInst::VexPtest { wide, a, b } => self.put(Inst::VexPtest {
+                wide,
+                a: xmm(a),
+                b: xmm(b),
+            }),
+            MInst::VexOnesYmm { dst } => {
+                let d = xmm(dst);
+                self.put(Inst::VexPackedRR {
+                    op: crate::inst::VexPackedOp::Vpcmpeqd,
+                    wide: true,
+                    dst: d,
+                    src1: d,
+                    src2: d,
+                });
             }
             MInst::LockCmpxchg16b { dst } => {
                 let dst = self.mem(&dst);
                 self.put(Inst::LockCmpxchg16b { dst });
             }
             MInst::JumpTable { target, .. } => self.put(Inst::JmpR { target: gpr(target) }),
-            MInst::Punpcklqdq { dst, src } => self.put(Inst::Punpcklqdq {
-                dst: xmm(dst),
-                src: xmm(src),
-            }),
+            MInst::Punpcklqdq { dst, src } => {
+                if self.uses_ymm {
+                    let d = xmm(dst);
+                    self.put(Inst::VexPackedRR {
+                        op: crate::inst::VexPackedOp::Vpunpcklqdq,
+                        wide: false,
+                        dst: d,
+                        src1: d,
+                        src2: xmm(src),
+                    });
+                } else {
+                    self.put(Inst::Punpcklqdq {
+                        dst: xmm(dst),
+                        src: xmm(src),
+                    });
+                }
+            }
             MInst::Movhlps { dst, src } => self.put(Inst::Movhlps {
                 dst: xmm(dst),
                 src: xmm(src),
             }),
-            MInst::TlsGetAddr { symbol, get_addr, .. } => self.put(Inst::TlsGd { symbol, get_addr }),
-            MInst::FloatZero { dst } => self.put(Inst::Logic {
-                op: LogicOp::Xor,
-                precision: Precision::F32,
-                dst: xmm(dst),
-                src: xmm(dst),
-            }),
+            MInst::TlsGetAddr { symbol, get_addr, .. } => {
+                if self.uses_ymm {
+                    self.put(Inst::Vzeroupper);
+                }
+                self.put(Inst::TlsGd { symbol, get_addr });
+            }
+            MInst::FloatZero { dst } => {
+                if self.uses_ymm {
+                    self.put(Inst::VexPackedRR {
+                        op: crate::inst::VexPackedOp::Vpxor,
+                        wide: false,
+                        dst: xmm(dst),
+                        src1: xmm(dst),
+                        src2: xmm(dst),
+                    });
+                } else {
+                    self.put(Inst::Logic {
+                        op: LogicOp::Xor,
+                        precision: Precision::F32,
+                        dst: xmm(dst),
+                        src: xmm(dst),
+                    });
+                }
+            }
             MInst::Cld => self.put(Inst::Cld),
             _ => unreachable!("integer instructions are emitted by inst"),
         }
@@ -10183,6 +10570,7 @@ pub fn emit_function(
         bare_ret: false,
         jcc_remap: None,
         flags_touched: true,
+        uses_ymm: func.insts.iter().any(MInst::uses_ymm),
     };
     if scratch.fast && !scratch.stencil && !armed(Canary::X86LayoutFallthrough) && !armed(Canary::X86MirrorKeepsDefs) {
         scratch.elide_forwarded = false;
@@ -10679,4 +11067,111 @@ pub fn emit_function(
     scratch.duplicate = duplicate;
     scratch.position = position;
     scratch.calls = calls;
+}
+
+fn packed_shift_op_to_vex(op: crate::packed::PackedShiftOp) -> crate::inst::VexShiftImmOp {
+    use crate::inst::VexShiftImmOp as V;
+    use crate::packed::PackedShiftOp as P;
+    match op {
+        P::Psllw => V::Vpsllw,
+        P::Pslld => V::Vpslld,
+        P::Psllq => V::Vpsllq,
+        P::Psrlw => V::Vpsrlw,
+        P::Psrld => V::Vpsrld,
+        P::Psrlq => V::Vpsrlq,
+        P::Psraw => V::Vpsraw,
+        P::Psrad => V::Vpsrad,
+        P::Psrldq => V::Vpsrldq,
+        P::Pslldq => V::Vpslldq,
+    }
+}
+
+fn packed_op_to_vex(op: crate::packed::PackedOp) -> Option<crate::inst::VexPackedOp> {
+    use crate::inst::VexPackedOp as V;
+    use crate::packed::PackedOp as P;
+    Some(match op {
+        P::Paddb => V::Vpaddb,
+        P::Paddw => V::Vpaddw,
+        P::Paddd => V::Vpaddd,
+        P::Paddq => V::Vpaddq,
+        P::Psubb => V::Vpsubb,
+        P::Psubw => V::Vpsubw,
+        P::Psubd => V::Vpsubd,
+        P::Psubq => V::Vpsubq,
+        P::Pmullw => V::Vpmullw,
+        P::Pmulld => V::Vpmulld,
+        P::Pmuludq => V::Vpmuludq,
+        P::Pmulhw => V::Vpmulhw,
+        P::Pmulhuw => V::Vpmulhuw,
+        P::Pminsw => V::Vpminsw,
+        P::Pmaxsw => V::Vpmaxsw,
+        P::Pminub => V::Vpminub,
+        P::Pmaxub => V::Vpmaxub,
+        P::Pminsb => V::Vpminsb,
+        P::Pmaxsb => V::Vpmaxsb,
+        P::Pminsd => V::Vpminsd,
+        P::Pmaxsd => V::Vpmaxsd,
+        P::Pminuw => V::Vpminuw,
+        P::Pmaxuw => V::Vpmaxuw,
+        P::Pminud => V::Vpminud,
+        P::Pmaxud => V::Vpmaxud,
+        P::Pand => V::Vpand,
+        P::Por => V::Vpor,
+        P::Pxor => V::Vpxor,
+        P::Pandn => V::Vpandn,
+        P::Pcmpeqb => V::Vpcmpeqb,
+        P::Pcmpeqw => V::Vpcmpeqw,
+        P::Pcmpeqd => V::Vpcmpeqd,
+        P::Pcmpeqq => V::Vpcmpeqq,
+        P::Pcmpgtb => V::Vpcmpgtb,
+        P::Pcmpgtw => V::Vpcmpgtw,
+        P::Pcmpgtd => V::Vpcmpgtd,
+        P::Pcmpgtq => V::Vpcmpgtq,
+        P::Pavgb => V::Vpavgb,
+        P::Pavgw => V::Vpavgw,
+        P::Paddsb => V::Vpaddsb,
+        P::Paddsw => V::Vpaddsw,
+        P::Paddusb => V::Vpaddusb,
+        P::Paddusw => V::Vpaddusw,
+        P::Psubsb => V::Vpsubsb,
+        P::Psubsw => V::Vpsubsw,
+        P::Psubusb => V::Vpsubusb,
+        P::Psubusw => V::Vpsubusw,
+        P::Punpcklbw => V::Vpunpcklbw,
+        P::Punpcklwd => V::Vpunpcklwd,
+        P::Punpckldq => V::Vpunpckldq,
+        P::Punpcklqdq => V::Vpunpcklqdq,
+        P::Punpckhbw => V::Vpunpckhbw,
+        P::Punpckhwd => V::Vpunpckhwd,
+        P::Punpckhdq => V::Vpunpckhdq,
+        P::Punpckhqdq => V::Vpunpckhqdq,
+        P::Packsswb => V::Vpacksswb,
+        P::Packssdw => V::Vpackssdw,
+        P::Packuswb => V::Vpackuswb,
+        P::Packusdw => V::Vpackusdw,
+        P::Psllw => V::Vpsllw,
+        P::Pslld => V::Vpslld,
+        P::Psllq => V::Vpsllq,
+        P::Psrlw => V::Vpsrlw,
+        P::Psrld => V::Vpsrld,
+        P::Psrlq => V::Vpsrlq,
+        P::Psraw => V::Vpsraw,
+        P::Psrad => V::Vpsrad,
+        P::Pshufb => V::Vpshufb,
+        P::Pmaddwd => V::Vpmaddwd,
+        P::Psadbw => V::Vpsadbw,
+        P::Addps => V::Vaddps,
+        P::Addpd => V::Vaddpd,
+        P::Subps => V::Vsubps,
+        P::Subpd => V::Vsubpd,
+        P::Mulps => V::Vmulps,
+        P::Mulpd => V::Vmulpd,
+        P::Divps => V::Vdivps,
+        P::Divpd => V::Vdivpd,
+        P::Minps => V::Vminps,
+        P::Minpd => V::Vminpd,
+        P::Maxps => V::Vmaxps,
+        P::Maxpd => V::Vmaxpd,
+        _ => return None,
+    })
 }

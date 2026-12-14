@@ -1657,7 +1657,7 @@ fn prepare(store: &Store, invocation: &Invocation, toolchain: &Toolchain, plan: 
     };
     let machine = Machine::for_roots(store, &roots);
     let derived = derive::pre_key(invocation, &roots, cwd, &identity, &machine)?;
-    let check_key = if invocation.emits.contains(&Emit::Metadata) {
+    let check_key = if invocation.emits.contains(&Emit::Metadata) || check_index_eligible(invocation) {
         derive::check_reuse_key(invocation, &roots, cwd, &toolchain.version, &machine).ok()
     } else {
         None
@@ -1713,30 +1713,89 @@ fn write_check_index(
     let _ = write_atomic(&check_index_path(store, check_key), entry.encode().as_bytes(), 0o644);
 }
 
-fn rewrite_check_dep_info(text: &str, build_out_dir: &str, check_out_dir: &str, build_stem: &str, check_stem: &str) -> String {
+fn is_pure_bin(invocation: &Invocation) -> bool {
+    !invocation.crate_types.is_empty() && invocation.crate_types.iter().all(|kind| *kind == CrateType::Bin)
+}
+
+fn check_index_eligible(invocation: &Invocation) -> bool {
+    !invocation.is_build_script()
+        && invocation.emits.contains(&Emit::Link)
+        && (invocation.emits.contains(&Emit::Metadata) || is_pure_bin(invocation))
+}
+
+fn json_escape_path(path: &str) -> String {
+    path.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn rewrite_check_dep_info(
+    text: &str,
+    build_out_dir: &str,
+    check_out_dir: &str,
+    build_stem: &str,
+    check_stem: &str,
+    check_rmeta_name: &str,
+    bin_mode: bool,
+) -> String {
+    let build_dep = format!("{build_out_dir}/{build_stem}.d");
+    let check_dep = format!("{check_out_dir}/{check_stem}.d");
+    let build_rmeta = format!("{build_out_dir}/lib{build_stem}.rmeta");
+    let build_bin = format!("{build_out_dir}/{build_stem}");
+    let check_rmeta = format!("{check_out_dir}/{check_rmeta_name}");
     let prefix = format!("{build_out_dir}/");
-    let mut out = String::with_capacity(text.len());
+    let mut out = String::with_capacity(text.len() + 64);
     for line in text.split_inclusive('\n') {
-        if let Some((target, _)) = line.split_once(": ") {
+        if let Some((target, rest)) = line.split_once(": ") {
             let trimmed = target.trim();
-            if trimmed.starts_with(&prefix) && !trimmed.ends_with(".rmeta") && !trimmed.ends_with(".d") {
+            if trimmed == build_dep {
+                out.push_str(&check_dep);
+                out.push_str(": ");
+                out.push_str(rest);
+                continue;
+            }
+            if trimmed == build_rmeta || (bin_mode && trimmed == build_bin) {
+                out.push_str(&check_rmeta);
+                out.push_str(": ");
+                out.push_str(rest);
+                continue;
+            }
+            if trimmed.starts_with(&prefix) {
                 continue;
             }
         }
-        let rewritten = line.replace(build_out_dir, check_out_dir).replace(build_stem, check_stem);
-        out.push_str(&rewritten);
+        out.push_str(line);
     }
     out
 }
 
-fn rewrite_check_stderr(text: &str, build_out_dir: &str, check_out_dir: &str, build_stem: &str, check_stem: &str) -> String {
-    let mut out = String::with_capacity(text.len());
+fn rewrite_check_stderr(
+    text: &str,
+    build_out_dir: &str,
+    check_out_dir: &str,
+    build_stem: &str,
+    check_stem: &str,
+    check_rmeta_name: &str,
+    bin_mode: bool,
+) -> String {
+    let build_dep = json_escape_path(&format!("{build_out_dir}/{build_stem}.d"));
+    let check_dep = json_escape_path(&format!("{check_out_dir}/{check_stem}.d"));
+    let build_rmeta = json_escape_path(&format!("{build_out_dir}/lib{build_stem}.rmeta"));
+    let check_rmeta = json_escape_path(&format!("{check_out_dir}/{check_rmeta_name}"));
+    let mut out = String::with_capacity(text.len() + 64);
     for line in text.split_inclusive('\n') {
-        if line.contains("\"$message_type\":\"artifact\"") && line.contains("\"emit\":\"link\"") {
+        if line.contains("\"$message_type\":\"artifact\"") {
+            if line.contains("\"emit\":\"link\"") {
+                if bin_mode {
+                    out.push_str(&format!(
+                        "{{\"$message_type\":\"artifact\",\"artifact\":\"{check_rmeta}\",\"emit\":\"metadata\"}}\n"
+                    ));
+                }
+                continue;
+            }
+            let rewritten = line.replace(&build_dep, &check_dep).replace(&build_rmeta, &check_rmeta);
+            out.push_str(&rewritten);
             continue;
         }
-        let rewritten = line.replace(build_out_dir, check_out_dir).replace(build_stem, check_stem);
-        out.push_str(&rewritten);
+        out.push_str(line);
     }
     out
 }
@@ -1765,13 +1824,14 @@ fn restore_check_reuse(
         .find(|(emit, _)| *emit == Emit::Metadata)
         .map(|(_, name)| name.as_str())
         .ok_or_else(|| "no metadata output".to_string())?;
-    let stored_rmeta = action
-        .outputs
-        .iter()
-        .find(|output| output.name.ends_with(".rmeta"))
-        .ok_or_else(|| "action lacks rmeta".to_string())?;
-    if !store.has_blob(&stored_rmeta.digest) {
-        return Err(format!("rmeta blob {} missing", stored_rmeta.digest));
+    let stored_rmeta = action.outputs.iter().find(|output| output.name.ends_with(".rmeta"));
+    let bin_mode = stored_rmeta.is_none();
+    if let Some(stored_rmeta) = stored_rmeta {
+        if !store.has_blob(&stored_rmeta.digest) {
+            return Err(format!("rmeta blob {} missing", stored_rmeta.digest));
+        }
+    } else if !is_pure_bin(invocation) || action.outputs.is_empty() {
+        return Err("action lacks rmeta".to_string());
     }
     let needs_dep_info = invocation.emits.contains(&Emit::DepInfo);
     if needs_dep_info {
@@ -1790,34 +1850,60 @@ fn restore_check_reuse(
     let check_stem = invocation.stem();
     let out_dir = PathBuf::from(&check_out_dir);
     fs::create_dir_all(&out_dir).map_err(|error| io_at(&out_dir)(error).to_string())?;
-    store
-        .restore_blob_for_ws(
-            &stored_rmeta.digest,
-            stored_rmeta.bytes,
-            &out_dir.join(check_rmeta_name),
-            stored_rmeta.executable,
-            prepared.roots.get(Root::Ws),
-        )
-        .map_err(|error| error.to_string())?;
+    let rmeta_dest = out_dir.join(check_rmeta_name);
+    if let Some(stored_rmeta) = stored_rmeta {
+        store
+            .restore_blob_for_ws(
+                &stored_rmeta.digest,
+                stored_rmeta.bytes,
+                &rmeta_dest,
+                stored_rmeta.executable,
+                prepared.roots.get(Root::Ws),
+            )
+            .map_err(|error| error.to_string())?;
+    } else {
+        write_atomic(&rmeta_dest, b"", 0o644).map_err(|error| error.to_string())?;
+    }
     if needs_dep_info && let Some(digest) = &action.dep_info {
         let raw = String::from_utf8(store.read_blob(digest).map_err(|error| error.to_string())?).map_err(|_| "dep-info is not UTF-8")?;
         let expanded = prepared.roots.expand(&raw).map_err(|root| format!("dep-info names {root}"))?;
-        let rewritten = rewrite_check_dep_info(&expanded, &build_out_dir, &check_out_dir, &entry.build_stem, &check_stem);
+        let rewritten = rewrite_check_dep_info(
+            &expanded,
+            &build_out_dir,
+            &check_out_dir,
+            &entry.build_stem,
+            &check_stem,
+            check_rmeta_name,
+            bin_mode,
+        );
         let path = out_dir.join(format!("{check_stem}.d"));
         write_atomic(&path, rewritten.as_bytes(), 0o644).map_err(|error| error.to_string())?;
     }
+    let build_dep = format!("{build_out_dir}/{}.d", entry.build_stem);
+    let check_dep = format!("{check_out_dir}/{check_stem}.d");
+    let build_rmeta = format!("{build_out_dir}/lib{}.rmeta", entry.build_stem);
+    let check_rmeta = format!("{check_out_dir}/{check_rmeta_name}");
     let expand_stdout = |bytes: &[u8]| -> Result<Vec<u8>, String> {
         let raw = std::str::from_utf8(bytes).map_err(|_| "stored stdout is not UTF-8")?;
         let expanded = prepared.roots.expand(raw).map_err(|root| format!("stdout names {root}"))?;
         Ok(expanded
-            .replace(&build_out_dir, &check_out_dir)
-            .replace(&entry.build_stem, &check_stem)
+            .replace(&build_dep, &check_dep)
+            .replace(&build_rmeta, &check_rmeta)
             .into_bytes())
     };
     let expand_stderr = |bytes: &[u8]| -> Result<Vec<u8>, String> {
         let raw = std::str::from_utf8(bytes).map_err(|_| "stored stderr is not UTF-8")?;
         let expanded = prepared.roots.expand(raw).map_err(|root| format!("stderr names {root}"))?;
-        Ok(rewrite_check_stderr(&expanded, &build_out_dir, &check_out_dir, &entry.build_stem, &check_stem).into_bytes())
+        Ok(rewrite_check_stderr(
+            &expanded,
+            &build_out_dir,
+            &check_out_dir,
+            &entry.build_stem,
+            &check_stem,
+            check_rmeta_name,
+            bin_mode,
+        )
+        .into_bytes())
     };
     let stdout = expand_stdout(&action.stdout)?;
     let stderr = expand_stderr(&action.stderr)?;
@@ -1937,7 +2023,7 @@ struct Recording {
 }
 
 fn recording(invocation: &Invocation, prepared: &Prepared, compiled: &Compiled, started: SystemTime) -> Recording {
-    let check_index = if invocation.emits.contains(&Emit::Metadata) && invocation.emits.contains(&Emit::Link) {
+    let check_index = if check_index_eligible(invocation) {
         prepared.check_key.map(|check_key| {
             let out_dir = absolute(&prepared.cwd, &invocation.out_dir);
             (check_key, invocation.stem(), prepared.roots.normalize(&out_dir))
@@ -2739,6 +2825,11 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
             && std::env::var_os("NANORUST_EXPORT").is_none()
             && eligible_export
             && (records_requested || workspace_export);
+        if let Some(store) = store.as_ref()
+            && std::env::var_os("NANORUST_STORE").is_none()
+        {
+            unsafe { std::env::set_var("NANORUST_STORE", &store.layout.root) };
+        }
         if export_on && let Some(target) = prepared.roots.get(Root::Target) {
             let directory = crate::fastpath::export_directory(target);
             if fs::create_dir_all(&directory).is_ok() {
@@ -2869,8 +2960,7 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
                 match restore(store, &invocation, prepared, &action) {
                     Ok((stdout, stderr)) => {
                         store.touch_action(&action_key);
-                        if invocation.emits.contains(&Emit::Metadata)
-                            && invocation.emits.contains(&Emit::Link)
+                        if check_index_eligible(&invocation)
                             && let Some(check_key) = prepared.check_key
                         {
                             let out_dir = absolute(&prepared.cwd, &invocation.out_dir);
@@ -3461,14 +3551,26 @@ fn discover_sysroot_export(home: &Path) -> Option<PathBuf> {
             return Some(path);
         }
     }
-    let base = home.join("sysroot-export");
-    let entries = fs::read_dir(&base).ok()?;
-    let mut ranked: Vec<(u64, u128, PathBuf)> = entries
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| path.is_dir())
-        .filter_map(|path| sysroot_export_rank(&path))
-        .collect();
+    let mut bases = vec![home.join("sysroot-export")];
+    if let Some(store) = std::env::var_os("NANORUST_STORE").filter(|v| !v.is_empty()) {
+        bases.push(PathBuf::from(store).join("nrx-cache"));
+    } else {
+        bases.push(home.join("store").join("nrx-cache"));
+    }
+    let mut ranked: Vec<(u64, u128, PathBuf)> = Vec::new();
+    for base in bases {
+        let Ok(entries) = fs::read_dir(&base) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir()
+                && let Some(item) = sysroot_export_rank(&path)
+            {
+                ranked.push(item);
+            }
+        }
+    }
     ranked.sort();
     ranked.pop().map(|(_, _, path)| path)
 }

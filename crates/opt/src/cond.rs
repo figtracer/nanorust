@@ -3127,12 +3127,179 @@ fn learn_loop_iv_ranges(body: &Body, cfg: &Cfg, inst_block: &[u32], repl: &Repl,
     }
 }
 
+enum StaticRange {
+    SelfLoop,
+    Bounded(Range),
+    Unknown,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_static_phi_range(
+    body: &Body,
+    cfg: &Cfg,
+    inst_block: &[u32],
+    repl: &Repl,
+    facts: &Facts,
+    target_block: Block,
+    self_param: Value,
+    v: Value,
+    depth: u8,
+) -> StaticRange {
+    if depth > 6 {
+        return StaticRange::Unknown;
+    }
+    let v = repl.get(v);
+    if v == self_param {
+        return StaticRange::SelfLoop;
+    }
+    let ty = body.value_type(v);
+    if !ty.is_int() || ty == Type::Ptr {
+        return StaticRange::Unknown;
+    }
+    if let Some(imm) = iconst_of(body, v) {
+        return StaticRange::Bounded(Range { lo: imm, hi: imm });
+    }
+    if let Some(data) = def_data(body, v) {
+        match data {
+            InstData::Icmp { .. } | InstData::Fcmp { .. } => {
+                return StaticRange::Bounded(Range { lo: 0, hi: 1 });
+            }
+            InstData::Select { args } => {
+                let rt = eval_static_phi_range(body, cfg, inst_block, repl, facts, target_block, self_param, args[1], depth + 1);
+                let rf = eval_static_phi_range(body, cfg, inst_block, repl, facts, target_block, self_param, args[2], depth + 1);
+                return match (rt, rf) {
+                    (StaticRange::SelfLoop, other) | (other, StaticRange::SelfLoop) => other,
+                    (StaticRange::Bounded(a), StaticRange::Bounded(b)) => StaticRange::Bounded(Range {
+                        lo: a.lo.min(b.lo),
+                        hi: a.hi.max(b.hi),
+                    }),
+                    _ => StaticRange::Unknown,
+                };
+            }
+            InstData::Cast { op: CastOp::Zext, arg, .. } => {
+                let inner = eval_static_phi_range(body, cfg, inst_block, repl, facts, target_block, self_param, arg, depth + 1);
+                return match inner {
+                    StaticRange::Bounded(r) => StaticRange::Bounded(r),
+                    _ => {
+                        let ft = body.value_type(repl.get(arg));
+                        if ft.is_int() && ft.bytes() < ty.bytes() {
+                            StaticRange::Bounded(Range { lo: 0, hi: ft.mask() })
+                        } else {
+                            StaticRange::Unknown
+                        }
+                    }
+                };
+            }
+            InstData::Binary { op: BinaryOp::Band, args } => {
+                if let Some(mask) = iconst_of(body, repl.get(args[1])).or_else(|| iconst_of(body, repl.get(args[0]))) {
+                    return StaticRange::Bounded(Range { lo: 0, hi: mask });
+                }
+            }
+            InstData::Binary { op: BinaryOp::Iadd, args } => {
+                if let (StaticRange::Bounded(a), StaticRange::Bounded(b)) = (
+                    eval_static_phi_range(body, cfg, inst_block, repl, facts, target_block, self_param, args[0], depth + 1),
+                    eval_static_phi_range(body, cfg, inst_block, repl, facts, target_block, self_param, args[1], depth + 1),
+                ) && let Some(hi) = a.hi.checked_add(b.hi)
+                    && hi <= ty.mask()
+                {
+                    return StaticRange::Bounded(Range { lo: a.lo + b.lo, hi });
+                }
+            }
+            _ => {}
+        }
+    }
+    if value_dominates(body, cfg, inst_block, v, target_block) {
+        let r = facts.eval_range(body, v, 0);
+        if r.is_valid() && (r.lo > 0 || r.hi < ty.mask()) {
+            return StaticRange::Bounded(r);
+        }
+    }
+    StaticRange::Unknown
+}
+
+#[allow(clippy::too_many_arguments)]
+fn learn_phi_static_ranges(
+    body: &Body,
+    cfg: &Cfg,
+    inst_block: &[u32],
+    repl: &Repl,
+    facts: &mut Facts,
+    block: Block,
+    incoming_calls: &mut Vec<BlockCall>,
+) {
+    if block == body.entry() || body.blocks[block.index()].catch || body.blocks[block.index()].params.is_empty() {
+        return;
+    }
+    let preds = cfg.preds(block);
+    if preds.len() < 2 || preds.len() > 16 {
+        return;
+    }
+    let n_params = body.blocks[block.index()].params.len();
+    incoming_calls.clear();
+    for &pred in preds {
+        let Some(term) = body.terminator(pred) else { return };
+        let mut bad = false;
+        crate::cfg::for_each_successor(body, term, |call| {
+            if body.block_calls[call.index()].block == block {
+                if body.block_call_args(call).len() != n_params {
+                    bad = true;
+                } else {
+                    incoming_calls.push(call);
+                }
+            }
+        });
+        if bad {
+            return;
+        }
+    }
+    if incoming_calls.len() < 2 {
+        return;
+    }
+    for (idx, &param) in body.blocks[block.index()].params.iter().enumerate() {
+        let ty = body.value_type(param);
+        if !ty.is_int() || ty == Type::Ptr {
+            continue;
+        }
+        let mut hull: Option<Range> = None;
+        let mut ok = true;
+        for &call in incoming_calls.iter() {
+            let arg = body.block_call_args(call)[idx];
+            match eval_static_phi_range(body, cfg, inst_block, repl, facts, block, param, arg, 0) {
+                StaticRange::SelfLoop => {}
+                StaticRange::Bounded(r) if r.is_valid() => {
+                    hull = Some(match hull {
+                        Some(h) => Range {
+                            lo: h.lo.min(r.lo),
+                            hi: h.hi.max(r.hi),
+                        },
+                        None => r,
+                    });
+                }
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok
+            && let Some(h) = hull
+            && (h.lo > 0 || h.hi < ty.mask())
+        {
+            facts.narrow(body, param, h);
+            if h.lo > 0 {
+                facts.mark_nonzero(param);
+            }
+        }
+    }
+}
+
 struct CondScratch {
     inst_block: Vec<u32>,
     facts: Facts,
     marks: Vec<(usize, usize, usize, usize, usize, usize, usize)>,
     scratch: Vec<Inst>,
     stack: Vec<(Block, bool)>,
+    phi_calls: Vec<BlockCall>,
 }
 
 impl CondScratch {
@@ -3143,6 +3310,7 @@ impl CondScratch {
             marks: Vec::new(),
             scratch: Vec::new(),
             stack: Vec::new(),
+            phi_calls: Vec::new(),
         }
     }
 }
@@ -3181,6 +3349,7 @@ pub fn run_with_noalias(body: &mut Body, noalias: &[Option<u32>]) -> bool {
             marks,
             scratch,
             stack,
+            phi_calls,
         } = &mut *st;
         while let Some((block, leaving)) = stack.pop() {
             if leaving {
@@ -3297,6 +3466,7 @@ pub fn run_with_noalias(body: &mut Body, noalias: &[Option<u32>]) -> bool {
             learn_merge_facts(body, &cfg, &repl, facts, block);
             learn_common_edge_facts(body, &cfg, inst_block, &repl, facts, block);
             learn_loop_iv_ranges(body, &cfg, inst_block, &repl, facts, block);
+            learn_phi_static_ranges(body, &cfg, inst_block, &repl, facts, block, phi_calls);
             let mut out = std::mem::take(&mut body.blocks[block.index()].insts);
             scratch.clear();
             scratch.extend_from_slice(&out);
@@ -3889,7 +4059,7 @@ pub fn run_with_noalias(body: &mut Body, noalias: &[Option<u32>]) -> bool {
                                 }
                             }
                             if matches!(body.insts[inst.index()], InstData::Switch { .. }) {
-                                let (default_dest, feasible, orig_len) = {
+                                let (mut default_dest, mut feasible, orig_len) = {
                                     let data = &body.jump_tables[table.index()];
                                     let mut keep = Vec::with_capacity(data.cases.len());
                                     for &(k, dest) in &data.cases {
@@ -3900,7 +4070,22 @@ pub fn run_with_noalias(body: &mut Body, noalias: &[Option<u32>]) -> bool {
                                     }
                                     (data.default, keep, data.cases.len())
                                 };
-                                if feasible.len() < orig_len {
+                                let mut default_dead = false;
+                                if !feasible.is_empty() && r.is_valid() && r.hi - r.lo < 64 {
+                                    let mut all_covered = true;
+                                    for v in r.lo..=r.hi {
+                                        if feasible.binary_search_by_key(&v, |c| c.0).is_err() && !facts.ruled_out_const(body, arg, v) {
+                                            all_covered = false;
+                                            break;
+                                        }
+                                    }
+                                    if all_covered {
+                                        let (_, promoted) = feasible.pop().expect("non-empty feasible");
+                                        default_dest = promoted;
+                                        default_dead = true;
+                                    }
+                                }
+                                if default_dead || feasible.len() < orig_len {
                                     if feasible.is_empty() {
                                         body.insts[inst.index()] = InstData::Jump { dest: default_dest };
                                         changed = true;

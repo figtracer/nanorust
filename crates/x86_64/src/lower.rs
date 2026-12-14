@@ -473,9 +473,9 @@ pub struct LowerScratch {
     pub(crate) rmw_stores: Vec<(u32, crate::inst::AluOp, Value)>,
     pub(crate) coalesced_stores: Vec<(u32, i32, u8, i32)>,
     pub constants: Vec<u128>,
-    vals: Vec<Option<Vals>>,
-    use_counts: Vec<u32>,
-    incoming: Vec<u32>,
+    pub(crate) vals: Vec<Option<Vals>>,
+    pub(crate) use_counts: Vec<u32>,
+    pub(crate) incoming: Vec<u32>,
     pub(crate) block_ids: Vec<u32>,
     forwarded: Vec<bool>,
     pub block_positions: Vec<u32>,
@@ -491,7 +491,7 @@ pub struct LowerScratch {
     empty_cleanup_pads: Vec<u32>,
     keyed_cleanup_pads: Vec<(Block, u32, u32, u32)>,
     keyed_cleanup_args: Vec<Value>,
-    cleanup_targets: Vec<bool>,
+    pub(crate) cleanup_targets: Vec<bool>,
     catch_pads: Vec<u32>,
     incoming_call: Vec<Option<nanorust_ir::BlockCall>>,
     inst_flags: Vec<u8>,
@@ -523,6 +523,7 @@ pub struct LowerScratch {
     hc_seen: Vec<u32>,
     hc_bfs: Vec<u32>,
     hc_def_block: Vec<u32>,
+    pub(crate) avx2: crate::lower_avx2::Avx2Plan,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -563,8 +564,8 @@ pub struct Lower<'a> {
     pub has_landing_pads: bool,
     pub stack_addr_escapes: bool,
     pub features: u64,
-    fast: bool,
-    has_invoke: bool,
+    pub(crate) fast: bool,
+    pub(crate) has_invoke: bool,
     inst_index: usize,
     pub current_block: u32,
     next_inst: Option<Inst>,
@@ -724,6 +725,7 @@ impl<'a> Lower<'a> {
                 }
             }
         }
+        lower.build_avx2_plan();
         lower.assign_block_ids();
         if !body.slots.is_empty() && !stack_addrs.is_empty() {
             for &(inst, slot) in &stack_addrs {
@@ -1519,13 +1521,17 @@ impl<'a> Lower<'a> {
         let body = self.body;
         let mut next = 0u32;
         for &block in &body.layout {
+            if self.s.avx2.is_block_skipped(block) {
+                self.s.forwarded[block.index()] = true;
+                continue;
+            }
             if self.forwards_to(block).is_none() {
                 self.s.block_ids[block.index()] = next;
                 next += 1;
             }
         }
         for &block in &body.layout {
-            if self.s.block_ids[block.index()] != BLOCK_NONE {
+            if self.s.avx2.is_block_skipped(block) || self.s.block_ids[block.index()] != BLOCK_NONE {
                 continue;
             }
             let mut target = block;
@@ -2157,10 +2163,7 @@ impl<'a> Lower<'a> {
                     *self.s.cold_blocks.last_mut().expect("started block") = true;
                 }
                 arg_regs.clear();
-                for &arg in body.list(body.block_call(call).args) {
-                    let vals = self.get(arg)?;
-                    vals.push_into(&mut arg_regs);
-                }
+                self.avx2_push_edge_args(call, &mut arg_regs)?;
                 self.s.func.edge(target, &arg_regs);
                 self.push(MInst::Jmp { target });
                 self.end();
@@ -2239,10 +2242,7 @@ impl<'a> Lower<'a> {
         let is_entry = id == 0;
         let body = self.body;
         if !is_entry && self.uses_machine_params(block) {
-            for &param in body.block_params(block) {
-                let vals = self.result_vals(param);
-                vals.push_into(&mut params);
-            }
+            self.avx2_push_block_params(block, &mut params);
         }
         self.begin(id, &params);
         if self.block_is_cold(block) {
@@ -3825,10 +3825,7 @@ impl<'a> Lower<'a> {
         if single_successor {
             let mut arg_regs = std::mem::take(&mut self.s.regs);
             arg_regs.clear();
-            for &arg in body.list(data.args) {
-                let vals = self.get(arg)?;
-                vals.push_into(&mut arg_regs);
-            }
+            self.avx2_push_edge_args(call, &mut arg_regs)?;
             self.s.func.edge(target_id, &arg_regs);
             self.s.regs = arg_regs;
             return Ok(target_id);

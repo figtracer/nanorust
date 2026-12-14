@@ -9,12 +9,26 @@ pub struct Repl {
 }
 
 impl Repl {
+    pub const fn empty() -> Repl {
+        Repl {
+            map: Vec::new(),
+            capacity: 0,
+            changed: false,
+        }
+    }
+
     pub fn new(body: &Body) -> Repl {
         Repl {
             map: Vec::new(),
             capacity: body.values.len(),
             changed: false,
         }
+    }
+
+    pub fn reset(&mut self, body: &Body) {
+        self.map.clear();
+        self.capacity = body.values.len();
+        self.changed = false;
     }
 
     #[inline(always)]

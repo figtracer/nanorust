@@ -1271,6 +1271,7 @@ fn round(
                 if let Some(pre) = existing_preheader(body, &cfg, lp, in_loop)
                     && (promote(
                         body,
+                        &cfg,
                         &memory,
                         lp,
                         in_loop,
@@ -1304,6 +1305,7 @@ fn round(
                 if existing_preheader(body, &cfg, lp, in_loop).is_none()
                     && promote(
                         body,
+                        &cfg,
                         &memory,
                         lp,
                         in_loop,
@@ -1370,6 +1372,7 @@ fn round(
 
 #[derive(Clone, Copy)]
 struct Access {
+    block: Block,
     inst: Inst,
     addr: Value,
     offset: i32,
@@ -1399,6 +1402,7 @@ fn blocks_reaching_loop(body: &Body, cfg: &Cfg, lp: &Loop) -> Vec<bool> {
 #[allow(clippy::too_many_arguments)]
 fn promote(
     body: &mut Body,
+    cfg: &Cfg,
     memory: &Memory,
     lp: &Loop,
     in_loop: &[bool],
@@ -1449,6 +1453,7 @@ fn promote(
                 size: ty.bytes(),
             };
             accesses.push(Access {
+                block: *block,
                 inst: *inst,
                 addr,
                 offset,
@@ -1604,6 +1609,24 @@ fn promote(
             }
             if uncond_header_store {
                 needs_dirty = false;
+            } else if !group.iter().any(|a| !a.store) {
+                let mut dominates_all_latches = false;
+                for a in &group {
+                    if a.store
+                        && cfg
+                            .preds(lp.header)
+                            .iter()
+                            .copied()
+                            .filter(|p| in_loop[p.index()])
+                            .all(|latch| cfg.dominates(a.block, latch))
+                    {
+                        dominates_all_latches = true;
+                        break;
+                    }
+                }
+                if !dominates_all_latches {
+                    continue;
+                }
             }
         }
         let Some(pre) = pre else {

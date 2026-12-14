@@ -39,11 +39,11 @@ fn exact_without_export(world: &World, ty: Ty) -> bool {
     match kind {
         K::Ref | K::RefMut | K::Ptr | K::PtrMut => {
             let pointee = world.tys.inner(ty);
-            !matches!(world.tys.kind(pointee), K::Dyn | K::Foreign | K::Adt)
+            !matches!(world.tys.kind(pointee), K::Foreign | K::Adt)
         }
         K::Tuple => world.tys.args_of(ty).is_empty(),
         K::Array => exact_without_export(world, world.tys.inner(ty)),
-        K::FnDef | K::FnPtr | K::Closure | K::Never | K::Str | K::Slice => true,
+        K::FnDef | K::FnPtr | K::Closure | K::Never | K::Str | K::Slice | K::Dyn => true,
         _ => kind.is_scalar_prim(),
     }
 }

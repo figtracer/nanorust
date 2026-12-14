@@ -583,20 +583,30 @@ pub fn check_reuse_key(invocation: &Invocation, roots: &Roots, cwd: &str, toolch
         }
     }
     let env: Vec<(String, String)> = env.into_iter().collect();
-    let mut externs: BTreeMap<String, Digest> = BTreeMap::new();
+    let mut extern_paths: BTreeMap<&str, (&str, bool)> = BTreeMap::new();
     for item in &invocation.externs {
         if let Some(path) = &item.path {
-            let real = absolute(cwd, path);
-            let digest = if real.ends_with(".rlib") {
-                match rlib_rmeta_digest(&real) {
-                    Some(digest) => digest,
-                    None => facts.digest(&real).map_err(|error| format!("extern {}: {error}", item.name))?,
+            let is_rmeta = path.ends_with(".rmeta");
+            match extern_paths.get(item.name.as_str()) {
+                Some(&(_, true)) if !is_rmeta => {}
+                _ => {
+                    extern_paths.insert(item.name.as_str(), (path.as_str(), is_rmeta));
                 }
-            } else {
-                facts.digest(&real).map_err(|error| format!("extern {}: {error}", item.name))?
-            };
-            externs.insert(item.name.clone(), digest);
+            }
         }
+    }
+    let mut externs: BTreeMap<String, Digest> = BTreeMap::new();
+    for (name, (path, _)) in extern_paths {
+        let real = absolute(cwd, path);
+        let digest = if real.ends_with(".rlib") {
+            match rlib_rmeta_digest(&real) {
+                Some(digest) => digest,
+                None => facts.digest(&real).map_err(|error| format!("extern {name}: {error}"))?,
+            }
+        } else {
+            facts.digest(&real).map_err(|error| format!("extern {name}: {error}"))?
+        };
+        externs.insert(name.to_string(), digest);
     }
     let externs: Vec<(String, Digest)> = externs.into_iter().collect();
     let mut inputs: Vec<(String, Digest)> = Vec::new();

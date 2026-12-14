@@ -4751,7 +4751,8 @@ impl<'a> Lower<'a> {
         {
             return Ok(Some(v));
         }
-        if path == "core::any::TypeId::of"
+        if !self.world.exported
+            && path == "core::any::TypeId::of"
             && values.is_empty()
             && self.world.tys.kind(ret_ty) == K::Adt
             && self.world.path(self.world.tys.a(ret_ty)) == "core::any::TypeId"
@@ -8702,7 +8703,8 @@ impl<'a> Lower<'a> {
             return Ok(Some(V::Zst));
         }
 
-        if values.len() == 1
+        if !self.world.exported
+            && values.len() == 1
             && name == "type_id"
             && rk.is_ref()
             && self.world.tys.kind(ret_ty) == K::Adt
@@ -8717,10 +8719,15 @@ impl<'a> Lower<'a> {
             }
         }
 
-        if values.len() == 1
+        if !self.world.exported
+            && values.len() == 1
             && matches!(name.as_str(), "downcast_ref" | "downcast_mut" | "is")
             && rk.is_ref()
             && self.world.tys.kind(self.world.tys.inner(recv_ty)) == K::Dyn
+            && self
+                .world
+                .dyn_principal_trait(self.world.tys.a(self.world.tys.inner(recv_ty)))
+                .is_some_and(|(td, _)| self.world.path(td) == "core::any::Any")
         {
             let target_ty = if name == "is" {
                 let cargs = self.node_args(expr);
@@ -16321,7 +16328,7 @@ impl<'a> Lower<'a> {
         let Some((principal, _)) = self.world.dyn_principal_trait(self.world.tys.a(box_inner)) else {
             return Ok(None);
         };
-        if self.world.path(principal) != "core::error::Error" {
+        if self.world.exported || self.world.path(principal) != "core::error::Error" {
             return Ok(None);
         }
         let addr = self.scalar(recv_val, recv_ty)?;

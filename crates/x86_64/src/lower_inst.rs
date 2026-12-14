@@ -40,6 +40,9 @@ impl Lower<'_> {
         if self.is_absorbed(inst) {
             return Ok(());
         }
+        if self.try_lower_avx2_inst(inst)? {
+            return Ok(());
+        }
         let data = self.body.insts[inst.index()];
         match data {
             InstData::Iconst { .. }
@@ -1687,6 +1690,161 @@ impl Lower<'_> {
                     dst: virt(dst),
                     src: virt(src),
                 });
+                return Ok(true);
+            }
+            "pmaddubsw" => {
+                let a = self.get_one(args[0])?;
+                let b = self.get_one(args[1])?;
+                self.push(MInst::VexPackedRR {
+                    op: crate::inst::VexPackedOp::Vpmaddubsw,
+                    wide: false,
+                    dst: virt(dst),
+                    src1: virt(a),
+                    src2: virt(b),
+                });
+                return Ok(true);
+            }
+            "vptestz256" | "vptestc256" | "vptestnzc256" => {
+                if (self.features & nanorust_ir::features::AVX2) == nanorust_ir::features::AVX2 {
+                    let a = self.get_ymm_pair(args[0], args[1])?;
+                    let b = self.get_ymm_pair(args[2], args[3])?;
+                    let cond = match rest {
+                        "vptestz256" => Cond::E,
+                        "vptestc256" => Cond::B,
+                        _ => Cond::A,
+                    };
+                    self.push(MInst::VexPtest {
+                        wide: true,
+                        a: virt(a),
+                        b: virt(b),
+                    });
+                    let byte = self.int();
+                    self.push(MInst::Setcc { cond, dst: virt(byte) });
+                    self.push(MInst::Extend {
+                        signed: false,
+                        from: Width::W8,
+                        to: Width::W32,
+                        dst: virt(dst),
+                        src: virt(byte),
+                    });
+                } else {
+                    let a0 = self.get_one(args[0])?;
+                    let a1 = self.get_one(args[1])?;
+                    let b0 = self.get_one(args[2])?;
+                    let b1 = self.get_one(args[3])?;
+                    let check_vec_zero = |this: &mut Self, v: VReg| -> VReg {
+                        let tmp = this.float();
+                        this.push(MInst::PackedImm {
+                            op: crate::packed::PackedImmOp::Pshufd,
+                            dst: virt(tmp),
+                            src: virt(v),
+                            imm: 0x4e,
+                        });
+                        this.push(MInst::Packed {
+                            op: crate::packed::PackedOp::Por,
+                            dst: virt(tmp),
+                            src: virt(v),
+                        });
+                        let g = this.int();
+                        this.push(MInst::MovFromXmm {
+                            width: Width::W64,
+                            dst: virt(g),
+                            src: virt(tmp),
+                        });
+                        this.push(MInst::Test {
+                            width: Width::W64,
+                            left: virt(g),
+                            right: virt(g),
+                        });
+                        let byte = this.int();
+                        this.push(MInst::Setcc {
+                            cond: Cond::E,
+                            dst: virt(byte),
+                        });
+                        byte
+                    };
+                    let fold_op = |this: &mut Self, op: crate::packed::PackedOp| -> VReg {
+                        let t0 = this.float();
+                        this.push(MInst::Copy {
+                            class: RegClass::Float,
+                            dst: virt(t0),
+                            src: virt(a0),
+                        });
+                        this.push(MInst::Packed {
+                            op,
+                            dst: virt(t0),
+                            src: virt(b0),
+                        });
+                        let t1 = this.float();
+                        this.push(MInst::Copy {
+                            class: RegClass::Float,
+                            dst: virt(t1),
+                            src: virt(a1),
+                        });
+                        this.push(MInst::Packed {
+                            op,
+                            dst: virt(t1),
+                            src: virt(b1),
+                        });
+                        this.push(MInst::Packed {
+                            op: crate::packed::PackedOp::Por,
+                            dst: virt(t0),
+                            src: virt(t1),
+                        });
+                        t0
+                    };
+                    let flag_byte = match rest {
+                        "vptestz256" => {
+                            let v = fold_op(self, crate::packed::PackedOp::Pand);
+                            check_vec_zero(self, v)
+                        }
+                        "vptestc256" => {
+                            let v = fold_op(self, crate::packed::PackedOp::Pandn);
+                            check_vec_zero(self, v)
+                        }
+                        _ => {
+                            let v_and = fold_op(self, crate::packed::PackedOp::Pand);
+                            let z = check_vec_zero(self, v_and);
+                            let v_andn = fold_op(self, crate::packed::PackedOp::Pandn);
+                            let c = check_vec_zero(self, v_andn);
+                            let z32 = self.int();
+                            self.push(MInst::Extend {
+                                signed: false,
+                                from: Width::W8,
+                                to: Width::W32,
+                                dst: virt(z32),
+                                src: virt(z),
+                            });
+                            let c32 = self.int();
+                            self.push(MInst::Extend {
+                                signed: false,
+                                from: Width::W8,
+                                to: Width::W32,
+                                dst: virt(c32),
+                                src: virt(c),
+                            });
+                            self.push(MInst::Alu {
+                                op: AluOp::Or,
+                                width: Width::W32,
+                                dst: virt(z32),
+                                src: virt(c32),
+                            });
+                            let byte = self.int();
+                            self.push(MInst::Setcc {
+                                cond: Cond::E,
+                                dst: virt(byte),
+                            });
+                            byte
+                        }
+                    };
+                    self.push(MInst::Extend {
+                        signed: false,
+                        from: Width::W8,
+                        to: Width::W32,
+                        dst: virt(dst),
+                        src: virt(flag_byte),
+                    });
+                }
                 return Ok(true);
             }
             "vpsllvd" | "vpsrlvd" | "vpsravd" | "vpsllvq" | "vpsrlvq" => {

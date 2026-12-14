@@ -26,7 +26,10 @@ enum MemOp {
 }
 
 struct Analysis {
-    addr: Vec<Option<(u32, i64)>>,
+    addr_gen: Vec<u32>,
+    addr_val: Vec<(u32, i64)>,
+    addr_epoch: u32,
+    addr_len: usize,
     escaped: Vec<bool>,
     fields: Vec<Vec<Field>>,
     memops: Vec<MemOp>,
@@ -34,38 +37,89 @@ struct Analysis {
     has_select_or_null_cmp: bool,
 }
 
+impl Analysis {
+    const fn new() -> Self {
+        Self {
+            addr_gen: Vec::new(),
+            addr_val: Vec::new(),
+            addr_epoch: 0,
+            addr_len: 0,
+            escaped: Vec::new(),
+            fields: Vec::new(),
+            memops: Vec::new(),
+            has_wide_op: false,
+            has_select_or_null_cmp: false,
+        }
+    }
+
+    fn reset(&mut self, values: usize, slots: usize) {
+        self.addr_len = values;
+        if self.addr_gen.len() < values {
+            self.addr_gen.resize(values, 0);
+            self.addr_val.resize(values, (0, 0));
+        }
+        self.addr_epoch = self.addr_epoch.wrapping_add(1);
+        if self.addr_epoch == 0 {
+            self.addr_gen.fill(0);
+            self.addr_epoch = 1;
+        }
+        self.escaped.clear();
+        self.escaped.resize(slots, false);
+        if self.fields.len() < slots {
+            self.fields.resize_with(slots, Vec::new);
+        }
+        for f in &mut self.fields[..slots] {
+            f.clear();
+        }
+        self.memops.clear();
+        self.has_wide_op = false;
+        self.has_select_or_null_cmp = false;
+    }
+
+    #[inline(always)]
+    fn addr_of(&self, value: Value) -> Option<(u32, i64)> {
+        let idx = value.index();
+        if idx < self.addr_len && self.addr_gen[idx] == self.addr_epoch {
+            Some(self.addr_val[idx])
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    fn set_addr(&mut self, value: Value, entry: (u32, i64)) {
+        let idx = value.index();
+        assert!(idx < self.addr_len, "value out of analysis bounds");
+        self.addr_gen[idx] = self.addr_epoch;
+        self.addr_val[idx] = entry;
+    }
+}
+
 fn int_of_size(size: u32) -> Option<Type> {
     Type::int_of_bytes(size)
 }
 
-fn analyze(body: &Body, order: &[Block]) -> Analysis {
+fn analyze_into(body: &Body, order: &[Block], a: &mut Analysis) {
     let slots = body.slots.len();
-    let mut a = Analysis {
-        addr: vec![None; body.values.len()],
-        escaped: vec![false; slots],
-        fields: vec![Vec::new(); slots],
-        memops: Vec::new(),
-        has_wide_op: false,
-        has_select_or_null_cmp: false,
-    };
+    a.reset(body.values.len(), slots);
     for block in order {
         for inst in &body.blocks[block.index()].insts {
             let data = body.insts[inst.index()];
             match data {
                 InstData::StackAddr { slot, offset } => {
                     let result = body.inst_results(*inst)[0];
-                    a.addr[result.index()] = Some((slot.0, i64::from(offset)));
+                    a.set_addr(result, (slot.0, i64::from(offset)));
                 }
                 InstData::Binary { op: BinaryOp::Iadd, args } => {
                     let result = body.inst_results(*inst)[0];
-                    match (a.addr[args[0].index()], a.addr[args[1].index()]) {
+                    match (a.addr_of(args[0]), a.addr_of(args[1])) {
                         (Some((slot, off)), None) if iconst_of(body, args[1]).is_some() => {
                             let imm = Type::Ptr.sign_extend(iconst_of(body, args[1]).expect("checked")) as i64;
-                            a.addr[result.index()] = Some((slot, off.wrapping_add(imm)));
+                            a.set_addr(result, (slot, off.wrapping_add(imm)));
                         }
                         (None, Some((slot, off))) if iconst_of(body, args[0]).is_some() => {
                             let imm = Type::Ptr.sign_extend(iconst_of(body, args[0]).expect("checked")) as i64;
-                            a.addr[result.index()] = Some((slot, off.wrapping_add(imm)));
+                            a.set_addr(result, (slot, off.wrapping_add(imm)));
                         }
                         (x, y) => {
                             for (slot, _) in [x, y].into_iter().flatten() {
@@ -76,10 +130,10 @@ fn analyze(body: &Body, order: &[Block]) -> Analysis {
                 }
                 InstData::Binary { op: BinaryOp::Isub, args } => {
                     let result = body.inst_results(*inst)[0];
-                    match (a.addr[args[0].index()], a.addr[args[1].index()]) {
+                    match (a.addr_of(args[0]), a.addr_of(args[1])) {
                         (Some((slot, off)), None) if iconst_of(body, args[1]).is_some() => {
                             let imm = Type::Ptr.sign_extend(iconst_of(body, args[1]).expect("checked")) as i64;
-                            a.addr[result.index()] = Some((slot, off.wrapping_sub(imm)));
+                            a.set_addr(result, (slot, off.wrapping_sub(imm)));
                         }
                         (x, y) => {
                             for (slot, _) in [x, y].into_iter().flatten() {
@@ -93,21 +147,21 @@ fn analyze(body: &Body, order: &[Block]) -> Analysis {
                     to: Type::Ptr | Type::I64,
                     arg,
                 } => {
-                    if let Some(entry) = a.addr[arg.index()] {
+                    if let Some(entry) = a.addr_of(arg) {
                         let result = body.inst_results(*inst)[0];
-                        a.addr[result.index()] = Some(entry);
+                        a.set_addr(result, entry);
                     }
                 }
                 InstData::Load { ty, flags, offset, addr } => {
-                    if let Some((slot, off)) = a.addr[addr.index()] {
+                    if let Some((slot, off)) = a.addr_of(addr) {
                         a.access(body, slot, off + i64::from(offset), ty, flags.volatile, false);
                     }
                 }
                 InstData::Store { flags, offset, args } => {
-                    if let Some((slot, _)) = a.addr[args[0].index()] {
+                    if let Some((slot, _)) = a.addr_of(args[0]) {
                         a.escaped[slot as usize] = true;
                     }
-                    if let Some((slot, off)) = a.addr[args[1].index()] {
+                    if let Some((slot, off)) = a.addr_of(args[1]) {
                         let ty = body.value_type(args[0]);
                         a.access(body, slot, off + i64::from(offset), ty, flags.volatile, true);
                     }
@@ -118,7 +172,7 @@ fn analyze(body: &Body, order: &[Block]) -> Analysis {
                     let mut involved = false;
                     let pointers: &[Value] = if is_set { &args[..1] } else { &args[..2] };
                     for pointer in pointers {
-                        if let Some((slot, off)) = a.addr[pointer.index()] {
+                        if let Some((slot, off)) = a.addr_of(*pointer) {
                             involved = true;
                             let size = body.slots[slot as usize].size;
                             let fits = len.is_some_and(|len| off >= 0 && (off as u128) + len <= u128::from(size));
@@ -127,8 +181,7 @@ fn analyze(body: &Body, order: &[Block]) -> Analysis {
                             }
                         }
                     }
-                    if is_set && a.addr[args[1].index()].is_some() {
-                        let (slot, _) = a.addr[args[1].index()].expect("checked");
+                    if is_set && let Some((slot, _)) = a.addr_of(args[1]) {
                         a.escaped[slot as usize] = true;
                     }
                     if involved && len.is_some() {
@@ -141,11 +194,11 @@ fn analyze(body: &Body, order: &[Block]) -> Analysis {
                 }
                 InstData::Select { args: [_, p1, p2] } => {
                     let res = body.inst_results(*inst)[0];
-                    if body.value_type(res) == Type::Ptr && a.addr[p1.index()].is_some() && a.addr[p2.index()].is_some() {
+                    if body.value_type(res) == Type::Ptr && a.addr_of(p1).is_some() && a.addr_of(p2).is_some() {
                         a.has_select_or_null_cmp = true;
                     }
                     body.for_each_arg(*inst, |value| {
-                        if let Some((slot, _)) = a.addr[value.index()] {
+                        if let Some((slot, _)) = a.addr_of(value) {
                             a.escaped[slot as usize] = true;
                         }
                     });
@@ -154,26 +207,25 @@ fn analyze(body: &Body, order: &[Block]) -> Analysis {
                     cond: IntCC::Eq | IntCC::Ne,
                     args: [x, y],
                 } => {
-                    if (iconst_of(body, x) == Some(0) && a.addr[y.index()].is_some())
-                        || (iconst_of(body, y) == Some(0) && a.addr[x.index()].is_some())
+                    if (iconst_of(body, x) == Some(0) && a.addr_of(y).is_some())
+                        || (iconst_of(body, y) == Some(0) && a.addr_of(x).is_some())
                     {
                         a.has_select_or_null_cmp = true;
                     }
                     body.for_each_arg(*inst, |value| {
-                        if let Some((slot, _)) = a.addr[value.index()] {
+                        if let Some((slot, _)) = a.addr_of(value) {
                             a.escaped[slot as usize] = true;
                         }
                     });
                 }
                 _ => body.for_each_arg(*inst, |value| {
-                    if let Some((slot, _)) = a.addr[value.index()] {
+                    if let Some((slot, _)) = a.addr_of(value) {
                         a.escaped[slot as usize] = true;
                     }
                 }),
             }
         }
     }
-    a
 }
 
 impl Analysis {
@@ -195,7 +247,7 @@ impl Analysis {
     }
 
     fn range(&self, body: &Body, pointer: Value, len: u128) -> Option<(u32, u32, u32)> {
-        let (slot, off) = self.addr[pointer.index()]?;
+        let (slot, off) = self.addr_of(pointer)?;
         if self.escaped[slot as usize] {
             return None;
         }
@@ -205,7 +257,10 @@ impl Analysis {
 }
 
 fn normalize(fields: &mut Vec<Field>) -> bool {
-    fields.sort();
+    if fields.len() <= 1 {
+        return true;
+    }
+    fields.sort_unstable();
     let mut has_overlap = false;
     let mut prev_off = 0u32;
     let mut prev_end = 0u32;
@@ -220,18 +275,17 @@ fn normalize(fields: &mut Vec<Field>) -> bool {
         }
     }
     if !has_overlap {
-        let mut out: Vec<Field> = Vec::with_capacity(fields.len());
-        for field in fields.iter() {
-            if let Some(last) = out.last_mut()
-                && last.offset == field.offset
-                && last.size == field.size
-            {
-                last.stored |= field.stored;
-                continue;
+        let mut write = 0usize;
+        for read in 0..fields.len() {
+            let field = fields[read];
+            if write > 0 && fields[write - 1].offset == field.offset && fields[write - 1].size == field.size {
+                fields[write - 1].stored |= field.stored;
+            } else {
+                fields[write] = field;
+                write += 1;
             }
-            out.push(*field);
         }
-        *fields = out;
+        fields.truncate(write);
         return true;
     }
     let mut expanded: Vec<Field> = Vec::with_capacity(fields.len());
@@ -349,6 +403,45 @@ fn push_chunks(out: &mut Vec<Field>, mut from: u32, to: u32, stored: bool) {
         });
         from += size;
     }
+}
+
+fn chunk_count(mut from: u32, to: u32) -> usize {
+    let mut count = 0usize;
+    while from < to {
+        let mut size = 8u32;
+        while size > 1 && from + size > to {
+            size /= 2;
+        }
+        from += size;
+        count += 1;
+    }
+    count
+}
+
+fn has_tiles(fields: &[Field], start: u32, len: u32) -> bool {
+    let end = start + len;
+    let mut subword = 0usize;
+    let mut synthetic_small = 0usize;
+    for field in fields {
+        let field_end = field.offset + field.size;
+        if field_end <= start || field.offset >= end {
+            continue;
+        }
+        let exact_fit = field.offset >= start && field_end <= end && field.size == field.ty.bytes();
+        if exact_fit {
+            if !field.stored && field.size < 8 {
+                synthetic_small += 1;
+            }
+            continue;
+        }
+        if field.ty.is_vector() || field.ty.is_float() || field.ty == Type::Ptr || field.size > 8 {
+            return false;
+        }
+        let lo = field.offset.max(start) - start;
+        let hi = field_end.min(end) - start;
+        subword += chunk_count(lo, hi);
+    }
+    !(len >= 16 && (subword > 4 || synthetic_small > 3))
 }
 
 fn tiles(fields: &[Field], start: u32, len: u32) -> Option<Vec<Field>> {
@@ -888,7 +981,7 @@ fn split_disjoint_escaped_slots(body: &mut Body, cfg: &Cfg, a: &Analysis) -> boo
         let args = body.inst_args(inst);
         let pointers = if is_set { 1 } else { 2 };
         for &ptr in &args[..pointers] {
-            if let Some((slot, _)) = a.addr[ptr.index()] {
+            if let Some((slot, _)) = a.addr_of(ptr) {
                 has_memop[slot as usize] = true;
             }
         }
@@ -925,7 +1018,7 @@ fn split_disjoint_escaped_slots(body: &mut Body, cfg: &Cfg, a: &Analysis) -> boo
                     op: CastOp::Bitcast,
                     to: Type::Ptr | Type::I64,
                     ..
-                } => a.addr[body.inst_results(inst)[0].index()].is_some(),
+                } => a.addr_of(body.inst_results(inst)[0]).is_some(),
                 _ => false,
             };
             if is_addr_calc {
@@ -933,7 +1026,7 @@ fn split_disjoint_escaped_slots(body: &mut Body, cfg: &Cfg, a: &Analysis) -> boo
             }
             let mut touched_slots: Vec<(usize, bool)> = Vec::new();
             let mut record = |v: Value, escaping: bool| {
-                if let Some((slot, off)) = a.addr[v.index()] {
+                if let Some((slot, off)) = a.addr_of(v) {
                     let ci = cand_idx[slot as usize];
                     if ci != u32::MAX {
                         let ci = ci as usize;
@@ -946,7 +1039,7 @@ fn split_disjoint_escaped_slots(body: &mut Body, cfg: &Cfg, a: &Analysis) -> boo
             };
             match data {
                 InstData::Load { ty, flags, offset, addr } => {
-                    if let Some((slot, off)) = a.addr[addr.index()] {
+                    if let Some((slot, off)) = a.addr_of(addr) {
                         let total = off + i64::from(offset);
                         let ok =
                             !flags.volatile && total >= 0 && total + i64::from(ty.bytes()) <= i64::from(body.slots[slot as usize].size);
@@ -955,7 +1048,7 @@ fn split_disjoint_escaped_slots(body: &mut Body, cfg: &Cfg, a: &Analysis) -> boo
                 }
                 InstData::Store { flags, offset, args } => {
                     record(args[0], true);
-                    if let Some((slot, off)) = a.addr[args[1].index()] {
+                    if let Some((slot, off)) = a.addr_of(args[1]) {
                         let ty = body.value_type(args[0]);
                         let total = off + i64::from(offset);
                         let ok =
@@ -968,7 +1061,7 @@ fn split_disjoint_escaped_slots(body: &mut Body, cfg: &Cfg, a: &Analysis) -> boo
                     let len = iconst_of(body, args[2]).filter(|len| *len <= u128::from(COPY_BYTES_MAX));
                     let pointers: &[Value] = if is_set { &args[..1] } else { &args[..2] };
                     for &ptr in pointers {
-                        if let Some((slot, off)) = a.addr[ptr.index()] {
+                        if let Some((slot, off)) = a.addr_of(ptr) {
                             let size = body.slots[slot as usize].size;
                             let ok = len.is_some_and(|l| off >= 0 && (off as u128) + l <= u128::from(size));
                             record(ptr, !ok);
@@ -987,7 +1080,7 @@ fn split_disjoint_escaped_slots(body: &mut Body, cfg: &Cfg, a: &Analysis) -> boo
             }
             body.for_each_successor(inst, |call| {
                 for &arg in body.block_call_args(call) {
-                    if let Some((slot, _)) = a.addr[arg.index()] {
+                    if let Some((slot, _)) = a.addr_of(arg) {
                         let ci = cand_idx[slot as usize];
                         if ci != u32::MAX {
                             disqualified[ci as usize] = true;
@@ -1088,7 +1181,7 @@ fn split_disjoint_escaped_slots(body: &mut Body, cfg: &Cfg, a: &Analysis) -> boo
     if rewrite_plan.is_empty() {
         return false;
     }
-    let addr_len = a.addr.len();
+    let addr_len = a.addr_len;
     for (old_slot, esc_comps) in rewrite_plan {
         let slot_size = body.slots[old_slot as usize].size;
         let slot_align = body.slots[old_slot as usize].align;
@@ -1112,7 +1205,7 @@ fn split_disjoint_escaped_slots(body: &mut Body, cfg: &Cfg, a: &Analysis) -> boo
                             ..
                         } => {
                             let res = body.inst_results(inst)[0];
-                            res.index() < addr_len && a.addr[res.index()].is_some_and(|(s, _)| s == old_slot)
+                            res.index() < addr_len && a.addr_of(res).is_some_and(|(s, _)| s == old_slot)
                         }
                         _ => false,
                     };
@@ -1122,7 +1215,7 @@ fn split_disjoint_escaped_slots(body: &mut Body, cfg: &Cfg, a: &Analysis) -> boo
                     }
                     let mut materialize = |body: &mut Body, v: Value| -> Value {
                         if v.index() < addr_len
-                            && let Some((s, off)) = a.addr[v.index()]
+                            && let Some((s, off)) = a.addr_of(v)
                             && s == old_slot
                         {
                             let off32 = i32::try_from(off).expect("checked i32 offset");
@@ -1171,6 +1264,98 @@ fn split_disjoint_escaped_slots(body: &mut Body, cfg: &Cfg, a: &Analysis) -> boo
     true
 }
 
+struct RenameScratch {
+    def_head: Vec<u32>,
+    def_last: Vec<Block>,
+    def_next: Vec<u32>,
+    def_blk: Vec<Block>,
+    global: Vec<bool>,
+    stored: Vec<bool>,
+    block_has_promoted: Vec<bool>,
+    touched: Vec<usize>,
+    params_at: Vec<Vec<usize>>,
+    param_values: Vec<Vec<Value>>,
+    touched_param_blocks: Vec<usize>,
+    placed: Vec<u32>,
+    in_work: Vec<u32>,
+    work: Vec<Block>,
+    repl: Repl,
+    current: Vec<Value>,
+    scratch: Vec<Inst>,
+    succ_calls: Vec<nanorust_ir::BlockCall>,
+    call_args_buf: Vec<Value>,
+    stack: Vec<(Block, bool)>,
+    undo_log: Vec<(usize, Value)>,
+    undo_marks: Vec<usize>,
+}
+
+impl RenameScratch {
+    const fn new() -> Self {
+        Self {
+            def_head: Vec::new(),
+            def_last: Vec::new(),
+            def_next: Vec::new(),
+            def_blk: Vec::new(),
+            global: Vec::new(),
+            stored: Vec::new(),
+            block_has_promoted: Vec::new(),
+            touched: Vec::new(),
+            params_at: Vec::new(),
+            param_values: Vec::new(),
+            touched_param_blocks: Vec::new(),
+            placed: Vec::new(),
+            in_work: Vec::new(),
+            work: Vec::new(),
+            repl: Repl::empty(),
+            current: Vec::new(),
+            scratch: Vec::new(),
+            succ_calls: Vec::new(),
+            call_args_buf: Vec::new(),
+            stack: Vec::new(),
+            undo_log: Vec::new(),
+            undo_marks: Vec::new(),
+        }
+    }
+}
+
+struct SroaRunScratch {
+    a: Analysis,
+    a2: Analysis,
+    promotable: Vec<bool>,
+    var_entries: Vec<(u32, u32, usize)>,
+    slot_var_start: Vec<u32>,
+    slot_var_end: Vec<u32>,
+    var_types: Vec<Type>,
+    field_buf: Vec<Field>,
+    inst_scratch: Vec<Inst>,
+    memop_idx: Vec<u32>,
+    split_repl: Repl,
+    rename: RenameScratch,
+}
+
+impl SroaRunScratch {
+    const fn new() -> Self {
+        Self {
+            a: Analysis::new(),
+            a2: Analysis::new(),
+            promotable: Vec::new(),
+            var_entries: Vec::new(),
+            slot_var_start: Vec::new(),
+            slot_var_end: Vec::new(),
+            var_types: Vec::new(),
+            field_buf: Vec::new(),
+            inst_scratch: Vec::new(),
+            memop_idx: Vec::new(),
+            split_repl: Repl::empty(),
+            rename: RenameScratch::new(),
+        }
+    }
+}
+
+thread_local! {
+    static SROA_RUN_SCRATCH: RefCell<SroaRunScratch> = const { RefCell::new(SroaRunScratch::new()) };
+}
+
 pub fn run(body: &mut Body) -> bool {
     if body.slots.is_empty() {
         return false;
@@ -1185,105 +1370,161 @@ pub fn run(body: &mut Body) -> bool {
         remove_unreachable(body);
         cfg.rebuild(body);
     }
-    let mut a = analyze(body, &cfg.rpo);
-    let mut pre_changed = if a.has_select_or_null_cmp {
-        if fold_select_stack_loads(body, &cfg.rpo) {
-            a = analyze(body, &cfg.rpo);
-            true
+    SROA_RUN_SCRATCH.with(|cell| {
+        let mut sc = cell.borrow_mut();
+        analyze_into(body, &cfg.rpo, &mut sc.a);
+        let mut pre_changed = if sc.a.has_select_or_null_cmp {
+            if fold_select_stack_loads(body, &cfg.rpo) {
+                analyze_into(body, &cfg.rpo, &mut sc.a);
+                true
+            } else {
+                false
+            }
         } else {
             false
+        };
+        if sc.a.escaped.iter().any(|&e| e) && split_disjoint_escaped_slots(body, &cfg, &sc.a) {
+            analyze_into(body, &cfg.rpo, &mut sc.a);
+            pre_changed = true;
         }
-    } else {
-        false
-    };
-    if split_disjoint_escaped_slots(body, &cfg, &a) {
-        a = analyze(body, &cfg.rpo);
-        pre_changed = true;
-    }
-    for (slot, fields) in a.fields.iter_mut().enumerate() {
-        if !normalize(fields) || fields.len() > FIELDS_PER_SLOT_MAX {
-            a.escaped[slot] = true;
+        let slot_count = body.slots.len();
+        for slot in 0..slot_count {
+            let fields = &mut sc.a.fields[slot];
+            if !normalize(fields) || fields.len() > FIELDS_PER_SLOT_MAX {
+                sc.a.escaped[slot] = true;
+            }
         }
-    }
-    unify(body, &mut a);
-    for _ in 0..FIELDS_PER_SLOT_MAX {
-        let mut demoted = false;
-        for memop in a.memops.clone() {
-            let (inst, is_set) = match memop {
-                MemOp::Copy { inst } => (inst, false),
-                MemOp::Set { inst } => (inst, true),
-            };
-            let args = body.inst_args(inst);
-            let len = iconst_of(body, args[2]).expect("memop length is constant");
-            let pointers = if is_set { 1 } else { 2 };
-            for pointer in &args[..pointers] {
-                if let Some((slot, start, len)) = a.range(body, *pointer, len) {
-                    let fields = &mut a.fields[slot as usize];
-                    fill(fields, start, len);
-                    if !normalize(fields) || fields.len() > FIELDS_PER_SLOT_MAX || tiles(fields, start, len).is_none() {
-                        a.escaped[slot as usize] = true;
+        {
+            let SroaRunScratch { a, field_buf, .. } = &mut *sc;
+            unify(body, a, field_buf);
+        }
+        for _ in 0..FIELDS_PER_SLOT_MAX {
+            let mut demoted = false;
+            let memop_count = sc.a.memops.len();
+            for mi in 0..memop_count {
+                let memop = sc.a.memops[mi];
+                let (inst, is_set) = match memop {
+                    MemOp::Copy { inst } => (inst, false),
+                    MemOp::Set { inst } => (inst, true),
+                };
+                let args = body.inst_args(inst);
+                let len = iconst_of(body, args[2]).expect("memop length is constant");
+                let pointers = if is_set { 1 } else { 2 };
+                for pointer in &args[..pointers] {
+                    if let Some((slot, start, len)) = sc.a.range(body, *pointer, len) {
+                        let fields = &mut sc.a.fields[slot as usize];
+                        fill(fields, start, len);
+                        if !normalize(fields) || fields.len() > FIELDS_PER_SLOT_MAX || !has_tiles(fields, start, len) {
+                            sc.a.escaped[slot as usize] = true;
+                            demoted = true;
+                        }
+                    }
+                }
+                if !is_set && let (Some((s1, d, n)), Some((s2, s, _))) = (sc.a.range(body, args[0], len), sc.a.range(body, args[1], len)) {
+                    let dst = tiles(&sc.a.fields[s1 as usize], d, n);
+                    let src = tiles(&sc.a.fields[s2 as usize], s, n);
+                    let ok = matches!((&dst, &src), (Some(x), Some(y)) if refine_tiles(x, y, n).is_some());
+                    if !ok {
+                        sc.a.escaped[s2 as usize] = true;
                         demoted = true;
                     }
                 }
             }
-            if !is_set && let (Some((s1, d, n)), Some((s2, s, _))) = (a.range(body, args[0], len), a.range(body, args[1], len)) {
-                let dst = tiles(&a.fields[s1 as usize], d, n);
-                let src = tiles(&a.fields[s2 as usize], s, n);
-                let ok = matches!((&dst, &src), (Some(x), Some(y)) if refine_tiles(x, y, n).is_some());
-                if !ok {
-                    a.escaped[s2 as usize] = true;
-                    demoted = true;
-                }
+            if !demoted {
+                break;
             }
         }
-        if !demoted {
-            break;
+        sc.promotable.clear();
+        let mut var_count: usize = 0;
+        for slot in 0..slot_count {
+            let ok = !sc.a.escaped[slot] && !sc.a.fields[slot].is_empty();
+            sc.promotable.push(ok);
+            if ok {
+                var_count += sc.a.fields[slot].len();
+            }
         }
-    }
-    let promotable: Vec<bool> = (0..body.slots.len())
-        .map(|slot| !a.escaped[slot] && !a.fields[slot].is_empty())
-        .collect();
-    let var_count: usize = (0..body.slots.len())
-        .filter(|slot| promotable[*slot])
-        .map(|slot| a.fields[slot].len())
-        .sum();
-    if var_count == 0 || var_count > VARS_MAX {
-        return vec_changed || pre_changed;
-    }
-    let mut reanalyze = false;
-    if a.has_wide_op {
-        split_wide_ops(body, &a, &promotable);
-        reanalyze = true;
-    }
-    if !a.memops.is_empty() {
-        mark_stored(body, &mut a, &promotable);
-        expand_memops(body, &a, &promotable);
-        reanalyze = true;
-    }
-    let a2 = reanalyze.then(|| analyze(body, &cfg.rpo));
-    let a_ref = a2.as_ref().unwrap_or(&a);
-    let mut vars: Vec<Vec<(u32, u32, usize)>> = vec![Vec::new(); body.slots.len()];
-    let mut var_types: Vec<Type> = Vec::new();
-    for slot in 0..body.slots.len() {
-        if !promotable[slot] {
-            continue;
+        if var_count == 0 || var_count > VARS_MAX {
+            return vec_changed || pre_changed;
         }
-        for field in &a.fields[slot] {
-            vars[slot].push((field.offset, field.size, var_types.len()));
-            var_types.push(field.ty);
+        let mut reanalyze = false;
+        if sc.a.has_wide_op {
+            let SroaRunScratch {
+                a,
+                promotable,
+                inst_scratch,
+                split_repl,
+                ..
+            } = &mut *sc;
+            split_wide_ops(body, a, promotable, inst_scratch, split_repl);
+            reanalyze = true;
         }
-    }
-    rename(body, &cfg, a_ref, &vars, &var_types, &promotable);
-    true
+        if !sc.a.memops.is_empty() {
+            let SroaRunScratch {
+                a,
+                promotable,
+                field_buf,
+                inst_scratch,
+                memop_idx,
+                ..
+            } = &mut *sc;
+            mark_stored(body, a, promotable, field_buf);
+            expand_memops(body, a, promotable, inst_scratch, memop_idx);
+            reanalyze = true;
+        }
+        if reanalyze {
+            analyze_into(body, &cfg.rpo, &mut sc.a2);
+        }
+        sc.var_entries.clear();
+        sc.slot_var_start.clear();
+        sc.slot_var_start.resize(slot_count, 0);
+        sc.slot_var_end.clear();
+        sc.slot_var_end.resize(slot_count, 0);
+        sc.var_types.clear();
+        let SroaRunScratch {
+            a,
+            a2,
+            promotable,
+            var_entries,
+            slot_var_start,
+            slot_var_end,
+            var_types,
+            rename: rsc,
+            ..
+        } = &mut *sc;
+        for slot in 0..slot_count {
+            let start = var_entries.len() as u32;
+            slot_var_start[slot] = start;
+            if promotable[slot] {
+                for field in &a.fields[slot] {
+                    var_entries.push((field.offset, field.size, var_types.len()));
+                    var_types.push(field.ty);
+                }
+            }
+            slot_var_end[slot] = var_entries.len() as u32;
+        }
+        let a_ref = if reanalyze { &*a2 } else { &*a };
+        rename(
+            body,
+            &cfg,
+            a_ref,
+            var_entries,
+            slot_var_start,
+            slot_var_end,
+            var_types,
+            promotable,
+            rsc,
+        );
+        true
+    })
 }
 
-fn split_wide_ops(body: &mut Body, a: &Analysis, promotable: &[bool]) {
+fn split_wide_ops(body: &mut Body, a: &Analysis, promotable: &[bool], scratch: &mut Vec<Inst>, repl: &mut Repl) {
     let has_split_16 =
         |slot: u32, at: u32, ty: Type| -> bool { !a.fields[slot as usize].iter().any(|f| f.offset == at && f.size == 16 && f.ty == ty) };
-    let mut repl = Repl::new(body);
+    repl.reset(body);
     let mut any = false;
-    let mut scratch: Vec<Inst> = Vec::new();
-    for block in body.layout.clone() {
+    for li in 0..body.layout.len() {
+        let block = body.layout[li];
         let mut out = std::mem::take(&mut body.blocks[block.index()].insts);
         scratch.clear();
         scratch.extend_from_slice(&out);
@@ -1296,7 +1537,7 @@ fn split_wide_ops(body: &mut Body, a: &Analysis, promotable: &[bool]) {
                     offset,
                     addr,
                 } if !flags.volatile => {
-                    if let Some((slot, off)) = a.addr.get(addr.index()).copied().flatten()
+                    if let Some((slot, off)) = a.addr_of(addr)
                         && promotable[slot as usize]
                         && let Ok(at) = u32::try_from(off + i64::from(offset))
                         && has_split_16(slot, at, Type::I128)
@@ -1374,7 +1615,7 @@ fn split_wide_ops(body: &mut Body, a: &Analysis, promotable: &[bool]) {
                     offset,
                     addr,
                 } if !flags.volatile => {
-                    if let Some((slot, off)) = a.addr.get(addr.index()).copied().flatten()
+                    if let Some((slot, off)) = a.addr_of(addr)
                         && promotable[slot as usize]
                         && let Ok(at) = u32::try_from(off + i64::from(offset))
                         && has_split_16(slot, at, Type::V128)
@@ -1427,7 +1668,7 @@ fn split_wide_ops(body: &mut Body, a: &Analysis, promotable: &[bool]) {
                     }
                 }
                 InstData::Store { flags, offset, args } if !flags.volatile && body.value_type(args[0]) == Type::V128 => {
-                    if let Some((slot, off)) = a.addr.get(args[1].index()).copied().flatten()
+                    if let Some((slot, off)) = a.addr_of(args[1])
                         && promotable[slot as usize]
                         && let Ok(at) = u32::try_from(off + i64::from(offset))
                         && has_split_16(slot, at, Type::V128)
@@ -1474,7 +1715,7 @@ fn split_wide_ops(body: &mut Body, a: &Analysis, promotable: &[bool]) {
                     }
                 }
                 InstData::Store { flags, offset, args } if !flags.volatile && body.value_type(args[0]) == Type::I128 => {
-                    if let Some((slot, off)) = a.addr.get(args[1].index()).copied().flatten()
+                    if let Some((slot, off)) = a.addr_of(args[1])
                         && promotable[slot as usize]
                         && let Ok(at) = u32::try_from(off + i64::from(offset))
                         && has_split_16(slot, at, Type::I128)
@@ -2261,265 +2502,305 @@ pub fn forward_slot_copies(module: &Module, body: &mut Body, noalias: &[Option<u
     }
     let cfg = crate::cfg::borrow_cfg(body);
     let memory = Memory::new_nc(module, body, &cfg, noalias, nocapture);
-    let n_blocks = body.blocks.len();
-    let entry = body.entry();
-    let mut single_pred: Vec<Option<Block>> = vec![None; n_blocks];
-    for &block in &cfg.rpo {
-        if block == entry {
-            continue;
-        }
-        let preds = cfg.preds(block);
-        if preds.len() == 1 {
-            let p = preds[0];
-            if cfg.order[p.index()] < cfg.order[block.index()] {
-                single_pred[block.index()] = Some(p);
+    struct SroaForwardScratch {
+        single_pred: Vec<Option<Block>>,
+        facts_out: Vec<Vec<CopyFact>>,
+        facts: Vec<CopyFact>,
+        insts: Vec<Inst>,
+        out: Vec<Inst>,
+    }
+    impl SroaForwardScratch {
+        const fn new() -> Self {
+            Self {
+                single_pred: Vec::new(),
+                facts_out: Vec::new(),
+                facts: Vec::new(),
+                insts: Vec::new(),
+                out: Vec::new(),
             }
         }
     }
-    let mut facts_out: Vec<Vec<CopyFact>> = vec![Vec::new(); n_blocks];
-    let mut changed = false;
-    for &block in &cfg.rpo {
-        let mut facts = match single_pred[block.index()] {
-            Some(p) => facts_out[p.index()].clone(),
-            None => Vec::new(),
-        };
-        let insts = body.blocks[block.index()].insts.clone();
-        let mut out: Vec<Inst> = Vec::with_capacity(insts.len());
-        let mut block_changed = false;
-        for &inst in &insts {
-            let data = body.insts[inst.index()];
-            match data {
-                InstData::Memcpy { args: [dst, src, len_val] } => {
-                    let len_opt = iconst_of(body, len_val).and_then(|l| u64::try_from(l).ok());
-                    let (dst_root, dst_off) = root_of(body, dst, 0);
-                    let (src_root, src_off) = root_of(body, src, 0);
-                    let mut eff_src_root = src_root;
-                    let mut eff_src_off = src_off;
-                    let mut delete_self = false;
-                    let mut forwarded_full = false;
-                    let mut split_hit: Option<(CopyFact, u64, u64)> = None;
-                    if let Some(len) = len_opt
-                        && len > 0
-                    {
-                        for &f in &facts {
-                            if f.dst_root != src_root || src_off < f.dst_off {
-                                continue;
-                            }
-                            let delta = (src_off - f.dst_off) as u64;
-                            if delta.checked_add(len).is_none_or(|end| end > f.len) {
-                                continue;
-                            }
-                            let Some(new_src_off) = f.src_off.checked_add(delta as i64) else {
-                                continue;
-                            };
-                            if dst_root == f.src_root {
-                                if dst_off == new_src_off {
-                                    if matches!(dst_root, Root::Slot(_)) {
-                                        delete_self = true;
-                                    }
-                                    break;
-                                }
-                                if dst_off.abs_diff(new_src_off) < len {
+    thread_local! {
+        static FORWARD_SCRATCH: RefCell<SroaForwardScratch> = const { RefCell::new(SroaForwardScratch::new()) };
+    }
+    let n_blocks = body.blocks.len();
+    let entry = body.entry();
+    FORWARD_SCRATCH.with(|cell| {
+        let mut sc = cell.borrow_mut();
+        sc.single_pred.clear();
+        sc.single_pred.resize(n_blocks, None);
+        for &block in &cfg.rpo {
+            if block == entry {
+                continue;
+            }
+            let preds = cfg.preds(block);
+            if preds.len() == 1 {
+                let p = preds[0];
+                if cfg.order[p.index()] < cfg.order[block.index()] {
+                    sc.single_pred[block.index()] = Some(p);
+                }
+            }
+        }
+        if sc.facts_out.len() < n_blocks {
+            sc.facts_out.resize_with(n_blocks, Vec::new);
+        }
+        for f in &mut sc.facts_out[..n_blocks] {
+            f.clear();
+        }
+        let SroaForwardScratch {
+            single_pred,
+            facts_out,
+            facts,
+            insts,
+            out,
+        } = &mut *sc;
+        let mut changed = false;
+        for &block in &cfg.rpo {
+            facts.clear();
+            if let Some(p) = single_pred[block.index()] {
+                facts.extend_from_slice(&facts_out[p.index()]);
+            }
+            insts.clear();
+            insts.extend_from_slice(&body.blocks[block.index()].insts);
+            out.clear();
+            let mut block_changed = false;
+            for &inst in insts.iter() {
+                let data = body.insts[inst.index()];
+                match data {
+                    InstData::Memcpy { args: [dst, src, len_val] } => {
+                        let len_opt = iconst_of(body, len_val).and_then(|l| u64::try_from(l).ok());
+                        let (dst_root, dst_off) = root_of(body, dst, 0);
+                        let (src_root, src_off) = root_of(body, src, 0);
+                        let mut eff_src_root = src_root;
+                        let mut eff_src_off = src_off;
+                        let mut delete_self = false;
+                        let mut forwarded_full = false;
+                        let mut split_hit: Option<(CopyFact, u64, u64)> = None;
+                        if let Some(len) = len_opt
+                            && len > 0
+                        {
+                            for &f in facts.iter() {
+                                if f.dst_root != src_root || src_off < f.dst_off {
                                     continue;
                                 }
-                            } else if may_alias_range(&memory, dst_root, dst_off, len, f.src_root, new_src_off, len) {
+                                let delta = (src_off - f.dst_off) as u64;
+                                if delta.checked_add(len).is_none_or(|end| end > f.len) {
+                                    continue;
+                                }
+                                let Some(new_src_off) = f.src_off.checked_add(delta as i64) else {
+                                    continue;
+                                };
+                                if dst_root == f.src_root {
+                                    if dst_off == new_src_off {
+                                        if matches!(dst_root, Root::Slot(_)) {
+                                            delete_self = true;
+                                        }
+                                        break;
+                                    }
+                                    if dst_off.abs_diff(new_src_off) < len {
+                                        continue;
+                                    }
+                                } else if may_alias_range(&memory, dst_root, dst_off, len, f.src_root, new_src_off, len) {
+                                    continue;
+                                }
+                                if let Some(new_src) = materialize_ptr(body, out, f.src_root, new_src_off) {
+                                    body.insts[inst.index()] = InstData::Memcpy {
+                                        args: [dst, new_src, len_val],
+                                    };
+                                    eff_src_root = f.src_root;
+                                    eff_src_off = new_src_off;
+                                    forwarded_full = true;
+                                    block_changed = true;
+                                    changed = true;
+                                    break;
+                                }
+                            }
+                            if !delete_self && !forwarded_full && matches!(src_root, Root::Slot(s) if !memory.escaped[s as usize]) {
+                                let src_end = i128::from(src_off) + i128::from(len);
+                                for &f in facts.iter() {
+                                    if f.dst_root != src_root || f.len < SPLIT_BODY_BYTES_MIN || f.len >= len {
+                                        continue;
+                                    }
+                                    let f_start = i128::from(f.dst_off);
+                                    let f_end = f_start + i128::from(f.len);
+                                    if f_start < i128::from(src_off) || f_end > src_end {
+                                        continue;
+                                    }
+                                    let head = (f_start - i128::from(src_off)) as u64;
+                                    let tail = (src_end - f_end) as u64;
+                                    if head > SPLIT_EDGE_BYTES_MAX || tail > SPLIT_EDGE_BYTES_MAX {
+                                        continue;
+                                    }
+                                    let Some(dst_mid_off) = dst_off.checked_add(head as i64) else {
+                                        continue;
+                                    };
+                                    if may_alias_range(&memory, dst_root, dst_off, len, f.src_root, f.src_off, f.len) {
+                                        continue;
+                                    }
+                                    if may_alias_range(&memory, dst_root, dst_mid_off, f.len, src_root, src_off, len) {
+                                        continue;
+                                    }
+                                    split_hit = Some((f, head, tail));
+                                    break;
+                                }
+                            }
+                        }
+                        if delete_self {
+                            block_changed = true;
+                            changed = true;
+                            continue;
+                        }
+                        if let (Some(len), Some((f, head, tail))) = (len_opt, split_hit) {
+                            let dst_mid_off = dst_off + head as i64;
+                            if head > 0 {
+                                emit_small_copy(body, out, dst_root, dst_off, src_root, src_off, head);
+                            }
+                            let new_dst = materialize_ptr(body, out, dst_root, dst_mid_off).expect("materialize dst mid");
+                            let new_src = materialize_ptr(body, out, f.src_root, f.src_off).expect("materialize src mid");
+                            let mid_len = new_value(
+                                body,
+                                out,
+                                InstData::Iconst {
+                                    ty: Type::Ptr,
+                                    imm: u128::from(f.len),
+                                },
+                                Type::Ptr,
+                            );
+                            body.insts[inst.index()] = InstData::Memcpy {
+                                args: [new_dst, new_src, mid_len],
+                            };
+                            out.push(inst);
+                            if tail > 0 {
+                                let tail_off = head + f.len;
+                                emit_small_copy(
+                                    body,
+                                    out,
+                                    dst_root,
+                                    dst_off + tail_off as i64,
+                                    src_root,
+                                    src_off + tail_off as i64,
+                                    tail,
+                                );
+                            }
+                            invalidate_facts(facts, &memory, dst_root, dst_off, Some(len));
+                            if matches!(dst_root, Root::Slot(_))
+                                && !may_alias_range(&memory, dst_root, dst_mid_off, f.len, f.src_root, f.src_off, f.len)
+                            {
+                                if facts.len() >= COPY_FACTS_MAX {
+                                    facts.remove(0);
+                                }
+                                facts.push(CopyFact {
+                                    dst_root,
+                                    dst_off: dst_mid_off,
+                                    src_root: f.src_root,
+                                    src_off: f.src_off,
+                                    len: f.len,
+                                    src_ro: f.src_ro,
+                                });
+                            }
+                            block_changed = true;
+                            changed = true;
+                            continue;
+                        }
+                        invalidate_facts(facts, &memory, dst_root, dst_off, len_opt);
+                        if let Some(len) = len_opt
+                            && len > 0
+                            && matches!(dst_root, Root::Slot(_))
+                            && !may_alias_range(&memory, dst_root, dst_off, len, eff_src_root, eff_src_off, len)
+                        {
+                            if facts.len() >= COPY_FACTS_MAX {
+                                facts.remove(0);
+                            }
+                            let src_ro = memory.is_readonly_data(Loc {
+                                root: eff_src_root,
+                                offset: eff_src_off,
+                                size: 1,
+                            });
+                            facts.push(CopyFact {
+                                dst_root,
+                                dst_off,
+                                src_root: eff_src_root,
+                                src_off: eff_src_off,
+                                len,
+                                src_ro,
+                            });
+                        }
+                        out.push(inst);
+                    }
+                    InstData::Load { ty, flags, offset, addr } if !flags.volatile => {
+                        let (r, off) = root_of(body, addr, i64::from(offset));
+                        let size = u64::from(ty.bytes());
+                        for &f in facts.iter() {
+                            if f.dst_root != r || off < f.dst_off {
                                 continue;
                             }
-                            if let Some(new_src) = materialize_ptr(body, &mut out, f.src_root, new_src_off) {
-                                body.insts[inst.index()] = InstData::Memcpy {
-                                    args: [dst, new_src, len_val],
+                            let delta = (off - f.dst_off) as u64;
+                            if delta.checked_add(size).is_none_or(|end| end > f.len) {
+                                continue;
+                            }
+                            let Some(new_off) = f.src_off.checked_add(delta as i64) else {
+                                continue;
+                            };
+                            let new_align = safe_load_align(module, body, f.src_root, new_off, flags.align());
+                            if let Some(new_addr) = materialize_ptr(body, out, f.src_root, new_off) {
+                                let new_flags = MemFlags::aligned(new_align);
+                                body.insts[inst.index()] = InstData::Load {
+                                    ty,
+                                    flags: new_flags,
+                                    offset: 0,
+                                    addr: new_addr,
                                 };
-                                eff_src_root = f.src_root;
-                                eff_src_off = new_src_off;
-                                forwarded_full = true;
                                 block_changed = true;
                                 changed = true;
                                 break;
                             }
                         }
-                        if !delete_self && !forwarded_full && matches!(src_root, Root::Slot(s) if !memory.escaped[s as usize]) {
-                            let src_end = i128::from(src_off) + i128::from(len);
-                            for &f in &facts {
-                                if f.dst_root != src_root || f.len < SPLIT_BODY_BYTES_MIN || f.len >= len {
-                                    continue;
-                                }
-                                let f_start = i128::from(f.dst_off);
-                                let f_end = f_start + i128::from(f.len);
-                                if f_start < i128::from(src_off) || f_end > src_end {
-                                    continue;
-                                }
-                                let head = (f_start - i128::from(src_off)) as u64;
-                                let tail = (src_end - f_end) as u64;
-                                if head > SPLIT_EDGE_BYTES_MAX || tail > SPLIT_EDGE_BYTES_MAX {
-                                    continue;
-                                }
-                                let Some(dst_mid_off) = dst_off.checked_add(head as i64) else {
-                                    continue;
-                                };
-                                if may_alias_range(&memory, dst_root, dst_off, len, f.src_root, f.src_off, f.len) {
-                                    continue;
-                                }
-                                if may_alias_range(&memory, dst_root, dst_mid_off, f.len, src_root, src_off, len) {
-                                    continue;
-                                }
-                                split_hit = Some((f, head, tail));
-                                break;
-                            }
-                        }
-                    }
-                    if delete_self {
-                        block_changed = true;
-                        changed = true;
-                        continue;
-                    }
-                    if let (Some(len), Some((f, head, tail))) = (len_opt, split_hit) {
-                        let dst_mid_off = dst_off + head as i64;
-                        if head > 0 {
-                            emit_small_copy(body, &mut out, dst_root, dst_off, src_root, src_off, head);
-                        }
-                        let new_dst = materialize_ptr(body, &mut out, dst_root, dst_mid_off).expect("materialize dst mid");
-                        let new_src = materialize_ptr(body, &mut out, f.src_root, f.src_off).expect("materialize src mid");
-                        let mid_len = new_value(
-                            body,
-                            &mut out,
-                            InstData::Iconst {
-                                ty: Type::Ptr,
-                                imm: u128::from(f.len),
-                            },
-                            Type::Ptr,
-                        );
-                        body.insts[inst.index()] = InstData::Memcpy {
-                            args: [new_dst, new_src, mid_len],
-                        };
                         out.push(inst);
-                        if tail > 0 {
-                            let tail_off = head + f.len;
-                            emit_small_copy(
-                                body,
-                                &mut out,
-                                dst_root,
-                                dst_off + tail_off as i64,
-                                src_root,
-                                src_off + tail_off as i64,
-                                tail,
-                            );
-                        }
-                        invalidate_facts(&mut facts, &memory, dst_root, dst_off, Some(len));
-                        if matches!(dst_root, Root::Slot(_))
-                            && !may_alias_range(&memory, dst_root, dst_mid_off, f.len, f.src_root, f.src_off, f.len)
-                        {
-                            if facts.len() >= COPY_FACTS_MAX {
-                                facts.remove(0);
-                            }
-                            facts.push(CopyFact {
-                                dst_root,
-                                dst_off: dst_mid_off,
-                                src_root: f.src_root,
-                                src_off: f.src_off,
-                                len: f.len,
-                                src_ro: f.src_ro,
-                            });
-                        }
-                        block_changed = true;
-                        changed = true;
-                        continue;
                     }
-                    invalidate_facts(&mut facts, &memory, dst_root, dst_off, len_opt);
-                    if let Some(len) = len_opt
-                        && len > 0
-                        && matches!(dst_root, Root::Slot(_))
-                        && !may_alias_range(&memory, dst_root, dst_off, len, eff_src_root, eff_src_off, len)
-                    {
-                        if facts.len() >= COPY_FACTS_MAX {
-                            facts.remove(0);
-                        }
-                        let src_ro = memory.is_readonly_data(Loc {
-                            root: eff_src_root,
-                            offset: eff_src_off,
-                            size: 1,
-                        });
-                        facts.push(CopyFact {
-                            dst_root,
-                            dst_off,
-                            src_root: eff_src_root,
-                            src_off: eff_src_off,
-                            len,
-                            src_ro,
-                        });
+                    InstData::Store { offset, args, .. } => {
+                        let (r, off) = root_of(body, args[1], i64::from(offset));
+                        let size = u64::from(body.value_type(args[0]).bytes());
+                        invalidate_facts(facts, &memory, r, off, Some(size));
+                        out.push(inst);
                     }
-                    out.push(inst);
-                }
-                InstData::Load { ty, flags, offset, addr } if !flags.volatile => {
-                    let (r, off) = root_of(body, addr, i64::from(offset));
-                    let size = u64::from(ty.bytes());
-                    for &f in &facts {
-                        if f.dst_root != r || off < f.dst_off {
-                            continue;
-                        }
-                        let delta = (off - f.dst_off) as u64;
-                        if delta.checked_add(size).is_none_or(|end| end > f.len) {
-                            continue;
-                        }
-                        let Some(new_off) = f.src_off.checked_add(delta as i64) else {
-                            continue;
-                        };
-                        let new_align = safe_load_align(module, body, f.src_root, new_off, flags.align());
-                        if let Some(new_addr) = materialize_ptr(body, &mut out, f.src_root, new_off) {
-                            let new_flags = MemFlags::aligned(new_align);
-                            body.insts[inst.index()] = InstData::Load {
-                                ty,
-                                flags: new_flags,
-                                offset: 0,
-                                addr: new_addr,
-                            };
-                            block_changed = true;
-                            changed = true;
-                            break;
-                        }
+                    InstData::Memset { args } => {
+                        let (r, off) = root_of(body, args[0], 0);
+                        let len = iconst_of(body, args[2]).and_then(|l| u64::try_from(l).ok());
+                        invalidate_facts(facts, &memory, r, off, len);
+                        out.push(inst);
                     }
-                    out.push(inst);
-                }
-                InstData::Store { offset, args, .. } => {
-                    let (r, off) = root_of(body, args[1], i64::from(offset));
-                    let size = u64::from(body.value_type(args[0]).bytes());
-                    invalidate_facts(&mut facts, &memory, r, off, Some(size));
-                    out.push(inst);
-                }
-                InstData::Memset { args } => {
-                    let (r, off) = root_of(body, args[0], 0);
-                    let len = iconst_of(body, args[2]).and_then(|l| u64::try_from(l).ok());
-                    invalidate_facts(&mut facts, &memory, r, off, len);
-                    out.push(inst);
-                }
-                InstData::Memmove { args } => {
-                    let (r, off) = root_of(body, args[0], 0);
-                    let len = iconst_of(body, args[2]).and_then(|l| u64::try_from(l).ok());
-                    invalidate_facts(&mut facts, &memory, r, off, len);
-                    out.push(inst);
-                }
-                InstData::Call { .. }
-                | InstData::Invoke { .. }
-                | InstData::AtomicStore { .. }
-                | InstData::AtomicRmw { .. }
-                | InstData::AtomicCas { .. }
-                | InstData::Fence { .. }
-                | InstData::Arm { .. }
-                | InstData::X86 { .. } => {
-                    invalidate_facts_call(&mut facts, &memory);
-                    invalidate_facts_call_args(&mut facts, &memory, body, inst);
-                    out.push(inst);
-                }
-                _ => {
-                    out.push(inst);
+                    InstData::Memmove { args } => {
+                        let (r, off) = root_of(body, args[0], 0);
+                        let len = iconst_of(body, args[2]).and_then(|l| u64::try_from(l).ok());
+                        invalidate_facts(facts, &memory, r, off, len);
+                        out.push(inst);
+                    }
+                    InstData::Call { .. }
+                    | InstData::Invoke { .. }
+                    | InstData::AtomicStore { .. }
+                    | InstData::AtomicRmw { .. }
+                    | InstData::AtomicCas { .. }
+                    | InstData::Fence { .. }
+                    | InstData::Arm { .. }
+                    | InstData::X86 { .. } => {
+                        invalidate_facts_call(facts, &memory);
+                        invalidate_facts_call_args(facts, &memory, body, inst);
+                        out.push(inst);
+                    }
+                    _ => {
+                        out.push(inst);
+                    }
                 }
             }
+            if block_changed {
+                body.blocks[block.index()].insts.clear();
+                body.blocks[block.index()].insts.extend_from_slice(out);
+            }
+            facts_out[block.index()].clear();
+            facts_out[block.index()].extend_from_slice(facts);
         }
-        if block_changed {
-            body.blocks[block.index()].insts = out;
-        }
-        facts_out[block.index()] = facts;
-    }
-    changed
+        changed
+    })
 }
 
 pub fn elide_slot_sret_copies(module: &Module, func: nanorust_ir::FuncId, body: &mut Body) -> bool {
@@ -2992,8 +3273,9 @@ pub fn elide_slot_sret_copies(module: &Module, func: nanorust_ir::FuncId, body: 
     changed
 }
 
-fn expand_memops(body: &mut Body, a: &Analysis, promotable: &[bool]) {
-    let mut memop_idx = vec![u32::MAX; body.insts.len()];
+fn expand_memops(body: &mut Body, a: &Analysis, promotable: &[bool], scratch: &mut Vec<Inst>, memop_idx: &mut Vec<u32>) {
+    memop_idx.clear();
+    memop_idx.resize(body.insts.len(), u32::MAX);
     for (idx, memop) in a.memops.iter().enumerate() {
         let inst = match memop {
             MemOp::Copy { inst } | MemOp::Set { inst } => *inst,
@@ -3001,14 +3283,14 @@ fn expand_memops(body: &mut Body, a: &Analysis, promotable: &[bool]) {
         memop_idx[inst.index()] = idx as u32;
     }
     let promoted_range = |pointer: Value, len: u32| -> Option<Vec<Field>> {
-        let (slot, off) = a.addr[pointer.index()]?;
+        let (slot, off) = a.addr_of(pointer)?;
         if !promotable[slot as usize] {
             return None;
         }
         tiles(&a.fields[slot as usize], off as u32, len)
     };
-    let mut scratch: Vec<Inst> = Vec::new();
-    for block in body.layout.clone() {
+    for li in 0..body.layout.len() {
+        let block = body.layout[li];
         let mut out = std::mem::take(&mut body.blocks[block.index()].insts);
         scratch.clear();
         scratch.extend_from_slice(&out);
@@ -3197,16 +3479,29 @@ fn convert(body: &mut Body, out: &mut Vec<Inst>, value: Value, to: Type) -> Valu
     )
 }
 
-fn rename(body: &mut Body, cfg: &Cfg, a: &Analysis, vars: &[Vec<(u32, u32, usize)>], var_types: &[Type], promotable: &[bool]) {
+#[allow(clippy::too_many_arguments)]
+fn rename(
+    body: &mut Body,
+    cfg: &Cfg,
+    a: &Analysis,
+    var_entries: &[(u32, u32, usize)],
+    slot_var_start: &[u32],
+    slot_var_end: &[u32],
+    var_types: &[Type],
+    promotable: &[bool],
+    sc: &mut RenameScratch,
+) {
     let var_count = var_types.len();
+    let block_count = body.blocks.len();
     let lookup = |body: &Body, addr: Value, offset: i32, access_size: u32| -> Option<(usize, u32)> {
-        let (slot, off) = a.addr.get(addr.index()).copied().flatten()?;
+        let (slot, off) = a.addr_of(addr)?;
         if !promotable[slot as usize] {
             return None;
         }
         let at = off + i64::from(offset);
         let _ = body;
-        let fields = &vars[slot as usize];
+        let s = slot as usize;
+        let fields = &var_entries[slot_var_start[s] as usize..slot_var_end[s] as usize];
         let at = u32::try_from(at).ok()?;
         let idx = fields.partition_point(|entry| entry.0 <= at);
         if idx == 0 {
@@ -3219,40 +3514,52 @@ fn rename(body: &mut Body, cfg: &Cfg, a: &Analysis, vars: &[Vec<(u32, u32, usize
             None
         }
     };
-    let mut def_blocks: Vec<Vec<Block>> = vec![Vec::new(); var_count];
-    let mut global = vec![false; var_count];
-    let mut stored = vec![false; var_count];
-    let mut block_has_promoted = vec![false; body.blocks.len()];
-    let mut touched: Vec<usize> = Vec::new();
+    sc.def_head.clear();
+    sc.def_head.resize(var_count, u32::MAX);
+    sc.def_last.clear();
+    sc.def_last.resize(var_count, Block(u32::MAX));
+    sc.def_next.clear();
+    sc.def_blk.clear();
+    sc.global.clear();
+    sc.global.resize(var_count, false);
+    sc.stored.clear();
+    sc.stored.resize(var_count, false);
+    sc.block_has_promoted.clear();
+    sc.block_has_promoted.resize(block_count, false);
+    sc.touched.clear();
     for block in &cfg.rpo {
         let bi = block.index();
-        for var in touched.drain(..) {
-            stored[var] = false;
+        for var in sc.touched.drain(..) {
+            sc.stored[var] = false;
         }
         for inst in &body.blocks[bi].insts {
             match body.insts[inst.index()] {
                 InstData::Load { addr, offset, ty, .. } => {
                     if let Some((var, _)) = lookup(body, addr, offset, ty.bytes()) {
-                        block_has_promoted[bi] = true;
-                        if !stored[var] {
-                            global[var] = true;
+                        sc.block_has_promoted[bi] = true;
+                        if !sc.stored[var] {
+                            sc.global[var] = true;
                         }
                     }
                 }
                 InstData::Store { offset, args, .. } => {
                     let sz = body.value_type(args[0]).bytes();
                     if let Some((var, rel)) = lookup(body, args[1], offset, sz) {
-                        block_has_promoted[bi] = true;
+                        sc.block_has_promoted[bi] = true;
                         let full_overwrite = rel == 0 && sz == var_types[var].bytes();
-                        if !full_overwrite && !stored[var] {
-                            global[var] = true;
+                        if !full_overwrite && !sc.stored[var] {
+                            sc.global[var] = true;
                         }
-                        if !stored[var] {
-                            touched.push(var);
+                        if !sc.stored[var] {
+                            sc.touched.push(var);
                         }
-                        stored[var] = true;
-                        if def_blocks[var].last() != Some(block) {
-                            def_blocks[var].push(*block);
+                        sc.stored[var] = true;
+                        if sc.def_last[var] != *block {
+                            sc.def_last[var] = *block;
+                            let node = sc.def_blk.len() as u32;
+                            sc.def_blk.push(*block);
+                            sc.def_next.push(sc.def_head[var]);
+                            sc.def_head[var] = node;
                         }
                     }
                 }
@@ -3260,53 +3567,79 @@ fn rename(body: &mut Body, cfg: &Cfg, a: &Analysis, vars: &[Vec<(u32, u32, usize
             }
         }
     }
-    let mut params_at: Vec<Vec<usize>> = vec![Vec::new(); body.blocks.len()];
+    if sc.params_at.len() < block_count {
+        sc.params_at.resize_with(block_count, Vec::new);
+        sc.param_values.resize_with(block_count, Vec::new);
+    }
+    for bi in sc.touched_param_blocks.drain(..) {
+        sc.params_at[bi].clear();
+        sc.param_values[bi].clear();
+    }
     let entry = body.entry();
     let mut has_any_params = false;
-    if cfg.rpo.len() > 1 && global.iter().any(|&g| g) {
+    if cfg.rpo.len() > 1 && sc.global.iter().any(|&g| g) {
         let frontiers = cfg.frontiers();
-        let mut placed = vec![u32::MAX; body.blocks.len()];
-        let mut work: Vec<Block> = Vec::new();
-        let mut in_work = vec![u32::MAX; body.blocks.len()];
+        sc.placed.clear();
+        sc.placed.resize(block_count, u32::MAX);
+        sc.in_work.clear();
+        sc.in_work.resize(block_count, u32::MAX);
         for var in 0..var_count {
-            if !global[var] {
+            if !sc.global[var] {
                 continue;
             }
-            work.clear();
-            work.extend_from_slice(&def_blocks[var]);
-            for block in &work {
-                in_work[block.index()] = var as u32;
+            sc.work.clear();
+            let mut cur = sc.def_head[var];
+            while cur != u32::MAX {
+                let b = sc.def_blk[cur as usize];
+                sc.work.push(b);
+                sc.in_work[b.index()] = var as u32;
+                cur = sc.def_next[cur as usize];
             }
-            while let Some(block) = work.pop() {
+            while let Some(block) = sc.work.pop() {
                 for frontier in &frontiers[block.index()] {
-                    if placed[frontier.index()] == var as u32 || *frontier == entry {
+                    let fi = frontier.index();
+                    if sc.placed[fi] == var as u32 || *frontier == entry {
                         continue;
                     }
-                    placed[frontier.index()] = var as u32;
-                    params_at[frontier.index()].push(var);
+                    sc.placed[fi] = var as u32;
+                    if sc.params_at[fi].is_empty() {
+                        sc.touched_param_blocks.push(fi);
+                    }
+                    sc.params_at[fi].push(var);
                     has_any_params = true;
-                    if in_work[frontier.index()] != var as u32 {
-                        in_work[frontier.index()] = var as u32;
-                        work.push(*frontier);
+                    if sc.in_work[fi] != var as u32 {
+                        sc.in_work[fi] = var as u32;
+                        sc.work.push(*frontier);
                     }
                 }
             }
         }
     }
-    let param_values: Vec<Vec<Value>> = if has_any_params {
-        let mut pv = vec![Vec::new(); body.blocks.len()];
+    if has_any_params {
         for block in &cfg.rpo {
-            for var in &params_at[block.index()] {
-                let value = body.append_block_param(*block, var_types[*var]);
-                pv[block.index()].push(value);
+            let bi = block.index();
+            for &var in &sc.params_at[bi] {
+                let value = body.append_block_param(*block, var_types[var]);
+                sc.param_values[bi].push(value);
             }
         }
-        pv
-    } else {
-        Vec::new()
-    };
-    let mut repl = Repl::new(body);
-    let mut current: Vec<Value> = Vec::with_capacity(var_count);
+    }
+    let RenameScratch {
+        block_has_promoted,
+        params_at,
+        param_values,
+        repl,
+        current,
+        scratch,
+        succ_calls,
+        call_args_buf,
+        stack,
+        undo_log,
+        undo_marks,
+        ..
+    } = sc;
+    repl.reset(body);
+    current.clear();
     {
         let insts = std::mem::take(&mut body.blocks[entry.index()].insts);
         let mut out = Vec::with_capacity(insts.len() + var_count);
@@ -3316,13 +3649,10 @@ fn rename(body: &mut Body, cfg: &Cfg, a: &Analysis, vars: &[Vec<(u32, u32, usize
         out.extend(insts);
         body.blocks[entry.index()].insts = out;
     }
-    let mut scratch: Vec<Inst> = Vec::new();
-    let mut succ_calls: Vec<nanorust_ir::BlockCall> = Vec::new();
-    let mut call_args_buf: Vec<Value> = Vec::new();
-    let mut stack: Vec<(Block, bool)> = Vec::with_capacity(cfg.rpo.len() * 2);
+    stack.clear();
     stack.push((entry, false));
-    let mut undo_log: Vec<(usize, Value)> = Vec::new();
-    let mut undo_marks: Vec<usize> = Vec::with_capacity(cfg.rpo.len());
+    undo_log.clear();
+    undo_marks.clear();
     let mut has_repl = false;
     while let Some((block, leaving)) = stack.pop() {
         if leaving {
@@ -3489,7 +3819,7 @@ fn rename(body: &mut Body, cfg: &Cfg, a: &Analysis, vars: &[Vec<(u32, u32, usize
             crate::cfg::for_each_successor(body, term, |call| succ_calls.push(call));
             succ_calls.sort_unstable_by_key(|c| c.0);
             succ_calls.dedup();
-            for &call in &succ_calls {
+            for &call in succ_calls.iter() {
                 let target = body.block_calls[call.index()].block;
                 let target_params = &params_at[target.index()];
                 if target_params.is_empty() {
@@ -3500,7 +3830,7 @@ fn rename(body: &mut Body, cfg: &Cfg, a: &Analysis, vars: &[Vec<(u32, u32, usize
                 for &var in target_params {
                     call_args_buf.push(current[var]);
                 }
-                let list = body.make_list(&call_args_buf);
+                let list = body.make_list(call_args_buf);
                 body.block_calls[call.index()].args = list;
             }
         }
@@ -3511,7 +3841,7 @@ fn rename(body: &mut Body, cfg: &Cfg, a: &Analysis, vars: &[Vec<(u32, u32, usize
     }
 }
 
-fn unify(body: &Body, a: &mut Analysis) {
+fn unify(body: &Body, a: &mut Analysis, field_buf: &mut Vec<Field>) {
     for _ in 0..FIELDS_PER_SLOT_MAX {
         let mut grew = false;
         for index in 0..a.memops.len() {
@@ -3526,8 +3856,8 @@ fn unify(body: &Body, a: &mut Analysis) {
             if s1 == s2 {
                 continue;
             }
-            grew |= adopt(body, a, s1, d, s2, s, n);
-            grew |= adopt(body, a, s2, s, s1, d, n);
+            grew |= adopt(body, a, s1, d, s2, s, n, field_buf);
+            grew |= adopt(body, a, s2, s, s1, d, n, field_buf);
         }
         if !grew {
             break;
@@ -3535,24 +3865,26 @@ fn unify(body: &Body, a: &mut Analysis) {
     }
 }
 
-fn adopt(body: &Body, a: &mut Analysis, to: u32, at: u32, from: u32, start: u32, len: u32) -> bool {
+#[allow(clippy::too_many_arguments)]
+fn adopt(body: &Body, a: &mut Analysis, to: u32, at: u32, from: u32, start: u32, len: u32, incoming: &mut Vec<Field>) -> bool {
     let fits = |slot: u32, offset: u32| u64::from(offset) + u64::from(len) <= u64::from(body.slots[slot as usize].size);
     if a.escaped[to as usize] || !fits(to, at) || !fits(from, start) {
         return false;
     }
     let end = start + len;
-    let incoming: Vec<Field> = a.fields[from as usize]
-        .iter()
-        .filter(|field| field.offset >= start && field.offset + field.size <= end)
-        .map(|field| Field {
-            offset: field.offset - start + at,
-            stored: false,
-            ..*field
-        })
-        .collect();
+    incoming.clear();
+    for field in &a.fields[from as usize] {
+        if field.offset >= start && field.offset + field.size <= end {
+            incoming.push(Field {
+                offset: field.offset - start + at,
+                stored: false,
+                ..*field
+            });
+        }
+    }
     let fields = &mut a.fields[to as usize];
     let before = fields.len();
-    for field in incoming {
+    for &field in incoming.iter() {
         if !fields.iter().any(|known| known.offset == field.offset && known.size == field.size) {
             fields.push(field);
         }
@@ -3566,9 +3898,9 @@ fn adopt(body: &Body, a: &mut Analysis, to: u32, at: u32, from: u32, start: u32,
     true
 }
 
-fn mark_stored(body: &Body, a: &mut Analysis, promotable: &[bool]) {
+fn mark_stored(body: &Body, a: &mut Analysis, promotable: &[bool], field_buf: &mut Vec<Field>) {
     let promoted = |a: &Analysis, pointer: Value| -> Option<(u32, u32)> {
-        let (slot, off) = a.addr[pointer.index()]?;
+        let (slot, off) = a.addr_of(pointer)?;
         promotable[slot as usize].then_some((slot, off as u32))
     };
     for index in 0..a.memops.len() {
@@ -3600,7 +3932,9 @@ fn mark_stored(body: &Body, a: &mut Analysis, promotable: &[bool]) {
                 continue;
             };
             let len = iconst_of(body, args[2]).expect("memop length is constant") as u32;
-            for source in a.fields[s2 as usize].clone() {
+            field_buf.clear();
+            field_buf.extend_from_slice(&a.fields[s2 as usize]);
+            for &source in field_buf.iter() {
                 if !source.stored || source.offset + source.size <= s || source.offset >= s + len {
                     continue;
                 }

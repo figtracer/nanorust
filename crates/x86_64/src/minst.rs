@@ -1,6 +1,6 @@
 use crate::inst::{
     AluOp, BitCountOp, BitImmOp, DoubleShiftOp, FloatPredicate, Label, LogicOp, Scale, ShiftOp, SseOp, Symbol, SymbolAccess, UnaryOp,
-    VexFmaKind, VexVarShiftOp,
+    VexBroadcastOp, VexFmaKind, VexPackedImmOp, VexPackedOp, VexShiftImmOp, VexShuffleImmOp, VexVarShiftOp,
 };
 use crate::regs::{Cond, Gpr, Precision, Width};
 use nanorust_codegen::{MachInst, Operand, OperandKind, PReg, PRegSet, Reg, RegClass};
@@ -486,6 +486,106 @@ pub enum MInst {
         a_ptr: Reg,
         b_ptr: Reg,
     },
+    VexLoadDquYmm {
+        dst: Reg,
+        src: Amode,
+    },
+    VexStoreDquYmm {
+        src: Reg,
+        dst: Amode,
+    },
+    VexMovYmm {
+        dst: Reg,
+        src: Reg,
+    },
+    VexMovToXmm {
+        width: Width,
+        dst: Reg,
+        src: Reg,
+    },
+    VexMovFromXmm {
+        width: Width,
+        dst: Reg,
+        src: Reg,
+    },
+    VexBroadcast {
+        op: VexBroadcastOp,
+        wide: bool,
+        dst: Reg,
+        src: Reg,
+    },
+    VexBroadcastI128 {
+        dst: Reg,
+        src: Amode,
+    },
+    VexInsertI128 {
+        dst: Reg,
+        src1: Reg,
+        src2: Reg,
+        imm: u8,
+    },
+    VexExtractI128 {
+        dst: Reg,
+        src: Reg,
+        imm: u8,
+    },
+    VexPackedRR {
+        op: VexPackedOp,
+        wide: bool,
+        dst: Reg,
+        src1: Reg,
+        src2: Reg,
+    },
+    VexPackedRM {
+        op: VexPackedOp,
+        wide: bool,
+        dst: Reg,
+        src1: Reg,
+        src2: Amode,
+    },
+    VexPackedImmRR {
+        op: VexPackedImmOp,
+        wide: bool,
+        dst: Reg,
+        src1: Reg,
+        src2: Reg,
+        imm: u8,
+    },
+    VexShuffleImm {
+        op: VexShuffleImmOp,
+        wide: bool,
+        dst: Reg,
+        src: Reg,
+        imm: u8,
+    },
+    VexShiftImm {
+        op: VexShiftImmOp,
+        wide: bool,
+        dst: Reg,
+        src: Reg,
+        imm: u8,
+    },
+    VexPblendvb {
+        wide: bool,
+        dst: Reg,
+        src1: Reg,
+        src2: Reg,
+        mask: Reg,
+    },
+    VexMovmsk {
+        op: crate::packed::MovmskOp,
+        wide: bool,
+        dst: Reg,
+        src: Reg,
+    },
+    VexPtest {
+        wide: bool,
+        a: Reg,
+        b: Reg,
+    },
+    VexOnesYmm {
+        dst: Reg,
+    },
     Logic {
         op: LogicOp,
         precision: Precision,
@@ -731,6 +831,48 @@ impl MInst {
                 f(a_ptr, Use);
                 f(b_ptr, Use);
             }
+            MInst::VexLoadDquYmm { dst, src } | MInst::VexBroadcastI128 { dst, src } => {
+                src.visit(f);
+                f(dst, Def);
+            }
+            MInst::VexStoreDquYmm { src, dst } => {
+                f(src, Use);
+                dst.visit(f);
+            }
+            MInst::VexMovYmm { dst, src }
+            | MInst::VexMovToXmm { dst, src, .. }
+            | MInst::VexMovFromXmm { dst, src, .. }
+            | MInst::VexBroadcast { dst, src, .. }
+            | MInst::VexExtractI128 { dst, src, .. }
+            | MInst::VexShuffleImm { dst, src, .. }
+            | MInst::VexShiftImm { dst, src, .. }
+            | MInst::VexMovmsk { dst, src, .. } => {
+                f(src, Use);
+                f(dst, Def);
+            }
+            MInst::VexInsertI128 { dst, src1, src2, .. }
+            | MInst::VexPackedRR { dst, src1, src2, .. }
+            | MInst::VexPackedImmRR { dst, src1, src2, .. } => {
+                f(src1, Use);
+                f(src2, Use);
+                f(dst, Def);
+            }
+            MInst::VexPackedRM { dst, src1, src2, .. } => {
+                f(src1, Use);
+                src2.visit(f);
+                f(dst, Def);
+            }
+            MInst::VexPblendvb { dst, src1, src2, mask, .. } => {
+                f(src1, Use);
+                f(src2, Use);
+                f(mask, Use);
+                f(dst, Def);
+            }
+            MInst::VexPtest { a, b, .. } => {
+                f(a, Use);
+                f(b, Use);
+            }
+            MInst::VexOnesYmm { dst } => f(dst, Def),
             MInst::Imul { dst, src, .. }
             | MInst::Cmov { dst, src, .. }
             | MInst::Sse { dst, src, .. }
@@ -879,6 +1021,23 @@ impl MInst {
             | MInst::RoundPacked { .. }
             | MInst::VexVarShift { .. }
             | MInst::VexFma { .. }
+            | MInst::VexLoadDquYmm { .. }
+            | MInst::VexStoreDquYmm { .. }
+            | MInst::VexMovYmm { .. }
+            | MInst::VexMovToXmm { .. }
+            | MInst::VexMovFromXmm { .. }
+            | MInst::VexBroadcast { .. }
+            | MInst::VexBroadcastI128 { .. }
+            | MInst::VexInsertI128 { .. }
+            | MInst::VexExtractI128 { .. }
+            | MInst::VexPackedRR { .. }
+            | MInst::VexPackedRM { .. }
+            | MInst::VexPackedImmRR { .. }
+            | MInst::VexShuffleImm { .. }
+            | MInst::VexShiftImm { .. }
+            | MInst::VexPblendvb { .. }
+            | MInst::VexMovmsk { .. }
+            | MInst::VexOnesYmm { .. }
             | MInst::Sse { .. }
             | MInst::Logic { .. }
             | MInst::CmpScalar { .. }
@@ -992,6 +1151,37 @@ impl MInst {
                 assert!(cursor == pregs.len(), "operand order is stable");
             }
         }
+    }
+
+    #[inline]
+    pub fn uses_ymm(&self) -> bool {
+        matches!(
+            *self,
+            MInst::VexLoadDquYmm { .. }
+                | MInst::VexStoreDquYmm { .. }
+                | MInst::VexMovYmm { .. }
+                | MInst::VexBroadcastI128 { .. }
+                | MInst::VexInsertI128 { .. }
+                | MInst::VexExtractI128 { .. }
+                | MInst::VexBroadcast { wide: true, .. }
+                | MInst::VexPackedRR { wide: true, .. }
+                | MInst::VexPackedRM { wide: true, .. }
+                | MInst::VexPackedImmRR { wide: true, .. }
+                | MInst::VexPackedImmRR {
+                    op: VexPackedImmOp::Vperm2i128,
+                    ..
+                }
+                | MInst::VexShuffleImm { wide: true, .. }
+                | MInst::VexShuffleImm {
+                    op: VexShuffleImmOp::Vpermq,
+                    ..
+                }
+                | MInst::VexShiftImm { wide: true, .. }
+                | MInst::VexPblendvb { wide: true, .. }
+                | MInst::VexMovmsk { wide: true, .. }
+                | MInst::VexPtest { wide: true, .. }
+                | MInst::VexOnesYmm { .. }
+        )
     }
 
     #[inline]
@@ -1311,6 +1501,48 @@ impl MachInst for MInst {
                 operands.push(Operand::use_of(a_ptr));
                 operands.push(Operand::use_of(b_ptr));
             }
+            MInst::VexLoadDquYmm { dst, ref src } | MInst::VexBroadcastI128 { dst, ref src } => {
+                src.push_operands(operands);
+                operands.push(Operand::def_of(dst));
+            }
+            MInst::VexStoreDquYmm { src, ref dst } => {
+                operands.push(Operand::use_of(src));
+                dst.push_operands(operands);
+            }
+            MInst::VexMovYmm { dst, src }
+            | MInst::VexMovToXmm { dst, src, .. }
+            | MInst::VexMovFromXmm { dst, src, .. }
+            | MInst::VexBroadcast { dst, src, .. }
+            | MInst::VexExtractI128 { dst, src, .. }
+            | MInst::VexShuffleImm { dst, src, .. }
+            | MInst::VexShiftImm { dst, src, .. }
+            | MInst::VexMovmsk { dst, src, .. } => {
+                operands.push(Operand::use_of(src));
+                operands.push(Operand::def_of(dst));
+            }
+            MInst::VexInsertI128 { dst, src1, src2, .. }
+            | MInst::VexPackedRR { dst, src1, src2, .. }
+            | MInst::VexPackedImmRR { dst, src1, src2, .. } => {
+                operands.push(Operand::use_of(src1));
+                operands.push(Operand::use_of(src2));
+                operands.push(Operand::def_of(dst));
+            }
+            MInst::VexPackedRM { dst, src1, ref src2, .. } => {
+                operands.push(Operand::use_of(src1));
+                src2.push_operands(operands);
+                operands.push(Operand::def_of(dst));
+            }
+            MInst::VexPblendvb { dst, src1, src2, mask, .. } => {
+                operands.push(Operand::use_of(src1));
+                operands.push(Operand::use_of(src2));
+                operands.push(Operand::use_of(mask));
+                operands.push(Operand::def_of(dst));
+            }
+            MInst::VexPtest { a, b, .. } => {
+                operands.push(Operand::use_of(a));
+                operands.push(Operand::use_of(b));
+            }
+            MInst::VexOnesYmm { dst } => operands.push(Operand::def_of(dst)),
             MInst::RepStosb => {
                 operands.push(Operand::mod_of(gpr_reg(Gpr::Rdi)));
                 operands.push(Operand::mod_of(gpr_reg(Gpr::Rcx)));

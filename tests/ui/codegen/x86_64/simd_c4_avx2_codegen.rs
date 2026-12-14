@@ -9,14 +9,11 @@ use std::arch::x86_64::*;
 
 // CHECK-LABEL: <avx2_pack_madd_sad_avg>:
 // CHECK-NOT: callq
-// CHECK: packuswb
-// CHECK: packuswb
-// CHECK: pmaddwd
-// CHECK: pmaddwd
-// CHECK: psadbw
-// CHECK: psadbw
-// CHECK: pavgb
-// CHECK: pavgb
+// CHECK: vpackuswb
+// CHECK: vpmaddwd
+// CHECK: vpsadbw
+// CHECK: vpavgb
+// CHECK: vzeroupper
 // CHECK: retq
 #[unsafe(no_mangle)]
 #[target_feature(enable = "avx2")]
@@ -34,10 +31,9 @@ pub unsafe extern "C" fn avx2_pack_madd_sad_avg(a: *const u8, b: *const u8, out:
 
 // CHECK-LABEL: <avx2_pshufb_movemask>:
 // CHECK-NOT: callq
-// CHECK: pshufb
-// CHECK: pshufb
-// CHECK: pmovmskb
-// CHECK: pmovmskb
+// CHECK: vpshufb
+// CHECK: vpmovmskb
+// CHECK: vzeroupper
 // CHECK: retq
 #[unsafe(no_mangle)]
 #[target_feature(enable = "avx2")]
@@ -53,10 +49,9 @@ pub unsafe extern "C" fn avx2_pshufb_movemask(a: *const u8, b: *const u8) -> i32
 
 // CHECK-LABEL: <avx2_shift_add>:
 // CHECK-NOT: callq
-// CHECK: psrld
-// CHECK: psrld
-// CHECK: paddd
-// CHECK: paddd
+// CHECK: vpsrld
+// CHECK: vpaddd
+// CHECK: vzeroupper
 // CHECK: retq
 #[unsafe(no_mangle)]
 #[target_feature(enable = "avx2")]

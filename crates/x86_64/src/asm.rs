@@ -420,6 +420,173 @@ fn fmt_sse(inst: &Inst, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             };
             write!(f, "vmovups {m}, ymm{}", src.number())
         }
+        Inst::VexLoadDquYmm { dst, src } => {
+            let m = MemText {
+                mem: &src,
+                size: Some("ymmword ptr"),
+            };
+            write!(f, "vmovdqu ymm{}, {m}", dst.number())
+        }
+        Inst::VexStoreDquYmm { dst, src } => {
+            let m = MemText {
+                mem: &dst,
+                size: Some("ymmword ptr"),
+            };
+            write!(f, "vmovdqu {m}, ymm{}", src.number())
+        }
+        Inst::VexLoadDqaYmm { dst, src } => {
+            let m = MemText {
+                mem: &src,
+                size: Some("ymmword ptr"),
+            };
+            write!(f, "vmovdqa ymm{}, {m}", dst.number())
+        }
+        Inst::VexStoreDqaYmm { dst, src } => {
+            let m = MemText {
+                mem: &dst,
+                size: Some("ymmword ptr"),
+            };
+            write!(f, "vmovdqa {m}, ymm{}", src.number())
+        }
+        Inst::VexLoadXmm { dst, src } => write!(f, "vmovups {dst}, {}", vector(&src)),
+        Inst::VexStoreXmm { dst, src } => write!(f, "vmovups {}, {src}", vector(&dst)),
+        Inst::VexMovYmm { dst, src } => write!(f, "vmovdqa ymm{}, ymm{}", dst.number(), src.number()),
+        Inst::VexMovToXmm { width, dst, src } => write!(f, "v{} {dst}, {}", movd_name(width), gpr(src, width)),
+        Inst::VexMovFromXmm { width, dst, src } => write!(f, "v{} {}, {src}", movd_name(width), gpr(dst, width)),
+        Inst::VexBroadcast { op, wide, dst, src } => {
+            let name = match op {
+                crate::inst::VexBroadcastOp::B => "vpbroadcastb",
+                crate::inst::VexBroadcastOp::W => "vpbroadcastw",
+                crate::inst::VexBroadcastOp::D => "vpbroadcastd",
+                crate::inst::VexBroadcastOp::Q => "vpbroadcastq",
+            };
+            if wide {
+                write!(f, "{name} ymm{}, {src}", dst.number())
+            } else {
+                write!(f, "{name} {dst}, {src}")
+            }
+        }
+        Inst::VexBroadcastI128 { dst, src } => write!(f, "vbroadcasti128 ymm{}, {}", dst.number(), vector(&src)),
+        Inst::VexInsertI128 { dst, src1, src2, imm } => {
+            write!(f, "vinserti128 ymm{}, ymm{}, {src2}, {imm}", dst.number(), src1.number())
+        }
+        Inst::VexExtractI128 { dst, src, imm } => {
+            write!(f, "vextracti128 {dst}, ymm{}, {imm}", src.number())
+        }
+        Inst::VexPackedRR { op, wide, dst, src1, src2 } => {
+            let name = op.name();
+            if wide && op.is_xmm_count() {
+                write!(f, "{name} ymm{}, ymm{}, {src2}", dst.number(), src1.number())
+            } else if wide {
+                write!(f, "{name} ymm{}, ymm{}, ymm{}", dst.number(), src1.number(), src2.number())
+            } else {
+                write!(f, "{name} {dst}, {src1}, {src2}")
+            }
+        }
+        Inst::VexPackedRM { op, wide, dst, src1, src2 } => {
+            let name = op.name();
+            let size = if wide && !op.is_xmm_count() { "ymmword ptr" } else { "xmmword ptr" };
+            let m = MemText {
+                mem: &src2,
+                size: Some(size),
+            };
+            if wide {
+                write!(f, "{name} ymm{}, ymm{}, {m}", dst.number(), src1.number())
+            } else {
+                write!(f, "{name} {dst}, {src1}, {m}")
+            }
+        }
+        Inst::VexPackedImmRR {
+            op,
+            wide,
+            dst,
+            src1,
+            src2,
+            imm,
+        } => {
+            let (name, is_wide) = match op {
+                crate::inst::VexPackedImmOp::Vpalignr => ("vpalignr", wide),
+                crate::inst::VexPackedImmOp::Vperm2i128 => ("vperm2i128", true),
+                crate::inst::VexPackedImmOp::Vpblendw => ("vpblendw", wide),
+                crate::inst::VexPackedImmOp::Vpblendd => ("vpblendd", wide),
+            };
+            if is_wide {
+                write!(f, "{name} ymm{}, ymm{}, ymm{}, {imm}", dst.number(), src1.number(), src2.number())
+            } else {
+                write!(f, "{name} {dst}, {src1}, {src2}, {imm}")
+            }
+        }
+        Inst::VexShuffleImm { op, wide, dst, src, imm } => {
+            let (name, is_wide) = match op {
+                crate::inst::VexShuffleImmOp::Vpshufd => ("vpshufd", wide),
+                crate::inst::VexShuffleImmOp::Vpshuflw => ("vpshuflw", wide),
+                crate::inst::VexShuffleImmOp::Vpshufhw => ("vpshufhw", wide),
+                crate::inst::VexShuffleImmOp::Vpermq => ("vpermq", true),
+            };
+            if is_wide {
+                write!(f, "{name} ymm{}, ymm{}, {imm}", dst.number(), src.number())
+            } else {
+                write!(f, "{name} {dst}, {src}, {imm}")
+            }
+        }
+        Inst::VexShiftImm { op, wide, dst, src, imm } => {
+            let name = match op {
+                crate::inst::VexShiftImmOp::Vpsllw => "vpsllw",
+                crate::inst::VexShiftImmOp::Vpslld => "vpslld",
+                crate::inst::VexShiftImmOp::Vpsllq => "vpsllq",
+                crate::inst::VexShiftImmOp::Vpsrlw => "vpsrlw",
+                crate::inst::VexShiftImmOp::Vpsrld => "vpsrld",
+                crate::inst::VexShiftImmOp::Vpsrlq => "vpsrlq",
+                crate::inst::VexShiftImmOp::Vpsraw => "vpsraw",
+                crate::inst::VexShiftImmOp::Vpsrad => "vpsrad",
+                crate::inst::VexShiftImmOp::Vpslldq => "vpslldq",
+                crate::inst::VexShiftImmOp::Vpsrldq => "vpsrldq",
+            };
+            if wide {
+                write!(f, "{name} ymm{}, ymm{}, {imm}", dst.number(), src.number())
+            } else {
+                write!(f, "{name} {dst}, {src}, {imm}")
+            }
+        }
+        Inst::VexPblendvb {
+            wide,
+            dst,
+            src1,
+            src2,
+            mask,
+        } => {
+            if wide {
+                write!(
+                    f,
+                    "vpblendvb ymm{}, ymm{}, ymm{}, ymm{}",
+                    dst.number(),
+                    src1.number(),
+                    src2.number(),
+                    mask.number()
+                )
+            } else {
+                write!(f, "vpblendvb {dst}, {src1}, {src2}, {mask}")
+            }
+        }
+        Inst::VexMovmsk { op, wide, dst, src } => {
+            let name = match op {
+                crate::packed::MovmskOp::Pmovmskb => "vpmovmskb",
+                crate::packed::MovmskOp::Movmskps => "vmovmskps",
+                crate::packed::MovmskOp::Movmskpd => "vmovmskpd",
+            };
+            if wide {
+                write!(f, "{name} {}, ymm{}", gpr(dst, Width::W32), src.number())
+            } else {
+                write!(f, "{name} {}, {src}", gpr(dst, Width::W32))
+            }
+        }
+        Inst::VexPtest { wide, a, b } => {
+            if wide {
+                write!(f, "vptest ymm{}, ymm{}", a.number(), b.number())
+            } else {
+                write!(f, "vptest {a}, {b}")
+            }
+        }
         Inst::Vzeroupper => write!(f, "vzeroupper"),
         Inst::SseRM { op, precision, dst, src } => write!(f, "{} {dst}, {}", sse_name(op, precision), mem(&src, precision.width())),
         Inst::MovapsRR { dst, src } => write!(f, "movaps {dst}, {src}"),
