@@ -16,6 +16,8 @@ pub const FRAME_BYTES_MAX: u32 = 1 << 30;
 pub const STACK_PROBE_PAGE_BYTES: u32 = 4096;
 pub const JUMP_TABLE_ALIGN_BYTES: u32 = 4;
 pub const LOOP_ALIGN_MAX_PAD: u32 = 15;
+const LOOP_ALIGN_SPEED_BYTES: u32 = 32;
+const LOOP_ALIGN_SPEED_MAX_PAD: u32 = 31;
 pub const VECTOR_CONSTANT_ALIGN_BYTES: u32 = 16;
 pub const TAIL_DUPLICATE_INSTS_MAX: u32 = 4;
 pub const FORWARDING_STEPS_MAX: u32 = 64;
@@ -1330,6 +1332,7 @@ pub struct EmitScratch {
     stack_accesses: Vec<(i32, bool)>,
     slot_accesses: Vec<(u32, i32, bool)>,
     pub calls: Vec<(u32, u32, u32)>,
+    pub has_32b_align: bool,
     pinned: Vec<bool>,
     edit_starts: Vec<u32>,
     dedup_hashes: Vec<u64>,
@@ -6339,21 +6342,80 @@ fn block_order(func: &MachFunction<MInst>, tables: &[Vec<u32>], cold_blocks: &[b
                     let b_ok = !placed[b as usize] && cold[b as usize] == cold_pass;
                     let (first, second) = if has_loops {
                         let cur_hdr = loop_header[current as usize];
-                        let score_a = (
-                            loop_depth[a as usize],
-                            loop_header[a as usize] == cur_hdr,
-                            !cold_pass && rem_preds[a as usize] == 0,
-                            !cold_pass && reaches_loop[a as usize],
-                            !cold_pass && !has_call[a as usize],
-                        );
-                        let score_b = (
-                            loop_depth[b as usize],
-                            loop_header[b as usize] == cur_hdr,
-                            !cold_pass && rem_preds[b as usize] == 0,
-                            !cold_pass && reaches_loop[b as usize],
-                            !cold_pass && !has_call[b as usize],
-                        );
-                        if score_b > score_a { (b, a) } else { (a, b) }
+                        let is_direct_latch = |x: u32| -> bool {
+                            let xi = x as usize;
+                            if cur_hdr == u32::MAX
+                                || cur_depth == 0
+                                || loop_header[xi] != cur_hdr
+                                || loop_depth[xi] != cur_depth
+                                || has_call[xi]
+                            {
+                                return false;
+                            }
+                            let xb = func.blocks[xi];
+                            if xb.insts_end <= xb.insts_start || xb.insts_end - xb.insts_start > 12 {
+                                return false;
+                            }
+                            match func.insts[xb.insts_end as usize - 1] {
+                                MInst::Jmp { target } => forward[target as usize] == cur_hdr,
+                                MInst::Jcc { taken, not_taken, .. } => {
+                                    forward[taken as usize] == cur_hdr || forward[not_taken as usize] == cur_hdr
+                                }
+                                _ => false,
+                            }
+                        };
+                        let is_simple_diamond_body = |v: u32, latch: u32| -> bool {
+                            let vi = v as usize;
+                            if has_call[vi] {
+                                return false;
+                            }
+                            let vb = func.blocks[vi];
+                            if vb.insts_end <= vb.insts_start || vb.insts_end - vb.insts_start > 8 {
+                                return false;
+                            }
+                            matches!(func.insts[vb.insts_end as usize - 1], MInst::Jmp { target } if forward[target as usize] == latch)
+                        };
+                        if !cold_pass && a_ok && b_ok && cur_depth > 0 && cur_hdr != u32::MAX {
+                            let a_latch = is_direct_latch(a);
+                            let b_latch = is_direct_latch(b);
+                            if a_latch && !b_latch && !is_simple_diamond_body(b, a) {
+                                (a, b)
+                            } else if b_latch && !a_latch && !is_simple_diamond_body(a, b) {
+                                (b, a)
+                            } else {
+                                let score_a = (
+                                    loop_depth[a as usize],
+                                    loop_header[a as usize] == cur_hdr,
+                                    rem_preds[a as usize] == 0,
+                                    reaches_loop[a as usize],
+                                    !has_call[a as usize],
+                                );
+                                let score_b = (
+                                    loop_depth[b as usize],
+                                    loop_header[b as usize] == cur_hdr,
+                                    rem_preds[b as usize] == 0,
+                                    reaches_loop[b as usize],
+                                    !has_call[b as usize],
+                                );
+                                if score_b > score_a { (b, a) } else { (a, b) }
+                            }
+                        } else {
+                            let score_a = (
+                                loop_depth[a as usize],
+                                loop_header[a as usize] == cur_hdr,
+                                !cold_pass && rem_preds[a as usize] == 0,
+                                !cold_pass && reaches_loop[a as usize],
+                                !cold_pass && !has_call[a as usize],
+                            );
+                            let score_b = (
+                                loop_depth[b as usize],
+                                loop_header[b as usize] == cur_hdr,
+                                !cold_pass && rem_preds[b as usize] == 0,
+                                !cold_pass && reaches_loop[b as usize],
+                                !cold_pass && !has_call[b as usize],
+                            );
+                            if score_b > score_a { (b, a) } else { (a, b) }
+                        }
                     } else if !cold_pass && a_ok && b_ok {
                         let score_a = (rem_preds[a as usize] == 0, !has_call[a as usize]);
                         let score_b = (rem_preds[b as usize] == 0, !has_call[b as usize]);
@@ -10848,6 +10910,7 @@ pub fn emit_function(
     cfi: &mut Vec<(u32, Cfi)>,
     scratch: &mut EmitScratch,
 ) {
+    scratch.has_32b_align = false;
     let func = &lowered.func;
     let tables = &lowered.tables;
     let constants = &lowered.constants;
@@ -11261,6 +11324,7 @@ pub fn emit_function(
         emitter.epilogue_has_vzeroupper = ep_vzu;
         emitter.tm_ymm_dirty = tm_vzu;
     }
+    let mut backedge_spans: Vec<(u32, u32)> = Vec::new();
     if !scratch.stencil {
         let mut live_backedge = std::mem::take(&mut scratch.placed);
         refill(&mut live_backedge, func.blocks.len(), false);
@@ -11286,6 +11350,7 @@ pub fn emit_function(
                     let t = forward[target as usize] as usize;
                     if !scratch.cold[t] && position[t] <= bpos {
                         live_backedge[t] = true;
+                        backedge_spans.push((position[t], bpos));
                     }
                 }
                 MInst::Jcc { taken, not_taken, .. } => {
@@ -11293,9 +11358,11 @@ pub fn emit_function(
                     let t2 = forward[not_taken as usize] as usize;
                     if !scratch.cold[t1] && position[t1] <= bpos {
                         live_backedge[t1] = true;
+                        backedge_spans.push((position[t1], bpos));
                     }
                     if !scratch.cold[t2] && position[t2] <= bpos {
                         live_backedge[t2] = true;
+                        backedge_spans.push((position[t2], bpos));
                     }
                 }
                 _ => {}
@@ -11318,6 +11385,7 @@ pub fn emit_function(
         cold: &scratch.cold,
         fold_spills: scratch.fold_spills,
     };
+    let mut prev_emitted_block: Option<usize> = None;
     for (at, &block_index) in order.iter().enumerate() {
         if let Some((early_ret, _)) = shrink_wrap
             && (block_index == 0 || block_index == early_ret)
@@ -11329,10 +11397,41 @@ pub fn emit_function(
             continue;
         }
         let block = &func.blocks[block_index];
-        if at > 0 && !scratch.stencil && scratch.loop_heads[block_index] && !scratch.cold[block_index] {
+        let in_loop_fallthrough = prev_emitted_block.is_some_and(|pb| {
+            if pb < scratch.loop_depth.len()
+                && block_index < scratch.loop_depth.len()
+                && (scratch.loop_depth[pb] < scratch.loop_depth[block_index] || scratch.loop_header[pb] != scratch.loop_header[block_index])
+            {
+                return false;
+            }
+            let ppos = position[pb];
+            let cpos = position[block_index];
+            if !backedge_spans.iter().any(|&(dst_p, src_p)| dst_p <= ppos && src_p >= cpos) {
+                return false;
+            }
+            let psrc = if duplicate[pb] != BLOCK_NONE { duplicate[pb] as usize } else { pb };
+            let pblk = &func.blocks[psrc];
+            if pblk.insts_end <= pblk.insts_start {
+                return false;
+            }
+            match func.insts[pblk.insts_end as usize - 1] {
+                MInst::Jcc { taken, not_taken, .. } => {
+                    forward[taken as usize] as usize == block_index || forward[not_taken as usize] as usize == block_index
+                }
+                MInst::Jmp { target } => forward[target as usize] as usize == block_index,
+                _ => false,
+            }
+        });
+        if at > 0 && !scratch.stencil && scratch.loop_heads[block_index] && !scratch.cold[block_index] && !in_loop_fallthrough {
             emitter.finish_epilogue_cfi();
-            emitter.encoder.align_code_max(LOOP_ALIGN_BYTES, LOOP_ALIGN_MAX_PAD);
+            if !scratch.fast {
+                scratch.has_32b_align = true;
+                emitter.encoder.align_code_max(LOOP_ALIGN_SPEED_BYTES, LOOP_ALIGN_SPEED_MAX_PAD);
+            } else {
+                emitter.encoder.align_code_max(LOOP_ALIGN_BYTES, LOOP_ALIGN_MAX_PAD);
+            }
         }
+        prev_emitted_block = Some(block_index);
         emitter.encoder.bind(Label(block_index as u32));
         mirrors.clear();
         let pred = inherit[block_index];
@@ -11444,6 +11543,7 @@ pub fn emit_function(
         emitter.encoder.put_data(&constant.to_le_bytes());
     }
     if !constants256.is_empty() {
+        scratch.has_32b_align = true;
         emitter.encoder.pad_to(32);
     }
     for (index, &constant) in constants256.iter().enumerate() {

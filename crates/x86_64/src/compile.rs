@@ -46,6 +46,7 @@ pub struct CodeReloc {
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct CompiledCode {
     pub code: Vec<u8>,
+    pub align: u64,
     pub relocs: Vec<CodeReloc>,
     pub cfi: Vec<(u32, Cfi)>,
     pub call_sites: Vec<CallSite>,
@@ -1063,6 +1064,7 @@ fn hoist_loop_invariants(
     tables: &[Vec<u32>],
     param_noalias: &[(nanorust_codegen::VReg, u32)],
     param_sret: Option<nanorust_codegen::VReg>,
+    has_volatile: bool,
     ps: &mut PeepholeScratch,
 ) {
     let block_count = func.blocks.len();
@@ -1181,17 +1183,19 @@ fn hoist_loop_invariants(
             continue;
         }
         body.sort_unstable_by_key(|&b| ps.rpo_pos[b as usize]);
-        for &b in &body {
-            if ps.block_loop_hdr[b as usize] == BLK_NONE {
-                ps.block_loop_hdr[b as usize] = header;
-            }
-        }
         loops.push((header, preheader, body, latches));
     }
     if loops.is_empty() {
         return;
     }
     loops.sort_unstable_by_key(|(h, _, body, _)| (body.len(), *h));
+    for (header, _, body, _) in &loops {
+        for &b in body {
+            if ps.block_loop_hdr[b as usize] == BLK_NONE {
+                ps.block_loop_hdr[b as usize] = *header;
+            }
+        }
+    }
 
     ps.hoist_dst.clear();
     ps.hoist_dst.resize(func.insts.len(), BLK_NONE);
@@ -1199,7 +1203,7 @@ fn hoist_loop_invariants(
     ps.hoist_count.resize(block_count, 0);
     let mut total_hoisted = 0usize;
 
-    for (_header, preheader, body, latches) in &loops {
+    for (header, preheader, body, latches) in &loops {
         ps.loop_epoch = ps.loop_epoch.wrapping_add(1);
         if ps.loop_epoch == 0 {
             ps.in_loop.fill(0);
@@ -1210,6 +1214,7 @@ fn hoist_loop_invariants(
             ps.in_loop[b as usize] = ep;
         }
         let mut has_unknown_write = false;
+        let mut has_any_write = false;
         let mut written_params: Vec<nanorust_codegen::VReg> = Vec::new();
         for &b in body {
             let blk = func.blocks[b as usize];
@@ -1218,13 +1223,18 @@ fn hoist_loop_invariants(
                     continue;
                 }
                 match classify_mem_write(&func.insts[i], param_sret, param_noalias) {
-                    MemWriteKind::None | MemWriteKind::SafeLocal => {}
+                    MemWriteKind::None => {}
+                    MemWriteKind::SafeLocal => {
+                        has_any_write = true;
+                    }
                     MemWriteKind::ParamBase(p) => {
+                        has_any_write = true;
                         if !written_params.contains(&p) {
                             written_params.push(p);
                         }
                     }
                     MemWriteKind::Unknown => {
+                        has_any_write = true;
                         has_unknown_write = true;
                         break;
                     }
@@ -1235,7 +1245,8 @@ fn hoist_loop_invariants(
             }
         }
 
-        let mut gpr_budget = 4u32;
+        let readonly_loop = !has_any_write && !has_volatile;
+        let mut gpr_budget = if readonly_loop { 6u32 } else { 4u32 };
         let mut ymm_budget = 10u32;
 
         for &b in body {
@@ -1243,16 +1254,49 @@ fn hoist_loop_invariants(
                 continue;
             }
             let blk = func.blocks[b as usize];
+            let mut seen_trap = false;
             for i in blk.insts_start as usize..blk.insts_end as usize {
                 if ps.hoist_dst[i] != BLK_NONE {
                     continue;
                 }
                 let inst = func.insts[i];
+                if matches!(inst, MInst::Trap | MInst::Unreachable | MInst::MulDiv { .. }) {
+                    seen_trap = true;
+                }
                 let (dst_vreg, is_ymm) = match inst {
                     MInst::Lea {
                         dst: Reg::Virtual(d),
                         src: crate::minst::Amode::Base { .. },
                     } if gpr_budget > 0 => (d, false),
+                    MInst::Load {
+                        dst: Reg::Virtual(d),
+                        src:
+                            crate::minst::Amode::Base {
+                                base: Reg::Virtual(_),
+                                index: None,
+                                ..
+                            },
+                        ..
+                    } if readonly_loop && b == *header && !seen_trap && gpr_budget > 0 => (d, false),
+                    MInst::FloatLoad {
+                        dst: Reg::Virtual(d),
+                        src:
+                            crate::minst::Amode::Base {
+                                base: Reg::Virtual(_),
+                                index: None,
+                                ..
+                            },
+                        ..
+                    } if readonly_loop && b == *header && !seen_trap && ymm_budget > 0 => (d, true),
+                    MInst::VexLoadDquYmm {
+                        dst: Reg::Virtual(d),
+                        src:
+                            crate::minst::Amode::Base {
+                                base: Reg::Virtual(_),
+                                index: None,
+                                ..
+                            },
+                    } if readonly_loop && b == *header && !seen_trap && ymm_budget > 0 => (d, true),
                     MInst::VexBroadcastI128 {
                         dst: Reg::Virtual(d),
                         src: crate::minst::Amode::Label { .. },
@@ -1700,6 +1744,1223 @@ fn schedule_ymm_pressure(func: &mut MachFunction<MInst>, ps: &mut PeepholeScratc
     }
 }
 
+fn is_pure_flag_setter(inst: &MInst) -> bool {
+    matches!(
+        inst,
+        MInst::Alu { op: AluOp::Cmp, .. }
+            | MInst::AluImm { op: AluOp::Cmp, .. }
+            | MInst::AluMem { op: AluOp::Cmp, .. }
+            | MInst::CmpMemImm { .. }
+            | MInst::Test { .. }
+            | MInst::TestImm { .. }
+            | MInst::TestMemImm { .. }
+            | MInst::VexPtest { .. }
+            | MInst::Ucomi { .. }
+            | MInst::UcomiMem { .. }
+    )
+}
+
+fn inst_reads_memory(inst: &MInst) -> bool {
+    matches!(
+        inst,
+        MInst::Load { .. }
+            | MInst::FloatLoad { .. }
+            | MInst::VectorLoad { .. }
+            | MInst::VexLoadDquYmm { .. }
+            | MInst::VexBroadcastI128 { .. }
+            | MInst::VexPackedRM { .. }
+            | MInst::VexPackedImmRM { .. }
+            | MInst::VexShuffleImmRM { .. }
+            | MInst::Vex256FmaMem { .. }
+            | MInst::Vex256VarShiftMem { .. }
+            | MInst::AluMem { .. }
+            | MInst::CmpMemImm { .. }
+            | MInst::TestMemImm { .. }
+            | MInst::ImulMem { .. }
+            | MInst::ImulMemImm { .. }
+            | MInst::CmovMem { .. }
+            | MInst::SseMem { .. }
+            | MInst::UcomiMem { .. }
+            | MInst::AluMemImm { .. }
+            | MInst::AluMemReg { .. }
+            | MInst::Xchg { .. }
+            | MInst::LockXadd { .. }
+            | MInst::LockCmpxchg { .. }
+            | MInst::LockAlu { .. }
+            | MInst::LockCmpxchg16b { .. }
+            | MInst::RepMovsb
+    )
+}
+
+fn inst_is_sched_barrier(inst: &MInst, ops: &mut Vec<Operand>) -> bool {
+    if matches!(
+        inst,
+        MInst::Jmp { .. }
+            | MInst::Jcc { .. }
+            | MInst::JumpTable { .. }
+            | MInst::Ret { .. }
+            | MInst::Trap
+            | MInst::Unreachable
+            | MInst::Call { .. }
+            | MInst::TailCall { .. }
+            | MInst::TlsGetAddr { .. }
+            | MInst::Mfence
+            | MInst::Xchg { .. }
+            | MInst::LockXadd { .. }
+            | MInst::LockCmpxchg { .. }
+            | MInst::LockAlu { .. }
+            | MInst::LockCmpxchg16b { .. }
+            | MInst::RepMovsb
+            | MInst::RepStosb
+            | MInst::Std
+            | MInst::Cld
+            | MInst::MulDiv { .. }
+            | MInst::SignExtendAccumulator { .. }
+            | MInst::ShiftCl { .. }
+            | MInst::DoubleShiftCl { .. }
+    ) {
+        return true;
+    }
+    ops.clear();
+    inst.collect_operands(ops);
+    ops.iter().any(|op| matches!(op.reg, Reg::Physical(_)))
+}
+
+fn inst_latency(inst: &MInst) -> u16 {
+    match inst {
+        MInst::Load { .. }
+        | MInst::FloatLoad { .. }
+        | MInst::VectorLoad { .. }
+        | MInst::VexLoadDquYmm { .. }
+        | MInst::VexBroadcastI128 { .. }
+        | MInst::VexPackedRM { .. }
+        | MInst::VexPackedImmRM { .. }
+        | MInst::VexShuffleImmRM { .. }
+        | MInst::AluMem { .. }
+        | MInst::SseMem { .. }
+        | MInst::ImulMem { .. }
+        | MInst::ImulMemImm { .. }
+        | MInst::CmovMem { .. }
+        | MInst::UcomiMem { .. }
+        | MInst::CmpMemImm { .. }
+        | MInst::TestMemImm { .. } => 5,
+        MInst::VexPackedImmRR {
+            op: crate::inst::VexPackedImmOp::Vperm2i128,
+            ..
+        }
+        | MInst::VexShuffleImm {
+            op: crate::inst::VexShuffleImmOp::Vpermq,
+            ..
+        }
+        | MInst::VexInsertI128 { .. }
+        | MInst::VexExtractI128 { .. }
+        | MInst::VexPtest { .. }
+        | MInst::VexMovmsk { .. }
+        | MInst::VexMovToXmm { .. }
+        | MInst::VexMovFromXmm { .. }
+        | MInst::VexFma { .. }
+        | MInst::Imul { .. }
+        | MInst::ImulImm { .. }
+        | MInst::BitScan { .. }
+        | MInst::Movmsk { .. }
+        | MInst::Pextr { .. }
+        | MInst::Pextrw { .. }
+        | MInst::Pinsr { .. }
+        | MInst::Pinsrw { .. } => 3,
+        MInst::VexBroadcast { .. }
+        | MInst::VexVarShift { .. }
+        | MInst::Sse { .. }
+        | MInst::CvtIntToFloat { .. }
+        | MInst::CvtFloatToInt { .. }
+        | MInst::CvtFloatToFloat { .. }
+        | MInst::FloatRound { .. }
+        | MInst::RoundScalarVec { .. }
+        | MInst::RoundPacked { .. }
+        | MInst::CvtFloatToIntRound { .. }
+        | MInst::CvtPackedFloatToInt { .. } => 3,
+        _ => 1,
+    }
+}
+
+fn sink_loop_exit_defs(func: &mut MachFunction<MInst>, cold_blocks: &mut Vec<bool>, ps: &mut PeepholeScratch) {
+    let orig_blocks = func.blocks.len();
+    let vreg_count = func.vreg_classes.len();
+    if orig_blocks <= 2 || vreg_count == 0 || ps.block_loop_hdr.len() != orig_blocks {
+        return;
+    }
+    ps.reset(vreg_count, func.insts.len());
+    for &p in &func.params {
+        let vi = p.index();
+        ps.touch(vi);
+        ps.def_count[vi] = ps.def_count[vi].saturating_add(1);
+    }
+    for &a in &func.edge_args {
+        let vi = a.index();
+        ps.touch(vi);
+        ps.use_count[vi] = ps.use_count[vi].saturating_add(1);
+    }
+    for inst in &func.insts {
+        ps.ops.clear();
+        inst.collect_operands(&mut ps.ops);
+        ps.seen_use.clear();
+        for k in 0..ps.ops.len() {
+            let op = ps.ops[k];
+            if let Reg::Virtual(v) = op.reg {
+                let vi = v.index();
+                ps.touch(vi);
+                if op.kind != OperandKind::Use {
+                    ps.def_count[vi] = ps.def_count[vi].saturating_add(1);
+                }
+                if op.kind != OperandKind::Def && !ps.seen_use.contains(&v.0) {
+                    ps.seen_use.push(v.0);
+                    ps.use_count[vi] = ps.use_count[vi].saturating_add(1);
+                }
+            }
+        }
+    }
+
+    let mut direct_prepend: Vec<(u32, Vec<MInst>)> = Vec::new();
+    let mut stub_plans: Vec<(usize, bool, u32, usize, Vec<usize>)> = Vec::new();
+    for b_idx in 0..orig_blocks {
+        let hdr = ps.block_loop_hdr[b_idx];
+        if hdr == BLK_NONE {
+            continue;
+        }
+        let blk = func.blocks[b_idx];
+        let start = blk.insts_start as usize;
+        let end = blk.insts_end as usize;
+        if end < start + 2 {
+            continue;
+        }
+        let MInst::Jcc { taken, not_taken, .. } = func.insts[end - 1] else {
+            continue;
+        };
+        if taken == not_taken {
+            continue;
+        }
+        let taken_in = (taken as usize) < orig_blocks && ps.block_loop_hdr[taken as usize] == hdr;
+        let not_taken_in = (not_taken as usize) < orig_blocks && ps.block_loop_hdr[not_taken as usize] == hdr;
+        let (exit_is_taken, exit_blk) = if !taken_in && not_taken_in {
+            (true, taken)
+        } else if taken_in && !not_taken_in {
+            (false, not_taken)
+        } else {
+            continue;
+        };
+        let e0 = blk.edges_start as usize;
+        let e1 = blk.edges_end as usize;
+        let mut exit_edge_idx = None;
+        for (off, edge) in func.edges[e0..e1].iter().enumerate() {
+            if edge.block == exit_blk {
+                exit_edge_idx = Some(e0 + off);
+                break;
+            }
+        }
+        let Some(ei) = exit_edge_idx else {
+            continue;
+        };
+        let edge = func.edges[ei];
+        let exit_args = &func.edge_args[edge.args_start as usize..edge.args_end as usize];
+        let exit_p0 = ps.preds_start[exit_blk as usize] as usize;
+        let exit_p1 = ps.preds_start[exit_blk as usize + 1] as usize;
+        let exit_single_pred = exit_p1 - exit_p0 == 1 && ps.preds[exit_p0] == b_idx as u32;
+        if exit_args.is_empty() && !exit_single_pred {
+            continue;
+        }
+        let mut to_sink_direct: Vec<usize> = Vec::new();
+        let mut to_sink_stub: Vec<usize> = Vec::new();
+        for i in start..(end - 1) {
+            let inst = func.insts[i];
+            let dst_v = match inst {
+                MInst::Lea { dst: Reg::Virtual(d), .. }
+                | MInst::Lea32 { dst: Reg::Virtual(d), .. }
+                | MInst::MovImm { dst: Reg::Virtual(d), .. }
+                | MInst::Copy { dst: Reg::Virtual(d), .. }
+                | MInst::Extend { dst: Reg::Virtual(d), .. } => d,
+                _ => continue,
+            };
+            if ps.defs(dst_v.index()) != 1 || ps.uses(dst_v.index()) != 1 {
+                continue;
+            }
+            let in_exit_args = exit_args.contains(&dst_v);
+            let mut in_single_pred_exit = false;
+            if !in_exit_args && exit_single_pred {
+                let eb = func.blocks[exit_blk as usize];
+                for e_ei in eb.edges_start as usize..eb.edges_end as usize {
+                    let ee = func.edges[e_ei];
+                    if func.edge_args[ee.args_start as usize..ee.args_end as usize].contains(&dst_v) {
+                        in_single_pred_exit = true;
+                        break;
+                    }
+                }
+                if !in_single_pred_exit {
+                    for e_inst in &func.insts[eb.insts_start as usize..eb.insts_end as usize] {
+                        ps.ops.clear();
+                        e_inst.collect_operands(&mut ps.ops);
+                        if ps.ops.iter().any(|op| op.kind != OperandKind::Def && op.reg == Reg::Virtual(dst_v)) {
+                            in_single_pred_exit = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !in_exit_args && !in_single_pred_exit {
+                continue;
+            }
+            ps.ops.clear();
+            inst.collect_operands(&mut ps.ops);
+            let mut inputs_ok = true;
+            let mut inputs = [nanorust_codegen::VReg(0); 4];
+            let mut n_in = 0usize;
+            for &op in &ps.ops {
+                match op.kind {
+                    OperandKind::Def => {
+                        if op.reg != Reg::Virtual(dst_v) {
+                            inputs_ok = false;
+                            break;
+                        }
+                    }
+                    OperandKind::Mod => {
+                        inputs_ok = false;
+                        break;
+                    }
+                    OperandKind::Use => {
+                        let Reg::Virtual(u) = op.reg else {
+                            inputs_ok = false;
+                            break;
+                        };
+                        if n_in < inputs.len() {
+                            inputs[n_in] = u;
+                            n_in += 1;
+                        } else {
+                            inputs_ok = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !inputs_ok {
+                continue;
+            }
+            for later_inst in &func.insts[(i + 1)..(end - 1)] {
+                ps.ops.clear();
+                later_inst.collect_operands(&mut ps.ops);
+                for &op in &ps.ops {
+                    if op.kind != OperandKind::Use
+                        && let Reg::Virtual(w) = op.reg
+                        && inputs[..n_in].contains(&w)
+                    {
+                        inputs_ok = false;
+                        break;
+                    }
+                }
+                if !inputs_ok {
+                    break;
+                }
+            }
+            if !inputs_ok {
+                continue;
+            }
+            if in_single_pred_exit {
+                to_sink_direct.push(i);
+            } else {
+                to_sink_stub.push(i);
+            }
+        }
+        if !to_sink_direct.is_empty() {
+            let mut moved = Vec::with_capacity(to_sink_direct.len());
+            for idx in to_sink_direct {
+                moved.push(func.insts[idx]);
+                ps.mark_dead(idx);
+            }
+            direct_prepend.push((exit_blk, moved));
+        }
+        if !to_sink_stub.is_empty() {
+            stub_plans.push((b_idx, exit_is_taken, exit_blk, ei, to_sink_stub));
+        }
+    }
+    if direct_prepend.is_empty() && stub_plans.is_empty() {
+        return;
+    }
+
+    let mut stub_insts: Vec<(Vec<MInst>, u32, u32, u32)> = Vec::with_capacity(stub_plans.len());
+    for (b_idx, exit_is_taken, exit_blk, ei, to_sink) in stub_plans {
+        let stub_id = func.blocks.len() as u32 + stub_insts.len() as u32;
+        let orig_edge = func.edges[ei];
+        func.edges[ei] = nanorust_codegen::Edge {
+            block: stub_id,
+            args_start: 0,
+            args_end: 0,
+        };
+        let end = func.blocks[b_idx].insts_end as usize;
+        if let MInst::Jcc { taken, not_taken, .. } = &mut func.insts[end - 1] {
+            if exit_is_taken {
+                *taken = stub_id;
+            } else {
+                *not_taken = stub_id;
+            }
+        }
+        let mut moved = Vec::with_capacity(to_sink.len() + 1);
+        for idx in to_sink {
+            moved.push(func.insts[idx]);
+            ps.mark_dead(idx);
+        }
+        moved.push(MInst::Jmp { target: exit_blk });
+        stub_insts.push((moved, exit_blk, orig_edge.args_start, orig_edge.args_end));
+    }
+
+    ps.new_insts.clear();
+    ps.new_insts.reserve(func.insts.len() + stub_insts.len() * 3);
+    for b_idx in 0..func.blocks.len() {
+        let old_start = func.blocks[b_idx].insts_start as usize;
+        let old_end = func.blocks[b_idx].insts_end as usize;
+        let new_start = ps.new_insts.len() as u32;
+        for (dst_blk, moved) in &direct_prepend {
+            if *dst_blk == b_idx as u32 {
+                ps.new_insts.extend_from_slice(moved);
+            }
+        }
+        for (off, &inst) in func.insts[old_start..old_end].iter().enumerate() {
+            if !ps.is_dead(old_start + off) {
+                ps.new_insts.push(inst);
+            }
+        }
+        func.blocks[b_idx].insts_start = new_start;
+        func.blocks[b_idx].insts_end = ps.new_insts.len() as u32;
+    }
+    std::mem::swap(&mut func.insts, &mut ps.new_insts);
+
+    for (moved, exit_blk, args_start, args_end) in stub_insts {
+        let insts_start = func.insts.len() as u32;
+        func.insts.extend_from_slice(&moved);
+        let insts_end = func.insts.len() as u32;
+        let edges_start = func.edges.len() as u32;
+        func.edges.push(nanorust_codegen::Edge {
+            block: exit_blk,
+            args_start,
+            args_end,
+        });
+        let edges_end = func.edges.len() as u32;
+        let params_end = func.params.len() as u32;
+        func.blocks.push(nanorust_codegen::MachBlock {
+            insts_start,
+            insts_end,
+            params_start: params_end,
+            params_end,
+            edges_start,
+            edges_end,
+        });
+        if func.cold.len() < func.blocks.len() {
+            func.cold.resize(func.blocks.len(), false);
+        }
+        if cold_blocks.len() < func.blocks.len() {
+            cold_blocks.resize(func.blocks.len(), false);
+        }
+        ps.block_loop_hdr.push(BLK_NONE);
+    }
+}
+
+fn mark_simd_slow_paths_cold(func: &mut MachFunction<MInst>, ps: &mut PeepholeScratch) {
+    let block_count = func.blocks.len();
+    if block_count <= 3 || ps.block_loop_hdr.len() != block_count || ps.rpo_pos.len() != block_count || ps.idom.len() != block_count {
+        return;
+    }
+    let mut cold_roots: Vec<u32> = Vec::new();
+    for b_idx in 0..block_count {
+        let hdr = ps.block_loop_hdr[b_idx];
+        if hdr == BLK_NONE {
+            continue;
+        }
+        let blk = func.blocks[b_idx];
+        let start = blk.insts_start as usize;
+        let end = blk.insts_end as usize;
+        if end < start + 2 {
+            continue;
+        }
+        let MInst::Jcc { cond, taken, not_taken } = func.insts[end - 1] else {
+            continue;
+        };
+        if taken == not_taken || !matches!(cond, Cond::E | Cond::Ne) {
+            continue;
+        }
+        let is_simd_zero_test = match func.insts[end - 2] {
+            MInst::VexPtest { .. } => true,
+            MInst::Test {
+                left: Reg::Virtual(l),
+                right: Reg::Virtual(r),
+                ..
+            } if l == r && end >= start + 3 => {
+                matches!(func.insts[end - 3], MInst::VexMovmsk { dst: Reg::Virtual(d), .. } if d == l)
+            }
+            _ => false,
+        };
+        if !is_simd_zero_test {
+            continue;
+        }
+        let (zero_blk, nonzero_blk) = if cond == Cond::E { (taken, not_taken) } else { (not_taken, taken) };
+        let zi = zero_blk as usize;
+        let ni = nonzero_blk as usize;
+        if zi >= block_count || ni >= block_count || ps.block_loop_hdr[zi] != hdr {
+            continue;
+        }
+        let zblk = func.blocks[zi];
+        if zblk.insts_end <= zblk.insts_start || zblk.insts_end - zblk.insts_start > 12 {
+            continue;
+        }
+        let zero_is_direct_latch = match func.insts[zblk.insts_end as usize - 1] {
+            MInst::Jmp { target } => target == hdr,
+            MInst::Jcc {
+                taken: t, not_taken: nt, ..
+            } => t == hdr || nt == hdr,
+            _ => false,
+        };
+        if !zero_is_direct_latch {
+            continue;
+        }
+        let nblk = func.blocks[ni];
+        if nblk.insts_end <= nblk.insts_start {
+            continue;
+        }
+        let nonzero_trivial = nblk.insts_end - nblk.insts_start <= 8
+            && matches!(func.insts[nblk.insts_end as usize - 1], MInst::Jmp { target } if target == zero_blk);
+        if nonzero_trivial {
+            continue;
+        }
+        let np0 = ps.preds_start[ni] as usize;
+        let np1 = ps.preds_start[ni + 1] as usize;
+        if np1 - np0 != 1 || ps.preds[np0] != b_idx as u32 {
+            continue;
+        }
+        cold_roots.push(nonzero_blk);
+    }
+    if cold_roots.is_empty() {
+        return;
+    }
+    if func.cold.len() < block_count {
+        func.cold.resize(block_count, false);
+    }
+    for root in cold_roots {
+        for (off, slot) in func.cold[1..block_count].iter_mut().enumerate() {
+            if mach_dominates(&ps.rpo_pos, &ps.idom, root, (off + 1) as u32) {
+                *slot = true;
+            }
+        }
+    }
+}
+
+fn preserve_jcc_macro_fusion(func: &mut MachFunction<MInst>, ps: &mut PeepholeScratch) {
+    for blk_idx in 0..func.blocks.len() {
+        let start = func.blocks[blk_idx].insts_start as usize;
+        let end = func.blocks[blk_idx].insts_end as usize;
+        let len = end.saturating_sub(start);
+        if len < 3 || !matches!(func.insts[end - 1], MInst::Jcc { .. }) {
+            continue;
+        }
+        let mut scan = len - 2;
+        let mut found = None;
+        loop {
+            let inst = &func.insts[start + scan];
+            if reads_flags_minst(inst) {
+                break;
+            }
+            if !inst.preserves_flags() {
+                if scan < len - 2 && is_pure_flag_setter(inst) {
+                    found = Some(scan);
+                }
+                break;
+            }
+            if scan == 0 {
+                break;
+            }
+            scan -= 1;
+        }
+        let Some(cmp_rel) = found else {
+            continue;
+        };
+        let cmp_inst = func.insts[start + cmp_rel];
+        let cmp_reads_mem = inst_reads_memory(&cmp_inst);
+        ps.ops.clear();
+        cmp_inst.collect_operands(&mut ps.ops);
+        let mut cmp_uses = [Reg::Physical(PReg::from_index(0)); 6];
+        let mut cmp_use_len = 0usize;
+        let mut ok = true;
+        for &op in &ps.ops {
+            if op.kind != OperandKind::Use {
+                ok = false;
+                break;
+            }
+            if cmp_use_len < cmp_uses.len() {
+                cmp_uses[cmp_use_len] = op.reg;
+                cmp_use_len += 1;
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        if !ok {
+            continue;
+        }
+        for mid in (cmp_rel + 1)..(len - 1) {
+            let m = &func.insts[start + mid];
+            if !m.preserves_flags() || reads_flags_minst(m) {
+                ok = false;
+                break;
+            }
+            if cmp_reads_mem && classify_mem_write(m, None, &[]) != MemWriteKind::None {
+                ok = false;
+                break;
+            }
+            ps.ops.clear();
+            m.collect_operands(&mut ps.ops);
+            for &op in &ps.ops {
+                if op.kind != OperandKind::Use && cmp_uses[..cmp_use_len].contains(&op.reg) {
+                    ok = false;
+                    break;
+                }
+            }
+            if !ok {
+                break;
+            }
+        }
+        if ok {
+            func.insts[start + cmp_rel..start + len - 1].rotate_left(1);
+        }
+    }
+}
+
+fn schedule_hot_loops(func: &mut MachFunction<MInst>, has_volatile: bool, ps: &mut PeepholeScratch) {
+    let vreg_count = func.vreg_classes.len();
+    if vreg_count == 0 || func.insts.len() < 8 || ps.block_loop_hdr.len() != func.blocks.len() {
+        return;
+    }
+    ps.first_use_blk.clear();
+    ps.first_use_blk.resize(vreg_count, BLK_NONE);
+    ps.multi_blk.clear();
+    ps.multi_blk.resize(vreg_count, 0);
+    ps.def_block.clear();
+    ps.def_block.resize(vreg_count, BLK_NONE);
+    for (b_idx, blk) in func.blocks.iter().enumerate() {
+        for &p in &func.params[blk.params_start as usize..blk.params_end as usize] {
+            ps.def_block[p.index()] = b_idx as u32;
+        }
+    }
+    for &a in &func.edge_args {
+        ps.multi_blk[a.index()] = 1;
+    }
+    for (b_idx, blk) in func.blocks.iter().enumerate() {
+        let b = b_idx as u32;
+        for inst in &func.insts[blk.insts_start as usize..blk.insts_end as usize] {
+            ps.ops.clear();
+            inst.collect_operands(&mut ps.ops);
+            for k in 0..ps.ops.len() {
+                let op = ps.ops[k];
+                if let Reg::Virtual(v) = op.reg {
+                    let vi = v.index();
+                    if op.kind != OperandKind::Use {
+                        ps.def_block[vi] = b;
+                    }
+                    if op.kind != OperandKind::Def {
+                        if ps.first_use_blk[vi] == BLK_NONE {
+                            ps.first_use_blk[vi] = b;
+                        } else if ps.first_use_blk[vi] != b {
+                            ps.multi_blk[vi] = 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if ps.rpo_pos.len() == func.blocks.len() {
+        for vi in 0..vreg_count {
+            if ps.multi_blk[vi] != 0 {
+                continue;
+            }
+            let ub = ps.first_use_blk[vi];
+            let db = ps.def_block[vi];
+            if ub != BLK_NONE && db != BLK_NONE && db != ub {
+                let hdr = ps.block_loop_hdr[ub as usize];
+                if hdr != BLK_NONE && !mach_dominates(&ps.rpo_pos, &ps.idom, hdr, db) {
+                    ps.multi_blk[vi] = 1;
+                }
+            }
+        }
+    }
+
+    let mut edges_head: Vec<usize> = Vec::new();
+    let mut edges_to: Vec<u16> = Vec::new();
+    let mut edges_lat: Vec<u16> = Vec::new();
+    let mut edges_next: Vec<usize> = Vec::new();
+    let mut in_deg: Vec<u16> = Vec::new();
+    let mut height: Vec<u16> = Vec::new();
+    let mut ready_at: Vec<u16> = Vec::new();
+    let mut ready: Vec<u16> = Vec::new();
+    let mut scheduled: Vec<u16> = Vec::new();
+    let mut lats: Vec<u16> = Vec::new();
+    let mut inst_ops_start: Vec<usize> = Vec::new();
+    let mut inst_ops: Vec<(u32, OperandKind)> = Vec::new();
+    let mut last_def: Vec<u16> = Vec::new();
+    let mut uses_since_def: Vec<Vec<u16>> = Vec::new();
+    let mut vreg_local_id: Vec<u32> = vec![BLK_NONE; vreg_count];
+    let mut local_vregs: Vec<u32> = Vec::new();
+    let mut local_live_out: Vec<bool> = Vec::new();
+    let mut local_is_float: Vec<bool> = Vec::new();
+    let mut local_rem_uses: Vec<u16> = Vec::new();
+    let mut orig_rem_uses: Vec<u16> = Vec::new();
+    let mut tmp_insts: Vec<MInst> = Vec::new();
+    let mut loads_since_store: Vec<u16> = Vec::new();
+    let mut flag_uses: Vec<u16> = Vec::new();
+
+    for blk_idx in 0..func.blocks.len() {
+        if ps.block_loop_hdr[blk_idx] == BLK_NONE {
+            continue;
+        }
+        let start = func.blocks[blk_idx].insts_start as usize;
+        let end = func.blocks[blk_idx].insts_end as usize;
+        let len = end.saturating_sub(start);
+        if !(8..=160).contains(&len) {
+            continue;
+        }
+        let mut r0 = 0usize;
+        while r0 < len {
+            while r0 < len && inst_is_sched_barrier(&func.insts[start + r0], &mut ps.ops) {
+                r0 += 1;
+            }
+            let mut r1 = r0;
+            while r1 < len && !inst_is_sched_barrier(&func.insts[start + r1], &mut ps.ops) {
+                r1 += 1;
+            }
+            if r1 == len - 1
+                && r1 > r0
+                && matches!(func.insts[start + len - 1], MInst::Jcc { .. })
+                && is_pure_flag_setter(&func.insts[start + r1 - 1])
+            {
+                r1 -= 1;
+            }
+            let n = r1.saturating_sub(r0);
+            let next_r0 = if r1 < len { r1 + 1 } else { len };
+            if !(6..=128).contains(&n) {
+                r0 = next_r0;
+                continue;
+            }
+            let mut has_interesting = false;
+            lats.clear();
+            inst_ops_start.clear();
+            inst_ops.clear();
+            local_vregs.clear();
+            for u in 0..n {
+                let inst = &func.insts[start + r0 + u];
+                let l = inst_latency(inst);
+                if l > 1 {
+                    has_interesting = true;
+                }
+                lats.push(l);
+                inst_ops_start.push(inst_ops.len());
+                ps.ops.clear();
+                inst.collect_operands(&mut ps.ops);
+                for &op in &ps.ops {
+                    if let Reg::Virtual(v) = op.reg {
+                        let vi = v.index();
+                        let lid = if vreg_local_id[vi] == BLK_NONE {
+                            let id = local_vregs.len() as u32;
+                            vreg_local_id[vi] = id;
+                            local_vregs.push(vi as u32);
+                            id
+                        } else {
+                            vreg_local_id[vi]
+                        };
+                        inst_ops.push((lid, op.kind));
+                    }
+                }
+            }
+            inst_ops_start.push(inst_ops.len());
+            if !has_interesting {
+                for &vi in &local_vregs {
+                    vreg_local_id[vi as usize] = BLK_NONE;
+                }
+                r0 = next_r0;
+                continue;
+            }
+            let nv = local_vregs.len();
+            local_live_out.clear();
+            local_is_float.clear();
+            orig_rem_uses.clear();
+            for &vi in &local_vregs {
+                local_live_out.push(ps.multi_blk[vi as usize] != 0);
+                local_is_float.push(func.vreg_classes[vi as usize] == RegClass::Float);
+                orig_rem_uses.push(0);
+            }
+            for post in r1..len {
+                ps.ops.clear();
+                func.insts[start + post].collect_operands(&mut ps.ops);
+                for &op in &ps.ops {
+                    if let Reg::Virtual(v) = op.reg
+                        && op.kind != OperandKind::Def
+                    {
+                        let lid = vreg_local_id[v.index()];
+                        if lid != BLK_NONE {
+                            local_live_out[lid as usize] = true;
+                        }
+                    }
+                }
+            }
+            let mut defined_in_region: Vec<bool> = vec![false; nv];
+            for u in 0..n {
+                let s0 = inst_ops_start[u];
+                let s1 = inst_ops_start[u + 1];
+                ps.seen_use.clear();
+                for &(lid, kind) in &inst_ops[s0..s1] {
+                    if kind != OperandKind::Use {
+                        defined_in_region[lid as usize] = true;
+                    }
+                    if kind != OperandKind::Def && !ps.seen_use.contains(&lid) {
+                        ps.seen_use.push(lid);
+                        orig_rem_uses[lid as usize] += 1;
+                    }
+                }
+            }
+
+            let mut init_live_gpr = 0i32;
+            let mut init_live_ymm = 0i32;
+            for lid in 0..nv {
+                if !defined_in_region[lid] {
+                    if local_is_float[lid] {
+                        init_live_ymm += 1;
+                    } else {
+                        init_live_gpr += 1;
+                    }
+                }
+            }
+
+            local_rem_uses.clone_from(&orig_rem_uses);
+            let mut sim_gpr = init_live_gpr;
+            let mut sim_ymm = init_live_ymm;
+            let mut orig_peak_gpr = sim_gpr;
+            let mut orig_peak_ymm = sim_ymm;
+            for u in 0..n {
+                let s0 = inst_ops_start[u];
+                let s1 = inst_ops_start[u + 1];
+                let mut dg = 0i32;
+                let mut dy = 0i32;
+                let mut kg = 0i32;
+                let mut ky = 0i32;
+                ps.seen_use.clear();
+                for &(lid, kind) in &inst_ops[s0..s1] {
+                    if kind == OperandKind::Def {
+                        if local_is_float[lid as usize] {
+                            dy += 1;
+                        } else {
+                            dg += 1;
+                        }
+                    } else if !ps.seen_use.contains(&lid) {
+                        ps.seen_use.push(lid);
+                        let li = lid as usize;
+                        local_rem_uses[li] = local_rem_uses[li].saturating_sub(1);
+                        if local_rem_uses[li] == 0 && !local_live_out[li] && kind == OperandKind::Use {
+                            if local_is_float[li] {
+                                ky += 1;
+                            } else {
+                                kg += 1;
+                            }
+                        }
+                    }
+                }
+                let step_g = sim_gpr + (dg - kg).max(0);
+                let step_y = sim_ymm + (dy - ky).max(0);
+                if step_g > orig_peak_gpr {
+                    orig_peak_gpr = step_g;
+                }
+                if step_y > orig_peak_ymm {
+                    orig_peak_ymm = step_y;
+                }
+                sim_gpr += dg - kg;
+                sim_ymm += dy - ky;
+            }
+
+            edges_head.clear();
+            edges_head.resize(n, usize::MAX);
+            edges_to.clear();
+            edges_lat.clear();
+            edges_next.clear();
+            in_deg.clear();
+            in_deg.resize(n, 0);
+
+            let add_edge = |u: u16,
+                            v: u16,
+                            lat: u16,
+                            edges_head: &mut [usize],
+                            edges_to: &mut Vec<u16>,
+                            edges_lat: &mut Vec<u16>,
+                            edges_next: &mut Vec<usize>,
+                            in_deg: &mut [u16]| {
+                if u == v {
+                    return;
+                }
+                let mut e = edges_head[u as usize];
+                while e != usize::MAX {
+                    if edges_to[e] == v {
+                        if lat > edges_lat[e] {
+                            edges_lat[e] = lat;
+                        }
+                        return;
+                    }
+                    e = edges_next[e];
+                }
+                let idx = edges_to.len();
+                edges_to.push(v);
+                edges_lat.push(lat);
+                edges_next.push(edges_head[u as usize]);
+                edges_head[u as usize] = idx;
+                in_deg[v as usize] += 1;
+            };
+
+            last_def.clear();
+            last_def.resize(nv, u16::MAX);
+            if uses_since_def.len() < nv {
+                uses_since_def.resize_with(nv, Vec::new);
+            }
+            for vec in &mut uses_since_def[..nv] {
+                vec.clear();
+            }
+            let mut last_flag_def = u16::MAX;
+            flag_uses.clear();
+            let mut last_store = u16::MAX;
+            let mut last_load = u16::MAX;
+            loads_since_store.clear();
+
+            for v_usize in 0..n {
+                let v = v_usize as u16;
+                let s0 = inst_ops_start[v_usize];
+                let s1 = inst_ops_start[v_usize + 1];
+                for &(lid, kind) in &inst_ops[s0..s1] {
+                    if kind != OperandKind::Def {
+                        let ld = last_def[lid as usize];
+                        if ld != u16::MAX {
+                            add_edge(
+                                ld,
+                                v,
+                                lats[ld as usize],
+                                &mut edges_head,
+                                &mut edges_to,
+                                &mut edges_lat,
+                                &mut edges_next,
+                                &mut in_deg,
+                            );
+                        }
+                        uses_since_def[lid as usize].push(v);
+                    }
+                }
+                for &(lid, kind) in &inst_ops[s0..s1] {
+                    if kind != OperandKind::Use {
+                        let ld = last_def[lid as usize];
+                        if ld != u16::MAX {
+                            add_edge(
+                                ld,
+                                v,
+                                0,
+                                &mut edges_head,
+                                &mut edges_to,
+                                &mut edges_lat,
+                                &mut edges_next,
+                                &mut in_deg,
+                            );
+                        }
+                        for &u in &uses_since_def[lid as usize] {
+                            add_edge(
+                                u,
+                                v,
+                                0,
+                                &mut edges_head,
+                                &mut edges_to,
+                                &mut edges_lat,
+                                &mut edges_next,
+                                &mut in_deg,
+                            );
+                        }
+                        uses_since_def[lid as usize].clear();
+                        last_def[lid as usize] = v;
+                    }
+                }
+                let inst = &func.insts[start + r0 + v_usize];
+                if reads_flags_minst(inst) {
+                    if last_flag_def != u16::MAX {
+                        add_edge(
+                            last_flag_def,
+                            v,
+                            lats[last_flag_def as usize],
+                            &mut edges_head,
+                            &mut edges_to,
+                            &mut edges_lat,
+                            &mut edges_next,
+                            &mut in_deg,
+                        );
+                    }
+                    flag_uses.push(v);
+                }
+                if !inst.preserves_flags() {
+                    if last_flag_def != u16::MAX {
+                        add_edge(
+                            last_flag_def,
+                            v,
+                            0,
+                            &mut edges_head,
+                            &mut edges_to,
+                            &mut edges_lat,
+                            &mut edges_next,
+                            &mut in_deg,
+                        );
+                    }
+                    for &u in &flag_uses {
+                        add_edge(
+                            u,
+                            v,
+                            0,
+                            &mut edges_head,
+                            &mut edges_to,
+                            &mut edges_lat,
+                            &mut edges_next,
+                            &mut in_deg,
+                        );
+                    }
+                    flag_uses.clear();
+                    last_flag_def = v;
+                }
+                let is_w = classify_mem_write(inst, None, &[]) != MemWriteKind::None;
+                let is_r = inst_reads_memory(inst);
+                if is_w {
+                    if last_store != u16::MAX {
+                        add_edge(
+                            last_store,
+                            v,
+                            0,
+                            &mut edges_head,
+                            &mut edges_to,
+                            &mut edges_lat,
+                            &mut edges_next,
+                            &mut in_deg,
+                        );
+                    }
+                    for &u in &loads_since_store {
+                        add_edge(
+                            u,
+                            v,
+                            0,
+                            &mut edges_head,
+                            &mut edges_to,
+                            &mut edges_lat,
+                            &mut edges_next,
+                            &mut in_deg,
+                        );
+                    }
+                    loads_since_store.clear();
+                    last_store = v;
+                    last_load = v;
+                } else if is_r {
+                    if last_store != u16::MAX {
+                        add_edge(
+                            last_store,
+                            v,
+                            1,
+                            &mut edges_head,
+                            &mut edges_to,
+                            &mut edges_lat,
+                            &mut edges_next,
+                            &mut in_deg,
+                        );
+                    }
+                    if has_volatile && last_load != u16::MAX {
+                        add_edge(
+                            last_load,
+                            v,
+                            1,
+                            &mut edges_head,
+                            &mut edges_to,
+                            &mut edges_lat,
+                            &mut edges_next,
+                            &mut in_deg,
+                        );
+                    }
+                    loads_since_store.push(v);
+                    last_load = v;
+                }
+            }
+
+            height.clear();
+            height.resize(n, 0);
+            for u in (0..n).rev() {
+                let mut best = 0u16;
+                let mut e = edges_head[u];
+                while e != usize::MAX {
+                    let to = edges_to[e] as usize;
+                    let cand = edges_lat[e].saturating_add(height[to]);
+                    if cand > best {
+                        best = cand;
+                    }
+                    e = edges_next[e];
+                }
+                height[u] = best.max(lats[u]);
+            }
+
+            ready_at.clear();
+            ready_at.resize(n, 0);
+            ready.clear();
+            for (u, &deg) in in_deg[..n].iter().enumerate() {
+                if deg == 0 {
+                    ready.push(u as u16);
+                }
+            }
+
+            local_rem_uses.clone_from(&orig_rem_uses);
+            let mut live_gpr = init_live_gpr;
+            let mut live_ymm = init_live_ymm;
+            let mut new_peak_gpr = live_gpr;
+            let mut new_peak_ymm = live_ymm;
+            let mut cur_cycle = 0u16;
+            scheduled.clear();
+
+            while !ready.is_empty() {
+                let mut best_idx = 0usize;
+                let mut best_key = (u8::MAX, u16::MAX, u8::MAX, u16::MAX, u16::MAX);
+                for (ri, &u) in ready.iter().enumerate() {
+                    let s0 = inst_ops_start[u as usize];
+                    let s1 = inst_ops_start[u as usize + 1];
+                    let mut dg = 0i32;
+                    let mut dy = 0i32;
+                    let mut kg = 0i32;
+                    let mut ky = 0i32;
+                    ps.seen_use.clear();
+                    for &(lid, kind) in &inst_ops[s0..s1] {
+                        let li = lid as usize;
+                        if kind == OperandKind::Def {
+                            if local_is_float[li] {
+                                dy += 1;
+                            } else {
+                                dg += 1;
+                            }
+                        } else if !ps.seen_use.contains(&lid) {
+                            ps.seen_use.push(lid);
+                            if kind == OperandKind::Use && !local_live_out[li] && local_rem_uses[li] == 1 {
+                                if local_is_float[li] {
+                                    ky += 1;
+                                } else {
+                                    kg += 1;
+                                }
+                            }
+                        }
+                    }
+                    let net_y = dy - ky;
+                    let net_g = dg - kg;
+                    let peak_y = live_ymm + (dy - ky).max(0);
+                    let peak_g = live_gpr + (dg - kg).max(0);
+                    let tier = if peak_y > 16 || peak_g > 13 {
+                        3u8
+                    } else if live_ymm >= 14 {
+                        if net_y < 0 {
+                            0u8
+                        } else if net_y == 0 {
+                            1u8
+                        } else {
+                            2u8
+                        }
+                    } else if live_gpr >= 12 {
+                        if net_g < 0 {
+                            0u8
+                        } else if net_g == 0 {
+                            1u8
+                        } else {
+                            2u8
+                        }
+                    } else {
+                        0u8
+                    };
+                    let wait = ready_at[u as usize].saturating_sub(cur_cycle);
+                    let load_prio = if inst_reads_memory(&func.insts[start + r0 + u as usize]) {
+                        0u8
+                    } else {
+                        1u8
+                    };
+                    let key = (tier, wait, load_prio, u16::MAX - height[u as usize], u);
+                    if key < best_key {
+                        best_key = key;
+                        best_idx = ri;
+                    }
+                }
+                let u = ready.swap_remove(best_idx);
+                scheduled.push(u);
+                let issue = cur_cycle.max(ready_at[u as usize]);
+                cur_cycle = issue.saturating_add(1);
+
+                let s0 = inst_ops_start[u as usize];
+                let s1 = inst_ops_start[u as usize + 1];
+                let mut dg = 0i32;
+                let mut dy = 0i32;
+                let mut kg = 0i32;
+                let mut ky = 0i32;
+                ps.seen_use.clear();
+                for &(lid, kind) in &inst_ops[s0..s1] {
+                    let li = lid as usize;
+                    if kind == OperandKind::Def {
+                        if local_is_float[li] {
+                            dy += 1;
+                        } else {
+                            dg += 1;
+                        }
+                    } else if !ps.seen_use.contains(&lid) {
+                        ps.seen_use.push(lid);
+                        local_rem_uses[li] = local_rem_uses[li].saturating_sub(1);
+                        if local_rem_uses[li] == 0 && !local_live_out[li] && kind == OperandKind::Use {
+                            if local_is_float[li] {
+                                ky += 1;
+                            } else {
+                                kg += 1;
+                            }
+                        }
+                    }
+                }
+                let step_g = live_gpr + (dg - kg).max(0);
+                let step_y = live_ymm + (dy - ky).max(0);
+                if step_g > new_peak_gpr {
+                    new_peak_gpr = step_g;
+                }
+                if step_y > new_peak_ymm {
+                    new_peak_ymm = step_y;
+                }
+                live_gpr += dg - kg;
+                live_ymm += dy - ky;
+
+                let mut e = edges_head[u as usize];
+                while e != usize::MAX {
+                    let v = edges_to[e] as usize;
+                    let rdy = issue.saturating_add(edges_lat[e]);
+                    if rdy > ready_at[v] {
+                        ready_at[v] = rdy;
+                    }
+                    in_deg[v] -= 1;
+                    if in_deg[v] == 0 {
+                        ready.push(v as u16);
+                    }
+                    e = edges_next[e];
+                }
+            }
+
+            let ymm_ok = new_peak_ymm <= orig_peak_ymm.max(16) && (orig_peak_ymm <= 16 || new_peak_ymm <= orig_peak_ymm);
+            let gpr_ok = new_peak_gpr <= orig_peak_gpr.max(12) && (orig_peak_gpr <= 12 || new_peak_gpr <= orig_peak_gpr);
+            let changed = scheduled.len() == n && scheduled.iter().enumerate().any(|(i, &u)| u as usize != i);
+            if changed && ymm_ok && gpr_ok {
+                tmp_insts.clear();
+                for &u in &scheduled {
+                    tmp_insts.push(func.insts[start + r0 + u as usize]);
+                }
+                func.insts[start + r0..start + r1].copy_from_slice(&tmp_insts);
+            }
+
+            for &vi in &local_vregs {
+                vreg_local_id[vi as usize] = BLK_NONE;
+            }
+            r0 = next_r0;
+        }
+    }
+}
+
 fn written_registers(func: &MachFunction<MInst>, allocation: &Allocation, env: &MachineEnv) -> PRegSet {
     let mut writes = PRegSet::EMPTY;
     for (index, inst) in func.insts.iter().enumerate() {
@@ -1972,9 +3233,15 @@ impl Compiler {
                     &lowered.tables,
                     &lowered.param_noalias,
                     lowered.param_sret,
+                    lowered.has_volatile,
                     &mut s.peephole_scratch,
                 );
+                mark_simd_slow_paths_cold(&mut lowered.func, &mut s.peephole_scratch);
+                sink_loop_exit_defs(&mut lowered.func, &mut lowered.cold_blocks, &mut s.peephole_scratch);
                 schedule_ymm_pressure(&mut lowered.func, &mut s.peephole_scratch);
+                preserve_jcc_macro_fusion(&mut lowered.func, &mut s.peephole_scratch);
+                schedule_hot_loops(&mut lowered.func, lowered.has_volatile, &mut s.peephole_scratch);
+                preserve_jcc_macro_fusion(&mut lowered.func, &mut s.peephole_scratch);
             }
         }
         let reserve_rbp = realigned && !nanorust_sim_core::armed(nanorust_sim_core::Canary::X86RbpUnderFramePointer);
@@ -2119,8 +3386,10 @@ impl Compiler {
             .collect();
         let personality = any_landing_pad;
         s.scratch.reclaim(lowered);
+        let align = if s.emit_scratch.has_32b_align { 32 } else { FUNCTION_ALIGN_BYTES };
         Ok(CompiledCode {
             code: s.encoder.bytes.clone(),
+            align,
             relocs,
             cfi,
             call_sites,

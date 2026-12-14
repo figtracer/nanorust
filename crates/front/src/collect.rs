@@ -111,6 +111,8 @@ pub struct Items {
     pub def_file: FastMap<u32, u32>,
     pub uses: FastMap<(u32, u32), (u32, Vec<u32>)>,
     pub globs: FastMap<u32, Vec<(u32, Vec<u32>)>>,
+    pub pub_uses: Vec<(u32, u32, u32, Vec<u32>)>,
+    pub pub_globs: Vec<(u32, u32, Vec<u32>)>,
     pub params: FastMap<u32, Vec<u32>>,
     pub bodies: Vec<u32>,
     pub pending: Vec<(u32, u32)>,
@@ -1222,7 +1224,11 @@ fn cfg_value(src: &Src, at: u32, end: u32, cfg: &[(String, Option<String>)]) -> 
 fn collect_use(world: &mut World, items: &mut Items, file: u32, node: u32, module: u32) {
     let mut stack: Vec<(u32, Vec<u32>)> = Vec::new();
     let src = items.files[file as usize].src();
+    let mut is_pub = false;
     for child in src.children(node) {
+        if src.kind(child) == N::Vis && src.hi(child) == src.lo(child) + 1 && src.tok(src.lo(child)) == T::KwPub {
+            is_pub = true;
+        }
         if src.kind(child) == N::UseTree {
             stack.push((child, Vec::new()));
         }
@@ -1265,6 +1271,9 @@ fn collect_use(world: &mut World, items: &mut Items, file: u32, node: u32, modul
     }
     for (alias, segs, glob) in leaves {
         if glob {
+            if is_pub {
+                items.pub_globs.push((module, file, segs.clone()));
+            }
             items.globs.entry(module).or_default().push((file, segs));
         } else if alias == "_" {
             let anon = format!("__anon_use_{}", items.uses.len());
@@ -1272,7 +1281,156 @@ fn collect_use(world: &mut World, items: &mut Items, file: u32, node: u32, modul
             items.uses.insert((module, sym), (file, segs));
         } else {
             let sym = world.syms.intern(&alias);
+            if is_pub {
+                items.pub_uses.push((module, sym, file, segs.clone()));
+            }
             items.uses.insert((module, sym), (file, segs));
+        }
+    }
+}
+
+fn reexport_kind_matches_ns(world: &World, def: u32, types: bool) -> bool {
+    let kind = world.kind(def);
+    if types {
+        matches!(
+            kind,
+            DefKind::Mod
+                | DefKind::Crate
+                | DefKind::Struct
+                | DefKind::Enum
+                | DefKind::Union
+                | DefKind::Trait
+                | DefKind::TyAlias
+                | DefKind::Foreign
+                | DefKind::Opaque
+        )
+    } else {
+        matches!(kind, DefKind::Fn | DefKind::Const | DefKind::Static | DefKind::Variant)
+            || (kind == DefKind::Struct && (world.def_ctor_fn[def as usize] || world.def_fields[def as usize].is_empty()))
+    }
+}
+
+fn resolve_reexport_path(world: &mut World, items: &Items, module: u32, src: &Src, segs: &[u32], types: bool) -> Option<u32> {
+    if let Some((last, prefix)) = segs.split_last() {
+        let parent = if prefix.is_empty() {
+            Some(PathRes::Module(module))
+        } else {
+            resolve_module_path(world, items, module, src, prefix, 0)
+        };
+        if let Some(PathRes::Module(parent) | PathRes::Def(parent)) = parent {
+            let name = world.syms.intern(seg_name(src, *last));
+            if let Some(found) = member(world, items, parent, name, types, 0) {
+                return Some(found);
+            }
+        }
+    }
+    extern_path(world, src, segs).filter(|&d| reexport_kind_matches_ns(world, d, types))
+}
+
+pub fn materialize_pub_reexports(world: &mut World, items: &Items, local_defs_end: u32) {
+    if items.pub_uses.is_empty() && items.pub_globs.is_empty() {
+        return;
+    }
+    for _ in 0..4 {
+        let mut changed = false;
+        for &(module, alias_sym, file, ref segs) in &items.pub_uses {
+            if module >= local_defs_end || world.ext.def_src.contains_key(&module) {
+                continue;
+            }
+            let src = items.files[file as usize].src();
+            if !world.types_ns.contains_key(&(module, alias_sym))
+                && let Some(target) = resolve_reexport_path(world, items, module, &src, segs, true)
+            {
+                std::sync::Arc::make_mut(&mut world.types_ns).insert((module, alias_sym), target);
+                changed = true;
+            }
+            if !world.values_ns.contains_key(&(module, alias_sym))
+                && let Some(target) = resolve_reexport_path(world, items, module, &src, segs, false)
+            {
+                std::sync::Arc::make_mut(&mut world.values_ns).insert((module, alias_sym), target);
+                changed = true;
+            }
+        }
+        for &(module, file, ref segs) in &items.pub_globs {
+            if module >= local_defs_end || world.ext.def_src.contains_key(&module) {
+                continue;
+            }
+            let src = items.files[file as usize].src();
+            let Some(PathRes::Def(target) | PathRes::Module(target)) = resolve_module_path(world, items, module, &src, segs, 0) else {
+                continue;
+            };
+            if world.kind(target) == DefKind::Enum {
+                world.load_adt(target);
+                let variants = world.def_variants[target as usize].clone();
+                for v in variants {
+                    let sym = world.def_name[v as usize];
+                    if !world.values_ns.contains_key(&(module, sym)) {
+                        std::sync::Arc::make_mut(&mut world.values_ns).insert((module, sym), v);
+                        changed = true;
+                    }
+                    if !world.types_ns.contains_key(&(module, sym)) {
+                        std::sync::Arc::make_mut(&mut world.types_ns).insert((module, sym), v);
+                        changed = true;
+                    }
+                }
+            } else if let Some(&(rec_id, row)) = world.ext.def_src.get(&target) {
+                let rec = world.ext.recs[rec_id as usize];
+                let range = rec.children(row);
+                let mut ext_entries: Vec<(String, u32, u8)> = Vec::new();
+                for crow in range {
+                    let flags = rec.u8(nanorust_export::section::S::ChildFlags, crow);
+                    if flags & nanorust_export::schema::CHILD_PUBLIC == 0 {
+                        continue;
+                    }
+                    let res = rec.u32(nanorust_export::section::S::ChildRes, crow);
+                    if res == NONE {
+                        continue;
+                    }
+                    let cname = rec.str(rec.u32(nanorust_export::section::S::ChildName, crow)).to_string();
+                    ext_entries.push((cname, res, flags));
+                }
+                for (cname, res, flags) in ext_entries {
+                    let hash = rec.def_hash(res);
+                    let Some(tdef) = world.def_for_hash(hash) else { continue };
+                    let sym = world.syms.intern(&cname);
+                    if flags & nanorust_export::schema::CHILD_NS_TYPE != 0 && !world.types_ns.contains_key(&(module, sym)) {
+                        std::sync::Arc::make_mut(&mut world.types_ns).insert((module, sym), tdef);
+                        changed = true;
+                    }
+                    if flags & nanorust_export::schema::CHILD_NS_VALUE != 0 && !world.values_ns.contains_key(&(module, sym)) {
+                        std::sync::Arc::make_mut(&mut world.values_ns).insert((module, sym), tdef);
+                        changed = true;
+                    }
+                }
+            } else if matches!(world.kind(target), DefKind::Mod | DefKind::Crate) {
+                let mut t_entries: Vec<(u32, u32)> = world
+                    .types_ns
+                    .iter()
+                    .filter_map(|(&(m, s), &d)| (m == target).then_some((s, d)))
+                    .collect();
+                t_entries.sort_unstable();
+                for (sym, tdef) in t_entries {
+                    if !world.types_ns.contains_key(&(module, sym)) {
+                        std::sync::Arc::make_mut(&mut world.types_ns).insert((module, sym), tdef);
+                        changed = true;
+                    }
+                }
+                let mut v_entries: Vec<(u32, u32)> = world
+                    .values_ns
+                    .iter()
+                    .filter_map(|(&(m, s), &d)| (m == target).then_some((s, d)))
+                    .collect();
+                v_entries.sort_unstable();
+                for (sym, tdef) in v_entries {
+                    if !world.values_ns.contains_key(&(module, sym)) {
+                        std::sync::Arc::make_mut(&mut world.values_ns).insert((module, sym), tdef);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
         }
     }
 }
@@ -2416,9 +2574,10 @@ pub fn eval_const_with_self(
         }
         N::ExprArray => {
             let children = src.children(node);
-            if children.len() == 2 && src.tok(src.hi(children[0])) == T::Semi {
-                let val = eval_const_with_self(world, items, file, module, self_ty, children[0], depth + 1)?;
-                let count_val = eval_const_with_self(world, items, file, module, self_ty, children[1], depth + 1)?;
+            let exprs: Vec<u32> = children.iter().copied().filter(|&c| src.kind(c) != N::Attr).collect();
+            if exprs.len() == 2 && src.tok(src.hi(exprs[0])) == T::Semi {
+                let val = eval_const_with_self(world, items, file, module, self_ty, exprs[0], depth + 1)?;
+                let count_val = eval_const_with_self(world, items, file, module, self_ty, exprs[1], depth + 1)?;
                 let count = match count_val {
                     ConstVal::Int(v) => v as usize,
                     _ => return None,
@@ -2428,8 +2587,11 @@ pub fn eval_const_with_self(
                 }
                 return Some(ConstVal::Array(vec![val; count]));
             }
-            let mut elems = Vec::with_capacity(children.len());
-            for child in children {
+            let mut elems = Vec::with_capacity(exprs.len());
+            for child in exprs {
+                if cfg_off(&src, items.cfg.as_deref(), child) {
+                    continue;
+                }
                 elems.push(eval_const_with_self(world, items, file, module, self_ty, child, depth + 1)?);
             }
             Some(ConstVal::Array(elems))
@@ -2514,12 +2676,15 @@ pub fn eval_const_with_self(
             let children = src.children(node);
             let mut elems = Vec::with_capacity(children.len());
             for child in children {
+                if src.kind(child) == N::Attr || cfg_off(&src, items.cfg.as_deref(), child) {
+                    continue;
+                }
                 elems.push(eval_const_with_self(world, items, file, module, self_ty, child, depth + 1)?);
             }
             Some(ConstVal::Tuple(elems))
         }
         N::ExprRef => {
-            let inner = src.children(node).first().copied()?;
+            let inner = src.children(node).into_iter().find(|&c| src.kind(c) != N::Attr)?;
             let val = eval_const_with_self(world, items, file, module, self_ty, inner, depth + 1)?;
             Some(ConstVal::Ref(Box::new(val)))
         }

@@ -649,6 +649,10 @@ pub(crate) fn v0_instantiating_crate(sym: &str) -> Option<&str> {
 }
 
 pub fn compile_object(module: &nanorust_ir::Module) -> Result<Vec<u8>, String> {
+    compile_object_with_opt(module, false)
+}
+
+pub fn compile_object_with_opt(module: &nanorust_ir::Module, release: bool) -> Result<Vec<u8>, String> {
     let target = if cfg!(target_arch = "aarch64") {
         nanorust_backend::Target::Aarch64Linux
     } else {
@@ -661,8 +665,12 @@ pub fn compile_object(module: &nanorust_ir::Module) -> Result<Vec<u8>, String> {
         1
     };
     let empty = std::collections::BTreeMap::new();
-    nanorust_backend::compile_module_threads(module, target, nanorust_backend::OptLevel::None, &empty, threads)
-        .map_err(|e| format!("codegen failed: {e:?}"))
+    let opt = if release {
+        nanorust_backend::OptLevel::Speed
+    } else {
+        nanorust_backend::OptLevel::None
+    };
+    nanorust_backend::compile_module_threads(module, target, opt, &empty, threads).map_err(|e| format!("codegen failed: {e:?}"))
 }
 
 #[derive(Default)]

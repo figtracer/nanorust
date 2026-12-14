@@ -527,7 +527,7 @@ impl World {
                 }
             }
         }
-        sorted.sort_unstable_by_key(|e| e.0);
+        sorted.sort_unstable();
         sorted
     }
 
@@ -922,7 +922,7 @@ impl World {
             if g == NONE {
                 return;
             }
-            gather(rec, rec.u32(S::GenParent, g as usize), out);
+            gather(rec, gen_effective_parent(rec, g), out);
             for at in rec.csr(S::GenParamStart, g as usize) {
                 let idx = rec.u32(S::ParamIndex, at) as usize;
                 let kind = rec.u8(S::ParamKind, at);
@@ -1157,6 +1157,23 @@ impl World {
         let start = self.ext.param_kinds_pool.len() as u32;
         generics_kinds(&rec, rec.def_generics(row), &mut self.ext.param_kinds_pool);
         let len = (self.ext.param_kinds_pool.len() - start as usize) as u16;
+        if len > 0 {
+            let gen_id = rec.def_generics(row);
+            if gen_id != NONE {
+                let own = rec.csr(S::GenParamStart, gen_id as usize);
+                let from_cold_nrx = !own.is_empty()
+                    && rec.u32(S::ParamDef, own.start) == row
+                    && self.ext.param_kinds_pool[start as usize..start as usize + len as usize]
+                        .iter()
+                        .all(|&k| k == schema::PARAM_TYPE);
+                if from_cold_nrx {
+                    let leading = infer_cold_nrx_leading_lifetimes(&rec, row, len as usize);
+                    for i in 0..leading.min(len as usize) {
+                        self.ext.param_kinds_pool[start as usize + i] = schema::PARAM_LIFETIME;
+                    }
+                }
+            }
+        }
         self.ext.param_kinds_ranges.insert(def, (start, len));
         Some((start, len))
     }
@@ -1248,6 +1265,42 @@ impl World {
         ok
     }
 
+    fn rec_adt_args(&mut self, rec_id: u16, adt_def: u32, list: u32) -> Option<Vec<Ty>> {
+        let rec = self.ext.recs[rec_id as usize];
+        let items: Vec<u32> = rec.list(list).collect();
+        let kinds = self.param_kinds(adt_def);
+        let mut out = Vec::with_capacity(items.len());
+        for (idx, item) in items.into_iter().enumerate() {
+            let (tag, id) = untag(item);
+            match tag {
+                TAG_TY => {
+                    if rec.ty_kind(id) == schema::Ty::Error
+                        && kinds.as_ref().and_then(|k| k.get(idx).copied()) == Some(schema::PARAM_LIFETIME)
+                    {
+                        out.push(Tys::REGION);
+                    } else {
+                        out.push(self.rec_ty(rec_id, id)?);
+                    }
+                }
+                TAG_REGION => out.push(Tys::REGION),
+                TAG_CONST => {
+                    let ck = rec.u8(S::ConstKind, id as usize);
+                    if ck == schema::Const::Leaf as u8 {
+                        let v = u32::try_from(rec.u128(S::ConstValue, id as usize)).ok()?;
+                        out.push(self.tys.const_int(v));
+                    } else if ck == schema::Const::Param as u8 {
+                        let pidx = rec.u32(S::ConstA, id as usize);
+                        out.push(self.tys.param(pidx));
+                    } else {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
+        }
+        Some(out)
+    }
+
     fn rec_args(&mut self, rec_id: u16, list: u32) -> Option<Vec<Ty>> {
         let rec = self.ext.recs[rec_id as usize];
         let items: Vec<u32> = rec.list(list).collect();
@@ -1327,7 +1380,7 @@ impl World {
             }
             schema::Ty::Adt => {
                 let def = self.def_for_rec_def(rec_id, a)?;
-                let args = self.rec_args(rec_id, list)?;
+                let args = self.rec_adt_args(rec_id, def, list)?;
                 self.tys.adt(def, &args)
             }
             schema::Ty::FnDef => {
@@ -3631,11 +3684,23 @@ impl World {
     }
 }
 
+fn gen_effective_parent(rec: &Record, generics: u32) -> u32 {
+    let parent = rec.u32(S::GenParent, generics as usize);
+    if parent == NONE {
+        return NONE;
+    }
+    let own = rec.csr(S::GenParamStart, generics as usize);
+    if !own.is_empty() && rec.u32(S::ParamIndex, own.start) == 0 {
+        return NONE;
+    }
+    parent
+}
+
 fn generics_count(rec: &Record, generics: u32) -> u32 {
     if generics == NONE {
         return 0;
     }
-    let parent = rec.u32(S::GenParent, generics as usize);
+    let parent = gen_effective_parent(rec, generics);
     generics_count(rec, parent) + rec.csr(S::GenParamStart, generics as usize).len() as u32
 }
 
@@ -3643,8 +3708,186 @@ fn generics_kinds(rec: &Record, generics: u32, out: &mut Vec<u8>) {
     if generics == NONE {
         return;
     }
-    generics_kinds(rec, rec.u32(S::GenParent, generics as usize), out);
+    generics_kinds(rec, gen_effective_parent(rec, generics), out);
     for at in rec.csr(S::GenParamStart, generics as usize) {
         out.push(rec.u8(S::ParamKind, at));
     }
+}
+
+fn scan_cold_ty_params(rec: &Record, ty_id: u32, used: &mut u64, has_non_adt_error: &mut bool, depth: u32) {
+    if ty_id == NONE || depth > 32 {
+        return;
+    }
+    let [a, b, _c] = rec.ty_ops(ty_id);
+    let list = rec.ty_list(ty_id);
+    match rec.ty_kind(ty_id) {
+        schema::Ty::Param => {
+            if a < 64 {
+                *used |= 1u64 << a;
+            }
+        }
+        schema::Ty::Error => {
+            *has_non_adt_error = true;
+        }
+        schema::Ty::Ref | schema::Ty::RawPtr | schema::Ty::Slice | schema::Ty::Pat => {
+            scan_cold_ty_params(rec, a, used, has_non_adt_error, depth + 1);
+        }
+        schema::Ty::Array => {
+            scan_cold_ty_params(rec, a, used, has_non_adt_error, depth + 1);
+            if rec.u8(S::ConstKind, b as usize) == schema::Const::Param as u8 {
+                let idx = rec.u32(S::ConstA, b as usize);
+                if idx < 64 {
+                    *used |= 1u64 << idx;
+                }
+            }
+        }
+        schema::Ty::Adt | schema::Ty::FnDef | schema::Ty::Alias => {
+            for item in rec.list(list) {
+                let (tag, id) = untag(item);
+                if tag == TAG_TY && rec.ty_kind(id) != schema::Ty::Error {
+                    scan_cold_ty_params(rec, id, used, has_non_adt_error, depth + 1);
+                } else if tag == TAG_CONST && rec.u8(S::ConstKind, id as usize) == schema::Const::Param as u8 {
+                    let idx = rec.u32(S::ConstA, id as usize);
+                    if idx < 64 {
+                        *used |= 1u64 << idx;
+                    }
+                }
+            }
+        }
+        schema::Ty::Tuple | schema::Ty::FnPtr | schema::Ty::Closure => {
+            for item in rec.list(list) {
+                let (tag, id) = untag(item);
+                if tag == TAG_TY {
+                    scan_cold_ty_params(rec, id, used, has_non_adt_error, depth + 1);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn infer_cold_nrx_leading_lifetimes(rec: &Record, row: u32, n_params: usize) -> usize {
+    let dk = rec.def_kind(row);
+    let is_adt = dk == schema::DefKind::Struct as u8 || dk == schema::DefKind::Enum as u8 || dk == schema::DefKind::Union as u8;
+    if is_adt {
+        let mut from_impl = 0usize;
+        let def_hash = rec.def_hash(row);
+        for order in rec.inherent_impls(def_hash) {
+            let irow = rec.u32(S::ImplOrder, order) as usize;
+            let self_ty = rec.u32(S::ImplSelf, irow);
+            if self_ty != NONE && rec.ty_kind(self_ty) == schema::Ty::Adt && rec.ty_ops(self_ty)[0] == row {
+                let list = rec.ty_list(self_ty);
+                if rec.list_len(list) == n_params {
+                    let mut cnt = 0usize;
+                    for item in rec.list(list) {
+                        let (tag, id) = untag(item);
+                        if tag == TAG_REGION || (tag == TAG_TY && rec.ty_kind(id) == schema::Ty::Error) {
+                            cnt += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    from_impl = from_impl.max(cnt);
+                }
+            }
+        }
+        let mut from_fields = 0usize;
+        let adt_row = rec.def_extra(row);
+        if adt_row != NONE && (adt_row as usize) < rec.rows(S::AdtDef) && rec.u32(S::AdtDef, adt_row as usize) == row {
+            let mut used = 0u64;
+            let mut has_non_adt_error = false;
+            let mut field_count = 0usize;
+            for vrow in rec.csr(S::AdtVariantStart, adt_row as usize) {
+                for frow in rec.csr(S::VarFieldStart, vrow) {
+                    field_count += 1;
+                    let fty = rec.u32(S::FieldTy, frow);
+                    scan_cold_ty_params(rec, fty, &mut used, &mut has_non_adt_error, 0);
+                }
+            }
+            if field_count > 0 && !has_non_adt_error {
+                while from_fields < n_params && from_fields < 64 && (used & (1u64 << from_fields)) == 0 {
+                    from_fields += 1;
+                }
+            }
+        }
+        return from_impl.max(from_fields);
+    }
+    if dk == schema::DefKind::TyAlias as u8 {
+        let dty = rec.def_type(row);
+        if dty != NONE {
+            let mut used = 0u64;
+            let mut has_non_adt_error = false;
+            scan_cold_ty_params(rec, dty, &mut used, &mut has_non_adt_error, 0);
+            if !has_non_adt_error {
+                let mut leading = 0usize;
+                while leading < n_params && leading < 64 && (used & (1u64 << leading)) == 0 {
+                    leading += 1;
+                }
+                return leading;
+            }
+        }
+    }
+    let is_impl_or_assoc = dk == schema::DefKind::Impl as u8
+        || dk == schema::DefKind::AssocFn as u8
+        || dk == schema::DefKind::AssocConst as u8
+        || dk == schema::DefKind::AssocTy as u8;
+    if is_impl_or_assoc {
+        let impl_row = if dk == schema::DefKind::Impl as u8 {
+            row
+        } else {
+            rec.def_parent(row)
+        };
+        if impl_row != NONE && rec.def_kind(impl_row) == schema::DefKind::Impl as u8 {
+            let impl_n = generics_count(rec, rec.def_generics(impl_row)) as usize;
+            let cap = impl_n.min(n_params);
+            if cap > 0 {
+                let irow = rec.def_extra(impl_row);
+                if irow != NONE && (irow as usize) < rec.rows(S::ImplDef) && rec.u32(S::ImplDef, irow as usize) == impl_row {
+                    let self_ty = rec.u32(S::ImplSelf, irow as usize);
+                    let mut from_self_adt = 0usize;
+                    if self_ty != NONE && rec.ty_kind(self_ty) == schema::Ty::Adt {
+                        let list = rec.ty_list(self_ty);
+                        for item in rec.list(list) {
+                            let (tag, id) = untag(item);
+                            if tag == TAG_REGION || (tag == TAG_TY && rec.ty_kind(id) == schema::Ty::Error) {
+                                from_self_adt += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        from_self_adt = from_self_adt.min(cap);
+                    }
+                    let mut used = 0u64;
+                    let mut has_non_adt_error = false;
+                    scan_cold_ty_params(rec, self_ty, &mut used, &mut has_non_adt_error, 0);
+                    let impl_list = rec.u32(S::ImplList, irow as usize);
+                    for item in rec.list(impl_list) {
+                        let (tag, id) = untag(item);
+                        if tag == TAG_TY {
+                            scan_cold_ty_params(rec, id, &mut used, &mut has_non_adt_error, 0);
+                        }
+                    }
+                    if dk != schema::DefKind::Impl as u8 {
+                        let dty = rec.def_type(row);
+                        if dty != NONE {
+                            scan_cold_ty_params(rec, dty, &mut used, &mut has_non_adt_error, 0);
+                        }
+                    }
+                    let from_unused = if !has_non_adt_error {
+                        let mut leading = 0usize;
+                        while leading < cap && leading < 64 && (used & (1u64 << leading)) == 0 {
+                            leading += 1;
+                        }
+                        leading
+                    } else if used != 0 {
+                        (used.trailing_zeros() as usize).min(cap)
+                    } else {
+                        0
+                    };
+                    return from_self_adt.max(from_unused);
+                }
+            }
+        }
+    }
+    0
 }

@@ -38,6 +38,7 @@ struct DriverFlags {
     no_rustc: bool,
     trace_rustc: bool,
     jit: bool,
+    native: bool,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -61,7 +62,7 @@ struct TelemetryRecord {
 fn is_nanorust_driver_flag(arg: &str) -> bool {
     matches!(
         arg,
-        "--llvm" | "--no-store" | "--cold-front" | "--no-rustc" | "--trace-rustc" | "--jit"
+        "--llvm" | "--no-store" | "--cold-front" | "--no-rustc" | "--trace-rustc" | "--jit" | "--native"
     )
 }
 
@@ -270,6 +271,8 @@ fn flag_takes_value(arg: &str) -> bool {
             | "--build-jobs"
             | "-j"
             | "--jobs"
+            | "--sysroot"
+            | "--sysroot-nrx"
     )
 }
 
@@ -295,6 +298,7 @@ fn split_driver_flags(args: &[String]) -> (Vec<String>, DriverFlags) {
                 }
                 "--trace-rustc" => flags.trace_rustc = true,
                 "--jit" => flags.jit = true,
+                "--native" => flags.native = true,
                 _ => {}
             }
         } else {
@@ -1485,6 +1489,12 @@ pub fn cargo(args: &[String]) -> i32 {
     let (filtered_args, flags) = split_driver_flags(args);
     let parsed = parse_cargo_invocation(&filtered_args);
     let cwd = effective_cwd(parsed.cwd_override.as_deref());
+    if (flags.native || Config::from_env().native)
+        && let Some(sub) = parsed.subcommand.as_deref()
+        && matches!(sub, "build" | "b" | "check" | "c" | "run" | "r")
+    {
+        return crate::native_build::run(sub, &filtered_args, &cwd);
+    }
     let selected_toolchain = select_toolchain(&parsed, &cwd);
 
     if parsed.kind == SubcommandKind::Passthrough {

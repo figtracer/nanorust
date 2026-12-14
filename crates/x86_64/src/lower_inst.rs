@@ -81,7 +81,12 @@ impl Lower<'_> {
                 self.mark_folded_load(inst);
                 Ok(())
             }
-            InstData::Load { ty, offset, addr, .. } => self.lower_load(inst, ty, offset, addr),
+            InstData::Load { ty, offset, addr, flags } => {
+                if flags.volatile {
+                    self.has_volatile = true;
+                }
+                self.lower_load(inst, ty, offset, addr)
+            }
             InstData::Store { offset, args, flags } => {
                 if let Some((op, rhs)) = self.rmw_store_of(inst) {
                     self.lower_rmw_store(op, self.value_type(args[0]), rhs, args[1], offset)?;
@@ -149,6 +154,7 @@ impl Lower<'_> {
                 }
                 self.lower_store(args[0], args[1], offset)?;
                 if flags.volatile {
+                    self.has_volatile = true;
                     self.s.recent_stores.clear();
                 } else {
                     self.record_store(args[1], offset, args[0]);

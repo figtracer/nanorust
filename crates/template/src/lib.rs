@@ -4053,6 +4053,7 @@ fn fill_metadata(e: &mut Emitter, module: &Module, func: FuncId) -> (&'static [(
 fn finish_compiled(e: &mut Emitter, module: &Module, func: FuncId) -> CompiledCode {
     let (cfi, personality) = fill_metadata(e, module, func);
     CompiledCode {
+        align: nanorust_x86_64::compile::FUNCTION_ALIGN_BYTES,
         code: e.code.clone(),
         relocs: e.relocs.clone(),
         cfi: cfi.to_vec(),

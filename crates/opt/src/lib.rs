@@ -470,6 +470,19 @@ fn early(
             }
         }
     }
+    if branchy(body) && !module.func(func).cold && body.blocks.len() <= 192 && step(module, body, Pass::Cond, observer, noalias) {
+        dirty = true;
+        let _ = memcmp::run(module, body, profile);
+        step(module, body, Pass::Fold, observer, noalias);
+        if branchy(body) {
+            if profile.is_size() {
+                cfgopt::run_for_size(module, body, noalias);
+            } else {
+                step(module, body, Pass::Cfg, observer, noalias);
+            }
+        }
+        step(module, body, Pass::Dce, observer, noalias);
+    }
     if branchy(body) && cfgopt::sink_to_cold(body) {
         dirty = true;
     }
@@ -627,7 +640,13 @@ fn late(
             {
                 let unroll_rounds = if size_opt { 1 } else { 3 };
                 for _ in 0..unroll_rounds {
-                    if !cyc || !step_ro(module, body, Pass::Unroll, observer, noalias, readonly) {
+                    if !cyc || !gate_allows(Pass::Unroll) {
+                        break;
+                    }
+                    observer.before(Pass::Unroll);
+                    let u = unroll::run_fixed(body);
+                    observer.after(Pass::Unroll, u);
+                    if !u {
                         break;
                     }
                     early(
@@ -727,12 +746,16 @@ fn late(
                 changed = true;
                 loop_changed = true;
             }
+            if changed && !size_opt && step_ro(module, body, Pass::Cfg, observer, noalias, readonly) {
+                step_ro(module, body, Pass::Dce, observer, noalias, readonly);
+                cyc = has_cycle(body);
+            }
             let mut loop_xformed = false;
-            if vecopt::run(body) {
+            if vecopt::run_with_noalias(body, noalias) {
                 changed = true;
                 loop_changed = true;
             }
-            if !size_opt && vecopt::vectorize_loops(body) {
+            if cyc && !size_opt && vecopt::vectorize_loops_with_noalias(body, noalias) {
                 loop_xformed = true;
                 changed = true;
                 loop_changed = true;
@@ -771,13 +794,13 @@ fn late(
                 step_facts(module, body, Pass::Gvn, observer, noalias, nounwind, readonly, nocapture);
                 step_ro(module, body, Pass::Cond, observer, noalias, readonly);
                 changed |= step_ro(module, body, Pass::Fill, observer, noalias, readonly);
-                if vecopt::run(body) {
+                if vecopt::run_with_noalias(body, noalias) {
                     changed = true;
                 }
                 if !size_opt {
                     step_ro(module, body, Pass::Cfg, observer, noalias, readonly);
                     step_ro(module, body, Pass::Dce, observer, noalias, readonly);
-                    if vecopt::vectorize_loops(body) {
+                    if !loop_xformed && vecopt::vectorize_loops_with_noalias(body, noalias) {
                         loop_xformed = true;
                         changed = true;
                     }

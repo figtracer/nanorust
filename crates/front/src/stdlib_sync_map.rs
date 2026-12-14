@@ -5954,7 +5954,7 @@ impl<'a> Lower<'a> {
 
         if values.len() == 1 && name == "len" && ret_ty == Tys::USIZE && rk.is_ref() {
             let inner = self.world.tys.inner(recv_ty);
-            if self.world.tys.kind(inner) == K::Adt {
+            if self.world.tys.kind(inner) == K::Adt && matches!(self.lay(recv_ty)?.repr, Repr::Scalar(_)) {
                 let addr = self.scalar(values[0].0, recv_ty)?;
                 if let Some(out) = self.try_emit_exact_iter_len(addr, inner)? {
                     return Ok(Some(V::Scalar(out)));
@@ -8289,6 +8289,9 @@ impl<'a> Lower<'a> {
             .ctx
             .get_or_declare_func(self.module, "memchr", memchr_sig, Linkage::Import, Visibility::Default);
 
+        if self.vec_field_offsets(vec_ty)?.is_none() {
+            return Ok(None);
+        }
         let dest = self.dest(ret_ty)?;
         let zero32 = self.b.iconst(Type::I32, 0);
         let zero8 = self.b.iconst(Type::I8, 0);
@@ -10986,6 +10989,10 @@ impl<'a> Lower<'a> {
             if matches!(name, "as_encoded_bytes" | "as_os_str" | "as_bytes") && self.world.tys.kind(ret_ty).is_ref() {
                 let (p, l) = self.pair(values[0].0, recv_ty)?;
                 return Ok(Some(V::Pair(p, l)));
+            }
+            if name == "len" && ret_ty == Tys::USIZE {
+                let (_, l) = self.pair(values[0].0, recv_ty)?;
+                return Ok(Some(V::Scalar(l)));
             }
             if name == "is_empty" && ret_ty == Tys::BOOL {
                 let (_, l) = self.pair(values[0].0, recv_ty)?;

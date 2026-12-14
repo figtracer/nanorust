@@ -764,10 +764,9 @@ impl Facts {
         false
     }
 
-    fn query_transitive(&self, cond: IntCC, a: Value, b: Value) -> Option<bool> {
-        if self.list.len() > TRANSITIVE_FACTS_MAX {
-            return None;
-        }
+    fn bfs_le(&self, start: Value, target: Value) -> Option<bool> {
+        const BFS_MAX_NODES: usize = 24;
+        const BFS_MAX_DEPTH: u8 = 6;
         let step_from = |f: &Fact, src: Value| -> Option<(Value, bool)> {
             match f.cond {
                 IntCC::Ult if f.a == src => Some((f.b, true)),
@@ -779,62 +778,205 @@ impl Facts {
                 _ => None,
             }
         };
-        let step_to = |f: &Fact, dst: Value| -> Option<(Value, bool)> {
-            match f.cond {
-                IntCC::Ult if f.b == dst => Some((f.a, true)),
-                IntCC::Ule if f.b == dst => Some((f.a, false)),
-                IntCC::Ugt if f.a == dst => Some((f.b, true)),
-                IntCC::Uge if f.a == dst => Some((f.b, false)),
-                IntCC::Eq if f.b == dst => Some((f.a, false)),
-                IntCC::Eq if f.a == dst => Some((f.b, false)),
-                _ => None,
+        let mut nodes: [(Value, bool, u8); BFS_MAX_NODES] = [(start, false, 0); BFS_MAX_NODES];
+        let mut len = 1usize;
+        let mut head = 0usize;
+        let mut found: Option<bool> = None;
+        while head < len {
+            let (cur, cur_strict, depth) = nodes[head];
+            head += 1;
+            if depth >= BFS_MAX_DEPTH {
+                continue;
+            }
+            for f in self.list.iter().rev() {
+                let Some((next, edge_strict)) = step_from(f, cur) else {
+                    continue;
+                };
+                if next == start {
+                    continue;
+                }
+                let strict = cur_strict || edge_strict;
+                if next == target {
+                    if strict {
+                        return Some(true);
+                    }
+                    found = Some(false);
+                    continue;
+                }
+                let mut existed = false;
+                for slot in &mut nodes[..len] {
+                    if slot.0 == next {
+                        existed = true;
+                        if strict && !slot.1 {
+                            slot.1 = true;
+                            if len < BFS_MAX_NODES {
+                                nodes[len] = (next, true, depth + 1);
+                                len += 1;
+                            }
+                        }
+                        break;
+                    }
+                }
+                if !existed && len < BFS_MAX_NODES {
+                    nodes[len] = (next, strict, depth + 1);
+                    len += 1;
+                }
+            }
+        }
+        found
+    }
+
+    fn propagate_umin(&mut self, body: &Body, res: Value, t: Value, f: Value) {
+        self.push_fact(
+            body,
+            Fact {
+                a: res,
+                b: t,
+                cond: IntCC::Ule,
+            },
+        );
+        self.push_fact(
+            body,
+            Fact {
+                a: res,
+                b: f,
+                cond: IntCC::Ule,
+            },
+        );
+        let mut extra: [(Value, bool); 12] = [(res, false); 12];
+        let mut extra_len = 0usize;
+        let mut record_bound = |u: Value, strict: bool| {
+            if u == res || u == t || u == f {
+                return;
+            }
+            for item in &mut extra[..extra_len] {
+                if item.0 == u {
+                    item.1 |= strict;
+                    return;
+                }
+            }
+            if extra_len < extra.len() {
+                extra[extra_len] = (u, strict);
+                extra_len += 1;
             }
         };
-        let mut from_a: [(Value, bool); DIFF_HOPS_MAX] = [(a, false); DIFF_HOPS_MAX];
-        let mut from_a_len = 0usize;
-        let mut from_b: [(Value, bool); DIFF_HOPS_MAX] = [(b, false); DIFF_HOPS_MAX];
-        let mut from_b_len = 0usize;
-        let mut a_lt_b: Option<bool> = None;
-        let mut b_lt_a: Option<bool> = None;
-        for f1 in self.list.iter().rev() {
-            if let Some((y, s1)) = step_from(f1, a)
-                && y != a
-                && y != b
-                && from_a_len < DIFF_HOPS_MAX
-            {
-                from_a[from_a_len] = (y, s1);
-                from_a_len += 1;
-            }
-            if let Some((y, s1)) = step_from(f1, b)
-                && y != a
-                && y != b
-                && from_b_len < DIFF_HOPS_MAX
-            {
-                from_b[from_b_len] = (y, s1);
-                from_b_len += 1;
+        for fact in self.list.iter().rev() {
+            let bound = if fact.a == t || fact.a == f {
+                match fact.cond {
+                    IntCC::Ule | IntCC::Eq => Some((fact.b, false)),
+                    IntCC::Ult => Some((fact.b, true)),
+                    _ => None,
+                }
+            } else if fact.b == t || fact.b == f {
+                match fact.cond {
+                    IntCC::Uge | IntCC::Eq => Some((fact.a, false)),
+                    IntCC::Ugt => Some((fact.a, true)),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if let Some((u, strict)) = bound {
+                record_bound(u, strict);
             }
         }
-        if from_a_len == 0 && from_b_len == 0 {
+        let mut stack: [(Value, u8); 8] = [(t, 0), (f, 0), (res, 0), (res, 0), (res, 0), (res, 0), (res, 0), (res, 0)];
+        let mut sp = 2usize;
+        while sp > 0 {
+            sp -= 1;
+            let (cur, depth) = stack[sp];
+            if depth >= 4 {
+                continue;
+            }
+            if let Some(InstData::Select { args: sargs }) = def_data(body, cur)
+                && let Some(InstData::Icmp { cond: scc, args: scmp }) = def_data(body, sargs[0])
+            {
+                let (st, sf) = (sargs[1], sargs[2]);
+                let sub_umin = (matches!(scc, IntCC::Ult | IntCC::Ule) && scmp[0] == st && scmp[1] == sf)
+                    || (matches!(scc, IntCC::Ugt | IntCC::Uge) && scmp[0] == sf && scmp[1] == st);
+                if sub_umin {
+                    record_bound(st, false);
+                    record_bound(sf, false);
+                    if sp + 2 <= stack.len() {
+                        stack[sp] = (st, depth + 1);
+                        stack[sp + 1] = (sf, depth + 1);
+                        sp += 2;
+                    }
+                }
+            }
+        }
+        for &(u, strict) in &extra[..extra_len] {
+            let cond = if strict { IntCC::Ult } else { IntCC::Ule };
+            self.push_fact(body, Fact { a: res, b: u, cond });
+        }
+    }
+
+    fn propagate_umax(&mut self, body: &Body, res: Value, t: Value, f: Value) {
+        self.push_fact(
+            body,
+            Fact {
+                a: t,
+                b: res,
+                cond: IntCC::Ule,
+            },
+        );
+        self.push_fact(
+            body,
+            Fact {
+                a: f,
+                b: res,
+                cond: IntCC::Ule,
+            },
+        );
+        let mut extra: [(Value, bool); 12] = [(res, false); 12];
+        let mut extra_len = 0usize;
+        let mut record_bound = |l: Value, strict: bool| {
+            if l == res || l == t || l == f {
+                return;
+            }
+            for item in &mut extra[..extra_len] {
+                if item.0 == l {
+                    item.1 |= strict;
+                    return;
+                }
+            }
+            if extra_len < extra.len() {
+                extra[extra_len] = (l, strict);
+                extra_len += 1;
+            }
+        };
+        for fact in self.list.iter().rev() {
+            let bound = if fact.b == t || fact.b == f {
+                match fact.cond {
+                    IntCC::Ule | IntCC::Eq => Some((fact.a, false)),
+                    IntCC::Ult => Some((fact.a, true)),
+                    _ => None,
+                }
+            } else if fact.a == t || fact.a == f {
+                match fact.cond {
+                    IntCC::Uge | IntCC::Eq => Some((fact.b, false)),
+                    IntCC::Ugt => Some((fact.b, true)),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if let Some((l, strict)) = bound {
+                record_bound(l, strict);
+            }
+        }
+        for &(l, strict) in &extra[..extra_len] {
+            let cond = if strict { IntCC::Ult } else { IntCC::Ule };
+            self.push_fact(body, Fact { a: l, b: res, cond });
+        }
+    }
+
+    fn query_transitive(&self, cond: IntCC, a: Value, b: Value) -> Option<bool> {
+        if self.list.len() > TRANSITIVE_FACTS_MAX {
             return None;
         }
-        for f2 in self.list.iter().rev() {
-            if let Some((y2, s2)) = step_to(f2, b) {
-                for &(y, s1) in &from_a[..from_a_len] {
-                    if y2 == y {
-                        let strict = s1 || s2;
-                        a_lt_b = Some(a_lt_b.unwrap_or(false) || strict);
-                    }
-                }
-            }
-            if let Some((y2, s2)) = step_to(f2, a) {
-                for &(y, s1) in &from_b[..from_b_len] {
-                    if y2 == y {
-                        let strict = s1 || s2;
-                        b_lt_a = Some(b_lt_a.unwrap_or(false) || strict);
-                    }
-                }
-            }
-        }
+        let a_lt_b = self.bfs_le(a, b);
+        let b_lt_a = if a_lt_b == Some(true) { None } else { self.bfs_le(b, a) };
         if a_lt_b == Some(false) && b_lt_a == Some(false) {
             return match cond {
                 IntCC::Eq | IntCC::Ule | IntCC::Uge | IntCC::Sle | IntCC::Sge => Some(true),
@@ -981,7 +1123,7 @@ impl Facts {
                 for &(gx, glimit, gk) in self.gap_le.iter().rev() {
                     if gx == base_x
                         && ((qcc == IntCC::Ult && j_off < gk) || (qcc == IntCC::Ule && j_off <= gk))
-                        && self.known_ule_direct(glimit, qb)
+                        && (self.known_ule_direct(glimit, qb) || self.query_transitive(IntCC::Ule, glimit, qb) == Some(true))
                     {
                         return Some(true);
                     }
@@ -3335,8 +3477,8 @@ thread_local! {
     static COND_SCRATCH: RefCell<CondScratch> = RefCell::new(CondScratch::new());
 }
 
-pub fn run_with_noalias(body: &mut Body, noalias: &[Option<u32>]) -> bool {
-    if body.layout.len() <= 1 && !noalias.iter().any(|x| matches!(x, Some(bytes) if *bytes > 0)) {
+pub fn run_with_noalias(body: &mut Body, _noalias: &[Option<u32>]) -> bool {
+    if body.layout.len() <= 1 {
         return false;
     }
     let mut cfg = crate::cfg::borrow_cfg(body);
@@ -3356,11 +3498,6 @@ pub fn run_with_noalias(body: &mut Body, noalias: &[Option<u32>]) -> bool {
             }
         }
         st.facts.reset(body.values.len());
-        for (idx, &param) in body.blocks[body.entry().index()].params.iter().enumerate() {
-            if matches!(noalias.get(idx).copied().flatten(), Some(bytes) if bytes > 0) {
-                st.facts.mark_nonzero(param);
-            }
-        }
         st.marks.clear();
         st.scratch.clear();
         st.stack.clear();
@@ -3848,22 +3985,7 @@ pub fn run_with_noalias(body: &mut Body, noalias: &[Option<u32>]) -> bool {
                             let is_umax = (matches!(cc, IntCC::Ugt | IntCC::Uge) && cmp[0] == t && cmp[1] == f)
                                 || (matches!(cc, IntCC::Ult | IntCC::Ule) && cmp[0] == f && cmp[1] == t);
                             if is_umin {
-                                facts.push_fact(
-                                    body,
-                                    Fact {
-                                        a: res,
-                                        b: t,
-                                        cond: IntCC::Ule,
-                                    },
-                                );
-                                facts.push_fact(
-                                    body,
-                                    Fact {
-                                        a: res,
-                                        b: f,
-                                        cond: IntCC::Ule,
-                                    },
-                                );
+                                facts.propagate_umin(body, res, t, f);
                                 let rt = facts.eval_range(body, t, 0);
                                 let rf = facts.eval_range(body, f, 0);
                                 if rt.is_valid() && rf.is_valid() {
@@ -3877,22 +3999,7 @@ pub fn run_with_noalias(body: &mut Body, noalias: &[Option<u32>]) -> bool {
                                     );
                                 }
                             } else if is_umax {
-                                facts.push_fact(
-                                    body,
-                                    Fact {
-                                        a: t,
-                                        b: res,
-                                        cond: IntCC::Ule,
-                                    },
-                                );
-                                facts.push_fact(
-                                    body,
-                                    Fact {
-                                        a: f,
-                                        b: res,
-                                        cond: IntCC::Ule,
-                                    },
-                                );
+                                facts.propagate_umax(body, res, t, f);
                                 let rt = facts.eval_range(body, t, 0);
                                 let rf = facts.eval_range(body, f, 0);
                                 if rt.is_valid() && rf.is_valid() {

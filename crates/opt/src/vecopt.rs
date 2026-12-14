@@ -433,8 +433,12 @@ fn combine_zero_check_branches(body: &mut Body) -> bool {
 }
 
 pub fn run(body: &mut Body) -> bool {
+    run_with_noalias(body, &[])
+}
+
+pub fn run_with_noalias(body: &mut Body, noalias: &[Option<u32>]) -> bool {
     let mut changed = combine_zero_check_branches(body);
-    if run_fp_slp(body, &[]) {
+    if run_fp_slp(body, noalias) {
         changed = true;
     }
     if body.slots.is_empty() || !has_v128_mem(body) {
@@ -1759,12 +1763,15 @@ fn vectorize_fixed_zero_check(body: &mut Body) -> bool {
     changed
 }
 
-pub fn vectorize_loops(body: &mut Body) -> bool {
+pub fn vectorize_loops_with_noalias(body: &mut Body, noalias: &[Option<u32>]) -> bool {
     use nanorust_ir::{BinaryOp, IntCC};
     if body.layout.len() < 2 || body.layout.len() > 256 {
         return false;
     }
     if vectorize_fixed_zero_check(body) {
+        return true;
+    }
+    if vectorize_elementwise_loops(body, noalias) {
         return true;
     }
     let cfg = crate::cfg::borrow_cfg(body);
@@ -4352,6 +4359,19 @@ enum SlpNode {
         when_true: Box<SlpNode>,
         when_false: Box<SlpNode>,
     },
+    MulSmallConst {
+        arg: Box<SlpNode>,
+        k: u64,
+    },
+    ShiftImm {
+        op: VectorShiftOp,
+        arg: Box<SlpNode>,
+        shift: u8,
+    },
+    IntUnary {
+        op: UnaryOp,
+        arg: Box<SlpNode>,
+    },
 }
 
 struct SlpStoreEntry {
@@ -4715,11 +4735,10 @@ fn match_slp_node(ctx: &SlpBlockCtx<'_>, vals: &[Value], lanes: Lanes, depth: us
 
     if rvals.iter().all(|&v| v == rvals[0]) {
         if let Some(InstData::Fconst { bits, .. }) = def_data(ctx.body, rvals[0]) {
-            let mut packed = 0u128;
-            for i in 0..count {
-                packed = lanes.set(packed, i as u32, u128::from(bits));
-            }
-            return Some(SlpNode::Const(packed));
+            return Some(SlpNode::Const(slp_lane_pattern(lanes, u128::from(bits))));
+        }
+        if let Some(imm) = iconst_of(ctx.body, rvals[0]) {
+            return Some(SlpNode::Const(slp_lane_pattern(lanes, imm & ty.mask())));
         }
         if let Some(def_i) = def_inst(ctx.body, rvals[0]) {
             let p = ctx.inst_pos[def_i.index()];
@@ -4730,19 +4749,23 @@ fn match_slp_node(ctx: &SlpBlockCtx<'_>, vals: &[Value], lanes: Lanes, depth: us
         return Some(SlpNode::Splat(rvals[0]));
     }
 
-    let mut all_fconst = true;
+    let mut all_const = true;
     let mut packed = 0u128;
     for (i, &v) in rvals.iter().enumerate() {
         if let Some(InstData::Fconst { ty: cty, bits }) = def_data(ctx.body, v)
             && cty == ty
         {
             packed = lanes.set(packed, i as u32, u128::from(bits));
+        } else if !lanes.is_float()
+            && let Some(imm) = iconst_of(ctx.body, v)
+        {
+            packed = lanes.set(packed, i as u32, imm & ty.mask());
         } else {
-            all_fconst = false;
+            all_const = false;
             break;
         }
     }
-    if all_fconst {
+    if all_const {
         return Some(SlpNode::Const(packed));
     }
 
@@ -4750,11 +4773,15 @@ fn match_slp_node(ctx: &SlpBlockCtx<'_>, vals: &[Value], lanes: Lanes, depth: us
         return Some(node);
     }
 
-    if let Some(node) = match_slp_sign(ctx, rvals, lanes, depth) {
-        return Some(node);
-    }
+    if lanes.is_float() {
+        if let Some(node) = match_slp_sign(ctx, rvals, lanes, depth) {
+            return Some(node);
+        }
 
-    if let Some(node) = match_slp_fcmp_select(ctx, rvals, lanes, depth) {
+        if let Some(node) = match_slp_fcmp_select(ctx, rvals, lanes, depth) {
+            return Some(node);
+        }
+    } else if let Some(node) = match_slp_int_unary(ctx, rvals, lanes, depth) {
         return Some(node);
     }
 
@@ -4929,35 +4956,127 @@ fn match_slp_sign(ctx: &SlpBlockCtx<'_>, rvals: &[Value], lanes: Lanes, depth: u
     })
 }
 
+fn match_slp_int_unary(ctx: &SlpBlockCtx<'_>, rvals: &[Value], lanes: Lanes, depth: usize) -> Option<SlpNode> {
+    let count = rvals.len();
+    let mut first_op: Option<UnaryOp> = None;
+    let mut args = [Value(0); 4];
+    for (i, &v) in rvals.iter().enumerate() {
+        let InstData::Unary { op, arg } = def_data(ctx.body, v)? else {
+            return None;
+        };
+        if !matches!(op, UnaryOp::Bnot | UnaryOp::Ineg) {
+            return None;
+        }
+        match first_op {
+            None => first_op = Some(op),
+            Some(prev) if prev != op => return None,
+            _ => {}
+        }
+        args[i] = ctx.body.resolve(arg);
+    }
+    let op = first_op?;
+    let arg_node = match_slp_node(ctx, &args[..count], lanes, depth + 1)?;
+    Some(SlpNode::IntUnary {
+        op,
+        arg: Box::new(arg_node),
+    })
+}
+
 fn match_slp_binop(ctx: &SlpBlockCtx<'_>, rvals: &[Value], lanes: Lanes, depth: usize) -> Option<SlpNode> {
     let count = rvals.len();
-    let mut first_op: Option<VectorOp> = None;
+    let mut first_bin: Option<BinaryOp> = None;
     let mut lhs = [Value(0); 4];
     let mut rhs = [Value(0); 4];
     for (i, &v) in rvals.iter().enumerate() {
         let InstData::Binary { op, args } = def_data(ctx.body, v)? else {
             return None;
         };
-        let vop = match op {
-            BinaryOp::Fadd => VectorOp::Add,
-            BinaryOp::Fsub => VectorOp::Sub,
-            BinaryOp::Fmul => VectorOp::Mul,
-            BinaryOp::Fdiv => VectorOp::Div,
-            _ => return None,
-        };
-        match first_op {
-            None => first_op = Some(vop),
-            Some(prev) if prev != vop => return None,
+        match first_bin {
+            None => first_bin = Some(op),
+            Some(prev) if prev != op => return None,
             _ => {}
         }
         lhs[i] = ctx.body.resolve(args[0]);
         rhs[i] = ctx.body.resolve(args[1]);
     }
-    let op = first_op?;
+    let bin = first_bin?;
+    if !lanes.is_float() && matches!(bin, BinaryOp::Ishl | BinaryOp::Ushr | BinaryOp::Sshr) {
+        let shift_op = match bin {
+            BinaryOp::Ishl => VectorShiftOp::Shl,
+            BinaryOp::Ushr => VectorShiftOp::ShrU,
+            BinaryOp::Sshr => VectorShiftOp::ShrS,
+            _ => unreachable!(),
+        };
+        if !shift_op.legal(lanes) {
+            return None;
+        }
+        let bits = u128::from(lanes.lane_bits());
+        let first_s = iconst_of(ctx.body, rhs[0])? & (bits - 1);
+        for &rv in &rhs[1..count] {
+            if (iconst_of(ctx.body, rv)? & (bits - 1)) != first_s {
+                return None;
+            }
+        }
+        let lhs_node = match_slp_node(ctx, &lhs[..count], lanes, depth + 1)?;
+        return Some(SlpNode::ShiftImm {
+            op: shift_op,
+            arg: Box::new(lhs_node),
+            shift: first_s as u8,
+        });
+    }
+    let vop = if lanes.is_float() {
+        match bin {
+            BinaryOp::Fadd => VectorOp::Add,
+            BinaryOp::Fsub => VectorOp::Sub,
+            BinaryOp::Fmul => VectorOp::Mul,
+            BinaryOp::Fdiv => VectorOp::Div,
+            _ => return None,
+        }
+    } else {
+        match bin {
+            BinaryOp::Iadd => VectorOp::Add,
+            BinaryOp::Isub => VectorOp::Sub,
+            BinaryOp::Band => VectorOp::And,
+            BinaryOp::Bor => VectorOp::Or,
+            BinaryOp::Bxor => VectorOp::Xor,
+            BinaryOp::Imul => VectorOp::Mul,
+            _ => return None,
+        }
+    };
+    if !vop.legal(lanes) {
+        return None;
+    }
+    if !lanes.is_float() && vop == VectorOp::Mul {
+        let mask = lanes.lane().mask();
+        let all_rhs_k = iconst_of(ctx.body, rhs[0])
+            .map(|k| k & mask)
+            .filter(|&k| rhs[1..count].iter().all(|&v| iconst_of(ctx.body, v).map(|x| x & mask) == Some(k)));
+        if let Some(k) = all_rhs_k
+            && is_fast_small_mul(lanes, k)
+        {
+            let lhs_node = match_slp_node(ctx, &lhs[..count], lanes, depth + 1)?;
+            return Some(SlpNode::MulSmallConst {
+                arg: Box::new(lhs_node),
+                k: k as u64,
+            });
+        }
+        let all_lhs_k = iconst_of(ctx.body, lhs[0])
+            .map(|k| k & mask)
+            .filter(|&k| lhs[1..count].iter().all(|&v| iconst_of(ctx.body, v).map(|x| x & mask) == Some(k)));
+        if let Some(k) = all_lhs_k
+            && is_fast_small_mul(lanes, k)
+        {
+            let rhs_node = match_slp_node(ctx, &rhs[..count], lanes, depth + 1)?;
+            return Some(SlpNode::MulSmallConst {
+                arg: Box::new(rhs_node),
+                k: k as u64,
+            });
+        }
+    }
     let lhs_node = match_slp_node(ctx, &lhs[..count], lanes, depth + 1)?;
     let rhs_node = match_slp_node(ctx, &rhs[..count], lanes, depth + 1)?;
     Some(SlpNode::BinOp {
-        op,
+        op: vop,
         lhs: Box::new(lhs_node),
         rhs: Box::new(rhs_node),
     })
@@ -5054,7 +5173,13 @@ fn match_slp_fcmp_select(ctx: &SlpBlockCtx<'_>, rvals: &[Value], lanes: Lanes, d
 fn slp_tree_is_profitable(node: &SlpNode) -> bool {
     matches!(
         node,
-        SlpNode::SignOp { .. } | SlpNode::BinOp { .. } | SlpNode::FMinMax { .. } | SlpNode::FcmpSelect { .. }
+        SlpNode::SignOp { .. }
+            | SlpNode::BinOp { .. }
+            | SlpNode::FMinMax { .. }
+            | SlpNode::FcmpSelect { .. }
+            | SlpNode::MulSmallConst { .. }
+            | SlpNode::ShiftImm { .. }
+            | SlpNode::IntUnary { .. }
     )
 }
 
@@ -5069,7 +5194,10 @@ fn collect_slp_loads(node: &SlpNode, out: &mut BTreeMap<u32, (Value, i32, u32)>)
             out.entry(load_inst0.0).or_insert((*addr0, *offset0, *align));
         }
         SlpNode::Splat(_) | SlpNode::Const(_) => {}
-        SlpNode::SignOp { arg, .. } => collect_slp_loads(arg, out),
+        SlpNode::SignOp { arg, .. }
+        | SlpNode::MulSmallConst { arg, .. }
+        | SlpNode::ShiftImm { arg, .. }
+        | SlpNode::IntUnary { arg, .. } => collect_slp_loads(arg, out),
         SlpNode::BinOp { lhs, rhs, .. } | SlpNode::FMinMax { lhs, rhs, .. } => {
             collect_slp_loads(lhs, out);
             collect_slp_loads(rhs, out);
@@ -5146,6 +5274,72 @@ fn emit_slp_node(body: &mut Body, out: &mut Vec<Inst>, lanes: Lanes, loaded: &BT
                     args: [v, mask],
                 },
             )
+        }
+        SlpNode::MulSmallConst { arg, k } => {
+            let v = emit_slp_node(body, out, lanes, loaded, arg);
+            emit_vec_mul_small_const_out(body, out, lanes, v, *k)
+        }
+        SlpNode::ShiftImm { op, arg, shift } => {
+            let v = emit_slp_node(body, out, lanes, loaded, arg);
+            let amt = emit_inst(
+                body,
+                out,
+                Type::I32,
+                InstData::Iconst {
+                    ty: Type::I32,
+                    imm: u128::from(*shift),
+                },
+            );
+            emit_inst(
+                body,
+                out,
+                Type::V128,
+                InstData::VectorShift {
+                    op: *op,
+                    lanes,
+                    args: [v, amt],
+                },
+            )
+        }
+        SlpNode::IntUnary { op, arg } => {
+            let v = emit_slp_node(body, out, lanes, loaded, arg);
+            match op {
+                UnaryOp::Bnot => {
+                    let ones = emit_inst(
+                        body,
+                        out,
+                        Type::V128,
+                        InstData::Iconst {
+                            ty: Type::V128,
+                            imm: u128::MAX,
+                        },
+                    );
+                    emit_inst(
+                        body,
+                        out,
+                        Type::V128,
+                        InstData::Vector {
+                            op: VectorOp::Xor,
+                            lanes,
+                            args: [v, ones],
+                        },
+                    )
+                }
+                UnaryOp::Ineg => {
+                    let zero = emit_inst(body, out, Type::V128, InstData::Iconst { ty: Type::V128, imm: 0 });
+                    emit_inst(
+                        body,
+                        out,
+                        Type::V128,
+                        InstData::Vector {
+                            op: VectorOp::Sub,
+                            lanes,
+                            args: [zero, v],
+                        },
+                    )
+                }
+                _ => v,
+            }
         }
         SlpNode::BinOp { op, lhs, rhs } | SlpNode::FMinMax { op, lhs, rhs } => {
             let a = emit_slp_node(body, out, lanes, loaded, lhs);
@@ -5445,7 +5639,10 @@ pub(crate) fn run_fp_slp(body: &mut Body, noalias: &[Option<u32>]) -> bool {
         for &inst in block_insts {
             if let InstData::Store { flags, args, .. } = body.insts[inst.index()]
                 && !flags.volatile
-                && matches!(body.value_type(body.resolve(args[0])), Type::F32 | Type::F64)
+                && matches!(
+                    body.value_type(body.resolve(args[0])),
+                    Type::F32 | Type::F64 | Type::I32 | Type::I64
+                )
             {
                 any_fp_store = true;
                 break 'scan;
@@ -5467,7 +5664,10 @@ pub(crate) fn run_fp_slp(body: &mut Body, noalias: &[Option<u32>]) -> bool {
         for &inst in block_insts {
             if let InstData::Store { flags, args, .. } = body.insts[inst.index()]
                 && !flags.volatile
-                && matches!(body.value_type(body.resolve(args[0])), Type::F32 | Type::F64)
+                && matches!(
+                    body.value_type(body.resolve(args[0])),
+                    Type::F32 | Type::F64 | Type::I32 | Type::I64
+                )
             {
                 has_fp_store = true;
                 break;
@@ -5524,7 +5724,7 @@ pub(crate) fn run_fp_slp(body: &mut Body, noalias: &[Option<u32>]) -> bool {
                     is_load: false,
                     mem_key: key.map(|k| (k, i64::from(ty.bytes()))),
                 });
-                if matches!(ty, Type::F32 | Type::F64)
+                if matches!(ty, Type::F32 | Type::F64 | Type::I32 | Type::I64)
                     && let Some(k) = key
                 {
                     segments.last_mut().unwrap().push(SlpStoreEntry {
@@ -5553,8 +5753,14 @@ pub(crate) fn run_fp_slp(body: &mut Body, noalias: &[Option<u32>]) -> bool {
                 let ty = body.value_type(entry.val);
                 groups.entry((ty, entry.key.base, entry.key.index)).or_default().push(entry);
             }
-            for ((ty, _, _), mut entries) in groups {
-                let lanes = if ty == Type::F32 { Lanes::F32x4 } else { Lanes::F64x2 };
+            for ((ty, base, _), mut entries) in groups {
+                let lanes = match ty {
+                    Type::F32 => Lanes::F32x4,
+                    Type::F64 => Lanes::F64x2,
+                    Type::I32 if !matches!(base, SlpBase::Slot(_)) => Lanes::I32x4,
+                    Type::I64 if !matches!(base, SlpBase::Slot(_)) => Lanes::I64x2,
+                    _ => continue,
+                };
                 let count = lanes.count() as usize;
                 let lane_bytes = i64::from(ty.bytes());
                 if entries.len() < count {
@@ -5703,4 +5909,1362 @@ pub(crate) fn run_fp_slp(body: &mut Body, noalias: &[Option<u32>]) -> bool {
         crate::dce::run(body);
     }
     changed
+}
+
+fn lanes_for_elem_ty(ty: Type) -> Option<Lanes> {
+    match ty {
+        Type::I8 => Some(Lanes::I8x16),
+        Type::I16 => Some(Lanes::I16x8),
+        Type::I32 => Some(Lanes::I32x4),
+        Type::I64 => Some(Lanes::I64x2),
+        Type::F32 => Some(Lanes::F32x4),
+        Type::F64 => Some(Lanes::F64x2),
+        _ => None,
+    }
+}
+
+fn is_fast_small_mul(lanes: Lanes, k: u128) -> bool {
+    if lanes.is_float() {
+        return false;
+    }
+    if k <= 10 {
+        return true;
+    }
+    if !VectorShiftOp::Shl.legal(lanes) {
+        return false;
+    }
+    let bits = u64::from(lanes.lane_bits());
+    let Ok(ku) = u64::try_from(k) else {
+        return false;
+    };
+    if ku.is_power_of_two() && u64::from(ku.trailing_zeros()) < bits {
+        return true;
+    }
+    if ku > 2 {
+        let km1 = ku - 1;
+        if km1.is_power_of_two() && u64::from(km1.trailing_zeros()) < bits {
+            return true;
+        }
+        if let Some(kp1) = ku.checked_add(1)
+            && kp1.is_power_of_two()
+            && u64::from(kp1.trailing_zeros()) < bits
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn emit_vec_mul_small_const_out(body: &mut Body, out: &mut Vec<Inst>, lanes: Lanes, v: Value, k: u64) -> Value {
+    let add = |body: &mut Body, out: &mut Vec<Inst>, a: Value, b: Value| -> Value {
+        emit_inst(
+            body,
+            out,
+            Type::V128,
+            InstData::Vector {
+                op: VectorOp::Add,
+                lanes,
+                args: [a, b],
+            },
+        )
+    };
+    let sub = |body: &mut Body, out: &mut Vec<Inst>, a: Value, b: Value| -> Value {
+        emit_inst(
+            body,
+            out,
+            Type::V128,
+            InstData::Vector {
+                op: VectorOp::Sub,
+                lanes,
+                args: [a, b],
+            },
+        )
+    };
+    let shl = |body: &mut Body, out: &mut Vec<Inst>, a: Value, s: u32| -> Value {
+        if VectorShiftOp::Shl.legal(lanes) {
+            let amt = emit_inst(
+                body,
+                out,
+                Type::I32,
+                InstData::Iconst {
+                    ty: Type::I32,
+                    imm: u128::from(s),
+                },
+            );
+            emit_inst(
+                body,
+                out,
+                Type::V128,
+                InstData::VectorShift {
+                    op: VectorShiftOp::Shl,
+                    lanes,
+                    args: [a, amt],
+                },
+            )
+        } else {
+            let mut cur = a;
+            for _ in 0..s {
+                cur = emit_inst(
+                    body,
+                    out,
+                    Type::V128,
+                    InstData::Vector {
+                        op: VectorOp::Add,
+                        lanes,
+                        args: [cur, cur],
+                    },
+                );
+            }
+            cur
+        }
+    };
+    match k {
+        0 => emit_inst(body, out, Type::V128, InstData::Iconst { ty: Type::V128, imm: 0 }),
+        1 => v,
+        2 => add(body, out, v, v),
+        3 => {
+            let v2 = add(body, out, v, v);
+            add(body, out, v2, v)
+        }
+        4 => shl(body, out, v, 2),
+        5 => {
+            let v4 = shl(body, out, v, 2);
+            add(body, out, v4, v)
+        }
+        6 => {
+            let v2 = add(body, out, v, v);
+            let v3 = add(body, out, v2, v);
+            add(body, out, v3, v3)
+        }
+        7 => {
+            let v8 = shl(body, out, v, 3);
+            sub(body, out, v8, v)
+        }
+        8 => shl(body, out, v, 3),
+        9 => {
+            let v8 = shl(body, out, v, 3);
+            add(body, out, v8, v)
+        }
+        10 => {
+            let v4 = shl(body, out, v, 2);
+            let v5 = add(body, out, v4, v);
+            add(body, out, v5, v5)
+        }
+        _ => {
+            if k.is_power_of_two() {
+                shl(body, out, v, k.trailing_zeros())
+            } else if (k - 1).is_power_of_two() {
+                let s = shl(body, out, v, (k - 1).trailing_zeros());
+                add(body, out, s, v)
+            } else {
+                let s = shl(body, out, v, (k + 1).trailing_zeros());
+                sub(body, out, s, v)
+            }
+        }
+    }
+}
+
+fn emit_vec_mul_small_const_blk(body: &mut Body, blk: Block, lanes: Lanes, v: Value, k: u64) -> Value {
+    let mut out = Vec::new();
+    let res = emit_vec_mul_small_const_out(body, &mut out, lanes, v, k);
+    body.blocks[blk.index()].insts.extend(out);
+    res
+}
+
+#[derive(Clone, Copy)]
+enum EwUnary {
+    Bnot,
+    Ineg,
+    Fneg,
+    Fabs,
+}
+
+enum EwNode {
+    Load { base: Value, offset: i32, align: u32 },
+    Const(u128),
+    Splat(Value),
+    BinOp { op: VectorOp, lhs: Box<EwNode>, rhs: Box<EwNode> },
+    MulSmallConst { arg: Box<EwNode>, k: u64 },
+    ShiftImm { op: VectorShiftOp, arg: Box<EwNode>, shift: u8 },
+    Unary { kind: EwUnary, arg: Box<EwNode> },
+}
+
+struct EwLoopPlan {
+    header: Block,
+    entry_call: nanorust_ir::BlockCall,
+    exit_call: nanorust_ir::BlockCall,
+    iv_ty: Type,
+    limit: Value,
+    is_ne: bool,
+    post_test: bool,
+    lanes: Lanes,
+    dst_base: Value,
+    dst_offset: i32,
+    dst_align: u32,
+    unroll_factor: u32,
+    tree: EwNode,
+    alias_checks: Vec<(Value, i32)>,
+}
+
+fn ew_node_stats(node: &EwNode) -> (usize, usize) {
+    match node {
+        EwNode::Load { .. } => (1, 0),
+        EwNode::Const(_) | EwNode::Splat(_) => (0, 0),
+        EwNode::Unary { arg, .. } | EwNode::MulSmallConst { arg, .. } | EwNode::ShiftImm { arg, .. } => {
+            let (l, a) = ew_node_stats(arg);
+            (l, a + 1)
+        }
+        EwNode::BinOp { lhs, rhs, .. } => {
+            let (l1, a1) = ew_node_stats(lhs);
+            let (l2, a2) = ew_node_stats(rhs);
+            (l1 + l2, a1 + a2 + 1)
+        }
+    }
+}
+
+fn collect_ew_loads(node: &EwNode, out: &mut Vec<(Value, i32, u32)>) {
+    match node {
+        EwNode::Load { base, offset, align } => {
+            if !out.iter().any(|&(b, o, _)| b == *base && o == *offset) {
+                out.push((*base, *offset, *align));
+            }
+        }
+        EwNode::Const(_) | EwNode::Splat(_) => {}
+        EwNode::Unary { arg, .. } | EwNode::MulSmallConst { arg, .. } | EwNode::ShiftImm { arg, .. } => {
+            collect_ew_loads(arg, out);
+        }
+        EwNode::BinOp { lhs, rhs, .. } => {
+            collect_ew_loads(lhs, out);
+            collect_ew_loads(rhs, out);
+        }
+    }
+}
+
+fn collect_ew_hoists(node: &EwNode, splats: &mut Vec<Value>, consts: &mut Vec<u128>) {
+    match node {
+        EwNode::Load { .. } => {}
+        EwNode::Splat(v) => {
+            if !splats.contains(v) {
+                splats.push(*v);
+            }
+        }
+        EwNode::Const(bits) => {
+            if !consts.contains(bits) {
+                consts.push(*bits);
+            }
+        }
+        EwNode::Unary { arg, .. } | EwNode::MulSmallConst { arg, .. } | EwNode::ShiftImm { arg, .. } => {
+            collect_ew_hoists(arg, splats, consts);
+        }
+        EwNode::BinOp { lhs, rhs, .. } => {
+            collect_ew_hoists(lhs, splats, consts);
+            collect_ew_hoists(rhs, splats, consts);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn match_ew_node(
+    body: &Body,
+    cfg: &crate::cfg::Cfg,
+    defined_in: &[u32],
+    header: Block,
+    latch: Block,
+    iv: Value,
+    iv_ty: Type,
+    lanes: Lanes,
+    v: Value,
+    depth: usize,
+    nodes_left: &mut usize,
+) -> Option<EwNode> {
+    if depth >= 12 || *nodes_left == 0 {
+        return None;
+    }
+    let v = body.resolve(v);
+    let ty = lanes.lane();
+    if body.value_type(v) != ty {
+        return None;
+    }
+    *nodes_left -= 1;
+
+    if let Some(InstData::Fconst { ty: cty, bits }) = def_data(body, v)
+        && cty == ty
+    {
+        return Some(EwNode::Const(slp_lane_pattern(lanes, u128::from(bits))));
+    }
+    if !lanes.is_float()
+        && let Some(imm) = iconst_of(body, v)
+    {
+        return Some(EwNode::Const(slp_lane_pattern(lanes, imm & ty.mask())));
+    }
+
+    let def_blk = defined_in.get(v.index()).copied().unwrap_or(u32::MAX);
+    if def_blk != header.0 && def_blk != latch.0 {
+        if def_blk != u32::MAX && !cfg.dominates(Block(def_blk), header) {
+            return None;
+        }
+        return Some(EwNode::Splat(v));
+    }
+
+    let data = def_data(body, v)?;
+    match data {
+        InstData::Load {
+            ty: lty,
+            flags,
+            offset,
+            addr,
+        } => {
+            if flags.volatile || lty != ty || offset.checked_add(16).is_none() {
+                return None;
+            }
+            let Some(VecAddr::Indexed { base, .. }) = match_vec_addr(body, cfg, defined_in, header, latch, addr, iv, iv_ty, 1, ty.bytes())
+            else {
+                return None;
+            };
+            Some(EwNode::Load {
+                base,
+                offset,
+                align: flags.align().min(ty.bytes()),
+            })
+        }
+        InstData::Unary { op, arg } => {
+            let kind = match (lanes.is_float(), op) {
+                (false, UnaryOp::Bnot) => EwUnary::Bnot,
+                (false, UnaryOp::Ineg) => EwUnary::Ineg,
+                (true, UnaryOp::Fneg) => EwUnary::Fneg,
+                (true, UnaryOp::Fabs) => EwUnary::Fabs,
+                _ => return None,
+            };
+            let inner = match_ew_node(body, cfg, defined_in, header, latch, iv, iv_ty, lanes, arg, depth + 1, nodes_left)?;
+            Some(EwNode::Unary {
+                kind,
+                arg: Box::new(inner),
+            })
+        }
+        InstData::Binary { op, args: [a, b] } => {
+            let a = body.resolve(a);
+            let b = body.resolve(b);
+            if !lanes.is_float() && matches!(op, BinaryOp::Ishl | BinaryOp::Ushr | BinaryOp::Sshr) {
+                let shift_op = match op {
+                    BinaryOp::Ishl => VectorShiftOp::Shl,
+                    BinaryOp::Ushr => VectorShiftOp::ShrU,
+                    BinaryOp::Sshr => VectorShiftOp::ShrS,
+                    _ => unreachable!(),
+                };
+                if !shift_op.legal(lanes) {
+                    return None;
+                }
+                let bits = u128::from(lanes.lane_bits());
+                let k = iconst_of(body, b)? & (bits - 1);
+                let inner = match_ew_node(body, cfg, defined_in, header, latch, iv, iv_ty, lanes, a, depth + 1, nodes_left)?;
+                return Some(EwNode::ShiftImm {
+                    op: shift_op,
+                    arg: Box::new(inner),
+                    shift: k as u8,
+                });
+            }
+            if !lanes.is_float() && op == BinaryOp::Imul {
+                let mask = ty.mask();
+                if let Some(k) = iconst_of(body, b).map(|x| x & mask)
+                    && is_fast_small_mul(lanes, k)
+                {
+                    let inner = match_ew_node(body, cfg, defined_in, header, latch, iv, iv_ty, lanes, a, depth + 1, nodes_left)?;
+                    return Some(EwNode::MulSmallConst {
+                        arg: Box::new(inner),
+                        k: k as u64,
+                    });
+                }
+                if let Some(k) = iconst_of(body, a).map(|x| x & mask)
+                    && is_fast_small_mul(lanes, k)
+                {
+                    let inner = match_ew_node(body, cfg, defined_in, header, latch, iv, iv_ty, lanes, b, depth + 1, nodes_left)?;
+                    return Some(EwNode::MulSmallConst {
+                        arg: Box::new(inner),
+                        k: k as u64,
+                    });
+                }
+            }
+            let vop = if lanes.is_float() {
+                match op {
+                    BinaryOp::Fadd => VectorOp::Add,
+                    BinaryOp::Fsub => VectorOp::Sub,
+                    BinaryOp::Fmul => VectorOp::Mul,
+                    BinaryOp::Fdiv => VectorOp::Div,
+                    _ => return None,
+                }
+            } else {
+                match op {
+                    BinaryOp::Iadd => VectorOp::Add,
+                    BinaryOp::Isub => VectorOp::Sub,
+                    BinaryOp::Band => VectorOp::And,
+                    BinaryOp::Bor => VectorOp::Or,
+                    BinaryOp::Bxor => VectorOp::Xor,
+                    BinaryOp::Imul => VectorOp::Mul,
+                    _ => return None,
+                }
+            };
+            if !vop.legal(lanes) {
+                return None;
+            }
+            let lhs = match_ew_node(body, cfg, defined_in, header, latch, iv, iv_ty, lanes, a, depth + 1, nodes_left)?;
+            let rhs = match_ew_node(body, cfg, defined_in, header, latch, iv, iv_ty, lanes, b, depth + 1, nodes_left)?;
+            Some(EwNode::BinOp {
+                op: vop,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            })
+        }
+        InstData::Select { args: [cond, t, f] } => {
+            if lanes.is_float() {
+                return None;
+            }
+            let t = body.resolve(t);
+            let f = body.resolve(f);
+            let Some(InstData::Icmp {
+                cond: mut cc,
+                args: [x, y],
+            }) = def_data(body, cond)
+            else {
+                return None;
+            };
+            let x = body.resolve(x);
+            let y = body.resolve(y);
+            if x == f && y == t {
+                cc = invert_vec_cc(cc);
+            } else if !(x == t && y == f) {
+                return None;
+            }
+            let vop = match cc {
+                nanorust_ir::IntCC::Ult | nanorust_ir::IntCC::Ule => VectorOp::MinU,
+                nanorust_ir::IntCC::Ugt | nanorust_ir::IntCC::Uge => VectorOp::MaxU,
+                nanorust_ir::IntCC::Slt | nanorust_ir::IntCC::Sle => VectorOp::MinS,
+                nanorust_ir::IntCC::Sgt | nanorust_ir::IntCC::Sge => VectorOp::MaxS,
+                _ => return None,
+            };
+            if !vop.legal(lanes) {
+                return None;
+            }
+            let lhs = match_ew_node(body, cfg, defined_in, header, latch, iv, iv_ty, lanes, t, depth + 1, nodes_left)?;
+            let rhs = match_ew_node(body, cfg, defined_in, header, latch, iv, iv_ty, lanes, f, depth + 1, nodes_left)?;
+            Some(EwNode::BinOp {
+                op: vop,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            })
+        }
+        _ => None,
+    }
+}
+
+fn ew_val_to_ptr_bytes(body: &mut Body, blk: Block, val: Value, iv_ty: Type, shift: u32) -> Value {
+    let as_ptr = match iv_ty {
+        Type::Ptr => val,
+        Type::I64 => {
+            let i = body.append_inst(
+                blk,
+                InstData::Cast {
+                    op: CastOp::Bitcast,
+                    to: Type::Ptr,
+                    arg: val,
+                },
+                &[Type::Ptr],
+            );
+            body.inst_results(i)[0]
+        }
+        Type::I32 => {
+            let z = body.append_inst(
+                blk,
+                InstData::Cast {
+                    op: CastOp::Zext,
+                    to: Type::I64,
+                    arg: val,
+                },
+                &[Type::I64],
+            );
+            let z = body.inst_results(z)[0];
+            let i = body.append_inst(
+                blk,
+                InstData::Cast {
+                    op: CastOp::Bitcast,
+                    to: Type::Ptr,
+                    arg: z,
+                },
+                &[Type::Ptr],
+            );
+            body.inst_results(i)[0]
+        }
+        _ => unreachable!(),
+    };
+    if shift == 0 {
+        return as_ptr;
+    }
+    let sh_c = body.append_inst(
+        blk,
+        InstData::Iconst {
+            ty: Type::Ptr,
+            imm: u128::from(shift),
+        },
+        &[Type::Ptr],
+    );
+    let sh_c = body.inst_results(sh_c)[0];
+    let scaled = body.append_inst(
+        blk,
+        InstData::Binary {
+            op: BinaryOp::Ishl,
+            args: [as_ptr, sh_c],
+        },
+        &[Type::Ptr],
+    );
+    body.inst_results(scaled)[0]
+}
+
+fn emit_ew_node(
+    body: &mut Body,
+    blk: Block,
+    lanes: Lanes,
+    loaded: &[(Value, i32, Value)],
+    splats: &[(Value, Value)],
+    consts: &[(u128, Value)],
+    node: &EwNode,
+) -> Value {
+    match node {
+        EwNode::Load { base, offset, .. } => {
+            loaded
+                .iter()
+                .find(|&&(b, o, _)| b == *base && o == *offset)
+                .expect("emitted ew load")
+                .2
+        }
+        EwNode::Splat(v) => splats.iter().find(|&&(sv, _)| sv == *v).expect("emitted ew splat").1,
+        EwNode::Const(bits) => consts.iter().find(|&&(cb, _)| cb == *bits).expect("emitted ew const").1,
+        EwNode::MulSmallConst { arg, k } => {
+            let v = emit_ew_node(body, blk, lanes, loaded, splats, consts, arg);
+            emit_vec_mul_small_const_blk(body, blk, lanes, v, *k)
+        }
+        EwNode::ShiftImm { op, arg, shift } => {
+            let v = emit_ew_node(body, blk, lanes, loaded, splats, consts, arg);
+            let amt = body.append_inst(
+                blk,
+                InstData::Iconst {
+                    ty: Type::I32,
+                    imm: u128::from(*shift),
+                },
+                &[Type::I32],
+            );
+            let amt = body.inst_results(amt)[0];
+            let res = body.append_inst(
+                blk,
+                InstData::VectorShift {
+                    op: *op,
+                    lanes,
+                    args: [v, amt],
+                },
+                &[Type::V128],
+            );
+            body.inst_results(res)[0]
+        }
+        EwNode::Unary { kind, arg } => {
+            let v = emit_ew_node(body, blk, lanes, loaded, splats, consts, arg);
+            let (vop, imm) = match kind {
+                EwUnary::Bnot => (VectorOp::Xor, u128::MAX),
+                EwUnary::Ineg => {
+                    let zero = body.append_inst(blk, InstData::Iconst { ty: Type::V128, imm: 0 }, &[Type::V128]);
+                    let zero = body.inst_results(zero)[0];
+                    let res = body.append_inst(
+                        blk,
+                        InstData::Vector {
+                            op: VectorOp::Sub,
+                            lanes,
+                            args: [zero, v],
+                        },
+                        &[Type::V128],
+                    );
+                    return body.inst_results(res)[0];
+                }
+                EwUnary::Fneg => {
+                    let sign = if lanes == Lanes::F32x4 {
+                        0x8000_0000u128
+                    } else {
+                        0x8000_0000_0000_0000u128
+                    };
+                    (VectorOp::Xor, slp_lane_pattern(lanes, sign))
+                }
+                EwUnary::Fabs => {
+                    let abs = if lanes == Lanes::F32x4 {
+                        0x7fff_ffffu128
+                    } else {
+                        0x7fff_ffff_ffff_ffffu128
+                    };
+                    (VectorOp::And, slp_lane_pattern(lanes, abs))
+                }
+            };
+            let mask = body.append_inst(blk, InstData::Iconst { ty: Type::V128, imm }, &[Type::V128]);
+            let mask = body.inst_results(mask)[0];
+            let res = body.append_inst(
+                blk,
+                InstData::Vector {
+                    op: vop,
+                    lanes,
+                    args: [v, mask],
+                },
+                &[Type::V128],
+            );
+            body.inst_results(res)[0]
+        }
+        EwNode::BinOp { op, lhs, rhs } => {
+            let a = emit_ew_node(body, blk, lanes, loaded, splats, consts, lhs);
+            let b = emit_ew_node(body, blk, lanes, loaded, splats, consts, rhs);
+            let res = body.append_inst(
+                blk,
+                InstData::Vector {
+                    op: *op,
+                    lanes,
+                    args: [a, b],
+                },
+                &[Type::V128],
+            );
+            body.inst_results(res)[0]
+        }
+    }
+}
+
+fn apply_ew_vec_loop(body: &mut Body, plan: &EwLoopPlan) {
+    use nanorust_ir::IntCC;
+    let exit_block = body.block_call(plan.exit_call).block;
+    let exit_args = body.block_call_args(plan.exit_call).to_vec();
+    let elem_bytes = plan.lanes.lane().bytes();
+    let shift = elem_bytes.trailing_zeros();
+    let vf = u128::from(plan.lanes.count());
+    let uf = u128::from(plan.unroll_factor);
+    let step_elems = vf * uf;
+    let step_bytes = 16 * uf;
+
+    let guard = body.make_block();
+    let check_v = body.make_block();
+    let vpre = body.make_block();
+    let vloop = body.make_block();
+    let vexit = body.make_block();
+
+    let guard_iv = body.append_block_param(guard, plan.iv_ty);
+    let c_any = body.append_inst(
+        guard,
+        InstData::Icmp {
+            cond: IntCC::Ult,
+            args: [guard_iv, plan.limit],
+        },
+        &[Type::I8],
+    );
+    let c_any = body.inst_results(c_any)[0];
+    let guard_else = if plan.is_ne || plan.post_test {
+        body.make_block_call(plan.header, &[guard_iv])
+    } else {
+        body.make_block_call(exit_block, &exit_args)
+    };
+    let to_check = body.make_block_call(check_v, &[]);
+    body.append_inst(
+        guard,
+        InstData::Brif {
+            cond: c_any,
+            then_dest: to_check,
+            else_dest: guard_else,
+        },
+        &[],
+    );
+
+    let rem = body.append_inst(
+        check_v,
+        InstData::Binary {
+            op: BinaryOp::Isub,
+            args: [plan.limit, guard_iv],
+        },
+        &[plan.iv_ty],
+    );
+    let rem = body.inst_results(rem)[0];
+    let step_c = body.append_inst(
+        check_v,
+        InstData::Iconst {
+            ty: plan.iv_ty,
+            imm: step_elems,
+        },
+        &[plan.iv_ty],
+    );
+    let step_c = body.inst_results(step_c)[0];
+    let c_vec_inst = body.append_inst(
+        check_v,
+        InstData::Icmp {
+            cond: IntCC::Uge,
+            args: [rem, step_c],
+        },
+        &[Type::I8],
+    );
+    let mut c_vec = body.inst_results(c_vec_inst)[0];
+
+    if plan.iv_ty != Type::I32 {
+        let safe_max = body.append_inst(
+            check_v,
+            InstData::Iconst {
+                ty: plan.iv_ty,
+                imm: 1u128 << 55,
+            },
+            &[plan.iv_ty],
+        );
+        let safe_max = body.inst_results(safe_max)[0];
+        let c_lim = body.append_inst(
+            check_v,
+            InstData::Icmp {
+                cond: IntCC::Ult,
+                args: [plan.limit, safe_max],
+            },
+            &[Type::I8],
+        );
+        let c_lim = body.inst_results(c_lim)[0];
+        let comb = body.append_inst(
+            check_v,
+            InstData::Binary {
+                op: BinaryOp::Band,
+                args: [c_vec, c_lim],
+            },
+            &[Type::I8],
+        );
+        c_vec = body.inst_results(comb)[0];
+    }
+
+    let mask_imm = (!(step_elems - 1)) & plan.iv_ty.mask();
+    let mask_c = body.append_inst(
+        check_v,
+        InstData::Iconst {
+            ty: plan.iv_ty,
+            imm: mask_imm,
+        },
+        &[plan.iv_ty],
+    );
+    let mask_c = body.inst_results(mask_c)[0];
+    let vec_count = body.append_inst(
+        check_v,
+        InstData::Binary {
+            op: BinaryOp::Band,
+            args: [rem, mask_c],
+        },
+        &[plan.iv_ty],
+    );
+    let vec_count = body.inst_results(vec_count)[0];
+    let vec_end = body.append_inst(
+        check_v,
+        InstData::Binary {
+            op: BinaryOp::Iadd,
+            args: [guard_iv, vec_count],
+        },
+        &[plan.iv_ty],
+    );
+    let vec_end = body.inst_results(vec_end)[0];
+    let start_off = ew_val_to_ptr_bytes(body, check_v, guard_iv, plan.iv_ty, shift);
+    let vec_bytes = ew_val_to_ptr_bytes(body, check_v, vec_count, plan.iv_ty, shift);
+    let end_off = body.append_inst(
+        check_v,
+        InstData::Binary {
+            op: BinaryOp::Iadd,
+            args: [start_off, vec_bytes],
+        },
+        &[Type::Ptr],
+    );
+    let end_off = body.inst_results(end_off)[0];
+
+    if !plan.alias_checks.is_empty() {
+        let add_ptr_off = |body: &mut Body, base: Value, off: i32| -> Value {
+            let p = body.append_inst(
+                check_v,
+                InstData::Binary {
+                    op: BinaryOp::Iadd,
+                    args: [base, start_off],
+                },
+                &[Type::Ptr],
+            );
+            let p = body.inst_results(p)[0];
+            if off == 0 {
+                return p;
+            }
+            let oc = body.append_inst(
+                check_v,
+                InstData::Iconst {
+                    ty: Type::Ptr,
+                    imm: (off as i64 as u64) as u128,
+                },
+                &[Type::Ptr],
+            );
+            let oc = body.inst_results(oc)[0];
+            let p2 = body.append_inst(
+                check_v,
+                InstData::Binary {
+                    op: BinaryOp::Iadd,
+                    args: [p, oc],
+                },
+                &[Type::Ptr],
+            );
+            body.inst_results(p2)[0]
+        };
+        let dst_lo = add_ptr_off(body, plan.dst_base, plan.dst_offset);
+        let zero_p = body.append_inst(check_v, InstData::Iconst { ty: Type::Ptr, imm: 0 }, &[Type::Ptr]);
+        let zero_p = body.inst_results(zero_p)[0];
+        for &(src_base, src_off) in &plan.alias_checks {
+            let src_lo = add_ptr_off(body, src_base, src_off);
+            let ge = body.append_inst(
+                check_v,
+                InstData::Icmp {
+                    cond: IntCC::Uge,
+                    args: [dst_lo, src_lo],
+                },
+                &[Type::I8],
+            );
+            let ge = body.inst_results(ge)[0];
+            let d1 = body.append_inst(
+                check_v,
+                InstData::Binary {
+                    op: BinaryOp::Isub,
+                    args: [dst_lo, src_lo],
+                },
+                &[Type::Ptr],
+            );
+            let d1 = body.inst_results(d1)[0];
+            let d2 = body.append_inst(
+                check_v,
+                InstData::Binary {
+                    op: BinaryOp::Isub,
+                    args: [src_lo, dst_lo],
+                },
+                &[Type::Ptr],
+            );
+            let d2 = body.inst_results(d2)[0];
+            let diff = body.append_inst(check_v, InstData::Select { args: [ge, d1, d2] }, &[Type::Ptr]);
+            let diff = body.inst_results(diff)[0];
+            let is_eq = body.append_inst(
+                check_v,
+                InstData::Icmp {
+                    cond: IntCC::Eq,
+                    args: [diff, zero_p],
+                },
+                &[Type::I8],
+            );
+            let is_eq = body.inst_results(is_eq)[0];
+            let is_far = body.append_inst(
+                check_v,
+                InstData::Icmp {
+                    cond: IntCC::Uge,
+                    args: [diff, vec_bytes],
+                },
+                &[Type::I8],
+            );
+            let is_far = body.inst_results(is_far)[0];
+            let ok = body.append_inst(
+                check_v,
+                InstData::Binary {
+                    op: BinaryOp::Bor,
+                    args: [is_eq, is_far],
+                },
+                &[Type::I8],
+            );
+            let ok = body.inst_results(ok)[0];
+            let comb = body.append_inst(
+                check_v,
+                InstData::Binary {
+                    op: BinaryOp::Band,
+                    args: [c_vec, ok],
+                },
+                &[Type::I8],
+            );
+            c_vec = body.inst_results(comb)[0];
+        }
+    }
+
+    let to_vpre = body.make_block_call(vpre, &[]);
+    let to_scalar_init = body.make_block_call(plan.header, &[guard_iv]);
+    body.append_inst(
+        check_v,
+        InstData::Brif {
+            cond: c_vec,
+            then_dest: to_vpre,
+            else_dest: to_scalar_init,
+        },
+        &[],
+    );
+
+    let mut hoist_splat_vals: Vec<Value> = Vec::new();
+    let mut hoist_const_bits: Vec<u128> = Vec::new();
+    collect_ew_hoists(&plan.tree, &mut hoist_splat_vals, &mut hoist_const_bits);
+    let mut splats: Vec<(Value, Value)> = Vec::with_capacity(hoist_splat_vals.len());
+    for sv in hoist_splat_vals {
+        let sp = body.append_inst(
+            vpre,
+            InstData::Splat {
+                lanes: plan.lanes,
+                arg: sv,
+            },
+            &[Type::V128],
+        );
+        splats.push((sv, body.inst_results(sp)[0]));
+    }
+    let mut consts: Vec<(u128, Value)> = Vec::with_capacity(hoist_const_bits.len());
+    for bits in hoist_const_bits {
+        let c = body.append_inst(vpre, InstData::Iconst { ty: Type::V128, imm: bits }, &[Type::V128]);
+        consts.push((bits, body.inst_results(c)[0]));
+    }
+    let step_b = body.append_inst(
+        vpre,
+        InstData::Iconst {
+            ty: Type::Ptr,
+            imm: step_bytes,
+        },
+        &[Type::Ptr],
+    );
+    let step_b = body.inst_results(step_b)[0];
+    let to_vloop = body.make_block_call(vloop, &[start_off]);
+    body.append_inst(vpre, InstData::Jump { dest: to_vloop }, &[]);
+
+    let v_off = body.append_block_param(vloop, Type::Ptr);
+    let mut loads_needed: Vec<(Value, i32, u32)> = Vec::new();
+    collect_ew_loads(&plan.tree, &mut loads_needed);
+    let mut base_ptrs: Vec<(Value, Value)> = Vec::new();
+    let mut get_base_ptr = |body: &mut Body, base: Value| -> Value {
+        if let Some(&(_, ptr)) = base_ptrs.iter().find(|&&(b, _)| b == base) {
+            return ptr;
+        }
+        let p = body.append_inst(
+            vloop,
+            InstData::Binary {
+                op: BinaryOp::Iadd,
+                args: [base, v_off],
+            },
+            &[Type::Ptr],
+        );
+        let p = body.inst_results(p)[0];
+        base_ptrs.push((base, p));
+        p
+    };
+
+    let dst_ptr = get_base_ptr(body, plan.dst_base);
+    let pairs = (plan.unroll_factor / 2).max(1);
+    for pair in 0..pairs {
+        let base_disp = (pair as i32) * 32;
+        let mut loaded0: Vec<(Value, i32, Value)> = Vec::with_capacity(loads_needed.len());
+        let mut loaded1: Vec<(Value, i32, Value)> = Vec::with_capacity(loads_needed.len());
+        for &(base, off, align) in &loads_needed {
+            let ptr = get_base_ptr(body, base);
+            let l0 = body.append_inst(
+                vloop,
+                InstData::Load {
+                    ty: Type::V128,
+                    flags: MemFlags::aligned(align),
+                    offset: off + base_disp,
+                    addr: ptr,
+                },
+                &[Type::V128],
+            );
+            loaded0.push((base, off, body.inst_results(l0)[0]));
+            let l1 = body.append_inst(
+                vloop,
+                InstData::Load {
+                    ty: Type::V128,
+                    flags: MemFlags::aligned(align),
+                    offset: off + base_disp + 16,
+                    addr: ptr,
+                },
+                &[Type::V128],
+            );
+            loaded1.push((base, off, body.inst_results(l1)[0]));
+        }
+        let res0 = emit_ew_node(body, vloop, plan.lanes, &loaded0, &splats, &consts, &plan.tree);
+        let res1 = emit_ew_node(body, vloop, plan.lanes, &loaded1, &splats, &consts, &plan.tree);
+        body.append_inst(
+            vloop,
+            InstData::Store {
+                flags: MemFlags::aligned(plan.dst_align),
+                offset: plan.dst_offset + base_disp,
+                args: [res0, dst_ptr],
+            },
+            &[],
+        );
+        body.append_inst(
+            vloop,
+            InstData::Store {
+                flags: MemFlags::aligned(plan.dst_align),
+                offset: plan.dst_offset + base_disp + 16,
+                args: [res1, dst_ptr],
+            },
+            &[],
+        );
+    }
+
+    let v_off_next = body.append_inst(
+        vloop,
+        InstData::Binary {
+            op: BinaryOp::Iadd,
+            args: [v_off, step_b],
+        },
+        &[Type::Ptr],
+    );
+    let v_off_next = body.inst_results(v_off_next)[0];
+    let c_more = body.append_inst(
+        vloop,
+        InstData::Icmp {
+            cond: IntCC::Ult,
+            args: [v_off_next, end_off],
+        },
+        &[Type::I8],
+    );
+    let c_more = body.inst_results(c_more)[0];
+    let back = body.make_block_call(vloop, &[v_off_next]);
+    let to_vexit = body.make_block_call(vexit, &[]);
+    body.append_inst(
+        vloop,
+        InstData::Brif {
+            cond: c_more,
+            then_dest: back,
+            else_dest: to_vexit,
+        },
+        &[],
+    );
+
+    let c_tail = body.append_inst(
+        vexit,
+        InstData::Icmp {
+            cond: IntCC::Ult,
+            args: [vec_end, plan.limit],
+        },
+        &[Type::I8],
+    );
+    let c_tail = body.inst_results(c_tail)[0];
+    let to_scalar_tail = body.make_block_call(plan.header, &[vec_end]);
+    let to_done = body.make_block_call(exit_block, &exit_args);
+    body.append_inst(
+        vexit,
+        InstData::Brif {
+            cond: c_tail,
+            then_dest: to_scalar_tail,
+            else_dest: to_done,
+        },
+        &[],
+    );
+
+    let at = body.layout.iter().position(|&b| b == plan.header).expect("header in layout");
+    body.layout.splice(at..at, [guard, check_v, vpre, vloop, vexit]);
+    body.block_calls[plan.entry_call.index()].block = guard;
+}
+
+fn vectorize_elementwise_loops(body: &mut Body, noalias: &[Option<u32>]) -> bool {
+    use nanorust_ir::IntCC;
+    let cfg = crate::cfg::borrow_cfg(body);
+    let mut defined_in: Vec<u32> = vec![u32::MAX; body.values.len()];
+    for &block in &body.layout {
+        for &param in &body.blocks[block.index()].params {
+            defined_in[param.index()] = block.0;
+        }
+        for &inst in &body.blocks[block.index()].insts {
+            for &v in body.inst_results(inst) {
+                defined_in[v.index()] = block.0;
+            }
+        }
+    }
+
+    let mut plans: Vec<EwLoopPlan> = Vec::new();
+    let mut touched = vec![false; body.blocks.len()];
+    for &header in &cfg.rpo {
+        if plans.len() >= VEC_LOOPS_MAX || touched[header.index()] {
+            break;
+        }
+        if body.blocks[header.index()].catch || body.blocks[header.index()].cold {
+            continue;
+        }
+        let hdr_params = &body.blocks[header.index()].params;
+        if hdr_params.len() != 1 {
+            continue;
+        }
+        let preds = cfg.preds(header);
+        if preds.len() != 2 {
+            continue;
+        }
+        let (pre, latch) = if cfg.dominates(header, preds[0]) && !cfg.dominates(header, preds[1]) {
+            (preds[1], preds[0])
+        } else if cfg.dominates(header, preds[1]) && !cfg.dominates(header, preds[0]) {
+            (preds[0], preds[1])
+        } else {
+            continue;
+        };
+        if pre == header || pre == latch {
+            continue;
+        }
+        let post_test = latch == header;
+        if !post_test && (cfg.preds(latch).len() != 1 || cfg.preds(latch)[0] != header) {
+            continue;
+        }
+        let Some(pre_term) = body.terminator(pre) else {
+            continue;
+        };
+        if matches!(body.insts[pre_term.index()], InstData::Invoke { .. }) {
+            continue;
+        }
+        let mut entry_call = None;
+        let mut entry_count = 0usize;
+        crate::cfg::for_each_successor(body, pre_term, |call| {
+            if body.block_call(call).block == header {
+                entry_call = Some(call);
+                entry_count += 1;
+            }
+        });
+        let (Some(entry_call), 1) = (entry_call, entry_count) else {
+            continue;
+        };
+        let Some(hdr_term) = body.terminator(header) else {
+            continue;
+        };
+        let InstData::Brif {
+            cond,
+            then_dest,
+            else_dest,
+        } = body.insts[hdr_term.index()]
+        else {
+            continue;
+        };
+        let (enter_on_true, exit_call, latch_dest) = if post_test {
+            if body.block_call(then_dest).block == header && body.block_call(else_dest).block != header {
+                (true, else_dest, then_dest)
+            } else if body.block_call(else_dest).block == header && body.block_call(then_dest).block != header {
+                (false, then_dest, else_dest)
+            } else {
+                continue;
+            }
+        } else {
+            let Some(latch_term) = body.terminator(latch) else {
+                continue;
+            };
+            let InstData::Jump { dest: back } = body.insts[latch_term.index()] else {
+                continue;
+            };
+            if body.block_call(back).block != header {
+                continue;
+            }
+            if body.block_call(then_dest).block == latch && body.block_call(else_dest).block != latch {
+                (true, else_dest, back)
+            } else if body.block_call(else_dest).block == latch && body.block_call(then_dest).block != latch {
+                (false, then_dest, back)
+            } else {
+                continue;
+            }
+        };
+        let exit_block = body.block_call(exit_call).block;
+        if exit_block == header || exit_block == latch {
+            continue;
+        }
+        let latch_args = body.block_call_args(latch_dest);
+        if latch_args.len() != 1 {
+            continue;
+        }
+        if body
+            .block_call_args(exit_call)
+            .iter()
+            .any(|&v| matches!(defined_in.get(body.resolve(v).index()).copied(), Some(b) if b == header.0 || b == latch.0))
+        {
+            continue;
+        }
+        if !post_test {
+            let hdr_insts = &body.blocks[header.index()].insts;
+            if !hdr_insts[..hdr_insts.len() - 1]
+                .iter()
+                .all(|&i| crate::util::is_pure(&body.insts[i.index()]))
+            {
+                continue;
+            }
+        }
+        let iv = hdr_params[0];
+        let iv_ty = body.value_type(iv);
+        if !matches!(iv_ty, Type::I32 | Type::I64) {
+            continue;
+        }
+        let iv_next = body.resolve(latch_args[0]);
+        let step_one = match def_data(body, iv_next) {
+            Some(InstData::Binary {
+                op: BinaryOp::Iadd,
+                args: [a, b],
+            }) => (a == iv && iconst_of(body, b) == Some(1)) || (b == iv && iconst_of(body, a) == Some(1)),
+            _ => false,
+        };
+        if !step_one {
+            continue;
+        }
+        let Some(InstData::Icmp { cond: cc, args }) = def_data(body, cond) else {
+            continue;
+        };
+        let enter_cc = if enter_on_true { cc } else { invert_vec_cc(cc) };
+        let cmp_target = if post_test { iv_next } else { iv };
+        let (limit, is_ne) = match enter_cc {
+            IntCC::Ult if body.resolve(args[0]) == cmp_target => (body.resolve(args[1]), false),
+            IntCC::Ugt if body.resolve(args[1]) == cmp_target => (body.resolve(args[0]), false),
+            IntCC::Ne if body.resolve(args[0]) == cmp_target => (body.resolve(args[1]), true),
+            IntCC::Ne if body.resolve(args[1]) == cmp_target => (body.resolve(args[0]), true),
+            _ => continue,
+        };
+        let limit_blk = defined_in.get(limit.index()).copied().unwrap_or(u32::MAX);
+        if limit_blk == header.0 || limit_blk == latch.0 {
+            continue;
+        }
+        if limit_blk != u32::MAX && !cfg.dominates(Block(limit_blk), header) {
+            continue;
+        }
+
+        let body_blk = if post_test { header } else { latch };
+        let body_insts = &body.blocks[body_blk.index()].insts;
+        if body_insts.len() < 4 || body_insts.len() > 64 {
+            continue;
+        }
+        let mut store_info: Option<(Value, Value, i32, u32)> = None;
+        let mut ok = true;
+        for &inst in &body_insts[..body_insts.len() - 1] {
+            let data = body.insts[inst.index()];
+            match data {
+                InstData::Store { flags, offset, args } => {
+                    if flags.volatile || store_info.is_some() || offset.checked_add(16).is_none() {
+                        ok = false;
+                        break;
+                    }
+                    let sv = body.resolve(args[0]);
+                    let ty = body.value_type(sv);
+                    store_info = Some((sv, body.resolve(args[1]), offset, flags.align().min(ty.bytes())));
+                }
+                InstData::Load { flags, .. } => {
+                    if flags.volatile {
+                        ok = false;
+                        break;
+                    }
+                }
+                _ => {
+                    if !crate::util::is_pure(&data) {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if !ok {
+            continue;
+        }
+        let Some((store_val, store_addr, dst_offset, dst_align)) = store_info else {
+            continue;
+        };
+        let elem_ty = body.value_type(store_val);
+        let Some(lanes) = lanes_for_elem_ty(elem_ty) else {
+            continue;
+        };
+        let Some(VecAddr::Indexed { base: dst_base, .. }) =
+            match_vec_addr(body, &cfg, &defined_in, header, latch, store_addr, iv, iv_ty, 1, elem_ty.bytes())
+        else {
+            continue;
+        };
+
+        let mut escapes = false;
+        'esc: for &blk in &body.layout {
+            if blk == header || blk == latch {
+                continue;
+            }
+            for &inst in &body.blocks[blk.index()].insts {
+                for v in body.inst_args(inst) {
+                    let b = defined_in.get(body.resolve(v).index()).copied().unwrap_or(u32::MAX);
+                    if b == header.0 || b == latch.0 {
+                        escapes = true;
+                        break 'esc;
+                    }
+                }
+                crate::cfg::for_each_successor(body, inst, |call| {
+                    for &v in body.block_call_args(call) {
+                        let b = defined_in.get(body.resolve(v).index()).copied().unwrap_or(u32::MAX);
+                        if b == header.0 || b == latch.0 {
+                            escapes = true;
+                        }
+                    }
+                });
+                if escapes {
+                    break 'esc;
+                }
+            }
+        }
+        if escapes {
+            continue;
+        }
+
+        let mut nodes_left = 32usize;
+        let Some(tree) = match_ew_node(
+            body,
+            &cfg,
+            &defined_in,
+            header,
+            latch,
+            iv,
+            iv_ty,
+            lanes,
+            store_val,
+            0,
+            &mut nodes_left,
+        ) else {
+            continue;
+        };
+        let (n_loads, n_alu) = ew_node_stats(&tree);
+        if n_loads == 0 || n_alu == 0 {
+            continue;
+        }
+
+        let mut loads: Vec<(Value, i32, u32)> = Vec::new();
+        collect_ew_loads(&tree, &mut loads);
+        let dst_slp = slp_base_of(body, dst_base, i64::from(dst_offset));
+        let mut alias_checks: Vec<(Value, i32)> = Vec::new();
+        let mut alias_ok = true;
+        for &(src_base, src_off, _) in &loads {
+            if src_base == dst_base && src_off == dst_offset {
+                continue;
+            }
+            let disjoint = match (dst_slp, slp_base_of(body, src_base, i64::from(src_off))) {
+                (Some((db, _)), Some((sb, _))) => slp_bases_disjoint(body, noalias, db, sb),
+                _ => false,
+            };
+            if !disjoint {
+                if alias_checks.len() >= 4 {
+                    alias_ok = false;
+                    break;
+                }
+                alias_checks.push((src_base, src_off));
+            }
+        }
+        if !alias_ok {
+            continue;
+        }
+
+        touched[header.index()] = true;
+        touched[latch.index()] = true;
+        let can_uf4 = n_loads <= 3
+            && n_alu <= 4
+            && dst_offset.checked_add(48).is_some()
+            && loads.iter().all(|&(_, off, _)| off.checked_add(48).is_some());
+        let unroll_factor = if can_uf4 { 4 } else { 2 };
+        plans.push(EwLoopPlan {
+            header,
+            entry_call,
+            exit_call,
+            iv_ty,
+            limit,
+            is_ne,
+            post_test,
+            lanes,
+            dst_base,
+            dst_offset,
+            dst_align,
+            unroll_factor,
+            tree,
+            alias_checks,
+        });
+    }
+
+    drop(cfg);
+    if plans.is_empty() {
+        return false;
+    }
+    for plan in &plans {
+        apply_ew_vec_loop(body, plan);
+    }
+    true
 }

@@ -2569,6 +2569,14 @@ impl<'a> Lower<'a> {
             il.kind,
             BTreeIterKind::MapInto | BTreeIterKind::IntoKeys | BTreeIterKind::IntoValues | BTreeIterKind::SetInto
         );
+        if is_dying && self.alloc_import("__rust_dealloc").is_none() {
+            return Ok(None);
+        }
+        if matches!(il.kind, BTreeIterKind::MapRef | BTreeIterKind::MapMut | BTreeIterKind::MapInto)
+            && (self.world.tys.kind(item_ty) != K::Tuple || self.world.tys.args_of(item_ty).len() != 2)
+        {
+            return Ok(None);
+        }
         let len = self.b.load(Type::I64, MemFlags::aligned(8), iter_ptr, il.length_off as i32);
         let zero64 = self.b.iconst(Type::I64, 0);
         let one64 = self.b.iconst(Type::I64, 1);
@@ -3008,6 +3016,9 @@ impl<'a> Lower<'a> {
     }
 
     fn emit_btree_into_iter_drop(&mut self, iter_ptr: Value, il: &BTreeIterLayout, state: &mut super::stdlib::DropState) -> R<bool> {
+        if self.alloc_import("__rust_dealloc").is_none() {
+            return Ok(false);
+        }
         let zero64 = self.b.iconst(Type::I64, 0);
         let one64 = self.b.iconst(Type::I64, 1);
         let need_dk = self.needs_drop(il.bt.k_ty)?;
@@ -3677,6 +3688,9 @@ impl<'a> Lower<'a> {
                     "or_insert"
                         if values.len() == 2 && self.world.tys.kind(ret_ty) == K::RefMut && self.world.tys.inner(ret_ty) == bt.v_ty =>
                     {
+                        if self.alloc_import("__rust_alloc").is_none() || !self.btree_can_cmp_key(bt.k_ty, bt.k_ty)? {
+                            return Ok(None);
+                        }
                         let def_place = self.spill(values[1].0, bt.v_ty)?;
                         let Some(is_occ) = self.variant_test(entry_place, recv_ty, el.occ_v)? else {
                             return Ok(None);
@@ -3722,6 +3736,9 @@ impl<'a> Lower<'a> {
                     "or_default"
                         if values.len() == 1 && self.world.tys.kind(ret_ty) == K::RefMut && self.world.tys.inner(ret_ty) == bt.v_ty =>
                     {
+                        if self.alloc_import("__rust_alloc").is_none() || !self.btree_can_cmp_key(bt.k_ty, bt.k_ty)? {
+                            return Ok(None);
+                        }
                         if let Some(default_trait) = self.world.path_def("core::default::Default")
                             && let Some(default_def) = self.world.trait_method(default_trait, "default")
                         {
@@ -3765,6 +3782,9 @@ impl<'a> Lower<'a> {
                     "or_insert_with" | "or_insert_with_key"
                         if values.len() == 2 && self.world.tys.kind(ret_ty) == K::RefMut && self.world.tys.inner(ret_ty) == bt.v_ty =>
                     {
+                        if self.alloc_import("__rust_alloc").is_none() || !self.btree_can_cmp_key(bt.k_ty, bt.k_ty)? {
+                            return Ok(None);
+                        }
                         let cb_ty = values[1].1;
                         let cb_place = self.spill(values[1].0, cb_ty)?;
                         let Some(is_occ) = self.variant_test(entry_place, recv_ty, el.occ_v)? else {
@@ -4225,7 +4245,10 @@ impl<'a> Lower<'a> {
                                 && self.world.tys.inner(iv_ty) == bt.v_ty
                                 && self.is_bitwise_copy(bt.k_ty)
                                 && self.is_bitwise_copy(bt.v_ty);
-                            if direct_kv || ref_kv {
+                            if (direct_kv || ref_kv)
+                                && self.alloc_import("__rust_alloc").is_some()
+                                && self.btree_can_cmp_key(bt.k_ty, bt.k_ty)?
+                            {
                                 let it_place = self.spill(it_val, it_ty)?;
                                 let it_addr = self.place_addr(it_place, it_ty, expr)?;
                                 let opt_item_ty = self.world.tys.adt(opt_def, &[item_ty]);
@@ -4460,7 +4483,10 @@ impl<'a> Lower<'a> {
                             let ref_k = self.world.tys.kind(item_ty) == K::Ref
                                 && self.world.tys.inner(item_ty) == bt.k_ty
                                 && self.is_bitwise_copy(bt.k_ty);
-                            if direct_k || ref_k {
+                            if (direct_k || ref_k)
+                                && self.alloc_import("__rust_alloc").is_some()
+                                && self.btree_can_cmp_key(bt.k_ty, bt.k_ty)?
+                            {
                                 let it_place = self.spill(it_val, it_ty)?;
                                 let it_addr = self.place_addr(it_place, it_ty, expr)?;
                                 let opt_item_ty = self.world.tys.adt(opt_def, &[item_ty]);
@@ -4606,7 +4632,10 @@ impl<'a> Lower<'a> {
                             let ref_k = self.world.tys.kind(item_ty) == K::Ref
                                 && self.world.tys.inner(item_ty) == bt.k_ty
                                 && self.is_bitwise_copy(bt.k_ty);
-                            if direct_k || ref_k {
+                            if (direct_k || ref_k)
+                                && self.alloc_import("__rust_alloc").is_some()
+                                && self.btree_can_cmp_key(bt.k_ty, bt.k_ty)?
+                            {
                                 let it_place = self.spill(it_val, it_ty)?;
                                 let it_addr = self.place_addr(it_place, it_ty, expr)?;
                                 let opt_item_ty = self.world.tys.adt(opt_def, &[item_ty]);

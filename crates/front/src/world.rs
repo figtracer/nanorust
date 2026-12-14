@@ -830,6 +830,27 @@ impl World {
         let kind = delta.kind[rel];
         let raw_a = delta.a[rel];
         let raw_b = delta.b[rel];
+        if kind == K::Dyn {
+            let interned = if raw_a >= delta.base_dyns {
+                let drel = (raw_a - delta.base_dyns) as usize;
+                let preds: Vec<crate::deps::DynPred> = delta.dyn_preds[drel]
+                    .iter()
+                    .map(|(pk, th, pargs, pty)| {
+                        let mpargs = pargs
+                            .iter()
+                            .map(|&t| self.translate_ty_from_delta_with_closures(delta, closures, t, memo))
+                            .collect();
+                        let mpty = pty.map(|t| self.translate_ty_from_delta_with_closures(delta, closures, t, memo));
+                        (*pk, *th, mpargs, mpty)
+                    })
+                    .collect();
+                self.intern_dyn(preds)
+            } else {
+                self.tys.intern(K::Dyn, raw_a, raw_b, &[])
+            };
+            memo[rel] = interned;
+            return interned;
+        }
         let new_a = match kind {
             K::Ref | K::RefMut | K::Ptr | K::PtrMut | K::Array | K::Slice | K::ArrayConst => {
                 self.translate_ty_from_delta_with_closures(delta, closures, Ty(raw_a), memo).0
@@ -844,34 +865,6 @@ impl World {
                 }
             }
             K::Adt | K::Alias | K::FnDef | K::Foreign => self.translate_def_from_delta(delta, raw_a),
-            K::Dyn => {
-                if raw_a >= delta.base_dyns {
-                    let drel = (raw_a - delta.base_dyns) as usize;
-                    let dhash = delta.dyn_hashes[drel];
-                    if let Some(&existing) = self.ext.dyn_index.get(&dhash) {
-                        existing
-                    } else {
-                        let preds: Vec<crate::deps::DynPred> = delta.dyn_preds[drel]
-                            .iter()
-                            .map(|(pk, th, pargs, pty)| {
-                                let mpargs = pargs
-                                    .iter()
-                                    .map(|&t| self.translate_ty_from_delta_with_closures(delta, closures, t, memo))
-                                    .collect();
-                                let mpty = pty.map(|t| self.translate_ty_from_delta_with_closures(delta, closures, t, memo));
-                                (*pk, *th, mpargs, mpty)
-                            })
-                            .collect();
-                        let id = self.ext.dyn_hashes.len() as u32;
-                        self.ext.dyn_hashes.push(dhash);
-                        self.ext.dyn_preds.push(preds);
-                        self.ext.dyn_index.insert(dhash, id);
-                        id
-                    }
-                } else {
-                    raw_a
-                }
-            }
             _ => raw_a,
         };
         let new_b = if kind == K::ArrayConst {

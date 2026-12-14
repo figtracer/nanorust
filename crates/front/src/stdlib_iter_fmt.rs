@@ -4594,9 +4594,16 @@ impl<'a> Lower<'a> {
                 return Ok(false);
             };
             let opt_elem_ty = self.world.tys.adt(opt_def, &[elem_ty]);
+            let elem_lay = self.lay(elem_ty)?;
+            if elem_lay.size > 0
+                && (self.alloc_import("__rust_alloc").is_none()
+                    || self.alloc_import("__rust_realloc").is_none()
+                    || self.alloc_import("__rust_dealloc").is_none())
+            {
+                return Ok(false);
+            }
             let drain_addr = self.ptr_add(addr, sp.drain_off);
             let replace_addr = self.ptr_add(addr, sp.replace_off);
-            let elem_lay = self.lay(elem_ty)?;
             if self.needs_drop(elem_ty)? {
                 let iter_addr = self.ptr_add(drain_addr, d.iter_off);
                 let cur_init = self.b.load(Type::Ptr, MemFlags::aligned(8), iter_addr, s_ptr_off as i32);

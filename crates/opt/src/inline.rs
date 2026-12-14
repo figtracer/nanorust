@@ -174,8 +174,13 @@ fn block_cost(body: &Body, block: Block) -> u32 {
         .fold(0u32, |total, inst| total.saturating_add(inst_cost(body, *inst)));
     if is_cold_block(body, block) {
         let insts = &body.blocks[block.index()].insts;
-        if insts.len() == 1 && matches!(body.insts[insts[0].index()], InstData::Trap | InstData::Unreachable) {
+        let term_trap = body
+            .terminator(block)
+            .is_some_and(|t| matches!(body.insts[t.index()], InstData::Trap | InstData::Unreachable));
+        if insts.len() == 1 && term_trap {
             0
+        } else if term_trap {
+            if raw <= 12 { 1 } else { (raw / 6).max(1) }
         } else if raw <= 6 {
             raw.min(INLINE_COLD_BLOCK_COST_MAX)
         } else if raw <= 18 {
@@ -386,6 +391,8 @@ fn analyze_site(callee: &Body, caller: &Body, args: &[Value]) -> SiteFold {
         work.push_back(entry);
         let mut cost: u32 = 0;
         let mut hot_insts: usize = 0;
+        let mut folded_hot: usize = 0;
+        let mut folded_cost: u32 = 0;
         let mut has_hot_call = false;
         let mut folded_branches: u32 = 0;
         let mut const_memops: u32 = 0;
@@ -421,6 +428,10 @@ fn analyze_site(callee: &Body, caller: &Body, args: &[Value]) -> SiteFold {
                             if let Some(ov) = out {
                                 vals_gen[r.index()] = epoch;
                                 vals[r.index()] = ov;
+                                if !cold {
+                                    folded_hot += 1;
+                                    folded_cost = folded_cost.saturating_add(inst_cost(callee, inst));
+                                }
                             }
                         }
                     }
@@ -434,6 +445,10 @@ fn analyze_site(callee: &Body, caller: &Body, args: &[Value]) -> SiteFold {
                                 if let Some(ov) = eval_binary_const(callee.value_type(a0), op, av, bv) {
                                     vals_gen[r.index()] = epoch;
                                     vals[r.index()] = ov;
+                                    if !cold {
+                                        folded_hot += 1;
+                                        folded_cost = folded_cost.saturating_add(inst_cost(callee, inst));
+                                    }
                                 }
                             } else if matches!(op, nanorust_ir::BinaryOp::Band | nanorust_ir::BinaryOp::Imul)
                                 && (v0 == Some(0) || v1 == Some(0))
@@ -467,6 +482,10 @@ fn analyze_site(callee: &Body, caller: &Body, args: &[Value]) -> SiteFold {
                                     vals[a0.index()],
                                     vals[a1.index()],
                                 ));
+                                if !cold {
+                                    folded_hot += 1;
+                                    folded_cost = folded_cost.saturating_add(inst_cost(callee, inst));
+                                }
                             } else {
                                 let b0 = if base_gen[a0.index()] == epoch { base[a0.index()] } else { a0 };
                                 let b1 = if base_gen[a1.index()] == epoch { base[a1.index()] } else { a1 };
@@ -553,6 +572,10 @@ fn analyze_site(callee: &Body, caller: &Body, args: &[Value]) -> SiteFold {
                 InstData::Brif { then_dest, else_dest, .. } => match term_val {
                     Some(imm) => {
                         folded_branches = folded_branches.saturating_add(1);
+                        if !cold {
+                            folded_hot += 1;
+                            folded_cost = folded_cost.saturating_add(inst_cost(callee, term));
+                        }
                         push(if imm != 0 { then_dest } else { else_dest });
                     }
                     None => {
@@ -589,8 +612,8 @@ fn analyze_site(callee: &Body, caller: &Body, args: &[Value]) -> SiteFold {
             }
         }
         SiteFold {
-            cost,
-            hot_insts,
+            cost: cost.saturating_sub(folded_cost),
+            hot_insts: hot_insts.saturating_sub(folded_hot),
             has_hot_call,
             folded_branches,
             const_memops,
@@ -2581,7 +2604,8 @@ fn inline_into(
                     None
                 };
                 let const_folded_tiny = !callee_is_loop && eff_if_const.is_some_and(|eff| eff <= 8);
-                let const_folded_callee = !profile.is_size() && eff_if_const.is_some_and(|eff| eff <= INLINE_BIG_CALLER_HOT_MAX);
+                let const_folded_callee = !profile.is_size()
+                    && eff_if_const.is_some_and(|eff| eff <= INLINE_BIG_CALLER_HOT_MAX || (has_slot_arg_here && eff <= 64));
                 let tiny_feature_leaf = is_tiny_feature_leaf(
                     module.func(callee),
                     callee_is_loop,
@@ -2638,8 +2662,9 @@ fn inline_into(
                 if loop_sizes.len() < need_len {
                     loop_sizes.resize(need_len, 0);
                 }
+                let added_loop_hot = eff_if_const.unwrap_or(added_hot);
                 let inherited_loop_size = if block_loop_size > 0 {
-                    block_loop_size.saturating_add(added_hot as u32)
+                    block_loop_size.saturating_add(added_loop_hot as u32)
                 } else {
                     0
                 };
@@ -3089,18 +3114,27 @@ fn should_inline(
                         return false;
                     }
                 }
+                let sroa_const_leaf = !callee_has_loop
+                    && !eff_has_hot_call
+                    && (has_slot_arg || has_sret_slot_arg)
+                    && const_args > 0
+                    && (const_folded_branches > 0 || eff_hot + 6 <= callee_hot)
+                    && callee_slots <= 64
+                    && sites <= 16;
                 if in_loop {
-                    let next_loop = caller_loop_size.saturating_add(callee_hot as u32);
-                    if !single && caller_loop_size > 180 && callee_hot > 32 && next_loop > 360 {
+                    let in_loop_hot = if const_args > 0 { eff_hot } else { callee_hot };
+                    let next_loop = caller_loop_size.saturating_add(in_loop_hot as u32);
+                    if !single && !sroa_const_leaf && caller_loop_size > 180 && in_loop_hot > 32 && next_loop > 360 {
                         return false;
                     }
-                    let (loop_limit, hot_limit) =
-                        if !callee_has_hot_call && (single || callee_function.inline == nanorust_ir::InlineHint::Hint) {
-                            (768, 64)
-                        } else {
-                            (480, 48)
-                        };
-                    if next_loop > loop_limit && callee_hot > hot_limit {
+                    let (loop_limit, hot_limit) = if sroa_const_leaf {
+                        (1_024, 96)
+                    } else if !callee_has_hot_call && (single || callee_function.inline == nanorust_ir::InlineHint::Hint) {
+                        (768, 64)
+                    } else {
+                        (480, 48)
+                    };
+                    if next_loop > loop_limit && in_loop_hot > hot_limit {
                         return false;
                     }
                 }
@@ -3268,7 +3302,9 @@ fn should_inline(
                 let extra = const_memops
                     .saturating_mul(24)
                     .saturating_add(const_folded_branches.saturating_mul(16));
-                let cap_bonus = if callee_function.inline == nanorust_ir::InlineHint::Hint {
+                let cap_bonus = if callee_function.inline == nanorust_ir::InlineHint::Hint
+                    || ((has_slot_arg || has_sret_slot_arg) && const_folded_branches > 0)
+                {
                     base_limit
                 } else {
                     base_limit / 2

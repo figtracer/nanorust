@@ -497,8 +497,49 @@ fn float_cc(op: &str) -> FloatCC {
     }
 }
 
+fn invalidate_stale_layout(world: &mut World, ty: Ty, depth: u8) -> bool {
+    if depth >= 8 {
+        return false;
+    }
+    let Some(id) = world.layout_id(ty) else {
+        return false;
+    };
+    let lay = std::rc::Rc::clone(&world.layouts[id as usize]);
+    if lay.size != 0 || world.tys.kind(ty) != K::Adt {
+        return false;
+    }
+    let def = world.tys.a(ty);
+    if world.ext.def_src.contains_key(&def) {
+        return false;
+    }
+    let mut stale = match world.kind(def) {
+        DefKind::Struct => !world.def_fields[def as usize].is_empty() && lay.offsets.is_empty(),
+        DefKind::Enum => !world.def_variants[def as usize].is_empty() && lay.variants.is_empty(),
+        _ => false,
+    };
+    if !stale && world.kind(def) == DefKind::Struct {
+        let args = world.tys.args_small(ty);
+        let fields = world.def_fields[def as usize].clone();
+        for f in fields {
+            let fty = world.subst_ty(f.ty, &args);
+            if fty != ty && invalidate_stale_layout(world, fty, depth + 1) {
+                stale = true;
+            }
+        }
+    }
+    if stale {
+        world.set_layout_id(ty, NONE);
+    }
+    stale
+}
+
+fn layout_fresh(world: &mut World, ty: Ty) -> R<u32> {
+    invalidate_stale_layout(world, ty, 0);
+    layout(world, ty)
+}
+
 pub fn abi_params(world: &mut World, ty: Ty, out: &mut Vec<AbiParam>) -> R<Pass> {
-    let id = layout(world, ty)?;
+    let id = layout_fresh(world, ty)?;
     let pass = pass_of(world, id);
     let lay = &world.layouts[id as usize];
     match (pass, lay.repr) {
@@ -528,7 +569,7 @@ pub fn fn_abi(world: &mut World, sig_ty: Ty) -> R<(Signature, Vec<Pass>, Pass)> 
     let (output, inputs) = parts.split_last().expect("output");
     let mut params = Vec::new();
     let mut returns = Vec::new();
-    let ret_id = layout(world, *output)?;
+    let ret_id = layout_fresh(world, *output)?;
     let ret_pass = pass_of(world, ret_id);
     if ret_pass == Pass::Indirect {
         params.push(AbiParam {
@@ -710,9 +751,82 @@ impl<'a> Lower<'a> {
     }
 
     fn needs_drop(&mut self, ty: Ty) -> R<bool> {
+        self.needs_drop_depth(ty, 0)
+    }
+
+    fn needs_drop_depth(&mut self, ty: Ty, depth: u8) -> R<bool> {
+        if depth >= 16 {
+            return Ok(false);
+        }
         match self.world.needs_drop(ty) {
-            Some(found) => Ok(found),
+            Some(true) => Ok(true),
+            Some(false) => self.needs_drop_structural(ty, depth),
             None => unsupported("type whose drop glue is unknown", NONE),
+        }
+    }
+
+    fn needs_drop_structural(&mut self, ty: Ty, depth: u8) -> R<bool> {
+        match self.world.tys.kind(ty) {
+            K::Array => {
+                if self.world.tys.b(ty) == 0 {
+                    return Ok(false);
+                }
+                let inner = self.world.tys.inner(ty);
+                self.needs_drop_depth(inner, depth + 1)
+            }
+            K::Tuple => {
+                let elems = self.world.tys.args_of(ty).to_vec();
+                for elem in elems {
+                    if self.needs_drop_depth(elem, depth + 1)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            K::Closure => {
+                let id = self.world.tys.a(ty) as usize;
+                let args = self.world.tys.args_of(ty).to_vec();
+                let captures = self.world.closures[id].captures.clone();
+                for cap in captures {
+                    if cap.mode == CaptureMode::ByValue {
+                        let fty = self.world.subst_ty(cap.ty, &args);
+                        if self.needs_drop_depth(fty, depth + 1)? {
+                            return Ok(true);
+                        }
+                    }
+                }
+                Ok(false)
+            }
+            K::Adt => {
+                let def = self.world.tys.a(ty);
+                let hash = self.world.def_hash.get(&def).copied();
+                if (hash.is_some() && hash == self.world.ext.lang.get("manually_drop").copied()) || self.world.kind(def) == DefKind::Union {
+                    return Ok(false);
+                }
+                if self.world.has_drop_impl(def) {
+                    return Ok(true);
+                }
+                if self.world.ext.def_src.contains_key(&def) && !self.world.load_adt(def) {
+                    return Ok(false);
+                }
+                let args = self.world.tys.args_of(ty).to_vec();
+                let mut fields = Vec::new();
+                if self.world.kind(def) == DefKind::Enum {
+                    for variant in self.world.def_variants[def as usize].clone() {
+                        fields.extend(self.world.def_fields[variant as usize].iter().map(|f| f.ty));
+                    }
+                } else {
+                    fields.extend(self.world.def_fields[def as usize].iter().map(|f| f.ty));
+                }
+                for raw in fields {
+                    let fty = self.world.subst_ty(raw, &args);
+                    if fty != ty && !self.world.tys.has_param(fty) && self.needs_drop_depth(fty, depth + 1)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            _ => Ok(false),
         }
     }
 
@@ -1441,7 +1555,7 @@ impl<'a> Lower<'a> {
 
     #[inline]
     fn lay(&mut self, ty: Ty) -> R<std::rc::Rc<Layout>> {
-        let id = layout(self.world, ty)?;
+        let id = layout_fresh(self.world, ty)?;
         Ok(std::rc::Rc::clone(&self.world.layouts[id as usize]))
     }
 
@@ -1486,6 +1600,9 @@ impl<'a> Lower<'a> {
                 for &arg in &self.src.children(node)[1..] {
                     self.mark_taken(arg);
                 }
+            }
+            if (self.t.adj(node).overloaded & 1) != 0 {
+                self.mark_taken(node);
             }
             let taken_operand = match kind {
                 N::ExprRef => Some(self.src.children(node)[0]),
@@ -2433,7 +2550,11 @@ impl<'a> Lower<'a> {
                     let target_ref = self.world.tys.reference(target, mutable);
                     let args = self.world.tys.tuple(&[cur_ty]);
                     let abi = self.abi_for(method, args, expr)?;
-                    self.call_args(&abi, &[(V::Scalar(addr), self_ref)], target_ref)?
+                    let self_val = match place {
+                        Place::Mem(_, Some(meta)) => V::Pair(addr, meta),
+                        _ => V::Scalar(addr),
+                    };
+                    self.call_args(&abi, &[(self_val, self_ref)], target_ref)?
                 };
                 if self.dead() {
                     return Ok(V::Zst);
@@ -2579,7 +2700,11 @@ impl<'a> Lower<'a> {
                     let target_ref = self.world.tys.reference(pointee, mutable);
                     let args = self.world.tys.tuple(&[ty]);
                     let abi = self.abi_for(method, args, expr)?;
-                    self.call_args(&abi, &[(V::Scalar(addr), self_ref)], target_ref)?
+                    let self_val = match place {
+                        Place::Mem(_, Some(meta)) => V::Pair(addr, meta),
+                        _ => V::Scalar(addr),
+                    };
+                    self.call_args(&abi, &[(self_val, self_ref)], target_ref)?
                 }
             } else {
                 self.read(place, ty)?
@@ -5749,7 +5874,7 @@ impl<'a> Lower<'a> {
         if self.dead() {
             return Ok(V::Zst);
         }
-        if matches!(self.t.adj(inner).coerce, Coerce::UnsizeDyn(_)) {
+        if matches!(self.t.adj(inner).coerce, Coerce::Unsize | Coerce::UnsizeDyn(_) | Coerce::MutToConst) {
             return Ok(value);
         }
         let from = if self.t.adj(inner).coerce == Coerce::RefToPtr {

@@ -8893,6 +8893,7 @@ impl<'a> Lower<'a> {
                         && self.world.tys.kind(bor_ftys[0]).is_ref()
                         && self.world.tys.inner(bor_ftys[0]) == Tys::STR
                         && own_ftys.len() == 1
+                        && self.alloc_import("__rust_alloc").is_some()
                         && let Some((ptr_off, _, len_off, _)) = self.vec_field_offsets(ret_ty)?
                     {
                         let paddr = self.scalar(rval, rty)?;
@@ -14326,7 +14327,7 @@ impl<'a> Lower<'a> {
         }
         if (lty != lhs.1 || rty != rhs.1)
             && li == ri
-            && !matches!(self.world.tys.kind(li), K::Str | K::Slice | K::Dyn)
+            && matches!(self.lay(lty)?.repr, Repr::Scalar(_))
             && let Some(eq_trait) = self.world.lang_def("eq")
             && let Some(eq_def) = self.world.trait_method(eq_trait, "eq")
         {
@@ -14348,7 +14349,7 @@ impl<'a> Lower<'a> {
         let k = self.world.tys.kind(ty);
         if k.is_ref() {
             let inner = self.world.tys.inner(ty);
-            if !matches!(self.world.tys.kind(inner), K::Str | K::Slice | K::Dyn) {
+            if matches!(self.lay(ty)?.repr, Repr::Scalar(_)) {
                 let lv = self.read(lp, ty)?;
                 let rv = self.read(rp, ty)?;
                 let lptr = self.scalar(lv, ty)?;
@@ -15454,7 +15455,14 @@ impl<'a> Lower<'a> {
                                 self.world.prelude_def("String", true).map(|d| self.world.tys.adt(d, &[]))
                             } else if self.world.tys.kind(b_inner) == K::Slice {
                                 let se = self.world.tys.inner(b_inner);
-                                self.world.prelude_def("Vec", true).map(|d| self.world.tys.adt(d, &[se]))
+                                self.world.prelude_def("Vec", true).map(|d| {
+                                    if let Some(glob) = self.world.path_def("alloc::alloc::Global") {
+                                        let gty = self.world.tys.adt(glob, &[]);
+                                        self.world.tys.adt(d, &[se, gty])
+                                    } else {
+                                        self.world.tys.adt(d, &[se])
+                                    }
+                                })
                             } else {
                                 own_ftys.first().copied()
                             }

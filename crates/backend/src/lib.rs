@@ -652,7 +652,12 @@ impl X86Generator {
             symbol: module.func(func).name.clone(),
             what: error.what,
         })?;
-        slab.push_x86_owned(symbol, opt.default_function_align(Target::X86_64Linux), compiled)
+        let align = if opt.is_size() {
+            opt.default_function_align(Target::X86_64Linux)
+        } else {
+            compiled.align.max(opt.default_function_align(Target::X86_64Linux))
+        };
+        slab.push_x86_owned(symbol, align, compiled)
     }
 
     #[inline]
@@ -713,9 +718,14 @@ impl X86Generator {
             nanorust_x86_64::RelocTarget::Symbol(symbol) => CodeTarget::Symbol(symbol),
             nanorust_x86_64::RelocTarget::Extern(name) => CodeTarget::Extern(name.to_string()),
         });
+        let align = if opt.is_size() {
+            opt.default_function_align(Target::X86_64Linux)
+        } else {
+            compiled.align.max(opt.default_function_align(Target::X86_64Linux))
+        };
         Ok(CompiledFunction {
             code: compiled.code,
-            align: opt.default_function_align(Target::X86_64Linux),
+            align,
             relocs,
             cfi: compiled.cfi,
             call_sites: compiled.call_sites,

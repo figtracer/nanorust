@@ -489,7 +489,7 @@ fn build_crate_with_deps_impl(
             .map_err(|_| Error::Unsupported("export record", u32::MAX))?;
         let mut layout_recs = Vec::new();
         for (idx, rec) in world.ext.recs.iter().enumerate() {
-            if rec.rows(nanorust_export::S::LayTy) > 0 {
+            if rec_has_valid_layouts(rec) {
                 layout_recs.push(idx as u16);
             }
         }
@@ -1927,6 +1927,7 @@ fn build_crate_with_deps_impl(
         }
     }
     canonicalize_module(&mut module);
+    crate::collect::materialize_pub_reexports(&mut world, &items, local_defs_end);
     timings.verify_ns = tv_end.elapsed().as_nanos() as u64;
 
     Ok((
@@ -3130,6 +3131,8 @@ pub fn emit_nrx_record(program: &mut ColdProgram, crate_name: &str) -> Vec<u8> {
 }
 
 pub fn emit_nrx_record_into(program: &mut ColdProgram, crate_name: &str, out: &mut Vec<u8>) {
+    let local_defs_end = program.world.def_kind.len() as u32;
+    crate::collect::materialize_pub_reexports(&mut program.world, &program.items, local_defs_end);
     let stable_crate_id = fnv1a_64(crate_name.as_bytes());
     let mut builder = ExportBuilder::new();
     let world = &mut program.world;
@@ -3356,8 +3359,20 @@ pub fn emit_nrx_record_into(program: &mut ColdProgram, crate_name: &str, out: &m
         } else {
             crate_name
         };
+        let segment = if is_foreign {
+            world
+                .ext
+                .def_src
+                .get(&def_u32)
+                .map(|&(r, rrow)| world.ext.recs[r as usize].def_segment(rrow))
+                .unwrap_or(name)
+        } else if def == 0 {
+            ""
+        } else {
+            world.name(def_u32)
+        };
         let flags = if is_foreign { schema::DEF_FOREIGN } else { schema::DEF_PUBLIC };
-        let row = builder.def(hash, &path, name, kind, krate, flags);
+        let row = builder.def(hash, segment, name, kind, krate, flags);
         def_map[def] = row;
     }
 
@@ -3367,7 +3382,7 @@ pub fn emit_nrx_record_into(program: &mut ColdProgram, crate_name: &str, out: &m
             continue;
         }
         let parent = world.def_parent[def];
-        let parent_row = if parent != NONE && (parent as usize) < total_defs {
+        let parent_row = if parent != NONE && (parent as usize) < total_defs && parent as usize != def {
             def_map[parent as usize]
         } else {
             NONE
@@ -3391,20 +3406,27 @@ pub fn emit_nrx_record_into(program: &mut ColdProgram, crate_name: &str, out: &m
         }
         let param_count = world.def_params[def];
         if param_count > 0 {
-            let parent = world.def_parent[def];
-            let gen_parent = if parent != NONE && (parent as usize) < total_defs {
-                def_map[parent as usize]
-            } else {
-                NONE
-            };
             let gen_row = builder.rows(ExportSection::GenParent);
-            builder.push_u32(ExportSection::GenParent, gen_parent);
-            builder.push_u8(ExportSection::GenFlags, 0);
+            builder.push_u32(ExportSection::GenParent, NONE);
+            builder.push_u8(ExportSection::GenFlags, u8::from(world.kind(def_u32) == DefKind::Trait));
             builder.open(ExportSection::GenParamStart);
+            let pnames = program.items.params.get(&def_u32);
             for pi in 0..param_count {
-                let pname = builder.str(&format!("T{pi}"));
+                let raw_name = pnames
+                    .and_then(|v| v.get(pi as usize))
+                    .map(|&s| world.syms.str(s))
+                    .filter(|s| !s.is_empty());
+                let pkind = if raw_name.is_some_and(|s| s.starts_with('\'')) {
+                    schema::PARAM_LIFETIME
+                } else {
+                    schema::PARAM_TYPE
+                };
+                let pname = match raw_name {
+                    Some(s) => builder.str(s),
+                    None => builder.str(&format!("T{pi}")),
+                };
                 builder.push_u32(ExportSection::ParamName, pname);
-                builder.push_u8(ExportSection::ParamKind, schema::PARAM_TYPE);
+                builder.push_u8(ExportSection::ParamKind, pkind);
                 builder.push_u32(ExportSection::ParamIndex, pi);
                 builder.push_u32(ExportSection::ParamDef, NONE);
                 builder.push_u32(ExportSection::ParamDefault, NONE);
@@ -3600,7 +3622,12 @@ pub fn emit_nrx_record_into(program: &mut ColdProgram, crate_name: &str, out: &m
     let mut child_rows: Vec<(u32, String, u32, u8)> = Vec::new();
     let mut combined_children: BTreeMap<(u32, String, u32), u8> = BTreeMap::new();
     for (&(mod_def, name_sym), &target_def) in world.types_ns.iter() {
-        if (mod_def as usize) < total_defs && (target_def as usize) < total_defs && !world.ext.def_src.contains_key(&mod_def) {
+        if (mod_def as usize) < total_defs
+            && (target_def as usize) < total_defs
+            && !world.ext.def_src.contains_key(&mod_def)
+            && def_map[mod_def as usize] != NONE
+            && def_map[target_def as usize] != NONE
+        {
             let key = (
                 def_map[mod_def as usize],
                 world.syms.str(name_sym).to_string(),
@@ -3610,7 +3637,12 @@ pub fn emit_nrx_record_into(program: &mut ColdProgram, crate_name: &str, out: &m
         }
     }
     for (&(mod_def, name_sym), &target_def) in world.values_ns.iter() {
-        if (mod_def as usize) < total_defs && (target_def as usize) < total_defs && !world.ext.def_src.contains_key(&mod_def) {
+        if (mod_def as usize) < total_defs
+            && (target_def as usize) < total_defs
+            && !world.ext.def_src.contains_key(&mod_def)
+            && def_map[mod_def as usize] != NONE
+            && def_map[target_def as usize] != NONE
+        {
             let key = (
                 def_map[mod_def as usize],
                 world.syms.str(name_sym).to_string(),
@@ -4625,6 +4657,25 @@ fn eval_ir_const_fn(module: &Module, func: FuncId, ret_pass: crate::world::Pass,
     }
 }
 
+fn rec_has_valid_layouts(rec: &nanorust_export::Record<'_>) -> bool {
+    let n = rec.rows(ExportSection::LayTy);
+    if n == 0 {
+        return false;
+    }
+    for row in 0..n {
+        let repr = rec.u8(ExportSection::LayRepr, row) & 0x7f;
+        let size = rec.u64(ExportSection::LaySize, row);
+        let align_pow = rec.u8(ExportSection::LayAlign, row);
+        if repr == schema::REPR_MEMORY && size > 0 {
+            return false;
+        }
+        if matches!(repr, schema::REPR_SCALAR | schema::REPR_SCALAR_PAIR) && align_pow >= 8 {
+            return false;
+        }
+    }
+    true
+}
+
 fn fnv1a_64(bytes: &[u8]) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325u64;
     for &b in bytes {
@@ -4635,15 +4686,14 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
 }
 
 fn stable_def_hash(crate_name: &str, path: &str, kind: u8, def: u32) -> u128 {
+    let stable_crate_id = fnv1a_64(crate_name.as_bytes());
     let mut lo = 0xcbf2_9ce4_8422_2325u64;
-    let mut hi = 0x9e37_79b9_7f4a_7c15u64;
-    for &b in crate_name.as_bytes().iter().chain(b"::").chain(path.as_bytes()) {
+    for &b in path.as_bytes() {
         lo = (lo ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3);
-        hi = (hi ^ (b as u64).wrapping_add(0x517c_c1b7)).wrapping_mul(0x0100_0000_01b3);
     }
     lo = (lo ^ kind as u64).wrapping_mul(0x0000_0100_0000_01b3);
-    hi = (hi ^ def as u64).wrapping_mul(0x0100_0000_01b3);
-    ((hi as u128) << 64) | (lo as u128)
+    lo = (lo ^ def as u64).wrapping_mul(0x0000_0100_0000_01b3);
+    ((stable_crate_id as u128) << 64) | (lo as u128)
 }
 
 fn map_export_def_kind(kind: DefKind) -> schema::DefKind {

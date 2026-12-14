@@ -687,6 +687,7 @@ pub struct Lower<'a> {
     pub outgoing_bytes: u32,
     pub outgoing_align: u32,
     pub has_landing_pads: bool,
+    pub has_volatile: bool,
     pub stack_addr_escapes: bool,
     pub features: u64,
     pub(crate) fast: bool,
@@ -754,6 +755,7 @@ impl<'a> Lower<'a> {
             outgoing_bytes: 0,
             outgoing_align: 16,
             has_landing_pads: false,
+            has_volatile: false,
             stack_addr_escapes: false,
             features: function.target_features,
             fast,
@@ -2631,6 +2633,7 @@ impl<'a> Lower<'a> {
         self.s.catch_pads.sort_unstable();
         Ok(LoweredFunction {
             has_landing_pads: self.has_landing_pads,
+            has_volatile: self.has_volatile,
             catch_pads: std::mem::take(&mut self.s.catch_pads),
             func: std::mem::take(&mut self.s.func),
             symbols: std::mem::take(&mut self.s.symbols),
@@ -4643,6 +4646,7 @@ impl<'a> Lower<'a> {
 
 pub struct LoweredFunction {
     pub has_landing_pads: bool,
+    pub has_volatile: bool,
     pub catch_pads: Vec<u32>,
     pub func: MachFunction<MInst>,
     pub symbols: Vec<RelocTarget>,

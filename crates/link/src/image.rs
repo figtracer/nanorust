@@ -1871,11 +1871,18 @@ impl<'l, 'a> Image<'l, 'a> {
     fn place_members(&mut self) {
         let linker = self.linker;
         let icf = &self.icf;
+        let command_line = &self.command_line;
         crate::par::for_each_mut(&mut self.outputs, |_, out| {
-            if out.synthetic == Synthetic::None
-                && matches!(out.name, b".rodata" | b".data.rel.ro" | b".bss" | b".tbss")
-                && out.members.len() > 1
-            {
+            if out.synthetic != Synthetic::None || out.members.len() <= 1 {
+                return;
+            }
+            if out.name == b".text" {
+                out.members.sort_by_key(|&(obj, sec)| {
+                    let is_cmd = command_line.get(obj as usize).copied().unwrap_or(false);
+                    let name = linker.objects[obj as usize].section_name(sec);
+                    text_section_tier(is_cmd, name)
+                });
+            } else if matches!(out.name, b".rodata" | b".data.rel.ro" | b".bss" | b".tbss") {
                 out.members.sort_by(|&(obj_a, sec_a), &(obj_b, sec_b)| {
                     let align_a = icf.section_align(obj_a, sec_a, linker.objects[obj_a as usize].sections[sec_a as usize].align);
                     let align_b = icf.section_align(obj_b, sec_b, linker.objects[obj_b as usize].sections[sec_b as usize].align);
@@ -1886,16 +1893,29 @@ impl<'l, 'a> Image<'l, 'a> {
         let outputs = &self.outputs;
         let track_slots = !self.section_slots.is_empty();
         let plan_weights: Vec<u64> = outputs.iter().map(|out| out.members.len() as u64).collect();
-        let planned: Vec<(u64, Vec<u64>, Vec<u64>)> = crate::par::map_work_steal_lpt(&plan_weights, |out_index| {
+        let planned: Vec<(u64, u64, Vec<u64>, Vec<u64>)> = crate::par::map_work_steal_lpt(&plan_weights, |out_index| {
             let out = &outputs[out_index];
             if out.synthetic != Synthetic::None {
-                return (out.size, Vec::new(), Vec::new());
+                return (out.size, out.align, Vec::new(), Vec::new());
             }
+            let is_text = out.name == b".text";
             let mut cursor = 0u64;
+            let mut max_align = out.align;
             let mut starts = Vec::with_capacity(out.members.len());
             for &(object, section) in &out.members {
-                let header = linker.objects[object as usize].sections[section as usize];
-                let align = icf.section_align(object, section, header.align);
+                let obj = &linker.objects[object as usize];
+                let header = obj.sections[section as usize];
+                let mut align = icf.section_align(object, section, header.align);
+                if is_text && header.size >= 16 {
+                    let name = obj.section_name(section);
+                    if name.starts_with(b".text.") {
+                        let is_cmd = command_line.get(object as usize).copied().unwrap_or(false);
+                        if text_section_tier(is_cmd, name) <= 1 {
+                            align = align.max(32);
+                        }
+                    }
+                }
+                max_align = max_align.max(align);
                 cursor = align_up(cursor, align);
                 starts.push(cursor);
                 let step = if header.flags & elf::SHF_EXECINSTR != 0
@@ -1925,11 +1945,12 @@ impl<'l, 'a> Image<'l, 'a> {
             } else {
                 Vec::new()
             };
-            (cursor, starts, slots)
+            (cursor, max_align, starts, slots)
         });
-        for (out_index, (size, _, _)) in planned.iter().enumerate() {
+        for (out_index, (size, max_align, _, _)) in planned.iter().enumerate() {
             if self.outputs[out_index].synthetic == Synthetic::None {
                 self.outputs[out_index].size = *size;
+                self.outputs[out_index].align = self.outputs[out_index].align.max(*max_align);
             }
         }
         if track_slots {
@@ -1955,8 +1976,8 @@ impl<'l, 'a> Image<'l, 'a> {
                 let (out_u32, start, end) = scatter_chunks[ci];
                 let oi = out_u32 as usize;
                 let members = &outputs_ref[oi].members[start..end];
-                let starts = &planned[oi].1[start..end];
-                let slots = &planned[oi].2[start..end];
+                let starts = &planned[oi].2[start..end];
+                let slots = &planned[oi].3[start..end];
                 let addrs = addr_ptr as *const std::sync::atomic::AtomicU64;
                 let outs = out_ptr as *const AtomicU32;
                 for ((&(object, section), &addr), &slot) in members.iter().zip(starts.iter()).zip(slots.iter()) {
@@ -1991,7 +2012,7 @@ impl<'l, 'a> Image<'l, 'a> {
                 let (out_u32, start, end) = scatter_chunks[ci];
                 let oi = out_u32 as usize;
                 let members = &outputs_ref[oi].members[start..end];
-                let starts = &planned[oi].1[start..end];
+                let starts = &planned[oi].2[start..end];
                 let addrs = addr_ptr as *const std::sync::atomic::AtomicU64;
                 let outs = out_ptr as *const AtomicU32;
                 for (&(object, section), &addr) in members.iter().zip(starts.iter()) {
@@ -5748,6 +5769,106 @@ fn build_strtab_pool<'a>(
         raw
     };
     (pool_bytes, name_offsets, unit_bases)
+}
+
+#[inline]
+fn bytes_contains(hay: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || needle.len() > hay.len() {
+        return false;
+    }
+    let first = needle[0];
+    let last_start = hay.len() - needle.len();
+    let mut i = 0usize;
+    while i <= last_start {
+        if hay[i] == first && &hay[i..i + needle.len()] == needle {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+#[inline]
+fn is_cold_text_section(name: &[u8]) -> bool {
+    if name.starts_with(b".text.unlikely") || name.starts_with(b".text.cold") {
+        return true;
+    }
+    let Some(sym) = name.strip_prefix(b".text.") else {
+        return false;
+    };
+    if bytes_contains(sym, b"panic")
+        && (bytes_contains(sym, b"panicking")
+            || bytes_contains(sym, b"panic_fmt")
+            || bytes_contains(sym, b"panic_bounds")
+            || bytes_contains(sym, b"panic_str")
+            || bytes_contains(sym, b"panic_explicit")
+            || bytes_contains(sym, b"panic_nounwind")
+            || bytes_contains(sym, b"panic_cold")
+            || bytes_contains(sym, b"panic_const")
+            || bytes_contains(sym, b"panic_unwind")
+            || bytes_contains(sym, b"panic_count")
+            || bytes_contains(sym, b"panic_in_cleanup")
+            || bytes_contains(sym, b"begin_panic")
+            || bytes_contains(sym, b"rust_panic")
+            || bytes_contains(sym, b"handle_rt_panic")
+            || bytes_contains(sym, b"start_panic")
+            || bytes_contains(sym, b"drop_panic"))
+    {
+        return true;
+    }
+    if bytes_contains(sym, b"unwind")
+        || bytes_contains(sym, b"_Unwind_")
+        || bytes_contains(sym, b"eh_personality")
+        || bytes_contains(sym, b"backtrace")
+        || bytes_contains(sym, b"Backtrace")
+        || bytes_contains(sym, b"5gimli")
+    {
+        return true;
+    }
+    if bytes_contains(sym, b"fail")
+        && (bytes_contains(sym, b"assert_failed")
+            || bytes_contains(sym, b"assert_matches_failed")
+            || bytes_contains(sym, b"slice_index_")
+            || bytes_contains(sym, b"slice_start_index_")
+            || bytes_contains(sym, b"slice_end_index_")
+            || bytes_contains(sym, b"slice_error_fail")
+            || bytes_contains(sym, b"unwrap_failed")
+            || bytes_contains(sym, b"expect_failed"))
+    {
+        return true;
+    }
+    if bytes_contains(sym, b"capacity_overflow")
+        || bytes_contains(sym, b"handle_alloc_error")
+        || bytes_contains(sym, b"rust_oom")
+        || bytes_contains(sym, b"alloc_error_hook")
+        || bytes_contains(sym, b"expect_err")
+        || bytes_contains(sym, b"unwrap_err")
+    {
+        return true;
+    }
+    if bytes_contains(sym, b"3fmt")
+        && (bytes_contains(sym, b"3fmt5Debug")
+            || bytes_contains(sym, b"3fmt7Display")
+            || bytes_contains(sym, b"3fmt9Formatter")
+            || bytes_contains(sym, b"3fmt5Write")
+            || bytes_contains(sym, b"4core3fmt")
+            || bytes_contains(sym, b"default_write_fmt")
+            || bytes_contains(sym, b"FormatStringPayload"))
+    {
+        return true;
+    }
+    false
+}
+
+#[inline]
+fn text_section_tier(is_cmdline: bool, name: &[u8]) -> u8 {
+    if name.starts_with(b".text.hot") || name.starts_with(b".text.likely") {
+        return 0;
+    }
+    if is_cold_text_section(name) {
+        return 3;
+    }
+    if is_cmdline { 1 } else { 2 }
 }
 
 fn sort_fdes(fdes: &mut Vec<(u64, u64)>) {
