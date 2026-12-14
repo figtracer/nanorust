@@ -1454,6 +1454,7 @@ impl<'a> Lower<'a> {
                         };
                         match body.insts[prod.index()] {
                             InstData::Splat { arg, .. } => lower.const_of(arg) == Some(0),
+                            InstData::Iconst { ty: Type::V128, imm: 0 } => true,
                             _ => false,
                         }
                     };
@@ -1644,10 +1645,14 @@ impl<'a> Lower<'a> {
                                     lanes: nanorust_ir::Lanes::I8x16,
                                     arg,
                                 } => lower.const_of(arg).map(|c| (c as u8, prod)),
+                                InstData::Iconst { ty: Type::V128, imm } => {
+                                    let b = imm as u8;
+                                    (imm == u128::from_ne_bytes([b; 16])).then_some((b, prod))
+                                }
                                 _ => None,
                             }
                         };
-                        let match_stage_body = |args: [Value; 2], shift: u128, mask_byte: u8| -> Option<(Value, [IrInst; 4], Value)> {
+                        let match_stage_body = |args: [Value; 2], shift: u128, mask_byte: u8| -> Option<(Value, [IrInst; 4], [Value; 2])> {
                             for (a_side, b_side) in [(args[0], args[1]), (args[1], args[0])] {
                                 let Some(and_r) = can_absorb(&lower, a_side) else { continue };
                                 let InstData::Vector {
@@ -1709,38 +1714,41 @@ impl<'a> Lower<'a> {
                                 } else {
                                     continue;
                                 };
-                                if lower.resolve(mask_val_r) == lower.resolve(mask_val_l) {
-                                    return Some((src, [and_r, shr_inst, shl_inst, and_l], lower.resolve(mask_val_r)));
-                                }
+                                return Some((
+                                    src,
+                                    [and_r, shr_inst, shl_inst, and_l],
+                                    [lower.resolve(mask_val_r), lower.resolve(mask_val_l)],
+                                ));
                             }
                             None
                         };
-                        let match_mid_stage = |val: Value, shift: u128, mask_byte: u8| -> Option<(Value, IrInst, [IrInst; 4], Value)> {
-                            let rv = lower.resolve(val);
-                            if lower.use_counts[rv.index()] != 2 {
-                                return None;
-                            }
-                            let ValueDef::Result(or_inst, 0) = body.values[rv.index()].def else {
-                                return None;
+                        let match_mid_stage =
+                            |val: Value, shift: u128, mask_byte: u8| -> Option<(Value, IrInst, [IrInst; 4], [Value; 2])> {
+                                let rv = lower.resolve(val);
+                                if lower.use_counts[rv.index()] != 2 {
+                                    return None;
+                                }
+                                let ValueDef::Result(or_inst, 0) = body.values[rv.index()].def else {
+                                    return None;
+                                };
+                                if def_block[or_inst.index()] != bid
+                                    || pinned[or_inst.index()]
+                                    || lower.absorbed[or_inst.index()]
+                                    || lower.has_fused[or_inst.index()]
+                                {
+                                    return None;
+                                }
+                                let InstData::Vector {
+                                    op: nanorust_ir::VectorOp::Or,
+                                    args: oargs,
+                                    ..
+                                } = body.insts[or_inst.index()]
+                                else {
+                                    return None;
+                                };
+                                let (src, inner, mval) = match_stage_body(oargs, shift, mask_byte)?;
+                                Some((src, or_inst, inner, mval))
                             };
-                            if def_block[or_inst.index()] != bid
-                                || pinned[or_inst.index()]
-                                || lower.absorbed[or_inst.index()]
-                                || lower.has_fused[or_inst.index()]
-                            {
-                                return None;
-                            }
-                            let InstData::Vector {
-                                op: nanorust_ir::VectorOp::Or,
-                                args: oargs,
-                                ..
-                            } = body.insts[or_inst.index()]
-                            else {
-                                return None;
-                            };
-                            let (src, inner, mval) = match_stage_body(oargs, shift, mask_byte)?;
-                            Some((src, or_inst, inner, mval))
-                        };
                         if let Some((mid2, s3, m3)) = match_stage_body(vargs, 4, 0x0f)
                             && let Some((mid1, or2, s2, m2)) = match_mid_stage(mid2, 2, 0x33)
                             && let Some((root_src, or1, s1, m1)) = match_mid_stage(mid1, 1, 0x55)
@@ -1751,8 +1759,8 @@ impl<'a> Lower<'a> {
                             for dead in s3.into_iter().chain(s2).chain(s1) {
                                 lower.absorbed[dead.index()] = true;
                             }
-                            for mv in [m3, m2, m1] {
-                                lower.use_counts[mv.index()] = lower.use_counts[mv.index()].saturating_sub(2);
+                            for mv in m3.into_iter().chain(m2).chain(m1) {
+                                lower.use_counts[mv.index()] = lower.use_counts[mv.index()].saturating_sub(1);
                                 if lower.use_counts[mv.index()] == 0
                                     && let ValueDef::Result(mp, 0) = body.values[mv.index()].def
                                     && def_block[mp.index()] == bid

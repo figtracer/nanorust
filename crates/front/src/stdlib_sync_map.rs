@@ -1148,7 +1148,7 @@ impl<'a> Lower<'a> {
         Ok(Some(out))
     }
 
-    fn emit_panicking_flag(&mut self, expr: u32) -> R<Value> {
+    pub(super) fn emit_panicking_flag(&mut self, expr: u32) -> R<Value> {
         if self.in_unwind_cleanup {
             return Ok(self.b.iconst(Type::I8, 1));
         }
@@ -1709,6 +1709,61 @@ impl<'a> Lower<'a> {
             self.b.switch_to_block(done_bb);
             return Ok(true);
         }
+        if p == "std::sync::reentrant_lock::ReentrantLockGuard" {
+            let Some((lock_off, lock_ref_ty)) = self.field_offset_by_name(ty, "lock")? else {
+                return Ok(false);
+            };
+            if !self.world.tys.kind(lock_ref_ty).is_ref() {
+                return Ok(false);
+            }
+            let rlock_ty = self.world.tys.inner(lock_ref_ty);
+            let Some((mutex_off, mutex_ty)) = self.field_offset_by_name(rlock_ty, "mutex")? else {
+                return Ok(false);
+            };
+            let Some((owner_off, _)) = self.field_offset_by_name(rlock_ty, "owner")? else {
+                return Ok(false);
+            };
+            let Some((count_off, _)) = self.field_offset_by_name(rlock_ty, "lock_count")? else {
+                return Ok(false);
+            };
+            let Some((futex_off, _)) = self.field_offset_by_name(mutex_ty, "futex")? else {
+                return Ok(false);
+            };
+            let wake_methods = self.world.ext_methods(mutex_ty, "wake", true);
+            let Some(&(wake_def, _)) = wake_methods.first() else {
+                return Ok(false);
+            };
+            let wake_abi = self.abi_for(wake_def, Tys::UNIT, 0)?;
+            let lock_ptr = self.b.load(Type::Ptr, MemFlags::aligned(8), addr, lock_off as i32);
+            let cur_count = self.b.load(Type::I32, MemFlags::aligned(4), lock_ptr, count_off as i32);
+            let one32 = self.b.iconst(Type::I32, 1);
+            let next_count = self.b.binary(BinaryOp::Isub, cur_count, one32);
+            self.b.store(MemFlags::aligned(4), next_count, lock_ptr, count_off as i32);
+            let zero32 = self.b.iconst(Type::I32, 0);
+            let is_zero = self.b.icmp(IntCC::Eq, next_count, zero32);
+            let unlock_bb = self.b.create_block();
+            let wake_bb = self.b.create_block();
+            let done_bb = self.b.create_block();
+            self.b.brif(is_zero, unlock_bb, &[], done_bb, &[]);
+            self.b.switch_to_block(unlock_bb);
+            let owner_ptr = self.ptr_add(lock_ptr, owner_off);
+            let zero64 = self.b.iconst(Type::I64, 0);
+            self.b.atomic_store(AtomicOrdering::Relaxed, zero64, owner_ptr);
+            let mutex_ptr = self.ptr_add(lock_ptr, mutex_off);
+            let futex_ptr = self.ptr_add(mutex_ptr, futex_off);
+            let two32 = self.b.iconst(Type::I32, 2);
+            let old = self.b.atomic_rmw(RmwOp::Xchg, AtomicOrdering::Release, futex_ptr, zero32);
+            let contended = self.b.icmp(IntCC::Eq, old, two32);
+            self.b.brif(contended, wake_bb, &[], done_bb, &[]);
+            self.b.switch_to_block(wake_bb);
+            self.b.set_cold(wake_bb);
+            if wake_abi.sig.params.len() == 1 && wake_abi.sig.returns.is_empty() {
+                let _ = self.b.call(wake_abi.func, &[mutex_ptr], &[]);
+            }
+            self.b.jump(done_bb, &[]);
+            self.b.switch_to_block(done_bb);
+            return Ok(true);
+        }
         if p == "hashbrown::raw::RawTable" {
             let Some(rt) = self.raw_table_layout(ty)? else {
                 return Ok(false);
@@ -1874,6 +1929,23 @@ impl<'a> Lower<'a> {
 
     fn emit_build_hasher(&mut self, hb_addr: Value, s_ty: Ty, expr: u32) -> R<Option<(Value, Ty)>> {
         if self.world.tys.kind(s_ty) == K::Adt
+            && matches!(
+                self.world.path_small(self.world.tys.a(s_ty)).as_str(),
+                "std::hash::random::RandomState" | "std::collections::hash::map::RandomState"
+            )
+            && let Some((k0_off, _)) = self.field_offset_by_name(s_ty, "k0")?
+            && let Some((k1_off, _)) = self.field_offset_by_name(s_ty, "k1")?
+        {
+            let h_slot = self.slot(8, 8)?;
+            let k0 = self.b.load(Type::I64, MemFlags::aligned(8), hb_addr, k0_off as i32);
+            let k1 = self.b.load(Type::I64, MemFlags::aligned(8), hb_addr, k1_off as i32);
+            let basis = self.b.iconst(Type::I64, 0xcbf29ce484222325);
+            let s0 = self.b.binary(BinaryOp::Bxor, k0, k1);
+            let seed = self.b.binary(BinaryOp::Bxor, s0, basis);
+            self.b.store(MemFlags::aligned(8), seed, h_slot, 0);
+            return Ok(Some((h_slot, Ty(K::U64 as u32))));
+        }
+        if self.world.tys.kind(s_ty) == K::Adt
             && self.world.path_small(self.world.tys.a(s_ty)) == "core::hash::BuildHasherDefault"
             && !self.world.tys.args_of(s_ty).is_empty()
         {
@@ -1918,6 +1990,40 @@ impl<'a> Lower<'a> {
     }
 
     fn emit_hasher_write_bytes(&mut self, h_slot: Value, h_ty: Ty, ptr: Value, len: Value, expr: u32) -> R<bool> {
+        if h_ty == Ty(K::U64 as u32) {
+            let prime = self.b.iconst(Type::I64, 0x100000001b3);
+            let zero = self.b.iconst(Type::I64, 0);
+            let one = self.b.iconst(Type::I64, 1);
+            let idx_var = self.b.declare_var(Type::I64);
+            let h_var = self.b.declare_var(Type::I64);
+            let h0 = self.b.load(Type::I64, MemFlags::aligned(8), h_slot, 0);
+            self.b.def_var(idx_var, zero);
+            self.b.def_var(h_var, h0);
+            let hdr = self.b.create_block();
+            let body = self.b.create_block();
+            let done = self.b.create_block();
+            self.b.jump(hdr, &[]);
+            self.b.switch_to_block(hdr);
+            let idx = self.b.use_var(idx_var);
+            let more = self.b.icmp(IntCC::Ult, idx, len);
+            self.b.brif(more, body, &[], done, &[]);
+            self.b.switch_to_block(body);
+            let ip = self.b.cast(CastOp::Bitcast, Type::Ptr, idx);
+            let bp = self.b.binary(BinaryOp::Iadd, ptr, ip);
+            let b8 = self.b.load(Type::I8, MemFlags::aligned(1), bp, 0);
+            let b64 = self.b.cast(CastOp::Zext, Type::I64, b8);
+            let cur = self.b.use_var(h_var);
+            let x = self.b.binary(BinaryOp::Bxor, cur, b64);
+            let nh = self.b.binary(BinaryOp::Imul, x, prime);
+            self.b.def_var(h_var, nh);
+            let nidx = self.b.binary(BinaryOp::Iadd, idx, one);
+            self.b.def_var(idx_var, nidx);
+            self.b.jump(hdr, &[]);
+            self.b.switch_to_block(done);
+            let hf = self.b.use_var(h_var);
+            self.b.store(MemFlags::aligned(8), hf, h_slot, 0);
+            return Ok(true);
+        }
         let Some(hasher_trait) = self.world.path_def("core::hash::Hasher") else {
             return Ok(false);
         };
@@ -1934,6 +2040,27 @@ impl<'a> Lower<'a> {
     }
 
     fn emit_hasher_write_int(&mut self, h_slot: Value, h_ty: Ty, val: V, int_ty: Ty, expr: u32) -> R<bool> {
+        if h_ty == Ty(K::U64 as u32) {
+            let lay = self.lay(int_ty)?;
+            if lay.size <= 8 {
+                let raw = self.scalar(val, int_ty)?;
+                let v64 = if self.b.body.value_type(raw) == Type::I64 {
+                    raw
+                } else {
+                    self.b.cast(CastOp::Zext, Type::I64, raw)
+                };
+                let cur = self.b.load(Type::I64, MemFlags::aligned(8), h_slot, 0);
+                let x = self.b.binary(BinaryOp::Bxor, cur, v64);
+                let prime = self.b.iconst(Type::I64, 0x100000001b3);
+                let nh = self.b.binary(BinaryOp::Imul, x, prime);
+                self.b.store(MemFlags::aligned(8), nh, h_slot, 0);
+                return Ok(true);
+            }
+            let tmp = self.slot(lay.size.max(1), lay.align)?;
+            self.store(Place::Mem(tmp, None), val, int_ty)?;
+            let len = self.b.iconst(Type::I64, lay.size as u128);
+            return self.emit_hasher_write_bytes(h_slot, h_ty, tmp, len, expr);
+        }
         let method_name = match self.world.tys.kind(int_ty) {
             K::U8 => "write_u8",
             K::U16 => "write_u16",
@@ -2044,6 +2171,11 @@ impl<'a> Lower<'a> {
             }
             let sep = self.b.iconst(Type::I8, 0xff);
             return self.emit_hasher_write_int(h_slot, h_ty, V::Scalar(sep), Tys::U8, expr);
+        }
+        if ik == K::Adt && self.world.path_small(self.world.tys.a(inner)) == "std::thread::id::ThreadId" {
+            let p = self.scalar(val, ty)?;
+            let id = self.b.load(Type::I64, MemFlags::aligned(8), p, 0);
+            return self.emit_hasher_write_int(h_slot, h_ty, V::Scalar(id), Ty(K::U64 as u32), expr);
         }
         if ik == K::Adt && self.world.path_small(self.world.tys.a(inner)) == "core::mem::Discriminant" {
             let dlay = self.lay(inner)?;
@@ -2232,7 +2364,12 @@ impl<'a> Lower<'a> {
         if ik == K::Slice || ik == K::Array {
             return self.can_hash_inner_ty_depth(self.world.tys.inner(inner), h_ty, depth + 1);
         }
-        if ik == K::Adt && self.world.path_small(self.world.tys.a(inner)) == "core::mem::Discriminant" {
+        if ik == K::Adt
+            && matches!(
+                self.world.path_small(self.world.tys.a(inner)).as_str(),
+                "core::mem::Discriminant" | "std::thread::id::ThreadId"
+            )
+        {
             return Ok(true);
         }
         if ik == K::Adt && self.world.path_small(self.world.tys.a(inner)) == "alloc::borrow::Cow" {
@@ -2292,6 +2429,12 @@ impl<'a> Lower<'a> {
             return Ok(false);
         }
         let h_ty = if self.world.tys.kind(s_ty) == K::Adt
+            && matches!(
+                self.world.path_small(self.world.tys.a(s_ty)).as_str(),
+                "std::hash::random::RandomState" | "std::collections::hash::map::RandomState"
+            ) {
+            Ty(K::U64 as u32)
+        } else if self.world.tys.kind(s_ty) == K::Adt
             && self.world.path_small(self.world.tys.a(s_ty)) == "core::hash::BuildHasherDefault"
             && !self.world.tys.args_of(s_ty).is_empty()
         {
@@ -2329,6 +2472,17 @@ impl<'a> Lower<'a> {
         };
         if !self.emit_hash_value(q_val, q_ty, h_slot, h_ty, expr)? {
             return Ok(None);
+        }
+        if h_ty == Ty(K::U64 as u32) {
+            let h = self.b.load(Type::I64, MemFlags::aligned(8), h_slot, 0);
+            let s33 = self.b.iconst(Type::I64, 33);
+            let m = self.b.iconst(Type::I64, 0xff51afd7ed558ccd);
+            let r1 = self.b.binary(BinaryOp::Ushr, h, s33);
+            let x1 = self.b.binary(BinaryOp::Bxor, h, r1);
+            let p1 = self.b.binary(BinaryOp::Imul, x1, m);
+            let r2 = self.b.binary(BinaryOp::Ushr, p1, s33);
+            let out = self.b.binary(BinaryOp::Bxor, p1, r2);
+            return Ok(Some(out));
         }
         let Some(hasher_trait) = self.world.path_def("core::hash::Hasher") else {
             return Ok(None);
@@ -6340,6 +6494,122 @@ impl<'a> Lower<'a> {
                 }
             }
 
+            if values.len() == 3
+                && name == "wait_timeout"
+                && self.world.tys.kind(inner_ty) == K::Adt
+                && self.world.path_small(self.world.tys.a(inner_ty)) == "std::sync::poison::condvar::Condvar"
+                && self.world.tys.kind(ret_ty) == K::Adt
+                && self.world.prelude_def("Result", true) == Some(self.world.tys.a(ret_ty))
+                && self.world.tys.args_of(ret_ty).len() == 2
+            {
+                let guard_ty = values[1].1;
+                let dur_ty = values[2].1;
+                let ok_tup_ty = self.world.tys.arg(ret_ty, 0);
+                if self.world.tys.kind(ok_tup_ty) == K::Tuple
+                    && self.world.tys.args_of(ok_tup_ty).len() == 2
+                    && let Some((cv_in_off, cv_in_ty)) = self.field_offset_by_name(inner_ty, "inner")?
+                    && let Some((cv_f_off, _)) = self.field_offset_by_name(cv_in_ty, "futex")?
+                    && let Some((g_lock_off, g_lock_ref_ty)) = self.field_offset_by_name(guard_ty, "lock")?
+                    && self.world.tys.kind(g_lock_ref_ty).is_ref()
+                    && let Some(mx) = self.mutex_offsets(self.world.tys.inner(g_lock_ref_ty))?
+                    && let Some((secs_off, _)) = self.field_offset_by_name(dur_ty, "secs")?
+                    && let Some((nanos_off, _)) = self.field_offset_by_name(dur_ty, "nanos")?
+                {
+                    let wtr_ty = self.world.tys.arg(ok_tup_ty, 1);
+                    let cv_ptr = self.scalar(values[0].0, recv_ty)?;
+                    let cv_futex_ptr = self.ptr_add(cv_ptr, cv_in_off + cv_f_off);
+                    let g_place = self.spill(values[1].0, guard_ty)?;
+                    let g_addr = self.place_addr(g_place, guard_ty, expr)?;
+                    let d_place = self.spill(values[2].0, dur_ty)?;
+                    let d_addr = self.place_addr(d_place, dur_ty, expr)?;
+                    let secs = self.b.load(Type::I64, MemFlags::aligned(8), d_addr, secs_off as i32);
+                    let nanos32 = self.b.load(Type::I32, MemFlags::aligned(4), d_addr, nanos_off as i32);
+                    let nanos = self.b.cast(CastOp::Zext, Type::I64, nanos32);
+                    let ts_slot = self.slot(16, 8)?;
+                    self.b.store(MemFlags::aligned(8), secs, ts_slot, 0);
+                    self.b.store(MemFlags::aligned(8), nanos, ts_slot, 8);
+
+                    let mx_ptr = self.b.load(Type::Ptr, MemFlags::aligned(8), g_addr, g_lock_off as i32);
+                    let mx_in_ptr = self.ptr_add(mx_ptr, mx.inner_off);
+                    let mx_futex_ptr = self.ptr_add(mx_in_ptr, mx.futex_field_off);
+
+                    let fv = self.b.atomic_load(Type::I32, AtomicOrdering::Relaxed, cv_futex_ptr);
+                    let zero32 = self.b.iconst(Type::I32, 0);
+                    let one32 = self.b.iconst(Type::I32, 1);
+                    let two32 = self.b.iconst(Type::I32, 2);
+                    let null_p = self.b.iconst(Type::Ptr, 0);
+                    let old_mx = self.b.atomic_rmw(RmwOp::Xchg, AtomicOrdering::Release, mx_futex_ptr, zero32);
+                    let need_wake = self.b.icmp(IntCC::Eq, old_mx, two32);
+                    let wake_mx_bb = self.b.create_block();
+                    let sleep_bb = self.b.create_block();
+                    let relock_slow_bb = self.b.create_block();
+                    let relock_done_bb = self.b.create_block();
+                    self.b.brif(need_wake, wake_mx_bb, &[], sleep_bb, &[]);
+
+                    self.b.switch_to_block(wake_mx_bb);
+                    let _ = self.emit_futex_syscall(mx_futex_ptr, 129, one32, null_p);
+                    self.b.jump(sleep_bb, &[]);
+
+                    self.b.switch_to_block(sleep_bb);
+                    let rc = self.emit_futex_syscall(cv_futex_ptr, 128, fv, ts_slot);
+                    let neg_one = self.b.iconst(Type::I64, (-1i64) as u64 as u128);
+                    let timed_out_v = self.b.icmp(IntCC::Eq, rc, neg_one);
+                    let (_, ok_re) = self
+                        .b
+                        .atomic_cas(AtomicOrdering::Acquire, AtomicOrdering::Relaxed, mx_futex_ptr, zero32, one32);
+                    self.b.brif(ok_re, relock_done_bb, &[], relock_slow_bb, &[]);
+
+                    self.b.switch_to_block(relock_slow_bb);
+                    self.b.set_cold(relock_slow_bb);
+                    let mx_in_ref = self.world.tys.reference(mx.futex_ty, false);
+                    let _ = self.call_ext_method(mx.futex_ty, "lock_contended", &[(V::Scalar(mx_in_ptr), mx_in_ref)], Tys::UNIT, expr)?;
+                    if !self.dead() {
+                        self.b.jump(relock_done_bb, &[]);
+                    }
+
+                    self.b.switch_to_block(relock_done_bb);
+                    let p_ptr = self.ptr_add(mx_ptr, mx.poison_off);
+                    let poisoned = self.b.atomic_load(Type::I8, AtomicOrdering::Relaxed, p_ptr);
+                    let g_out = self.read(Place::Mem(g_addr, None), guard_ty)?;
+                    if self.world.tys.kind(wtr_ty) == K::Adt {
+                        self.world.load_adt(self.world.tys.a(wtr_ty));
+                    }
+                    let wtr_val = V::Scalar(timed_out_v);
+                    let ok_val = self.construct(ok_tup_ty, NONE, &[g_out, wtr_val])?;
+                    return self.wrap_lock_result(ok_val, ok_tup_ty, poisoned, ret_ty, expr);
+                }
+            }
+            if values.len() == 1
+                && name == "is_completed"
+                && ret_ty == Tys::BOOL
+                && self.world.tys.kind(inner_ty) == K::Adt
+                && self.world.path_small(self.world.tys.a(inner_ty)) == "std::sync::once::Once"
+                && let Some((once_in_rel, once_in_ty)) = self.field_offset_by_name(inner_ty, "inner")?
+                && let Some((sq_rel, _)) = self.field_offset_by_name(once_in_ty, "state_and_queued")?
+            {
+                let self_ptr = self.scalar(values[0].0, recv_ty)?;
+                let state_ptr = self.ptr_add(self_ptr, once_in_rel + sq_rel);
+                let st = self.b.atomic_load(Type::I32, AtomicOrdering::Acquire, state_ptr);
+                let zero32 = self.b.iconst(Type::I32, 0);
+                return Ok(Some(V::Scalar(self.b.icmp(IntCC::Eq, st, zero32))));
+            }
+            if values.len() == 1
+                && name == "id"
+                && self.world.tys.kind(inner_ty) == K::Adt
+                && matches!(
+                    self.world.path_small(self.world.tys.a(inner_ty)).as_str(),
+                    "std::thread::thread::Thread" | "std::thread::Thread"
+                )
+                && let Some((pin_off, pin_ty)) = self.field_offset_by_name(inner_ty, "inner")?
+                && let Some((arc_rel, arc_ty)) = self.field_offset_by_name(pin_ty, "pointer")?
+                && let Some((th_inner_ty, _, _, _, data_off, _, _, _)) = self.arc_layout(arc_ty)?
+                && let Some((id_off, _)) = self.field_offset_by_name(th_inner_ty, "id")?
+            {
+                let self_ptr = self.scalar(values[0].0, recv_ty)?;
+                let arc_ptr = self.b.load(Type::Ptr, MemFlags::aligned(8), self_ptr, (pin_off + arc_rel) as i32);
+                let id_val = self.b.load(Type::I64, MemFlags::aligned(8), arc_ptr, (data_off + id_off) as i32);
+                return Ok(Some(V::Scalar(id_val)));
+            }
             if let Some(v) = self.try_lower_std_fs_path_env_method(&name, values, recv_ty, inner_ty, ret_ty, expr)? {
                 return Ok(Some(v));
             }
@@ -9706,7 +9976,7 @@ impl<'a> Lower<'a> {
         }
     }
 
-    fn emit_futex_syscall(&mut self, addr: Value, op: u128, val: Value, timeout: Value) {
+    fn emit_futex_syscall(&mut self, addr: Value, op: u128, val: Value, timeout: Value) -> Value {
         let sys_futex: u128 = if cfg!(target_arch = "aarch64") { 98 } else { 202 };
         let decl_sig = Signature {
             params: vec![AbiParam::new(Type::I64)],
@@ -9733,9 +10003,8 @@ impl<'a> Lower<'a> {
         let callee_ptr = self.b.func_addr(syscall_fn);
         let nr = self.b.iconst(Type::I64, sys_futex);
         let op_v = self.b.iconst(Type::I32, op);
-        let _ = self
-            .b
-            .call_indirect(sig_id, callee_ptr, &[nr, addr, op_v, val, timeout], &[Type::I64]);
+        self.b
+            .call_indirect(sig_id, callee_ptr, &[nr, addr, op_v, val, timeout], &[Type::I64])[0]
     }
 
     fn emit_thread_unpark(&mut self, thread_ptr: Value, thread_ty: Ty) -> R<()> {
@@ -10775,6 +11044,20 @@ impl<'a> Lower<'a> {
                     };
                 }
             }
+        }
+        if ipath == "std::ffi::os_str::OsString"
+            && name == "as_os_str"
+            && values.len() == 1
+            && self.world.tys.kind(ret_ty).is_ref()
+            && let Some((in1_off, buf_ty)) = self.field_offset_by_name(inner_ty, "inner")?
+            && let Some((in2_off, vec_ty)) = self.field_offset_by_name(buf_ty, "inner")?
+            && let Some((ptr_off, _, len_off, _)) = self.vec_field_offsets(vec_ty)?
+        {
+            let os_ptr = self.scalar(values[0].0, recv_ty)?;
+            let vec_ptr = self.ptr_add(os_ptr, in1_off + in2_off);
+            let p = self.b.load(Type::Ptr, MemFlags::aligned(8), vec_ptr, ptr_off as i32);
+            let l = self.b.load(Type::I64, MemFlags::aligned(8), vec_ptr, len_off as i32);
+            return Ok(Some(V::Pair(p, l)));
         }
         if ipath == "std::ffi::os_str::OsString"
             && name == "push"

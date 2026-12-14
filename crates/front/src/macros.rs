@@ -386,7 +386,17 @@ fn collect_edits(
                 && let Some(repl) = expand_thread_local_item(source, file, open + 1, close, span_start)
             {
                 edits.push((span_start, span_end, repl));
+            } else if name == "cfg_if"
+                && let Some(repl) = expand_cfg_if_item(source, file, open + 1, close, cfg)
+            {
+                edits.push((span_start, span_end, repl));
             }
+            continue;
+        }
+        if name == "cfg_if"
+            && let Some(repl) = expand_cfg_if_item(source, file, open + 1, close, cfg)
+        {
+            edits.push((span_start, span_end, repl));
             continue;
         }
         let replacement = expand_one(
@@ -1451,4 +1461,73 @@ fn expand_asm(source: &str, file: &File, tok_start: usize, tok_end: usize) -> Op
     }
     call.push(')');
     Some(call)
+}
+
+fn default_host_cfg() -> &'static [(String, Option<String>)] {
+    static HOST: std::sync::OnceLock<Vec<(String, Option<String>)>> = std::sync::OnceLock::new();
+    HOST.get_or_init(|| {
+        vec![
+            ("unix".to_string(), None),
+            ("target_family".to_string(), Some("unix".to_string())),
+            ("target_os".to_string(), Some("linux".to_string())),
+            ("target_env".to_string(), Some("gnu".to_string())),
+            ("target_arch".to_string(), Some("x86_64".to_string())),
+            ("target_endian".to_string(), Some("little".to_string())),
+            ("target_pointer_width".to_string(), Some("64".to_string())),
+            ("target_has_atomic".to_string(), Some("ptr".to_string())),
+            ("target_has_atomic".to_string(), Some("8".to_string())),
+            ("target_has_atomic".to_string(), Some("16".to_string())),
+            ("target_has_atomic".to_string(), Some("32".to_string())),
+            ("target_has_atomic".to_string(), Some("64".to_string())),
+            ("target_feature".to_string(), Some("sse".to_string())),
+            ("target_feature".to_string(), Some("sse2".to_string())),
+        ]
+    })
+}
+
+fn expand_cfg_if_item(source: &str, file: &File, start: usize, end: usize, cfg: Option<&[(String, Option<String>)]>) -> Option<String> {
+    let cfg_list = match cfg {
+        Some(c) => c,
+        None => default_host_cfg(),
+    };
+    let kinds = &file.tokens.kind;
+    let mut cur = start;
+    while cur < end {
+        if kinds[cur] == T::KwIf {
+            cur += 1;
+            if cur + 4 >= end || kinds[cur] != T::Pound || kinds[cur + 1] != T::OpenBracket {
+                return None;
+            }
+            let attr_close = matching_close(kinds, cur + 1, end)?;
+            if slice_text(source, file, cur + 2, cur + 3) != "cfg" || kinds[cur + 3] != T::OpenParen {
+                return None;
+            }
+            let pred_close = matching_close(kinds, cur + 3, attr_close)?;
+            let matched = eval_cfg_tokens(source, file, cur + 4, pred_close, cfg_list).unwrap_or(false);
+            let body_open = attr_close + 1;
+            if body_open >= end || kinds[body_open] != T::OpenBrace {
+                return None;
+            }
+            let body_close = matching_close(kinds, body_open, end)?;
+            if matched {
+                let s = file.tokens.end[body_open] as usize;
+                let e = file.tokens.start[body_close] as usize;
+                return Some(source[s..e].to_string());
+            }
+            cur = body_close + 1;
+            if cur < end && kinds[cur] == T::KwElse {
+                cur += 1;
+                if cur < end && kinds[cur] == T::OpenBrace {
+                    let else_close = matching_close(kinds, cur, end)?;
+                    let s = file.tokens.end[cur] as usize;
+                    let e = file.tokens.start[else_close] as usize;
+                    return Some(source[s..e].to_string());
+                }
+                continue;
+            }
+            return Some(String::new());
+        }
+        return None;
+    }
+    Some(String::new())
 }

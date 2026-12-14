@@ -3256,7 +3256,7 @@ impl<'a> Lower<'a> {
             } else if sk.is_ref() && self.world.tys.kind(self.world.tys.inner(inner_ty)) == K::Slice {
                 let sl = self.world.tys.inner(inner_ty);
                 !matches!(self.world.tys.kind(self.world.tys.inner(sl)), K::Slice | K::Str | K::Dyn)
-            } else if sk.is_int() || matches!(sk, K::Bool | K::F32 | K::F64) {
+            } else if sk.is_int() || matches!(sk, K::Bool | K::F32 | K::F64 | K::Ptr | K::PtrMut | K::FnPtr) {
                 true
             } else if sk == K::Array {
                 !matches!(self.world.tys.kind(self.world.tys.inner(inner_ty)), K::Slice | K::Str | K::Dyn)
@@ -3274,14 +3274,17 @@ impl<'a> Lower<'a> {
                 } else if self.world.prelude_def("Result", true) == Some(adt) && self.world.tys.args_of(inner_ty).len() == 2 {
                     !matches!(self.world.tys.kind(self.world.tys.arg(inner_ty, 0)), K::Slice | K::Str | K::Dyn)
                         && !matches!(self.world.tys.kind(self.world.tys.arg(inner_ty, 1)), K::Slice | K::Str | K::Dyn)
-                } else if self.world.path_eq(adt, "core::cell::Cell") && self.world.tys.args_of(inner_ty).len() == 1 {
-                    let inner_t = self.world.tys.arg(inner_ty, 0);
-                    let ik = self.world.tys.kind(inner_t);
-                    ik.is_int() || matches!(ik, K::Bool | K::F32 | K::F64)
+                } else if (self.world.path_eq(adt, "core::cell::Cell") && self.world.tys.args_of(inner_ty).len() == 1)
+                    || self.world.path_small(adt) == "alloc::io::buffered::bufwriter::BufWriter"
+                    || self.world.prelude_def("String", true) == Some(adt)
+                {
+                    true
                 } else if self.world.prelude_def("String", true) != Some(adt)
                     && let Some((_, _, _, elem_ty)) = self.vec_field_offsets(inner_ty)?
                 {
                     !matches!(self.world.tys.kind(elem_ty), K::Slice | K::Str | K::Dyn)
+                } else if let Some(vi) = self.vec_into_iter_offsets(inner_ty)? {
+                    !matches!(self.world.tys.kind(vi.elem_ty), K::Slice | K::Str | K::Dyn)
                 } else {
                     false
                 }

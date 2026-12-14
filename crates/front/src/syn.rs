@@ -226,8 +226,17 @@ impl<'a> Src<'a> {
         let mut token = self.after_attrs(node);
         let hi = self.hi(node);
         while token + 1 < hi {
-            if self.tok(token) == keyword && matches!(self.tok(token + 1), T::Ident | T::RawIdent) {
-                return Some(token + 1);
+            if self.tok(token) == keyword {
+                if matches!(self.tok(token + 1), T::Ident | T::RawIdent) {
+                    return Some(token + 1);
+                }
+                if keyword == T::KwStatic
+                    && token + 2 < hi
+                    && self.tok(token + 1) == T::KwMut
+                    && matches!(self.tok(token + 2), T::Ident | T::RawIdent)
+                {
+                    return Some(token + 2);
+                }
             }
             token += 1;
         }

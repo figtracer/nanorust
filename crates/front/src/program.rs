@@ -247,7 +247,8 @@ pub fn expand_file_with_library(
         text.to_string()
     };
     let (mut source, mut file) = crate::macros::expand_with_env(&pre, path, edition, overflow_checks, cfg, menv);
-    if let Some(lib) = library {
+    let local_rules_after = source != pre && source.contains("macro_rules!");
+    if library.is_some() || local_rules_after {
         let cfg_pairs: Vec<(&str, Option<&str>)> = cfg.unwrap_or(&[]).iter().map(|(k, v)| (k.as_str(), v.as_deref())).collect();
         let options = nanorust_syntax::expand::Options {
             edition,
@@ -255,11 +256,13 @@ pub fn expand_file_with_library(
             crate_name: "",
             cfg: &cfg_pairs,
             env: None,
-            library: Some(lib),
+            library,
             read: None,
         };
-        for _ in 0..3 {
-            if !lib.any_invoked_in(&source) {
+        for round in 0..3 {
+            let has_lib = library.is_some_and(|lib| lib.any_invoked_in(&source));
+            let has_local = round == 0 && local_rules_after;
+            if !has_lib && !has_local {
                 break;
             }
             let Ok(exp) = nanorust_syntax::expand::expand_with(&source, &options) else {

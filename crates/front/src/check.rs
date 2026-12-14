@@ -734,9 +734,38 @@ impl<'a> Cx<'a> {
             let (la, lb) = (Ty(tys.b(a)), Ty(tys.b(b)));
             return self.unify(ia, ib) && self.unify(la, lb);
         }
-        if ka != kb || tys.b(a) != tys.b(b) {
+        let ba = tys.b(a);
+        let bb = tys.b(b);
+        if (ka == K::Alias && kb == K::Adt) || (kb == K::Alias && ka == K::Adt) {
+            let (alias_ty, adt_ty) = if ka == K::Alias { (a, b) } else { (b, a) };
+            let assoc = self.world.tys.a(alias_ty);
+            let parent = self.world.def_parent[assoc as usize];
+            let arg0 = self.world.tys.args_of(alias_ty).first().copied();
+            if parent != NONE
+                && self.world.name(assoc) == "Owned"
+                && self.world.name(parent) == "ToOwned"
+                && let Some(arg0) = arg0
+                && self.kind_of(arg0) == K::Var
+            {
+                let adt_def = self.world.tys.a(adt_ty);
+                let adt_elem = self.world.tys.args_of(adt_ty).first().copied();
+                let adt_name = self.world.name(adt_def).to_string();
+                let borrowed = match adt_name.as_str() {
+                    "String" if self.world.prelude_def("String", true) == Some(adt_def) => Some(Tys::STR),
+                    "Vec" if self.world.prelude_def("Vec", true) == Some(adt_def) => adt_elem.map(|e| self.world.tys.slice(e)),
+                    "PathBuf" => self.world.path_def("std::path::Path").map(|d| self.world.tys.adt(d, &[])),
+                    "OsString" => self.world.path_def("std::ffi::os_str::OsStr").map(|d| self.world.tys.adt(d, &[])),
+                    _ => None,
+                };
+                if let Some(b_ty) = borrowed {
+                    return self.unify(arg0, b_ty);
+                }
+            }
+        }
+        if ka != kb || ba != bb {
             return false;
         }
+        let tys = &self.world.tys;
         match ka {
             K::Ref | K::RefMut | K::Ptr | K::PtrMut | K::Slice | K::Array => {
                 let (ia, ib) = (tys.inner(a), tys.inner(b));
@@ -1678,7 +1707,7 @@ impl<'a> Cx<'a> {
             if ka == K::Ref && matches!(ke, K::RefMut | K::PtrMut) {
                 return self.mismatch(node, expected, actual);
             }
-            if ia == K::Array && ie == K::Slice {
+            if matches!(ia, K::Array | K::ArrayConst) && ie == K::Slice {
                 let sa = self.shallow(inner_a);
                 let se = self.shallow(inner_e);
                 let elem_a = self.world.tys.inner(sa);
@@ -8981,6 +9010,34 @@ impl<'a> Cx<'a> {
         }) {
             return;
         }
+        if let Some(local_projs) = self.world.proj_bounds.get(&def).cloned() {
+            let iter_def = self.world.lang_def("iterator");
+            for _pass in 0..2 {
+                for (pred_self, trait_def, assoc_sym, eq_ty) in &local_projs {
+                    let s0 = self.world.tys.subst(*pred_self, generic);
+                    let self_ty = self.zonk(s0);
+                    if self.world.tys.kind(self_ty).is_infer() {
+                        continue;
+                    }
+                    let assoc_name = self.world.syms.str(*assoc_sym).to_string();
+                    let norm_opt = if iter_def == Some(*trait_def) && assoc_name == "Item" {
+                        self.iter_item_ty(self_ty, 0)
+                    } else {
+                        let th = self.world.def_hash.get(trait_def).copied().unwrap_or(*trait_def as u128);
+                        self.world.normalize(th, self_ty, &assoc_name)
+                    };
+                    let Some(norm) = norm_opt else {
+                        continue;
+                    };
+                    let norm = self.normalize(norm);
+                    let term_sub = self.world.tys.subst(*eq_ty, generic);
+                    let snap = self.snapshot();
+                    if !self.unify(norm, term_sub) {
+                        self.rollback(snap);
+                    }
+                }
+            }
+        }
         let projs = self.world.ext_def_projections(def);
         if projs.is_empty() {
             return;
@@ -9020,11 +9077,18 @@ impl<'a> Cx<'a> {
         let rv = self.resolve_vars(ty);
         let s = self.normalize(rv);
         let k = self.world.tys.kind(s);
+        if k == K::Dyn
+            && let Some(iter_hash) = self.world.ext.lang.get("iterator").copied()
+            && let Some(item) = self.world.normalize(iter_hash, s, "Item")
+        {
+            return Some(item);
+        }
         if k == K::Adt {
             let def = self.world.tys.a(s);
             let name = self.world.name(def);
             let args = self.world.tys.args_of(s).to_vec();
             match name {
+                "Box" if !args.is_empty() => return self.iter_item_ty(args[0], depth + 1),
                 "Map" if args.len() >= 2 => {
                     let f = self.shallow(args[1]);
                     match self.world.tys.kind(f) {
@@ -9723,7 +9787,7 @@ impl<'a> Cx<'a> {
             let fi = self.world.tys.inner(fs);
             let ti = self.world.tys.inner(ts);
             let (fik, tik) = (self.kind_of(fi), self.kind_of(ti));
-            if matches!(fik, K::Slice | K::Str | K::Dyn) || matches!(tik, K::Slice | K::Str | K::Dyn) {
+            if fik == K::Dyn || tik == K::Dyn {
                 return unsupported("fat pointer cast", expr);
             }
         }

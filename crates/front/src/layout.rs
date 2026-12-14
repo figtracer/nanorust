@@ -429,9 +429,15 @@ fn univariant(world: &mut World, fields: &[Ty], variant: u32, prefix: u64) -> R<
     for field in fields {
         ids.push(layout(world, *field)?);
     }
+    let has_unsized = ids.last().is_some_and(|&id| world.layouts[id as usize].repr == Repr::Unsized);
     let mut order: Vec<usize> = (0..fields.len()).collect();
     if prefix == 0 {
-        order.sort_by_key(|index| std::cmp::Reverse(world.layouts[ids[*index] as usize].align));
+        let sort_len = if has_unsized && fields.len() > 1 {
+            fields.len() - 1
+        } else {
+            fields.len()
+        };
+        order[..sort_len].sort_by_key(|index| std::cmp::Reverse(world.layouts[ids[*index] as usize].align));
     }
     let mut offsets = vec![0u64; fields.len()];
     let mut offset = prefix;
@@ -451,6 +457,8 @@ fn univariant(world: &mut World, fields: &[Ty], variant: u32, prefix: u64) -> R<
         .collect();
     let repr = if uninhabited {
         Repr::Uninhabited
+    } else if has_unsized {
+        Repr::Unsized
     } else if prefix == 0
         && non_zst.len() == 1
         && let Repr::Scalar(scalar) = world.layouts[ids[non_zst[0]] as usize].repr
@@ -536,7 +544,9 @@ fn enum_layout(world: &mut World, def: u32, args: &[Ty]) -> R<Layout> {
     }
     let discrs: Vec<i128> = variants.iter().map(|variant| world.def_discr[*variant as usize] as i128).collect();
     let (min, max) = (*discrs.iter().min().expect("discr"), *discrs.iter().max().expect("discr"));
-    let (prim, signed) = if min < 0 {
+    let (prim, signed) = if let Some(&(rprim, rsigned)) = world.def_repr.get(&def) {
+        (rprim, rsigned)
+    } else if min < 0 {
         if min >= i8::MIN as i128 && max <= i8::MAX as i128 {
             (Prim::I8, true)
         } else if min >= i16::MIN as i128 && max <= i16::MAX as i128 {

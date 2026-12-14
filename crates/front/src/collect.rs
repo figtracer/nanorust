@@ -475,7 +475,7 @@ fn collect_body_items(world: &mut World, items: &mut Items, file: u32, fn_node: 
             N::ItemFn => {
                 let Some(name_str) = name_opt else { continue };
                 let name = world.syms.intern(&name_str);
-                let def = world.add_def(DefKind::Fn, name, module, node);
+                let def = world.add_def(DefKind::Fn, name, enclosing_def, node);
                 items.def_file.insert(def, file);
                 items.body_item_defs.insert(node, def);
                 scope.push((name, def, false));
@@ -486,7 +486,7 @@ fn collect_body_items(world: &mut World, items: &mut Items, file: u32, fn_node: 
             N::ItemStatic => {
                 let Some(name_str) = name_opt else { continue };
                 let name = world.syms.intern(&name_str);
-                let def = world.add_def(DefKind::Static, name, module, node);
+                let def = world.add_def(DefKind::Static, name, enclosing_def, node);
                 items.def_file.insert(def, file);
                 items.body_item_defs.insert(node, def);
                 scope.push((name, def, false));
@@ -793,6 +793,9 @@ pub fn collect(
     module: u32,
     load: &mut dyn FnMut(&str, &str, &str) -> Option<SourceFile>,
 ) -> R<()> {
+    if cfg_off(&items.files[file as usize].src(), items.cfg.as_deref(), root) {
+        return Ok(());
+    }
     record_lazy_refs(items, file);
     let item_nodes = {
         let src = items.files[file as usize].src();
@@ -1070,7 +1073,7 @@ pub fn collect(
 
 pub fn cfg_off(src: &Src, cfg: Option<&[(String, Option<String>)]>, node: u32) -> bool {
     for child in src.children(node) {
-        if src.kind(child) != N::Attr {
+        if !matches!(src.kind(child), N::Attr | N::InnerAttr) {
             continue;
         }
         let lo = src.lo(child);
@@ -2166,6 +2169,9 @@ fn lower_signature(world: &mut World, items: &Items, def: u32, file: u32) -> R<(
             world.def_fields[def as usize] = lower_fields(world, &cx, &src, node)?;
         }
         DefKind::Enum => {
+            if let Some(repr) = enum_repr_attr(&src, node) {
+                world.def_repr.insert(def, repr);
+            }
             let mut next_discr: u128 = 0;
             for variant in world.def_variants[def as usize].clone() {
                 let variant_node = world.def_node[variant as usize];
@@ -2985,6 +2991,13 @@ pub fn eval_const_with_self(
             }
             if let Some(val) = eval_ext_std_const(world, def) {
                 return Some(val);
+            }
+            if let Some((rec_id, mc_row)) = world.ext_const_mir(def) {
+                let rec = world.ext.recs[rec_id as usize];
+                let row = mc_row as usize;
+                if rec.u8(nanorust_export::section::S::McKind, row) == nanorust_export::schema::MC_INT {
+                    return Some(ConstVal::Int(rec.u128(nanorust_export::section::S::McValue, row)));
+                }
             }
             if matches!(world.kind(def), DefKind::Variant | DefKind::Struct)
                 && !world.def_ctor_fn[def as usize]
@@ -3965,6 +3978,8 @@ fn lower_trait_bound_args(
         for arg in src.children(generic) {
             if src.kind(arg).category() == nanorust_syntax::Category::Ty {
                 args.push(cx.lower_ty(world, arg)?);
+            } else if src.kind(arg) == N::Lifetime {
+                args.push(Tys::REGION);
             } else if src.kind(arg) == N::Constraint
                 && src.has_token(arg, T::Eq, 8)
                 && let Some(tok) = src.first_ident(arg)
@@ -4156,10 +4171,10 @@ fn collect_bounds(world: &mut World, items: &Items, def: u32, file: u32) -> R<()
                     if src.kind(first).category() != nanorust_syntax::Category::Ty {
                         continue;
                     }
-                    let ty = cx.lower_ty(world, first)?;
+                    let Ok(ty) = cx.lower_ty(world, first) else { continue };
                     for bound in &parts[1..] {
                         if src.kind(*bound) == N::TraitBound {
-                            add(world, ty, *bound)?;
+                            let _ = add(world, ty, *bound);
                         }
                     }
                 }
@@ -4227,8 +4242,86 @@ pub fn eval_ext_std_const(world: &World, def: u32) -> Option<ConstVal> {
         "core::f32::consts::LOG10_2" => Some(ConstVal::Float((std::f32::consts::LOG10_2 as f64).to_bits())),
         "core::f32::consts::LN_2" => Some(ConstVal::Float((std::f32::consts::LN_2 as f64).to_bits())),
         "core::f32::consts::LN_10" => Some(ConstVal::Float((std::f32::consts::LN_10 as f64).to_bits())),
+        _ if p.starts_with("libc::") => {
+            let leaf = p.rsplit("::").next().unwrap_or("");
+            let v: Option<i64> = match leaf {
+                "MADV_NORMAL" | "PROT_NONE" => Some(0),
+                "MADV_RANDOM" | "PROT_READ" | "MAP_SHARED" => Some(1),
+                "MADV_SEQUENTIAL" | "PROT_WRITE" | "MAP_PRIVATE" => Some(2),
+                "MADV_WILLNEED" => Some(3),
+                "MADV_DONTNEED" | "PROT_EXEC" => Some(4),
+                "MADV_FREE" => Some(8),
+                "MADV_REMOVE" => Some(9),
+                "MADV_DONTFORK" => Some(10),
+                "MADV_DOFORK" => Some(11),
+                "MADV_MERGEABLE" => Some(12),
+                "MADV_UNMERGEABLE" => Some(13),
+                "MADV_HUGEPAGE" => Some(14),
+                "MADV_NOHUGEPAGE" => Some(15),
+                "MADV_DONTDUMP" => Some(16),
+                "MADV_DODUMP" => Some(17),
+                "MADV_WIPEONFORK" => Some(18),
+                "MADV_KEEPONFORK" => Some(19),
+                "MADV_COLD" => Some(20),
+                "MADV_PAGEOUT" => Some(21),
+                "MADV_POPULATE_READ" => Some(22),
+                "MADV_POPULATE_WRITE" => Some(23),
+                "MADV_DONTNEED_LOCKED" => Some(24),
+                "MADV_COLLAPSE" => Some(25),
+                "MADV_HWPOISON" => Some(100),
+                "MADV_SOFT_OFFLINE" => Some(101),
+                "MAP_ANONYMOUS" | "MAP_ANON" => Some(0x20),
+                "MAP_NORESERVE" => Some(0x04000),
+                "MAP_POPULATE" => Some(0x08000),
+                "MAP_STACK" => Some(0x020000),
+                "MAP_HUGETLB" => Some(0x040000),
+                "MAP_HUGE_SHIFT" | "HUGETLB_FLAG_ENCODE_SHIFT" => Some(26),
+                "MAP_HUGE_MASK" | "HUGETLB_FLAG_ENCODE_MASK" => Some(0x3f),
+                _ => None,
+            };
+            v.map(|n| ConstVal::Int(n as u128))
+        }
         _ => None,
     }
+}
+
+fn enum_repr_attr(src: &Src, node: u32) -> Option<(crate::world::Prim, bool)> {
+    use crate::world::Prim;
+    for child in src.children(node) {
+        if src.kind(child) != N::Attr {
+            continue;
+        }
+        let lo = src.lo(child);
+        let hi = src.hi(child);
+        let Some(at) = (lo..hi).find(|&t| src.tok(t) == T::Ident) else {
+            continue;
+        };
+        if src.text(at) != "repr" || at + 1 >= hi || src.tok(at + 1) != T::OpenParen {
+            continue;
+        }
+        let Some(close) = matching(src, at + 1, hi) else { continue };
+        for t in (at + 2)..close {
+            if src.tok(t) == T::Ident {
+                let res = match src.text(t) {
+                    "u8" => Some((Prim::I8, false)),
+                    "i8" => Some((Prim::I8, true)),
+                    "u16" => Some((Prim::I16, false)),
+                    "i16" => Some((Prim::I16, true)),
+                    "u32" => Some((Prim::I32, false)),
+                    "i32" => Some((Prim::I32, true)),
+                    "u64" | "usize" => Some((Prim::I64, false)),
+                    "i64" | "isize" => Some((Prim::I64, true)),
+                    "u128" => Some((Prim::I128, false)),
+                    "i128" => Some((Prim::I128, true)),
+                    _ => None,
+                };
+                if res.is_some() {
+                    return res;
+                }
+            }
+        }
+    }
+    None
 }
 
 fn ext_ty_matches(world: &World, ast_ty: Ty, ext_ty: Ty) -> bool {

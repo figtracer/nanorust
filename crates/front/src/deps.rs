@@ -2491,6 +2491,46 @@ impl World {
         if self.tys.kind(ty).is_infer() {
             return None;
         }
+        if self.tys.kind(ty) == K::Dyn {
+            let dyn_id = self.tys.a(ty);
+            if assoc == "Output"
+                && self.ext.lang.get("fn_once").copied() == Some(trait_hash)
+                && let Some((_, _, out)) = self.dyn_fn_sig(dyn_id)
+            {
+                return Some(out);
+            }
+            if let Some(preds) = self.dyn_preds_of(dyn_id).map(|p| p.to_vec()) {
+                let assoc_sym = self.syms.intern(assoc);
+                let target_assoc = self
+                    .def_for_hash(trait_hash)
+                    .and_then(|td| self.trait_assoc_def(td, assoc))
+                    .and_then(|ad| self.def_hash.get(&ad).copied());
+                for (pkind, pdef_hash, _, term) in &preds {
+                    if *pkind == 1
+                        && let Some(tty) = *term
+                        && (target_assoc == Some(*pdef_hash)
+                            || *pdef_hash == assoc_sym as u128
+                            || self.def_for_hash(*pdef_hash).is_some_and(|ad| self.name(ad) == assoc))
+                    {
+                        return Some(tty);
+                    }
+                }
+            }
+            let is_into_iter = self.ext.lang.get("into_iter").copied() == Some(trait_hash)
+                || self.trait_hash_of("core::iter::IntoIterator") == Some(trait_hash);
+            if is_into_iter
+                && let Some((principal, _)) = self.dyn_principal_trait(dyn_id)
+                && let Some(iter_hash) = self.ext.lang.get("iterator").copied()
+                && self.def_hash.get(&principal).copied() == Some(iter_hash)
+            {
+                if assoc == "IntoIter" {
+                    return Some(ty);
+                }
+                if assoc == "Item" {
+                    return self.normalize_with_uncached(iter_hash, ty, &[], "Item");
+                }
+            }
+        }
         if self.tys.kind(ty) == K::Adt {
             let def = self.tys.a(ty);
             if self.kind(def) == DefKind::Opaque {

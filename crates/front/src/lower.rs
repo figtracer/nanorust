@@ -134,6 +134,9 @@ pub fn cold_fn_symbol(crate_name: &str, world: &World, def: u32, args: &[Ty]) ->
         && let Some(&hash) = world.def_hash.get(&def)
     {
         let _ = write!(out, "#{:016x}", hash as u64);
+    } else if world.def_parent[def as usize] != NONE && matches!(world.kind(world.def_parent[def as usize]), DefKind::Fn | DefKind::AssocFn)
+    {
+        let _ = write!(out, "#{def}");
     }
     if !args.is_empty() {
         out.push('<');
@@ -2966,18 +2969,21 @@ impl<'a> Lower<'a> {
             _ => return unsupported("fields of this type", NONE),
         };
         let field_lay_id = layout(self.world, field_ty)?;
-        let field_size = self.world.layouts[field_lay_id as usize].size;
-        if field_size == 0 {
+        let field_lay = &self.world.layouts[field_lay_id as usize];
+        let field_size = field_lay.size;
+        let field_unsized = field_lay.repr == Repr::Unsized;
+        if field_size == 0 && !field_unsized {
             return Ok(Place::Zst);
         }
         let parent_size = self.world.layouts[lay_id as usize].size;
         match place {
-            Place::Mem(addr, _) => {
+            Place::Mem(addr, meta) => {
+                let out_meta = if field_unsized { meta } else { None };
                 if offset == 0 {
-                    return Ok(Place::Mem(addr, None));
+                    return Ok(Place::Mem(addr, out_meta));
                 }
                 let amount = self.b.iconst(Type::Ptr, offset as u128);
-                Ok(Place::Mem(self.b.binary(BinaryOp::Iadd, addr, amount), None))
+                Ok(Place::Mem(self.b.binary(BinaryOp::Iadd, addr, amount), out_meta))
             }
             Place::Var(var) if offset == 0 && field_size == parent_size => Ok(Place::Var(var)),
             Place::Var(_) => unsupported("field of a register local", node),
@@ -5757,6 +5763,18 @@ impl<'a> Lower<'a> {
         }
         let fk = self.world.tys.kind(from);
         let tk = self.world.tys.kind(to);
+        if fk.is_ptr() && tk.is_ptr() {
+            let fl = self.lay(from)?;
+            let tl = self.lay(to)?;
+            if matches!(fl.repr, Repr::Pair(..)) {
+                if matches!(tl.repr, Repr::Pair(..)) {
+                    let (p, m) = self.pair(value, from)?;
+                    return Ok(V::Pair(p, m));
+                }
+                let (p, _) = self.pair(value, from)?;
+                return Ok(V::Scalar(p));
+            }
+        }
         let value = self.scalar(value, from)?;
         let from_ir = self.b.body.value_type(value);
         let to_ir = match tk {
@@ -7436,6 +7454,303 @@ impl<'a> Lower<'a> {
                         }
                     }
                     let _ = inner_margs;
+                }
+                if self.world.lang_def("iterator") == Some(trait_def)
+                    && let Some(item_ty) = self.iter_item_ty(concrete_ty)?
+                {
+                    let need_iter_thunk = match self.world.resolve_trait_call(*method_def, &[concrete_ty]) {
+                        Some((impl_fn, rlist)) => {
+                            let rargs = self.world.tys.tuple(&rlist);
+                            self.world.ext.def_src.contains_key(&impl_fn) && self.world.ext_mono(impl_fn, rargs).is_none()
+                        }
+                        None => true,
+                    };
+                    if need_iter_thunk {
+                        let mname = self.world.name(*method_def).to_string();
+                        let m_raw_sig = self.world.ext_def_ty(*method_def);
+                        if !m_raw_sig.is_none() && m_raw_sig != Tys::ERROR {
+                            let m_sub = self.world.subst_ty(m_raw_sig, &margs);
+                            let m_norm = self.world.normalize_deep(m_sub);
+                            if !self.world.tys.has_param(m_norm)
+                                && let Ok((msig, _, mret_pass)) = fn_abi(self.world, m_norm)
+                                && matches!(
+                                    mname.as_str(),
+                                    "next" | "size_hint" | "nth" | "advance_by" | "__iterator_get_unchecked"
+                                )
+                            {
+                                let thunk_name = format!("__front_iter_{}_{:016x}", mname, self.stable_ty_hash(concrete_ty));
+                                let thunk_id = self.ctx.get_or_declare_func(
+                                    self.module,
+                                    &thunk_name,
+                                    msig.clone(),
+                                    Linkage::Local,
+                                    Visibility::Default,
+                                );
+                                if self.module.func(thunk_id).body.is_none() {
+                                    let saved_b = std::mem::replace(&mut self.b, FunctionBuilder::new(&msig));
+                                    let saved_chain = std::mem::take(&mut self.chain_cache);
+                                    let saved_scopes = std::mem::take(&mut self.scopes);
+                                    let saved_temps = std::mem::take(&mut self.temps);
+                                    let saved_no_temps = self.no_temps;
+                                    self.no_temps = 1;
+                                    let e = self.b.entry_block();
+                                    let params: Vec<Value> = self.b.block_params(e).to_vec();
+                                    let m_ret_ty = *self.world.tys.args_of(m_norm).last().unwrap_or(&Tys::UNIT);
+                                    let s_idx = if mret_pass == Pass::Indirect { 1 } else { 0 };
+                                    let built_ok = match mname.as_str() {
+                                        "next" => {
+                                            if params.len() > s_idx
+                                                && let Ok(Some(rv)) = self.emit_iter_next(params[s_idx], concrete_ty, m_ret_ty, node)
+                                            {
+                                                if mret_pass == Pass::Indirect {
+                                                    let _ = self.store(Place::Mem(params[0], None), rv, m_ret_ty);
+                                                    self.b.ret(&[]);
+                                                } else if let Ok(lay) = self.lay(m_ret_ty) {
+                                                    match lay.repr {
+                                                        Repr::Uninhabited => self.b.ret(&[]),
+                                                        Repr::Scalar(_) => {
+                                                            if let Ok(sc) = self.scalar(rv, m_ret_ty) {
+                                                                self.b.ret(&[sc]);
+                                                            } else {
+                                                                self.b.ret(&[]);
+                                                            }
+                                                        }
+                                                        Repr::Pair(_, _) => {
+                                                            if let Ok((a, b)) = self.pair(rv, m_ret_ty) {
+                                                                self.b.ret(&[a, b]);
+                                                            } else {
+                                                                self.b.ret(&[]);
+                                                            }
+                                                        }
+                                                        _ => self.b.ret(&[]),
+                                                    }
+                                                } else {
+                                                    self.b.ret(&[]);
+                                                }
+                                                true
+                                            } else {
+                                                false
+                                            }
+                                        }
+                                        "size_hint" => {
+                                            if let Some(opt_def) = self.world.prelude_def("Option", true)
+                                                && let Some(none_v) = self.adt_variant_by_name(opt_def, "None")
+                                                && let Some(&opt_ty) = self.world.tys.args_of(m_ret_ty).get(1)
+                                                && let Ok(nv) = self.construct(opt_ty, none_v, &[])
+                                                && {
+                                                    let z64 = self.b.iconst(Type::I64, 0);
+                                                    self.construct(m_ret_ty, NONE, &[V::Scalar(z64), nv])
+                                                }
+                                                .map(|tup| {
+                                                    if mret_pass == Pass::Indirect {
+                                                        let _ = self.store(Place::Mem(params[0], None), tup, m_ret_ty);
+                                                        self.b.ret(&[]);
+                                                    } else if let Ok((a, b)) = self.pair(tup, m_ret_ty) {
+                                                        self.b.ret(&[a, b]);
+                                                    } else {
+                                                        self.b.ret(&[]);
+                                                    }
+                                                })
+                                                .is_ok()
+                                            {
+                                                true
+                                            } else {
+                                                false
+                                            }
+                                        }
+                                        "nth" => {
+                                            if params.len() > s_idx + 1
+                                                && let Some(opt_def) = self.world.prelude_def("Option", true)
+                                                && let Some(some_v) = self.adt_variant_by_name(opt_def, "Some")
+                                            {
+                                                let self_ptr = params[s_idx];
+                                                let rem_var = self.b.declare_var(Type::I64);
+                                                self.b.def_var(rem_var, params[s_idx + 1]);
+                                                let zero64 = self.b.iconst(Type::I64, 0);
+                                                let one64 = self.b.iconst(Type::I64, 1);
+                                                let hdr = self.b.create_block();
+                                                let skip_bb = self.b.create_block();
+                                                let final_bb = self.b.create_block();
+                                                let done_bb = self.b.create_block();
+                                                let out_dest = self.dest(m_ret_ty).ok().flatten();
+                                                self.b.jump(hdr, &[]);
+                                                self.b.switch_to_block(hdr);
+                                                let rem = self.b.use_var(rem_var);
+                                                let has_skip = self.b.icmp(IntCC::Ne, rem, zero64);
+                                                self.b.brif(has_skip, skip_bb, &[], final_bb, &[]);
+                                                self.b.switch_to_block(skip_bb);
+                                                let ok_step = if let Ok(Some(sv)) =
+                                                    self.emit_iter_next(self_ptr, concrete_ty, m_ret_ty, node)
+                                                    && let Ok(sp) = self.spill(sv, m_ret_ty)
+                                                    && let Ok(Some(is_some)) = self.variant_test(sp, m_ret_ty, some_v)
+                                                {
+                                                    let next_bb = self.b.create_block();
+                                                    let stop_bb = self.b.create_block();
+                                                    self.b.brif(is_some, next_bb, &[], stop_bb, &[]);
+                                                    self.b.switch_to_block(next_bb);
+                                                    let dec = self.b.binary(BinaryOp::Isub, rem, one64);
+                                                    self.b.def_var(rem_var, dec);
+                                                    self.b.jump(hdr, &[]);
+                                                    self.b.switch_to_block(stop_bb);
+                                                    if let Some(d) = out_dest
+                                                        && let Ok(nv) = self.read(sp, m_ret_ty)
+                                                    {
+                                                        let _ = self.store(d, nv, m_ret_ty);
+                                                    }
+                                                    self.b.jump(done_bb, &[]);
+                                                    true
+                                                } else {
+                                                    false
+                                                };
+                                                if ok_step {
+                                                    self.b.switch_to_block(final_bb);
+                                                    if let Ok(Some(fv)) = self.emit_iter_next(self_ptr, concrete_ty, m_ret_ty, node) {
+                                                        if let Some(d) = out_dest {
+                                                            let _ = self.store(d, fv, m_ret_ty);
+                                                        }
+                                                        self.b.jump(done_bb, &[]);
+                                                        self.b.switch_to_block(done_bb);
+                                                        if let Some(d) = out_dest
+                                                            && let Ok(rv) = self.read(d, m_ret_ty)
+                                                        {
+                                                            if mret_pass == Pass::Indirect {
+                                                                let _ = self.store(Place::Mem(params[0], None), rv, m_ret_ty);
+                                                                self.b.ret(&[]);
+                                                            } else if let Ok(lay) = self.lay(m_ret_ty) {
+                                                                match lay.repr {
+                                                                    Repr::Uninhabited => self.b.ret(&[]),
+                                                                    Repr::Scalar(_) => {
+                                                                        if let Ok(sc) = self.scalar(rv, m_ret_ty) {
+                                                                            self.b.ret(&[sc]);
+                                                                        } else {
+                                                                            self.b.ret(&[]);
+                                                                        }
+                                                                    }
+                                                                    Repr::Pair(_, _) => {
+                                                                        if let Ok((a, b)) = self.pair(rv, m_ret_ty) {
+                                                                            self.b.ret(&[a, b]);
+                                                                        } else {
+                                                                            self.b.ret(&[]);
+                                                                        }
+                                                                    }
+                                                                    _ => self.b.ret(&[]),
+                                                                }
+                                                            } else {
+                                                                self.b.ret(&[]);
+                                                            }
+                                                        } else {
+                                                            self.b.ret(&[]);
+                                                        }
+                                                        true
+                                                    } else {
+                                                        false
+                                                    }
+                                                } else {
+                                                    false
+                                                }
+                                            } else {
+                                                false
+                                            }
+                                        }
+                                        "advance_by" => {
+                                            if params.len() > s_idx + 1
+                                                && let Some(opt_def) = self.world.prelude_def("Option", true)
+                                                && let Some(some_v) = self.adt_variant_by_name(opt_def, "Some")
+                                                && let Some(res_def) = self.world.prelude_def("Result", true)
+                                                && let Some(ok_v) = self.adt_variant_by_name(res_def, "Ok")
+                                                && let Some(err_v) = self.adt_variant_by_name(res_def, "Err")
+                                            {
+                                                let opt_ty = self.world.tys.adt(opt_def, &[item_ty]);
+                                                let self_ptr = params[s_idx];
+                                                let rem_var = self.b.declare_var(Type::I64);
+                                                self.b.def_var(rem_var, params[s_idx + 1]);
+                                                let zero64 = self.b.iconst(Type::I64, 0);
+                                                let one64 = self.b.iconst(Type::I64, 1);
+                                                let hdr = self.b.create_block();
+                                                let step_bb = self.b.create_block();
+                                                let ok_bb = self.b.create_block();
+                                                let err_bb = self.b.create_block();
+                                                let done_bb = self.b.create_block();
+                                                let out_dest = self.dest(m_ret_ty).ok().flatten();
+                                                self.b.jump(hdr, &[]);
+                                                self.b.switch_to_block(hdr);
+                                                let rem = self.b.use_var(rem_var);
+                                                let more = self.b.icmp(IntCC::Ne, rem, zero64);
+                                                self.b.brif(more, step_bb, &[], ok_bb, &[]);
+                                                self.b.switch_to_block(step_bb);
+                                                if let Ok(Some(sv)) = self.emit_iter_next(self_ptr, concrete_ty, opt_ty, node)
+                                                    && let Ok(sp) = self.spill(sv, opt_ty)
+                                                    && let Ok(Some(is_some)) = self.variant_test(sp, opt_ty, some_v)
+                                                {
+                                                    let dec_bb = self.b.create_block();
+                                                    self.b.brif(is_some, dec_bb, &[], err_bb, &[]);
+                                                    self.b.switch_to_block(dec_bb);
+                                                    let dec = self.b.binary(BinaryOp::Isub, rem, one64);
+                                                    self.b.def_var(rem_var, dec);
+                                                    self.b.jump(hdr, &[]);
+                                                    self.b.switch_to_block(ok_bb);
+                                                    if let Ok(ov) = self.construct(m_ret_ty, ok_v, &[V::Zst])
+                                                        && let Some(d) = out_dest
+                                                    {
+                                                        let _ = self.store(d, ov, m_ret_ty);
+                                                    }
+                                                    self.b.jump(done_bb, &[]);
+                                                    self.b.switch_to_block(err_bb);
+                                                    if let Ok(ev) = self.construct(m_ret_ty, err_v, &[V::Scalar(rem)])
+                                                        && let Some(d) = out_dest
+                                                    {
+                                                        let _ = self.store(d, ev, m_ret_ty);
+                                                    }
+                                                    self.b.jump(done_bb, &[]);
+                                                    self.b.switch_to_block(done_bb);
+                                                    if let Some(d) = out_dest
+                                                        && let Ok(rv) = self.read(d, m_ret_ty)
+                                                    {
+                                                        if mret_pass == Pass::Indirect {
+                                                            let _ = self.store(Place::Mem(params[0], None), rv, m_ret_ty);
+                                                            self.b.ret(&[]);
+                                                        } else if let Ok(sc) = self.scalar(rv, m_ret_ty) {
+                                                            self.b.ret(&[sc]);
+                                                        } else {
+                                                            self.b.ret(&[]);
+                                                        }
+                                                    } else {
+                                                        self.b.ret(&[]);
+                                                    }
+                                                    true
+                                                } else {
+                                                    false
+                                                }
+                                            } else {
+                                                false
+                                            }
+                                        }
+                                        "__iterator_get_unchecked" => {
+                                            self.b.trap();
+                                            true
+                                        }
+                                        _ => false,
+                                    };
+                                    self.chain_cache = saved_chain;
+                                    self.scopes = saved_scopes;
+                                    self.temps = saved_temps;
+                                    self.no_temps = saved_no_temps;
+                                    let finished = std::mem::replace(&mut self.b, saved_b).finish();
+                                    if built_ok {
+                                        self.module.funcs[thunk_id.index()].body = Some(finished);
+                                    }
+                                }
+                                if self.module.func(thunk_id).body.is_some() {
+                                    relocs.push(Reloc {
+                                        offset: ((3 + slot) * 8) as u32,
+                                        target: SymbolRef::Func(thunk_id),
+                                        addend: 0,
+                                    });
+                                    continue;
+                                }
+                            }
+                        }
+                    }
                 }
                 let args_tuple = self.world.tys.tuple(&margs);
                 let abi = self.abi_for(*method_def, args_tuple, node)?;
@@ -12270,6 +12585,11 @@ impl<'a> Lower<'a> {
                 let ptr = self.b.load(Type::Ptr, MemFlags::aligned(8), addr, 0);
                 return Ok(Some(V::Scalar(ptr)));
             }
+        }
+        if self.world.tys.kind(cur_ty) == K::Adt
+            && self.world.path_small(self.world.tys.a(cur_ty)) == "core::mem::manually_drop::ManuallyDrop"
+        {
+            return Ok(Some(V::Scalar(addr)));
         }
         if let Some((v_off, _, _, _)) = self.ref_guard_offsets(cur_ty)? {
             let v_addr = if v_off == 0 {
