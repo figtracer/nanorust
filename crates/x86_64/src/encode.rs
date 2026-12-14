@@ -357,6 +357,11 @@ impl Encoder {
 
     #[allow(clippy::too_many_arguments)]
     fn vex3_rm(&mut self, map: u8, pp: u8, w: bool, l: bool, opcode: u8, reg: u8, vvvv: u8, mem: &Mem) {
+        self.vex3_rm_imm_bytes(map, pp, w, l, opcode, reg, vvvv, mem, 0);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn vex3_rm_imm_bytes(&mut self, map: u8, pp: u8, w: bool, l: bool, opcode: u8, reg: u8, vvvv: u8, mem: &Mem, imm_bytes: u32) {
         let r = (reg >> 3) & 1;
         let (x, b) = match *mem {
             Mem::Base { base, index, .. } => (index.map_or(0, |(idx, _)| (idx.number() >> 3) & 1), (base.number() >> 3) & 1),
@@ -374,7 +379,7 @@ impl Encoder {
             self.bytes.push(b2);
         }
         self.bytes.push(opcode);
-        self.mem_operand(reg, mem, 0);
+        self.mem_operand(reg, mem, imm_bytes);
     }
 
     fn removed_until(&self, offset: u32) -> u32 {
@@ -1324,6 +1329,23 @@ impl Encoder {
                 self.vex3_rr(3, 1, false, l, opcode, dst.number(), src1.number(), src2.number());
                 self.bytes.push(imm);
             }
+            Inst::VexPackedImmRM {
+                op,
+                wide,
+                dst,
+                src1,
+                src2,
+                imm,
+            } => {
+                let (l, opcode) = match op {
+                    VexPackedImmOp::Vpalignr => (wide, 0x0f),
+                    VexPackedImmOp::Vperm2i128 => (true, 0x46),
+                    VexPackedImmOp::Vpblendw => (wide, 0x0e),
+                    VexPackedImmOp::Vpblendd => (wide, 0x02),
+                };
+                self.vex3_rm_imm_bytes(3, 1, false, l, opcode, dst.number(), src1.number(), &src2, 1);
+                self.bytes.push(imm);
+            }
             Inst::VexShuffleImm { op, wide, dst, src, imm } => {
                 let (map, pp, w, l, opcode) = match op {
                     VexShuffleImmOp::Vpshufd => (1, 1, false, wide, 0x70),
@@ -1332,6 +1354,16 @@ impl Encoder {
                     VexShuffleImmOp::Vpermq => (3, 1, true, true, 0x00),
                 };
                 self.vex3_rr(map, pp, w, l, opcode, dst.number(), 0, src.number());
+                self.bytes.push(imm);
+            }
+            Inst::VexShuffleImmRM { op, wide, dst, src, imm } => {
+                let (map, pp, w, l, opcode) = match op {
+                    VexShuffleImmOp::Vpshufd => (1, 1, false, wide, 0x70),
+                    VexShuffleImmOp::Vpshuflw => (1, 3, false, wide, 0x70),
+                    VexShuffleImmOp::Vpshufhw => (1, 2, false, wide, 0x70),
+                    VexShuffleImmOp::Vpermq => (3, 1, true, true, 0x00),
+                };
+                self.vex3_rm_imm_bytes(map, pp, w, l, opcode, dst.number(), 0, &src, 1);
                 self.bytes.push(imm);
             }
             Inst::VexShiftImm { op, wide, dst, src, imm } => {

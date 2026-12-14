@@ -551,11 +551,26 @@ pub enum MInst {
         src2: Reg,
         imm: u8,
     },
+    VexPackedImmRM {
+        op: VexPackedImmOp,
+        wide: bool,
+        dst: Reg,
+        src1: Reg,
+        src2: Amode,
+        imm: u8,
+    },
     VexShuffleImm {
         op: VexShuffleImmOp,
         wide: bool,
         dst: Reg,
         src: Reg,
+        imm: u8,
+    },
+    VexShuffleImmRM {
+        op: VexShuffleImmOp,
+        wide: bool,
+        dst: Reg,
+        src: Amode,
         imm: u8,
     },
     VexShiftImm {
@@ -857,9 +872,13 @@ impl MInst {
                 f(src2, Use);
                 f(dst, Def);
             }
-            MInst::VexPackedRM { dst, src1, src2, .. } => {
+            MInst::VexPackedRM { dst, src1, src2, .. } | MInst::VexPackedImmRM { dst, src1, src2, .. } => {
                 f(src1, Use);
                 src2.visit(f);
+                f(dst, Def);
+            }
+            MInst::VexShuffleImmRM { dst, src, .. } => {
+                src.visit(f);
                 f(dst, Def);
             }
             MInst::VexPblendvb { dst, src1, src2, mask, .. } => {
@@ -1033,7 +1052,9 @@ impl MInst {
             | MInst::VexPackedRR { .. }
             | MInst::VexPackedRM { .. }
             | MInst::VexPackedImmRR { .. }
+            | MInst::VexPackedImmRM { .. }
             | MInst::VexShuffleImm { .. }
+            | MInst::VexShuffleImmRM { .. }
             | MInst::VexShiftImm { .. }
             | MInst::VexPblendvb { .. }
             | MInst::VexMovmsk { .. }
@@ -1171,8 +1192,18 @@ impl MInst {
                     op: VexPackedImmOp::Vperm2i128,
                     ..
                 }
+                | MInst::VexPackedImmRM { wide: true, .. }
+                | MInst::VexPackedImmRM {
+                    op: VexPackedImmOp::Vperm2i128,
+                    ..
+                }
                 | MInst::VexShuffleImm { wide: true, .. }
                 | MInst::VexShuffleImm {
+                    op: VexShuffleImmOp::Vpermq,
+                    ..
+                }
+                | MInst::VexShuffleImmRM { wide: true, .. }
+                | MInst::VexShuffleImmRM {
                     op: VexShuffleImmOp::Vpermq,
                     ..
                 }
@@ -1527,9 +1558,13 @@ impl MachInst for MInst {
                 operands.push(Operand::use_of(src2));
                 operands.push(Operand::def_of(dst));
             }
-            MInst::VexPackedRM { dst, src1, ref src2, .. } => {
+            MInst::VexPackedRM { dst, src1, ref src2, .. } | MInst::VexPackedImmRM { dst, src1, ref src2, .. } => {
                 operands.push(Operand::use_of(src1));
                 src2.push_operands(operands);
+                operands.push(Operand::def_of(dst));
+            }
+            MInst::VexShuffleImmRM { dst, ref src, .. } => {
+                src.push_operands(operands);
                 operands.push(Operand::def_of(dst));
             }
             MInst::VexPblendvb { dst, src1, src2, mask, .. } => {

@@ -2346,15 +2346,24 @@ impl Lower<'_> {
             }
         };
         if callee_stack_bytes > 0 {
-            let mut caller_locs = Vec::new();
-            let caller_stack_bytes = classify_params_into(int_arg_regs_for(self.sig.call_conv), &self.sig.params, &mut caller_locs)?;
+            let mut caller_locs = std::mem::take(&mut self.s.caller_locs);
+            let caller_stack_bytes = match classify_params_into(int_arg_regs_for(self.sig.call_conv), &self.sig.params, &mut caller_locs) {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    self.s.caller_locs = caller_locs;
+                    self.s.arg_locs = arg_locs;
+                    return Err(err);
+                }
+            };
             if callee_stack_bytes > caller_stack_bytes {
+                self.s.caller_locs = caller_locs;
                 self.s.arg_locs = arg_locs;
                 return unsupported("tail call with more stack arguments than caller");
             }
-            if arg_locs.iter().any(|loc| matches!(loc, ArgLoc::ByVal { .. }))
-                || caller_locs.iter().any(|loc| matches!(loc, ArgLoc::ByVal { .. }))
-            {
+            let has_byval = arg_locs.iter().any(|loc| matches!(loc, ArgLoc::ByVal { .. }))
+                || caller_locs.iter().any(|loc| matches!(loc, ArgLoc::ByVal { .. }));
+            self.s.caller_locs = caller_locs;
+            if has_byval {
                 self.s.arg_locs = arg_locs;
                 return unsupported("tail call with byval stack arguments");
             }

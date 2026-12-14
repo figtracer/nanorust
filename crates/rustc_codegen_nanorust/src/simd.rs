@@ -96,7 +96,22 @@ fn mask_of(fx: &mut FunctionCx<'_, '_>, flag: Value, ty: Type) -> R<Value> {
     fx.convert(mask, ty)
 }
 
-pub fn const_u32s<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, operand: &Operand<'tcx>) -> R<Vec<u32>> {
+#[allow(clippy::large_enum_variant)]
+enum SmallU32s {
+    Inline { data: [u32; 64], len: usize },
+    Heap(Vec<u32>),
+}
+
+impl SmallU32s {
+    fn as_slice(&self) -> &[u32] {
+        match self {
+            SmallU32s::Inline { data, len } => &data[..*len],
+            SmallU32s::Heap(v) => v.as_slice(),
+        }
+    }
+}
+
+fn const_u32s_small<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, operand: &Operand<'tcx>) -> R<SmallU32s> {
     let Operand::Constant(constant) = operand else {
         return unsupported("SIMD shuffle indices that are not a constant");
     };
@@ -106,8 +121,8 @@ pub fn const_u32s<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, operand: &Operand<'tcx>) 
         return unsupported("SIMD shuffle indices that fail to evaluate");
     };
     let count = match ty.kind() {
-        ty::Array(_, len) => len.try_to_target_usize(fx.tcx).unwrap_or(0),
-        _ if ty.is_simd() => ty.simd_size_and_type(fx.tcx).0,
+        ty::Array(_, len) => len.try_to_target_usize(fx.tcx).unwrap_or(0) as usize,
+        _ if ty.is_simd() => ty.simd_size_and_type(fx.tcx).0 as usize,
         _ => return unsupported(format!("SIMD shuffle indices of type {ty}")),
     };
     let ConstValue::Indirect { alloc_id, offset } = evaluated else {
@@ -118,11 +133,27 @@ pub fn const_u32s<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, operand: &Operand<'tcx>) 
     };
     let alloc = alloc.inner();
     let start = offset.bytes() as usize;
-    let bytes = alloc.inspect_with_uninit_and_ptr_outside_interpreter(start..start + count as usize * 4);
-    Ok(bytes
-        .chunks(4)
-        .map(|chunk| u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
-        .collect())
+    let bytes = alloc.inspect_with_uninit_and_ptr_outside_interpreter(start..start + count * 4);
+    if count <= 64 {
+        let mut data = [0u32; 64];
+        for (slot, chunk) in data[..count].iter_mut().zip(bytes.as_chunks::<4>().0) {
+            *slot = u32::from_le_bytes(*chunk);
+        }
+        Ok(SmallU32s::Inline { data, len: count })
+    } else {
+        let mut v = Vec::with_capacity(count);
+        for chunk in bytes.as_chunks::<4>().0 {
+            v.push(u32::from_le_bytes(*chunk));
+        }
+        Ok(SmallU32s::Heap(v))
+    }
+}
+
+pub fn const_u32s<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, operand: &Operand<'tcx>) -> R<Vec<u32>> {
+    match const_u32s_small(fx, operand)? {
+        SmallU32s::Inline { data, len } => Ok(data[..len].to_vec()),
+        SmallU32s::Heap(v) => Ok(v),
+    }
 }
 
 fn lane_binary(fx: &mut FunctionCx<'_, '_>, name: &str, a: Value, b: Value, ty: Type, is_signed: bool) -> R<Value> {
@@ -3432,6 +3463,28 @@ fn write_bitmask_result<'tcx>(fx: &mut FunctionCx<'_, 'tcx>, dest: CPlace<'tcx>,
     unsupported(format!("simd_bitmask result of {bytes} bytes"))
 }
 
+fn emit_pair_shuffle(fx: &mut FunctionCx<'_, '_>, a: Value, b: Value, mask: [u8; 16]) -> Value {
+    match mask {
+        [0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23] => fx.b.vector(VectorOp::UnpackLo, VLanes::I8x16, a, b),
+        [16, 0, 17, 1, 18, 2, 19, 3, 20, 4, 21, 5, 22, 6, 23, 7] => fx.b.vector(VectorOp::UnpackLo, VLanes::I8x16, b, a),
+        [8, 24, 9, 25, 10, 26, 11, 27, 12, 28, 13, 29, 14, 30, 15, 31] => fx.b.vector(VectorOp::UnpackHi, VLanes::I8x16, a, b),
+        [24, 8, 25, 9, 26, 10, 27, 11, 28, 12, 29, 13, 30, 14, 31, 15] => fx.b.vector(VectorOp::UnpackHi, VLanes::I8x16, b, a),
+        [0, 1, 16, 17, 2, 3, 18, 19, 4, 5, 20, 21, 6, 7, 22, 23] => fx.b.vector(VectorOp::UnpackLo, VLanes::I16x8, a, b),
+        [16, 17, 0, 1, 18, 19, 2, 3, 20, 21, 4, 5, 22, 23, 6, 7] => fx.b.vector(VectorOp::UnpackLo, VLanes::I16x8, b, a),
+        [8, 9, 24, 25, 10, 11, 26, 27, 12, 13, 28, 29, 14, 15, 30, 31] => fx.b.vector(VectorOp::UnpackHi, VLanes::I16x8, a, b),
+        [24, 25, 8, 9, 26, 27, 10, 11, 28, 29, 12, 13, 30, 31, 14, 15] => fx.b.vector(VectorOp::UnpackHi, VLanes::I16x8, b, a),
+        [0, 1, 2, 3, 16, 17, 18, 19, 4, 5, 6, 7, 20, 21, 22, 23] => fx.b.vector(VectorOp::UnpackLo, VLanes::I32x4, a, b),
+        [16, 17, 18, 19, 0, 1, 2, 3, 20, 21, 22, 23, 4, 5, 6, 7] => fx.b.vector(VectorOp::UnpackLo, VLanes::I32x4, b, a),
+        [8, 9, 10, 11, 24, 25, 26, 27, 12, 13, 14, 15, 28, 29, 30, 31] => fx.b.vector(VectorOp::UnpackHi, VLanes::I32x4, a, b),
+        [24, 25, 26, 27, 8, 9, 10, 11, 28, 29, 30, 31, 12, 13, 14, 15] => fx.b.vector(VectorOp::UnpackHi, VLanes::I32x4, b, a),
+        [0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23] => fx.b.vector(VectorOp::UnpackLo, VLanes::I64x2, a, b),
+        [16, 17, 18, 19, 20, 21, 22, 23, 0, 1, 2, 3, 4, 5, 6, 7] => fx.b.vector(VectorOp::UnpackLo, VLanes::I64x2, b, a),
+        [8, 9, 10, 11, 12, 13, 14, 15, 24, 25, 26, 27, 28, 29, 30, 31] => fx.b.vector(VectorOp::UnpackHi, VLanes::I64x2, a, b),
+        [24, 25, 26, 27, 28, 29, 30, 31, 8, 9, 10, 11, 12, 13, 14, 15] => fx.b.vector(VectorOp::UnpackHi, VLanes::I64x2, b, a),
+        _ => fx.b.shuffle(a, b, mask),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn vshuffle_chunks<'tcx>(
     fx: &mut FunctionCx<'_, 'tcx>,
@@ -3525,7 +3578,7 @@ fn vshuffle_chunks<'tcx>(
                 let (sc, sb) = byte_map[oc][i];
                 mask[i] = if sc == s0 { sb } else { 16 + sb };
             }
-            out[oc] = fx.b.shuffle(srcs[s0], srcs[s1], mask);
+            out[oc] = emit_pair_shuffle(fx, srcs[s0], srcs[s1], mask);
         } else {
             let mut acc: Option<Value> = None;
             let mut idx = 0usize;
@@ -3763,7 +3816,8 @@ fn try_wide_v128<'tcx>(
             if values.len() < 2 || wide_shape(fx, values[1].layout) != Some(src) || src.lanes.lane().bytes() != dst.lanes.lane().bytes() {
                 return Ok(false);
             }
-            let indices = const_u32s(fx, &args[2].node)?;
+            let indices_buf = const_u32s_small(fx, &args[2].node)?;
+            let indices = indices_buf.as_slice();
             let in_count = src.lanes.count() as usize * src.chunks;
             let dst_count = dst.lanes.count() as usize * dst.chunks;
             if indices.len() != dst_count || indices.iter().any(|&i| (i as usize) >= in_count * 2) {
@@ -3776,7 +3830,7 @@ fn try_wide_v128<'tcx>(
                 src.chunks,
                 dst.chunks,
                 src.lanes.lane().bytes() as usize,
-                &indices,
+                indices,
                 dest,
             )?;
             Ok(true)
@@ -4539,11 +4593,12 @@ fn try_x86<'tcx>(
             && vectors.len() == op.arity()
             && function_features(fx) & op.feature() == op.feature()
         {
-            let mut operands = Vec::with_capacity(vectors.len());
-            for value in vectors {
-                operands.push(v128(fx, *value)?);
+            assert!(vectors.len() <= 4);
+            let mut operands = [Value::new(0); 4];
+            for (slot, value) in operands[..vectors.len()].iter_mut().zip(vectors) {
+                *slot = v128(fx, *value)?;
             }
-            let result = fx.b.x86(op, &operands, imm);
+            let result = fx.b.x86(op, &operands[..vectors.len()], imm);
             dest.write_cvalue(fx, CValue::by_val(result, dest.layout))?;
             return Ok(true);
         }
@@ -4926,7 +4981,23 @@ fn try_x86_v128<'tcx>(
         | "llvm.x86.avx2.psrai.w"
         | "llvm.x86.avx2.psrai.d"
         | "llvm.x86.avx512.psrai.w.512"
-        | "llvm.x86.avx512.psrai.d.512" => {
+        | "llvm.x86.avx512.psrai.d.512"
+        | "llvm.x86.sse2.psll.wi"
+        | "llvm.x86.sse2.psll.di"
+        | "llvm.x86.sse2.psll.qi"
+        | "llvm.x86.avx2.psll.wi"
+        | "llvm.x86.avx2.psll.di"
+        | "llvm.x86.avx2.psll.qi"
+        | "llvm.x86.sse2.psrl.wi"
+        | "llvm.x86.sse2.psrl.di"
+        | "llvm.x86.sse2.psrl.qi"
+        | "llvm.x86.avx2.psrl.wi"
+        | "llvm.x86.avx2.psrl.di"
+        | "llvm.x86.avx2.psrl.qi"
+        | "llvm.x86.sse2.psra.wi"
+        | "llvm.x86.sse2.psra.di"
+        | "llvm.x86.avx2.psra.wi"
+        | "llvm.x86.avx2.psra.di" => {
             let bytes = dest.layout.size.bytes();
             if !matches!(bytes, 16 | 32 | 64) || values.len() != 2 || values[0].layout.size.bytes() != bytes {
                 return Ok(false);
@@ -4948,7 +5019,13 @@ fn try_x86_v128<'tcx>(
             if !op.legal(lanes) {
                 return Ok(false);
             }
-            let count = if name.contains("lli.") || name.contains("rli.") || name.contains("rai.") {
+            let count = if name.contains("lli.")
+                || name.contains("rli.")
+                || name.contains("rai.")
+                || name.ends_with(".wi")
+                || name.ends_with(".di")
+                || name.ends_with(".qi")
+            {
                 let raw = values[1].load_scalar(fx)?;
                 fx.convert_int(raw, Type::I64, false)?
             } else {
@@ -5031,8 +5108,268 @@ fn try_x86_v128<'tcx>(
             let Some(lanes) = const_vector_lanes(fx, &args[1].node, 4, 8, 8) else {
                 return Ok(false);
             };
-            let indices: Vec<u32> = lanes.into_iter().map(|v| (v as u32) & 7).collect();
+            let mut indices = [0u32; 8];
+            for (slot, v) in indices.iter_mut().zip(lanes) {
+                *slot = (v as u32) & 7;
+            }
             vshuffle_chunks(fx, values[0], values[0], 2, 2, 4, &indices, dest)?;
+            Ok(true)
+        }
+        "llvm.x86.ssse3.palign.r.128"
+        | "llvm.x86.avx2.palign.r"
+        | "llvm.x86.avx2.palignr"
+        | "llvm.x86.avx512.palignr.512"
+        | "llvm.x86.avx512.palign.r.512" => {
+            let bytes = dest.layout.size.bytes();
+            let Some(imm8) = args.get(2).and_then(|arg| const_imm(fx, &arg.node)) else {
+                return Ok(false);
+            };
+            if !matches!(bytes, 16 | 32 | 64)
+                || values.len() != 3
+                || values[0].layout.size.bytes() != bytes
+                || values[1].layout.size.bytes() != bytes
+            {
+                return Ok(false);
+            }
+            let chunks = (bytes / 16) as usize;
+            let shift = imm8 as usize;
+            let mut out = [Value::new(0); 4];
+            if shift >= 32 {
+                let z = vzero(fx);
+                out[..chunks].fill(z);
+            } else {
+                let hi = load_v128_chunks(fx, values[0], chunks)?;
+                let lo = load_v128_chunks(fx, values[1], chunks)?;
+                if shift == 0 {
+                    out[..chunks].copy_from_slice(&lo[..chunks]);
+                } else if shift == 16 {
+                    out[..chunks].copy_from_slice(&hi[..chunks]);
+                } else if shift < 16 {
+                    let mut mask = [0u8; 16];
+                    for (i, slot) in mask.iter_mut().enumerate() {
+                        *slot = (shift + i) as u8;
+                    }
+                    for c in 0..chunks {
+                        out[c] = fx.b.shuffle(lo[c], hi[c], mask);
+                    }
+                } else {
+                    let s = shift - 16;
+                    let z = vzero(fx);
+                    let mut mask = [0u8; 16];
+                    for (i, slot) in mask.iter_mut().enumerate() {
+                        let idx = s + i;
+                        *slot = if idx < 16 { idx as u8 } else { 16 };
+                    }
+                    for c in 0..chunks {
+                        out[c] = fx.b.shuffle(hi[c], z, mask);
+                    }
+                }
+            }
+            store_v128_chunks(fx, dest, chunks, &out)?;
+            Ok(true)
+        }
+        "llvm.x86.avx2.vbroadcasti128" => {
+            if dest.layout.size.bytes() != 32 || values.len() != 1 {
+                return Ok(false);
+            }
+            let ptr = values[0].load_scalar(fx)?;
+            let v = ld(fx, ptr, Type::V128, 0);
+            store_v128_chunks(fx, dest, 2, &[v, v])?;
+            Ok(true)
+        }
+        "llvm.x86.avx.vbroadcast.ss.256" | "llvm.x86.avx.vbroadcast.sd.256" => {
+            if dest.layout.size.bytes() != 32 || values.len() != 1 {
+                return Ok(false);
+            }
+            let ptr = values[0].load_scalar(fx)?;
+            let (ty, lanes) = if name.contains(".ss.") {
+                (Type::F32, VLanes::F32x4)
+            } else {
+                (Type::F64, VLanes::F64x2)
+            };
+            let scalar = ld(fx, ptr, ty, 0);
+            let v = fx.b.splat(lanes, scalar);
+            store_v128_chunks(fx, dest, 2, &[v, v])?;
+            Ok(true)
+        }
+        "llvm.x86.avx2.pbroadcastb.128"
+        | "llvm.x86.avx2.pbroadcastb.256"
+        | "llvm.x86.avx2.pbroadcastw.128"
+        | "llvm.x86.avx2.pbroadcastw.256"
+        | "llvm.x86.avx2.pbroadcastd.128"
+        | "llvm.x86.avx2.pbroadcastd.256"
+        | "llvm.x86.avx2.pbroadcastq.128"
+        | "llvm.x86.avx2.pbroadcastq.256" => {
+            let bytes = dest.layout.size.bytes();
+            if !matches!(bytes, 16 | 32) || values.len() != 1 || values[0].layout.size.bytes() != 16 {
+                return Ok(false);
+            }
+            let lanes = if name.contains("pbroadcastb") {
+                VLanes::I8x16
+            } else if name.contains("pbroadcastw") {
+                VLanes::I16x8
+            } else if name.contains("pbroadcastd") {
+                VLanes::I32x4
+            } else {
+                VLanes::I64x2
+            };
+            let src = load_v128_chunks(fx, values[0], 1)?[0];
+            let lane0 = fx.b.extract_lane(lanes, src, 0);
+            let v = fx.b.splat(lanes, lane0);
+            let chunks = (bytes / 16) as usize;
+            let out = [v; 4];
+            store_v128_chunks(fx, dest, chunks, &out)?;
+            Ok(true)
+        }
+        "llvm.x86.ssse3.psign.b.128"
+        | "llvm.x86.ssse3.psign.w.128"
+        | "llvm.x86.ssse3.psign.d.128"
+        | "llvm.x86.avx2.psign.b"
+        | "llvm.x86.avx2.psign.w"
+        | "llvm.x86.avx2.psign.d" => {
+            let bytes = dest.layout.size.bytes();
+            if !matches!(bytes, 16 | 32)
+                || values.len() != 2
+                || values[0].layout.size.bytes() != bytes
+                || values[1].layout.size.bytes() != bytes
+            {
+                return Ok(false);
+            }
+            let lanes = if name.contains(".psign.b") {
+                VLanes::I8x16
+            } else if name.contains(".psign.w") {
+                VLanes::I16x8
+            } else {
+                VLanes::I32x4
+            };
+            let chunks = (bytes / 16) as usize;
+            let a = load_v128_chunks(fx, values[0], chunks)?;
+            let b = load_v128_chunks(fx, values[1], chunks)?;
+            let zero = vzero(fx);
+            let mut out = [Value::new(0); 4];
+            for c in 0..chunks {
+                let neg_a = fx.b.vector(VectorOp::Sub, lanes, zero, a[c]);
+                let is_neg = fx.b.vector(VectorOp::CmpGtS, lanes, zero, b[c]);
+                let is_zero = fx.b.vector(VectorOp::CmpEq, lanes, b[c], zero);
+                let signed_a = vselect(fx, is_neg, neg_a, a[c]);
+                out[c] = fx.b.vector(VectorOp::AndNot, lanes, is_zero, signed_a);
+            }
+            store_v128_chunks(fx, dest, chunks, &out)?;
+            Ok(true)
+        }
+        "llvm.x86.ssse3.pmul.hr.sw.128" | "llvm.x86.avx2.pmul.hr.sw" | "llvm.x86.avx512.pmul.hr.sw.512" => {
+            let bytes = dest.layout.size.bytes();
+            if !matches!(bytes, 16 | 32 | 64)
+                || values.len() != 2
+                || values[0].layout.size.bytes() != bytes
+                || values[1].layout.size.bytes() != bytes
+            {
+                return Ok(false);
+            }
+            let chunks = (bytes / 16) as usize;
+            let a = load_v128_chunks(fx, values[0], chunks)?;
+            let b = load_v128_chunks(fx, values[1], chunks)?;
+            let zero = vzero(fx);
+            let c16 = fx.b.iconst(Type::I32, 16);
+            let c14 = fx.b.iconst(Type::I32, 14);
+            let c1 = fx.b.iconst(Type::I32, 1);
+            let one32 = vsplat_int(fx, VLanes::I32x4, 1);
+            let trunc_mask: [u8; 16] = [0, 1, 4, 5, 8, 9, 12, 13, 16, 17, 20, 21, 24, 25, 28, 29];
+            let mut out = [Value::new(0); 4];
+            for c in 0..chunks {
+                let au_lo = fx.b.vector(VectorOp::UnpackLo, VLanes::I16x8, zero, a[c]);
+                let a_lo = fx.b.vector_shift(VectorShiftOp::ShrS, VLanes::I32x4, au_lo, c16);
+                let bu_lo = fx.b.vector(VectorOp::UnpackLo, VLanes::I16x8, zero, b[c]);
+                let b_lo = fx.b.vector_shift(VectorShiftOp::ShrS, VLanes::I32x4, bu_lo, c16);
+                let p_lo = fx.b.vector(VectorOp::Mul, VLanes::I32x4, a_lo, b_lo);
+                let s_lo = fx.b.vector_shift(VectorShiftOp::ShrS, VLanes::I32x4, p_lo, c14);
+                let r_lo = fx.b.vector(VectorOp::Add, VLanes::I32x4, s_lo, one32);
+                let q_lo = fx.b.vector_shift(VectorShiftOp::ShrS, VLanes::I32x4, r_lo, c1);
+
+                let au_hi = fx.b.vector(VectorOp::UnpackHi, VLanes::I16x8, zero, a[c]);
+                let a_hi = fx.b.vector_shift(VectorShiftOp::ShrS, VLanes::I32x4, au_hi, c16);
+                let bu_hi = fx.b.vector(VectorOp::UnpackHi, VLanes::I16x8, zero, b[c]);
+                let b_hi = fx.b.vector_shift(VectorShiftOp::ShrS, VLanes::I32x4, bu_hi, c16);
+                let p_hi = fx.b.vector(VectorOp::Mul, VLanes::I32x4, a_hi, b_hi);
+                let s_hi = fx.b.vector_shift(VectorShiftOp::ShrS, VLanes::I32x4, p_hi, c14);
+                let r_hi = fx.b.vector(VectorOp::Add, VLanes::I32x4, s_hi, one32);
+                let q_hi = fx.b.vector_shift(VectorShiftOp::ShrS, VLanes::I32x4, r_hi, c1);
+
+                out[c] = fx.b.shuffle(q_lo, q_hi, trunc_mask);
+            }
+            store_v128_chunks(fx, dest, chunks, &out)?;
+            Ok(true)
+        }
+        "llvm.x86.avx.cmp.ps.256" | "llvm.x86.avx.cmp.pd.256" | "llvm.x86.sse.cmp.ps" | "llvm.x86.sse2.cmp.pd" => {
+            let bytes = dest.layout.size.bytes();
+            let Some(imm8) = args.get(2).and_then(|arg| const_imm(fx, &arg.node)) else {
+                return Ok(false);
+            };
+            if !matches!(bytes, 16 | 32)
+                || values.len() != 3
+                || values[0].layout.size.bytes() != bytes
+                || values[1].layout.size.bytes() != bytes
+            {
+                return Ok(false);
+            }
+            let lanes = if name.contains(".ps") { VLanes::F32x4 } else { VLanes::F64x2 };
+            let chunks = (bytes / 16) as usize;
+            let a = load_v128_chunks(fx, values[0], chunks)?;
+            let b = load_v128_chunks(fx, values[1], chunks)?;
+            let code = (imm8 & 15) as u8;
+            let mut out = [Value::new(0); 4];
+            for c in 0..chunks {
+                let x = a[c];
+                let y = b[c];
+                out[c] = match code {
+                    0 => fx.b.vector(VectorOp::CmpEq, lanes, x, y),
+                    1 => fx.b.vector(VectorOp::CmpLt, lanes, x, y),
+                    2 => fx.b.vector(VectorOp::CmpLe, lanes, x, y),
+                    3 => fx.b.vector(VectorOp::CmpUnord, lanes, x, y),
+                    4 => {
+                        let eq = fx.b.vector(VectorOp::CmpEq, lanes, x, y);
+                        vnot(fx, eq)
+                    }
+                    5 => {
+                        let lt = fx.b.vector(VectorOp::CmpLt, lanes, x, y);
+                        vnot(fx, lt)
+                    }
+                    6 => {
+                        let le = fx.b.vector(VectorOp::CmpLe, lanes, x, y);
+                        vnot(fx, le)
+                    }
+                    7 => {
+                        let u = fx.b.vector(VectorOp::CmpUnord, lanes, x, y);
+                        vnot(fx, u)
+                    }
+                    8 => {
+                        let eq = fx.b.vector(VectorOp::CmpEq, lanes, x, y);
+                        let u = fx.b.vector(VectorOp::CmpUnord, lanes, x, y);
+                        fx.b.vector(VectorOp::Or, lanes, eq, u)
+                    }
+                    9 => {
+                        let lt = fx.b.vector(VectorOp::CmpLt, lanes, x, y);
+                        let u = fx.b.vector(VectorOp::CmpUnord, lanes, x, y);
+                        fx.b.vector(VectorOp::Or, lanes, lt, u)
+                    }
+                    10 => {
+                        let le = fx.b.vector(VectorOp::CmpLe, lanes, x, y);
+                        let u = fx.b.vector(VectorOp::CmpUnord, lanes, x, y);
+                        fx.b.vector(VectorOp::Or, lanes, le, u)
+                    }
+                    11 => vzero(fx),
+                    12 => {
+                        let eq = fx.b.vector(VectorOp::CmpEq, lanes, x, y);
+                        let u = fx.b.vector(VectorOp::CmpUnord, lanes, x, y);
+                        let eq_or_u = fx.b.vector(VectorOp::Or, lanes, eq, u);
+                        vnot(fx, eq_or_u)
+                    }
+                    13 => fx.b.vector(VectorOp::CmpLe, lanes, y, x),
+                    14 => fx.b.vector(VectorOp::CmpLt, lanes, y, x),
+                    _ => vones(fx),
+                };
+            }
+            store_v128_chunks(fx, dest, chunks, &out)?;
             Ok(true)
         }
         _ => Ok(false),
@@ -5048,7 +5385,8 @@ fn wide_x86_op(name: &str) -> Option<(X86Op, u64)> {
         "llvm.x86.avx2.psad.bw" => Some((X86Op::Psadbw, 2)),
         "llvm.x86.avx512.psad.bw.512" => Some((X86Op::Psadbw, 4)),
         "llvm.x86.avx2.pblendvb" => Some((X86Op::Pblendvb, 2)),
-        "llvm.x86.avx2.palignr" => Some((X86Op::Palignr, 2)),
+        "llvm.x86.avx2.palignr" | "llvm.x86.avx2.palign.r" => Some((X86Op::Palignr, 2)),
+        "llvm.x86.avx512.palignr.512" | "llvm.x86.avx512.palign.r.512" => Some((X86Op::Palignr, 4)),
         "llvm.x86.pclmulqdq.256" => Some((X86Op::Pclmulqdq, 2)),
         "llvm.x86.pclmulqdq.512" => Some((X86Op::Pclmulqdq, 4)),
         _ => {

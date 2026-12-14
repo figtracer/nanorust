@@ -232,51 +232,125 @@ fn inst_touches_vreg(inst: &MInst, vreg: nanorust_codegen::VReg, ops: &mut Vec<O
     ops.iter().any(|op| op.reg == Reg::Virtual(vreg))
 }
 
-fn peephole_minst(func: &mut MachFunction<MInst>) {
+#[derive(Default)]
+struct PeepholeScratch {
+    def_count: Vec<u32>,
+    use_count: Vec<u32>,
+    vreg_stamp: Vec<u32>,
+    vreg_epoch: u32,
+    dead_stamp: Vec<u32>,
+    dead_epoch: u32,
+    ops: Vec<Operand>,
+    seen_use: Vec<u32>,
+    chain: Vec<usize>,
+}
+
+impl PeepholeScratch {
+    fn reset(&mut self, vreg_count: usize, inst_count: usize) {
+        if self.def_count.len() < vreg_count {
+            self.def_count.resize(vreg_count, 0);
+            self.use_count.resize(vreg_count, 0);
+            self.vreg_stamp.resize(vreg_count, 0);
+        }
+        self.vreg_epoch = self.vreg_epoch.wrapping_add(1);
+        if self.vreg_epoch == 0 {
+            self.vreg_stamp.fill(0);
+            self.vreg_epoch = 1;
+        }
+        if self.dead_stamp.len() < inst_count {
+            self.dead_stamp.resize(inst_count, 0);
+        }
+        self.dead_epoch = self.dead_epoch.wrapping_add(1);
+        if self.dead_epoch == 0 {
+            self.dead_stamp.fill(0);
+            self.dead_epoch = 1;
+        }
+    }
+
+    #[inline]
+    fn touch(&mut self, vi: usize) {
+        if self.vreg_stamp[vi] != self.vreg_epoch {
+            self.vreg_stamp[vi] = self.vreg_epoch;
+            self.def_count[vi] = 0;
+            self.use_count[vi] = 0;
+        }
+    }
+
+    #[inline]
+    fn defs(&self, vi: usize) -> u32 {
+        if self.vreg_stamp[vi] == self.vreg_epoch {
+            self.def_count[vi]
+        } else {
+            0
+        }
+    }
+
+    #[inline]
+    fn uses(&self, vi: usize) -> u32 {
+        if self.vreg_stamp[vi] == self.vreg_epoch {
+            self.use_count[vi]
+        } else {
+            0
+        }
+    }
+
+    #[inline]
+    fn is_dead(&self, idx: usize) -> bool {
+        self.dead_stamp[idx] == self.dead_epoch
+    }
+
+    #[inline]
+    fn mark_dead(&mut self, idx: usize) {
+        self.dead_stamp[idx] = self.dead_epoch;
+    }
+}
+
+fn peephole_minst(func: &mut MachFunction<MInst>, ps: &mut PeepholeScratch) {
     let vreg_count = func.vreg_classes.len();
     if vreg_count == 0 || func.insts.is_empty() {
         return;
     }
-    let mut def_count = vec![0u32; vreg_count];
-    let mut use_count = vec![0u32; vreg_count];
+    ps.reset(vreg_count, func.insts.len());
     for &p in &func.params {
-        def_count[p.index()] = def_count[p.index()].saturating_add(1);
+        let vi = p.index();
+        ps.touch(vi);
+        ps.def_count[vi] = ps.def_count[vi].saturating_add(1);
     }
     for &a in &func.edge_args {
-        use_count[a.index()] = use_count[a.index()].saturating_add(1);
+        let vi = a.index();
+        ps.touch(vi);
+        ps.use_count[vi] = ps.use_count[vi].saturating_add(1);
     }
-    let mut ops: Vec<Operand> = Vec::with_capacity(8);
-    let mut seen_use: Vec<u32> = Vec::with_capacity(8);
     for inst in &func.insts {
-        ops.clear();
-        inst.collect_operands(&mut ops);
-        seen_use.clear();
-        for op in &ops {
+        ps.ops.clear();
+        inst.collect_operands(&mut ps.ops);
+        ps.seen_use.clear();
+        for k in 0..ps.ops.len() {
+            let op = ps.ops[k];
             if let Reg::Virtual(v) = op.reg {
                 let vi = v.index();
+                ps.touch(vi);
                 if op.kind != OperandKind::Use {
-                    def_count[vi] = def_count[vi].saturating_add(1);
+                    ps.def_count[vi] = ps.def_count[vi].saturating_add(1);
                 }
-                if op.kind != OperandKind::Def && !seen_use.contains(&v.0) {
-                    seen_use.push(v.0);
-                    use_count[vi] = use_count[vi].saturating_add(1);
+                if op.kind != OperandKind::Def && !ps.seen_use.contains(&v.0) {
+                    ps.seen_use.push(v.0);
+                    ps.use_count[vi] = ps.use_count[vi].saturating_add(1);
                 }
             }
         }
     }
-    let mut dead = vec![false; func.insts.len()];
     let mut any_dead = false;
-    let mut chain: Vec<usize> = Vec::with_capacity(4);
     for block_idx in 0..func.blocks.len() {
         let start = func.blocks[block_idx].insts_start as usize;
         let end = func.blocks[block_idx].insts_end as usize;
         for i in start..end {
-            if dead[i] {
+            if ps.is_dead(i) {
                 continue;
             }
             match func.insts[i] {
                 MInst::Copy { dst, src, .. } if dst == src => {
-                    dead[i] = true;
+                    ps.mark_dead(i);
                     any_dead = true;
                 }
                 MInst::Copy { dst: Reg::Virtual(v), .. }
@@ -284,9 +358,9 @@ fn peephole_minst(func: &mut MachFunction<MInst>) {
                 | MInst::Lea { dst: Reg::Virtual(v), .. }
                 | MInst::Lea32 { dst: Reg::Virtual(v), .. }
                 | MInst::Extend { dst: Reg::Virtual(v), .. }
-                    if use_count[v.index()] == 0 =>
+                    if ps.uses(v.index()) == 0 =>
                 {
-                    dead[i] = true;
+                    ps.mark_dead(i);
                     any_dead = true;
                     continue;
                 }
@@ -294,7 +368,7 @@ fn peephole_minst(func: &mut MachFunction<MInst>) {
                     class,
                     dst: Reg::Virtual(v1),
                     src: Reg::Virtual(v0),
-                } if def_count[v1.index()] == 1 && use_count[v1.index()] == 1 && i + 1 < end => {
+                } if ps.defs(v1.index()) == 1 && ps.uses(v1.index()) == 1 && i + 1 < end => {
                     if let MInst::Copy {
                         class: c2,
                         src: Reg::Virtual(s2),
@@ -306,7 +380,7 @@ fn peephole_minst(func: &mut MachFunction<MInst>) {
                         if let MInst::Copy { src, .. } = &mut func.insts[i + 1] {
                             *src = Reg::Virtual(v0);
                         }
-                        dead[i] = true;
+                        ps.mark_dead(i);
                         any_dead = true;
                     }
                 }
@@ -315,13 +389,13 @@ fn peephole_minst(func: &mut MachFunction<MInst>) {
                     dst: Reg::Virtual(v),
                 } => {
                     let vi = v.index();
-                    if use_count[vi] == 0 {
-                        dead[i] = true;
+                    if ps.uses(vi) == 0 {
+                        ps.mark_dead(i);
                         any_dead = true;
                         continue;
                     }
-                    chain.clear();
-                    chain.push(i);
+                    ps.chain.clear();
+                    ps.chain.push(i);
                     let mut cur_v = v;
                     let mut cur_w = Width::W8;
                     let mut cur_cond = cond;
@@ -330,12 +404,12 @@ fn peephole_minst(func: &mut MachFunction<MInst>) {
                     let mut clobbered_flags = false;
                     let mut j = i + 1;
                     while j < end {
-                        if dead[j] {
+                        if ps.is_dead(j) {
                             j += 1;
                             continue;
                         }
                         let cur_idx = cur_v.index();
-                        let cur_final_use = def_count[cur_idx] == seen_defs && use_count[cur_idx] == seen_uses + 1;
+                        let cur_final_use = ps.defs(cur_idx) == seen_defs && ps.uses(cur_idx) == seen_uses + 1;
                         let mut invert_cmp = false;
                         match func.insts[j] {
                             MInst::Copy {
@@ -346,7 +420,7 @@ fn peephole_minst(func: &mut MachFunction<MInst>) {
                                 cur_v = d;
                                 seen_defs = 1;
                                 seen_uses = 0;
-                                chain.push(j);
+                                ps.chain.push(j);
                                 j += 1;
                                 continue;
                             }
@@ -361,7 +435,7 @@ fn peephole_minst(func: &mut MachFunction<MInst>) {
                                 cur_w = to;
                                 seen_defs = 1;
                                 seen_uses = 0;
-                                chain.push(j);
+                                ps.chain.push(j);
                                 j += 1;
                                 continue;
                             }
@@ -372,8 +446,8 @@ fn peephole_minst(func: &mut MachFunction<MInst>) {
                                 imm: 1,
                             } if d == cur_v
                                 && (width == Width::W8 || width == cur_w)
-                                && def_count[cur_idx] > seen_defs
-                                && use_count[cur_idx] > seen_uses + 1 =>
+                                && ps.defs(cur_idx) > seen_defs
+                                && ps.uses(cur_idx) > seen_uses + 1 =>
                             {
                                 seen_defs += 1;
                                 seen_uses += 1;
@@ -381,7 +455,7 @@ fn peephole_minst(func: &mut MachFunction<MInst>) {
                                     cur_cond = cur_cond.invert();
                                 }
                                 clobbered_flags = true;
-                                chain.push(j);
+                                ps.chain.push(j);
                                 j += 1;
                                 continue;
                             }
@@ -410,7 +484,7 @@ fn peephole_minst(func: &mut MachFunction<MInst>) {
                                 );
                                 if func.insts[j].preserves_flags()
                                     && !(clobbered_flags && reads_flags)
-                                    && !inst_touches_vreg(&func.insts[j], cur_v, &mut ops)
+                                    && !inst_touches_vreg(&func.insts[j], cur_v, &mut ps.ops)
                                 {
                                     j += 1;
                                     continue;
@@ -439,10 +513,11 @@ fn peephole_minst(func: &mut MachFunction<MInst>) {
                                 _ => false,
                             };
                             if fused {
-                                for &idx in &chain {
-                                    dead[idx] = true;
+                                for k in 0..ps.chain.len() {
+                                    let idx = ps.chain[k];
+                                    ps.mark_dead(idx);
                                 }
-                                dead[j] = true;
+                                ps.mark_dead(j);
                                 any_dead = true;
                             }
                         }
@@ -462,7 +537,7 @@ fn peephole_minst(func: &mut MachFunction<MInst>) {
         let old_end = block.insts_end as usize;
         block.insts_start = write as u32;
         for read in old_start..old_end {
-            if !dead[read] {
+            if !ps.is_dead(read) {
                 if write != read {
                     func.insts[write] = func.insts[read];
                 }
@@ -561,11 +636,12 @@ fn written_registers(func: &MachFunction<MInst>, allocation: &Allocation, env: &
     writes
 }
 
-pub struct Compiler {
-    pub local: bool,
-    pub stencil_writes: PRegSet,
+const SCRATCH_POOL_CAP_MAX: usize = 4;
+
+struct CompilerSlabs {
     scratch: LowerScratch,
     emit_scratch: EmitScratch,
+    peephole_scratch: PeepholeScratch,
     env: MachineEnv,
     env_frameless: MachineEnv,
     local_env: MachineEnv,
@@ -577,19 +653,12 @@ pub struct Compiler {
     frame: Frame,
 }
 
-impl Default for Compiler {
-    fn default() -> Self {
-        Compiler::new()
-    }
-}
-
-impl Compiler {
-    pub fn new() -> Compiler {
-        Compiler {
-            local: false,
-            stencil_writes: PRegSet::EMPTY,
+impl CompilerSlabs {
+    fn new() -> CompilerSlabs {
+        CompilerSlabs {
             scratch: LowerScratch::default(),
             emit_scratch: EmitScratch::default(),
+            peephole_scratch: PeepholeScratch::default(),
             env: machine_env(),
             env_frameless: frameless_env(),
             local_env: local_machine_env(),
@@ -601,10 +670,68 @@ impl Compiler {
             frame: Frame::default(),
         }
     }
+}
+
+thread_local! {
+    static SLAB_POOL: std::cell::RefCell<Vec<CompilerSlabs>> = const { std::cell::RefCell::new(Vec::new()) };
+    static LOWER_POOL: std::cell::RefCell<Vec<LowerScratch>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+pub struct Compiler {
+    pub local: bool,
+    pub stencil_writes: PRegSet,
+    slabs: Option<CompilerSlabs>,
+}
+
+impl Drop for Compiler {
+    fn drop(&mut self) {
+        if let Some(slabs) = self.slabs.take() {
+            let _ = SLAB_POOL.try_with(|pool| {
+                if let Ok(mut p) = pool.try_borrow_mut()
+                    && p.len() < SCRATCH_POOL_CAP_MAX
+                {
+                    p.push(slabs);
+                }
+            });
+        }
+    }
+}
+
+impl Default for Compiler {
+    fn default() -> Self {
+        Compiler::new()
+    }
+}
+
+impl Compiler {
+    pub fn new() -> Compiler {
+        let slabs = SLAB_POOL
+            .try_with(|pool| pool.try_borrow_mut().ok().and_then(|mut p| p.pop()))
+            .ok()
+            .flatten()
+            .unwrap_or_else(CompilerSlabs::new);
+        Compiler {
+            local: false,
+            stencil_writes: PRegSet::EMPTY,
+            slabs: Some(slabs),
+        }
+    }
 
     pub fn lower(&self, module: &Module, func: FuncId) -> Lowered<LoweredFunction> {
-        let mut scratch = LowerScratch::default();
-        Lower::new(module, func, &mut scratch, false)?.lower_function()
+        let mut scratch = LOWER_POOL
+            .try_with(|pool| pool.try_borrow_mut().ok().and_then(|mut p| p.pop()))
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let result = Lower::new(module, func, &mut scratch, false).and_then(Lower::lower_function);
+        let _ = LOWER_POOL.try_with(|pool| {
+            if let Ok(mut p) = pool.try_borrow_mut()
+                && p.len() < SCRATCH_POOL_CAP_MAX
+            {
+                p.push(scratch);
+            }
+        });
+        result
     }
 
     pub fn compile_function(&mut self, module: &Module, func: FuncId) -> Lowered<CompiledCode> {
@@ -642,9 +769,11 @@ impl Compiler {
         stencil: Option<(&[u32], &StencilRewire)>,
     ) -> Lowered<CompiledCode> {
         let slot_markers = stencil.map(|(markers, _)| markers);
-        self.scratch.allow_tail_calls = stencil.is_none();
-        let fast_lower = self.local && stencil.is_none();
-        let mut lowered = Lower::new(module, func, &mut self.scratch, fast_lower)?.lower_function()?;
+        let use_local = self.local && stencil.is_none();
+        let s = self.slabs.as_mut().expect("compiler slabs");
+        s.scratch.allow_tail_calls = stencil.is_none();
+        let fast_lower = use_local;
+        let mut lowered = Lower::new(module, func, &mut s.scratch, fast_lower)?.lower_function()?;
         observe(Phase::Lowered);
         let mut stencil_env: Option<MachineEnv> = None;
         if let Some((_, rewire)) = stencil {
@@ -667,7 +796,7 @@ impl Compiler {
                 }
                 stencil_env = Some(MachineEnv {
                     order: [ints, floats],
-                    scratch: self.env.scratch,
+                    scratch: s.env.scratch,
                 });
             }
         }
@@ -677,26 +806,25 @@ impl Compiler {
                 realigned = true;
             }
         }
-        let use_local = self.local && stencil.is_none();
         if !use_local {
-            peephole_minst(&mut lowered.func);
+            peephole_minst(&mut lowered.func, &mut s.peephole_scratch);
         }
         let reserve_rbp = realigned && !nanorust_sim_core::armed(nanorust_sim_core::Canary::X86RbpUnderFramePointer);
         let env = if reserve_rbp {
-            if use_local { &self.local_env } else { &self.env }
+            if use_local { &s.local_env } else { &s.env }
         } else if use_local {
-            &self.local_env_frameless
+            &s.local_env_frameless
         } else {
-            &self.env_frameless
+            &s.env_frameless
         };
         let env = stencil_env.as_ref().unwrap_or(env);
         if use_local {
-            self.local_allocator.allocate(&lowered.func, env, &mut self.allocation);
+            s.local_allocator.allocate(&lowered.func, env, &mut s.allocation);
         } else {
-            self.allocator.allocate(&lowered.func, env, &mut self.allocation);
+            s.allocator.allocate(&lowered.func, env, &mut s.allocation);
         }
         if stencil.is_some() {
-            self.stencil_writes = written_registers(&lowered.func, &self.allocation, env);
+            self.stencil_writes = written_registers(&lowered.func, &s.allocation, env);
         }
         observe(Phase::Allocated);
         let func_csr = callee_saved_for(module.func(func).sig.call_conv);
@@ -705,92 +833,84 @@ impl Compiler {
             .insts
             .iter()
             .any(|inst| matches!(inst, MInst::Call { .. } | MInst::TlsGetAddr { .. }));
-        if !self.frame.layout_for_func(
+        if !s.frame.layout_for_func(
             &lowered.slots,
-            self.allocation.spill_slots,
-            &self.allocation.edits,
+            s.allocation.spill_slots,
+            &s.allocation.edits,
             &lowered.func.insts,
             lowered.outgoing_bytes,
             lowered.outgoing_align,
-            self.allocation.used,
+            s.allocation.used,
             leaf,
             slot_markers.is_some(),
             use_local,
             func_csr,
-            &mut self.emit_scratch,
+            &mut s.emit_scratch,
         ) {
-            self.scratch.reclaim(lowered);
+            s.scratch.reclaim(lowered);
             return unsupported("stack frame larger than FRAME_BYTES_MAX");
         }
-        self.frame.preserve_none = module.func(func).sig.call_conv == nanorust_ir::CallConv::PreserveNone;
+        s.frame.preserve_none = module.func(func).sig.call_conv == nanorust_ir::CallConv::PreserveNone;
         if let Some(markers) = slot_markers {
             if !lowered.constants.is_empty() {
-                self.scratch.reclaim(lowered);
+                s.scratch.reclaim(lowered);
                 return unsupported("stencil needs a vector constant pool");
             }
-            if self.allocation.spill_slots > 0 || !self.frame.saved.is_empty() || lowered.outgoing_bytes > 0 || self.frame.frame_pointer {
-                self.scratch.reclaim(lowered);
+            if s.allocation.spill_slots > 0 || !s.frame.saved.is_empty() || lowered.outgoing_bytes > 0 || s.frame.frame_pointer {
+                s.scratch.reclaim(lowered);
                 return unsupported("stencil needs spill slots, callee-saved registers or stack arguments");
             }
-            assert!(markers.len() == self.frame.slot_offsets.len(), "one marker per stencil slot");
-            self.frame.slot_offsets.copy_from_slice(markers);
-            self.frame.frame_bytes = 0;
+            assert!(markers.len() == s.frame.slot_offsets.len(), "one marker per stencil slot");
+            s.frame.slot_offsets.copy_from_slice(markers);
+            s.frame.frame_bytes = 0;
         }
-        self.emit_scratch.stencil = slot_markers.is_some();
-        self.emit_scratch.fold_spills = !use_local && slot_markers.is_none();
-        self.emit_scratch.fast = use_local;
-        self.encoder.clear();
-        self.encoder.fast = use_local && slot_markers.is_none();
-        self.encoder.reserve_bytes(
+        s.emit_scratch.stencil = slot_markers.is_some();
+        s.emit_scratch.fold_spills = !use_local && slot_markers.is_none();
+        s.emit_scratch.fast = use_local;
+        s.encoder.clear();
+        s.encoder.fast = use_local && slot_markers.is_none();
+        s.encoder.reserve_bytes(
             lowered
                 .func
                 .insts
                 .len()
                 .saturating_mul(6)
-                .saturating_add(self.allocation.edits.len().saturating_mul(5)),
+                .saturating_add(s.allocation.edits.len().saturating_mul(5)),
         );
-        let cfi_cap = if slot_markers.is_none() && (self.frame.frame_pointer || self.frame.frame_bytes > 0 || !self.frame.saved.is_empty())
-        {
-            3 + self.frame.saved.len() * 2
+        let cfi_cap = if slot_markers.is_none() && (s.frame.frame_pointer || s.frame.frame_bytes > 0 || !s.frame.saved.is_empty()) {
+            3 + s.frame.saved.len() * 2
         } else {
             0
         };
         let mut cfi = Vec::with_capacity(cfi_cap);
-        emit_function(
-            &lowered,
-            &self.allocation,
-            &self.frame,
-            &mut self.encoder,
-            &mut cfi,
-            &mut self.emit_scratch,
-        );
-        let enc_result = if self.encoder.fast {
-            self.encoder.finish_fast()
+        emit_function(&lowered, &s.allocation, &s.frame, &mut s.encoder, &mut cfi, &mut s.emit_scratch);
+        let enc_result = if s.encoder.fast {
+            s.encoder.finish_fast()
         } else if use_local {
-            self.encoder.finish()
+            s.encoder.finish()
         } else {
-            self.encoder.finish_optimized()
+            s.encoder.finish_optimized()
         };
         if enc_result.is_err() {
-            self.scratch.reclaim(lowered);
+            s.scratch.reclaim(lowered);
             return unsupported("function code larger than CODE_BYTES_MAX");
         }
         for entry in &mut cfi {
-            entry.0 = self.encoder.final_offset_end(entry.0);
+            entry.0 = s.encoder.final_offset_end(entry.0);
         }
         let mut call_sites: Vec<CallSite> = Vec::new();
         let mut any_landing_pad = false;
-        if lowered.has_landing_pads && self.emit_scratch.calls.iter().any(|&(_, _, pad)| pad != LANDING_PAD_NONE) {
-            call_sites.reserve(self.emit_scratch.calls.len());
-            for &(start, end, pad) in &self.emit_scratch.calls {
-                let start = self.encoder.final_offset(start);
-                let end = self.encoder.final_offset_end(end);
+        if lowered.has_landing_pads && s.emit_scratch.calls.iter().any(|&(_, _, pad)| pad != LANDING_PAD_NONE) {
+            call_sites.reserve(s.emit_scratch.calls.len());
+            for &(start, end, pad) in &s.emit_scratch.calls {
+                let start = s.encoder.final_offset(start);
+                let end = s.encoder.final_offset_end(end);
                 let landing_pad = if pad == LANDING_PAD_NONE {
                     None
                 } else {
                     any_landing_pad = true;
-                    let resolved = self.emit_scratch.forward_of(pad);
-                    Some(self.encoder.label_offset(Label(resolved)))
+                    let resolved = s.emit_scratch.forward_of(pad);
+                    Some(s.encoder.label_offset(Label(resolved)))
                 };
                 let action = if landing_pad.is_none() {
                     Action::Cleanup
@@ -818,7 +938,7 @@ impl Compiler {
                 call_sites.clear();
             }
         }
-        let relocs = self
+        let relocs = s
             .encoder
             .relocs
             .iter()
@@ -830,9 +950,9 @@ impl Compiler {
             })
             .collect();
         let personality = any_landing_pad;
-        self.scratch.reclaim(lowered);
+        s.scratch.reclaim(lowered);
         Ok(CompiledCode {
-            code: self.encoder.bytes.clone(),
+            code: s.encoder.bytes.clone(),
             relocs,
             cfi,
             call_sites,

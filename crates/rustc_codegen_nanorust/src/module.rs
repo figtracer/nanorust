@@ -657,6 +657,13 @@ pub struct LowerScratch<'tcx> {
     pub switch_cases: Vec<(u128, Block)>,
     pub cleanup_state: Vec<u8>,
     pub cleanup_path: Vec<usize>,
+    pub shared_ptrs: Vec<Value>,
+    pub fn_meta: Vec<(usize, FuncId, Linkage, Visibility, FnAttrSummary)>,
+    pub naked: Vec<usize>,
+    pub mono_hit_mask: Vec<bool>,
+    pub mono_miss_keys: Vec<Option<(FuncId, nanorust_fncache::Key)>>,
+    pub mono_ir_deferred: Vec<(FuncId, Instance<'tcx>, FnAttrSummary, Linkage, Visibility)>,
+    pub mono_ir_misses: Vec<(FuncId, nanorust_fncache::Key)>,
     pub slot_plan: crate::lower::SlotPlanScratch,
 }
 
@@ -1957,14 +1964,32 @@ impl<'tcx> ModuleCx<'tcx> {
                 continue;
             }
             let (linkage, visibility) = map_linkage(alias_linkage, alias_visibility)?;
-            let mut b = nanorust_ir::FunctionBuilder::new(&target_sig);
+            let builder_scratch = std::mem::take(&mut self.lower_scratch.builder);
+            let mut b = nanorust_ir::FunctionBuilder::new_with_scratch(&target_sig, builder_scratch);
             let entry = b.entry_block();
-            let params: Vec<nanorust_ir::Value> = b.block_params(entry).to_vec();
-            let ret_types: Vec<Type> = target_sig.returns.iter().map(|ret| ret.ty).collect();
-            let mut results = Vec::with_capacity(ret_types.len());
-            b.call_with_into(nanorust_ir::Callee::Direct(target_func), &params, &ret_types, &mut results);
-            b.ret(&results);
-            let body = b.finish();
+            self.lower_scratch.entry_params.clear();
+            self.lower_scratch.entry_params.extend_from_slice(b.block_params(entry));
+            let mut ret_types_inline = [Type::I8; 8];
+            let mut ret_types_heap = Vec::new();
+            let ret_types: &[Type] = if target_sig.returns.len() <= 8 {
+                for (slot, ret) in ret_types_inline.iter_mut().zip(&target_sig.returns) {
+                    *slot = ret.ty;
+                }
+                &ret_types_inline[..target_sig.returns.len()]
+            } else {
+                ret_types_heap.extend(target_sig.returns.iter().map(|ret| ret.ty));
+                &ret_types_heap
+            };
+            self.lower_scratch.call_results.clear();
+            b.call_with_into(
+                nanorust_ir::Callee::Direct(target_func),
+                &self.lower_scratch.entry_params,
+                ret_types,
+                &mut self.lower_scratch.call_results,
+            );
+            b.ret(&self.lower_scratch.call_results);
+            let (body, builder_scratch) = b.finish_with_scratch();
+            self.lower_scratch.builder = builder_scratch;
             let alias_id = match self.names.get(alias_name.as_str()).copied() {
                 Some(SymbolRef::Func(id)) => {
                     let function = &mut self.module.funcs[id.index()];
@@ -2133,9 +2158,12 @@ impl<'tcx> ModuleCx<'tcx> {
         self.instances.reserve(items.len());
         self.names.reserve(items.len());
         self.module.funcs.reserve(items.len());
-        let mut naked: Vec<usize> = Vec::new();
+        let mut naked = std::mem::take(&mut self.lower_scratch.naked);
+        naked.clear();
         let mono_cfg = self.mono_prelower.take();
-        let mut fn_meta: Vec<(usize, FuncId, Linkage, Visibility, FnAttrSummary)> = Vec::with_capacity(items.len());
+        let mut fn_meta = std::mem::take(&mut self.lower_scratch.fn_meta);
+        fn_meta.clear();
+        fn_meta.reserve(items.len());
         for (index, (item, data)) in items.iter().enumerate() {
             if let MonoItem::Fn(instance) = item {
                 let mut summary = self.fn_attr_summary(instance.def);
@@ -2159,10 +2187,14 @@ impl<'tcx> ModuleCx<'tcx> {
         static SURVEY: std::sync::OnceLock<Option<std::ffi::OsString>> = std::sync::OnceLock::new();
         let survey = SURVEY.get_or_init(|| std::env::var_os("NANORUST_SURVEY"));
         let mut first_error: Option<Unsupported> = None;
-        let mut mono_hit_mask: Vec<bool> = Vec::new();
-        let mut mono_miss_keys: Vec<Option<(FuncId, nanorust_fncache::Key)>> = Vec::new();
-        let mut mono_ir_deferred: Vec<(FuncId, Instance<'tcx>, FnAttrSummary, Linkage, Visibility)> = Vec::new();
-        let mut mono_ir_misses: Vec<(FuncId, nanorust_fncache::Key)> = Vec::new();
+        let mut mono_hit_mask = std::mem::take(&mut self.lower_scratch.mono_hit_mask);
+        mono_hit_mask.clear();
+        let mut mono_miss_keys = std::mem::take(&mut self.lower_scratch.mono_miss_keys);
+        mono_miss_keys.clear();
+        let mut mono_ir_deferred = std::mem::take(&mut self.lower_scratch.mono_ir_deferred);
+        mono_ir_deferred.clear();
+        let mut mono_ir_misses = std::mem::take(&mut self.lower_scratch.mono_ir_misses);
+        mono_ir_misses.clear();
         let use_compiled = mono_cfg.as_ref().is_some_and(|cfg| !cfg.crate_info.ir_only);
         let use_ir = mono_cfg
             .as_ref()
@@ -2233,6 +2265,12 @@ impl<'tcx> ModuleCx<'tcx> {
                     let error = Unsupported(format!("{} (in {})", error.0, self.symbol_name(*instance)));
                     let Some(path) = survey else {
                         self.mono_prelower = mono_cfg;
+                        self.lower_scratch.fn_meta = fn_meta;
+                        self.lower_scratch.naked = naked;
+                        self.lower_scratch.mono_hit_mask = mono_hit_mask;
+                        self.lower_scratch.mono_miss_keys = mono_miss_keys;
+                        self.lower_scratch.mono_ir_deferred = mono_ir_deferred;
+                        self.lower_scratch.mono_ir_misses = mono_ir_misses;
                         return Err(error);
                     };
                     survey_record(path, &error.0);
@@ -2247,6 +2285,12 @@ impl<'tcx> ModuleCx<'tcx> {
         }
         self.mono_prelower = mono_cfg;
         if let Some(error) = first_error {
+            self.lower_scratch.fn_meta = fn_meta;
+            self.lower_scratch.naked = naked;
+            self.lower_scratch.mono_hit_mask = mono_hit_mask;
+            self.lower_scratch.mono_miss_keys = mono_miss_keys;
+            self.lower_scratch.mono_ir_deferred = mono_ir_deferred;
+            self.lower_scratch.mono_ir_misses = mono_ir_misses;
             return Err(error);
         }
         for (item, _) in items {
@@ -2265,7 +2309,7 @@ impl<'tcx> ModuleCx<'tcx> {
             && let Some(cfg) = self.mono_prelower.as_ref()
         {
             if !mono_ir_deferred.is_empty() {
-                for (func, instance, summary, linkage, visibility) in mono_ir_deferred {
+                for &(func, instance, summary, linkage, visibility) in &mono_ir_deferred {
                     let record_ir = use_ir && crate::monoprelower::should_record_ir(&self.module, func);
                     let record_compiled = use_compiled && self.module.funcs[func.index()].body.is_some();
                     if (record_ir || record_compiled)
@@ -2284,6 +2328,12 @@ impl<'tcx> ModuleCx<'tcx> {
                 crate::monoprelower::record_ir_misses(self, cfg, &mono_ir_misses);
             }
         }
+        self.lower_scratch.fn_meta = fn_meta;
+        self.lower_scratch.naked = naked;
+        self.lower_scratch.mono_hit_mask = mono_hit_mask;
+        self.lower_scratch.mono_miss_keys = mono_miss_keys;
+        self.lower_scratch.mono_ir_deferred = mono_ir_deferred;
+        self.lower_scratch.mono_ir_misses = mono_ir_misses;
         Ok(())
     }
 

@@ -654,7 +654,7 @@ pub fn sample_instruction(rng: &mut Rng, labels: &[Label]) -> Inst {
                 src: xmm(rng),
             },
         },
-        63 => match rng.below(4) {
+        63 => match rng.below(6) {
             0 => Inst::VexPackedRR {
                 op: rng.pick(&VEX_PACKED_OPS),
                 wide: rng.chance(1, 2),
@@ -677,11 +677,26 @@ pub fn sample_instruction(rng: &mut Rng, labels: &[Label]) -> Inst {
                 src2: xmm(rng),
                 imm: rng.below(256) as u8,
             },
-            _ => Inst::VexShuffleImm {
+            3 => Inst::VexPackedImmRM {
+                op: rng.pick(&VEX_PACKED_IMM_OPS),
+                wide: rng.chance(1, 2),
+                dst: xmm(rng),
+                src1: xmm(rng),
+                src2: mem(rng),
+                imm: rng.below(256) as u8,
+            },
+            4 => Inst::VexShuffleImm {
                 op: rng.pick(&VEX_SHUFFLE_IMM_OPS),
                 wide: rng.chance(1, 2),
                 dst: xmm(rng),
                 src: xmm(rng),
+                imm: rng.below(256) as u8,
+            },
+            _ => Inst::VexShuffleImmRM {
+                op: rng.pick(&VEX_SHUFFLE_IMM_OPS),
+                wide: rng.chance(1, 2),
+                dst: xmm(rng),
+                src: mem(rng),
                 imm: rng.below(256) as u8,
             },
         },

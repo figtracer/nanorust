@@ -1842,11 +1842,17 @@ pub fn fold(linker: &Linker, frames: &mut [EhFrame], mode: Icf, dedup_lsdas: boo
             drop(all_cands);
             drop(in_quick);
             drop(remap);
+            struct FlatMulti {
+                static_items: Vec<u32>,
+                static_starts: Vec<u32>,
+                refine_items: Vec<u32>,
+                refine_starts: Vec<u32>,
+            }
             enum QuickOut {
                 Empty,
                 StaticPair(u32, u32),
                 RefinePair(u32, u32),
-                Multi(Vec<Vec<u32>>, Vec<Vec<u32>>),
+                Multi(FlatMulti),
             }
             let cand_count = candidates.len();
             let quick_count = quick_groups.len();
@@ -1949,8 +1955,11 @@ pub fn fold(linker: &Linker, frames: &mut [EhFrame], mode: Icf, dedup_lsdas: boo
                     local.push((h, ci, has_cand_reloc));
                 }
                 local.sort_unstable_by_key(|&(h, ci, _)| (h, ci));
-                let mut static_out = Vec::new();
-                let mut refine_out = Vec::new();
+                let mut static_items = Vec::new();
+                let mut static_starts = Vec::new();
+                let mut refine_items = Vec::new();
+                let mut refine_starts = Vec::new();
+                let mut members_scratch = Vec::new();
                 let mut i = 0usize;
                 while i < local.len() {
                     let h = local[i].0;
@@ -1961,33 +1970,49 @@ pub fn fold(linker: &Linker, frames: &mut [EhFrame], mode: Icf, dedup_lsdas: boo
                         j += 1;
                     }
                     if j - i > 1 {
-                        let members: Vec<u32> = local[i..j].iter().map(|&(_, ci, _)| ci).collect();
                         if any_dyn {
-                            refine_out.push(members);
+                            if refine_starts.is_empty() {
+                                refine_starts.push(0);
+                            }
+                            for &(_, ci, _) in &local[i..j] {
+                                refine_items.push(ci);
+                            }
+                            refine_starts.push(refine_items.len() as u32);
                         } else {
+                            members_scratch.clear();
+                            members_scratch.extend(local[i..j].iter().map(|&(_, ci, _)| ci));
                             for bin in verify_group(
                                 linker,
                                 &global_defs,
                                 merge,
                                 &hint,
                                 &candidates,
-                                &members,
+                                &members_scratch,
                                 &sec_base,
                                 &cand_of,
                                 &qgroup_of,
                             ) {
                                 if bin.len() > 1 {
-                                    static_out.push(bin);
+                                    if static_starts.is_empty() {
+                                        static_starts.push(0);
+                                    }
+                                    static_items.extend_from_slice(&bin);
+                                    static_starts.push(static_items.len() as u32);
                                 }
                             }
                         }
                     }
                     i = j;
                 }
-                if static_out.is_empty() && refine_out.is_empty() {
+                if static_items.is_empty() && refine_items.is_empty() {
                     QuickOut::Empty
                 } else {
-                    QuickOut::Multi(static_out, refine_out)
+                    QuickOut::Multi(FlatMulti {
+                        static_items,
+                        static_starts,
+                        refine_items,
+                        refine_starts,
+                    })
                 }
             });
             const SINGLETON_BIT: u32 = 0x8000_0000;
@@ -2024,8 +2049,9 @@ pub fn fold(linker: &Linker, frames: &mut [EhFrame], mode: Icf, dedup_lsdas: boo
                     QuickOut::RefinePair(a, b) => {
                         refine_groups.push(vec![a, b]);
                     }
-                    QuickOut::Multi(static_bins, refine_bins) => {
-                        for bin in static_bins {
+                    QuickOut::Multi(multi) => {
+                        for win in multi.static_starts.windows(2) {
+                            let bin = multi.static_items[win[0] as usize..win[1] as usize].to_vec();
                             let cid = next_class;
                             next_class += 1;
                             for &ci in &bin {
@@ -2033,7 +2059,9 @@ pub fn fold(linker: &Linker, frames: &mut [EhFrame], mode: Icf, dedup_lsdas: boo
                             }
                             final_groups.push(bin);
                         }
-                        refine_groups.extend(refine_bins);
+                        for win in multi.refine_starts.windows(2) {
+                            refine_groups.push(multi.refine_items[win[0] as usize..win[1] as usize].to_vec());
+                        }
                     }
                 }
             }

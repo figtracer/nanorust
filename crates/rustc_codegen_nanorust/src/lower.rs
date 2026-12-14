@@ -50,6 +50,7 @@ pub struct FunctionCx<'m, 'tcx> {
     pub switch_cases: Vec<(u128, Block)>,
     pub entry_params: Vec<Value>,
     pub call_results: Vec<Value>,
+    pub shared_ptrs: Vec<Value>,
 }
 
 const MONO_FLAGS: ty::TypeFlags = ty::TypeFlags::HAS_PARAM
@@ -671,6 +672,13 @@ fn lower_fn_uncached<'tcx>(mcx: &mut ModuleCx<'tcx>, func: FuncId, instance: Ins
     scratch.switch_cases.clear();
     scratch.entry_params.clear();
     scratch.call_results.clear();
+    scratch.shared_ptrs.clear();
+    let fn_meta_saved = std::mem::take(&mut scratch.fn_meta);
+    let naked_saved = std::mem::take(&mut scratch.naked);
+    let mono_hit_mask_saved = std::mem::take(&mut scratch.mono_hit_mask);
+    let mono_miss_keys_saved = std::mem::take(&mut scratch.mono_miss_keys);
+    let mono_ir_deferred_saved = std::mem::take(&mut scratch.mono_ir_deferred);
+    let mono_ir_misses_saved = std::mem::take(&mut scratch.mono_ir_misses);
     let mut layouts = std::mem::take(&mut scratch.layouts);
     let mut needs_addr = std::mem::take(&mut scratch.needs_addr);
     let mut const_stores = std::mem::take(&mut scratch.const_stores);
@@ -717,6 +725,7 @@ fn lower_fn_uncached<'tcx>(mcx: &mut ModuleCx<'tcx>, func: FuncId, instance: Ins
         switch_cases: scratch.switch_cases,
         entry_params: scratch.entry_params,
         call_results: scratch.call_results,
+        shared_ptrs: scratch.shared_ptrs,
     };
     let result = fx.lower_body(
         &mut layouts,
@@ -754,6 +763,7 @@ fn lower_fn_uncached<'tcx>(mcx: &mut ModuleCx<'tcx>, func: FuncId, instance: Ins
         switch_cases,
         entry_params,
         call_results,
+        shared_ptrs,
         ..
     } = fx;
     let (body, builder) = if result.is_ok() {
@@ -795,6 +805,13 @@ fn lower_fn_uncached<'tcx>(mcx: &mut ModuleCx<'tcx>, func: FuncId, instance: Ins
         switch_cases,
         cleanup_state,
         cleanup_path,
+        shared_ptrs,
+        fn_meta: fn_meta_saved,
+        naked: naked_saved,
+        mono_hit_mask: mono_hit_mask_saved,
+        mono_miss_keys: mono_miss_keys_saved,
+        mono_ir_deferred: mono_ir_deferred_saved,
+        mono_ir_misses: mono_ir_misses_saved,
         slot_plan: slot_plan_scratch,
     };
     result?;
@@ -2193,10 +2210,18 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
                 }
             }
         } else {
-            let mut converted = Vec::with_capacity(param_len);
+            let mut converted = std::mem::take(&mut self.call_args);
+            converted.clear();
+            converted.reserve(param_len);
             for (index, &arg) in args.iter().enumerate() {
                 let ty = self.mcx.module.func(func).sig.params[index].ty;
-                converted.push(self.convert_int_or_bits(arg, ty)?);
+                match self.convert_int_or_bits(arg, ty) {
+                    Ok(v) => converted.push(v),
+                    Err(e) => {
+                        self.call_args = converted;
+                        return Err(e);
+                    }
+                }
             }
             let ret_empty = self.mcx.module.func(func).sig.returns.is_empty();
             let returns_heap = if ret_empty {
@@ -2213,6 +2238,7 @@ impl<'m, 'tcx> FunctionCx<'m, 'tcx> {
                     self.b.call(func, &converted, returns);
                 }
             }
+            self.call_args = converted;
         }
         self.b.trap();
         Ok(())
@@ -3012,6 +3038,10 @@ pub struct SlotPlanScratch {
     order: Vec<usize>,
     color_members: Vec<BitSet256>,
     color_group: Vec<usize>,
+    pred_offsets: Vec<u32>,
+    pred_data: Vec<usize>,
+    dirty: Vec<u8>,
+    bb_has_storage: Vec<u8>,
 }
 
 fn plan_stack_slots<'tcx>(
@@ -3072,6 +3102,8 @@ fn plan_stack_slots<'tcx>(
     let block_count = fx.mir.basic_blocks.len();
     s.bb_uses.clear();
     s.bb_uses.resize(block_count, BitSet256::default());
+    s.bb_has_storage.clear();
+    s.bb_has_storage.resize(block_count, 0);
     s.has_storage_live.clear();
     s.has_storage_live.resize(n, false);
     s.copies.clear();
@@ -3081,12 +3113,22 @@ fn plan_stack_slots<'tcx>(
             continue;
         }
         for stmt in &data.statements {
-            if let StatementKind::StorageLive(local) = stmt.kind {
-                let c = s.cand_of[local.index()];
-                if c != u16::MAX {
-                    s.has_storage_live[usize::from(c)] = true;
+            match stmt.kind {
+                StatementKind::StorageLive(local) => {
+                    let c = s.cand_of[local.index()];
+                    if c != u16::MAX {
+                        s.has_storage_live[usize::from(c)] = true;
+                        s.bb_has_storage[bi] = 1;
+                    }
+                    continue;
                 }
-                continue;
+                StatementKind::StorageDead(local) => {
+                    if s.cand_of[local.index()] != u16::MAX {
+                        s.bb_has_storage[bi] = 1;
+                    }
+                    continue;
+                }
+                _ => {}
             }
             let (reads, defs, _, copy_pair, is_noop) = stmt_effects(stmt, &s.cand_of);
             if !is_noop {
@@ -3158,21 +3200,28 @@ fn plan_stack_slots<'tcx>(
         s.term_call_norm.clear();
         s.term_call_norm.resize(block_count, (u16::MAX, u32::MAX, u32::MAX));
         let mut any_borrow = false;
+        let use_sparse = rpo.len() >= 64;
+        if use_sparse {
+            s.dirty.clear();
+            s.dirty.resize(block_count, 0);
+        }
         for &bb in rpo {
             let bi = bb.index();
             let data = &fx.mir.basic_blocks[bb];
             let mut bgen = BitSet256::default();
             let mut bkill = BitSet256::default();
-            for stmt in &data.statements {
-                let (gen_c, kill_c) = stmt_borrow_change(stmt, &s.cand_of, &s.has_storage_live);
-                if let Some(c) = gen_c {
-                    bgen.set(c);
-                    bkill.clear(c);
-                    any_borrow = true;
-                }
-                if let Some(c) = kill_c {
-                    bgen.clear(c);
-                    bkill.set(c);
+            if !s.bb_uses[bi].is_empty() || s.bb_has_storage[bi] != 0 {
+                for stmt in &data.statements {
+                    let (gen_c, kill_c) = stmt_borrow_change(stmt, &s.cand_of, &s.has_storage_live);
+                    if let Some(c) = gen_c {
+                        bgen.set(c);
+                        bkill.clear(c);
+                        any_borrow = true;
+                    }
+                    if let Some(c) = kill_c {
+                        bgen.clear(c);
+                        bkill.set(c);
+                    }
                 }
             }
             let term = data.terminator();
@@ -3198,17 +3247,20 @@ fn plan_stack_slots<'tcx>(
             }
             s.borrow_gen[bi] = bgen;
             s.borrow_kill[bi] = bkill;
-            let te = term_effects(term, &s.cand_of);
-            s.term_reads[bi] = te.reads;
-            if let (Some(kill_d), TerminatorKind::Call { target, unwind, .. }) = (te.call_norm_kill, &term.kind) {
-                let nb = target.filter(|b| reachable[b.index()]).map_or(u32::MAX, |b| b.index() as u32);
-                let cb = match unwind {
-                    UnwindAction::Cleanup(cb) if reachable[cb.index()] => cb.index() as u32,
-                    _ => u32::MAX,
-                };
-                s.term_call_norm[bi] = (kill_d as u16, nb, cb);
+            if use_sparse && !bgen.is_empty() {
+                s.dirty[bi] = 1;
             }
             if !s.bb_uses[bi].is_empty() {
+                let te = term_effects(term, &s.cand_of);
+                s.term_reads[bi] = te.reads;
+                if let (Some(kill_d), TerminatorKind::Call { target, unwind, .. }) = (te.call_norm_kill, &term.kind) {
+                    let nb = target.filter(|b| reachable[b.index()]).map_or(u32::MAX, |b| b.index() as u32);
+                    let cb = match unwind {
+                        UnwindAction::Cleanup(cb) if reachable[cb.index()] => cb.index() as u32,
+                        _ => u32::MAX,
+                    };
+                    s.term_call_norm[bi] = (kill_d as u16, nb, cb);
+                }
                 let mut blk_use = BitSet256::default();
                 let mut blk_kill = BitSet256::default();
                 for stmt in data.statements.iter().rev() {
@@ -3233,6 +3285,12 @@ fn plan_stack_slots<'tcx>(
                 changed = false;
                 for &bb in rpo {
                     let bi = bb.index();
+                    if use_sparse {
+                        if s.dirty[bi] == 0 {
+                            continue;
+                        }
+                        s.dirty[bi] = 0;
+                    }
                     let bin = s.borrow_in[bi];
                     let bgen = s.borrow_gen[bi];
                     let bkill = s.borrow_kill[bi];
@@ -3249,6 +3307,9 @@ fn plan_stack_slots<'tcx>(
                         for idx in start..end {
                             let succ = s.succ_data[idx];
                             if s.borrow_in[succ].or_assign(cur) {
+                                if use_sparse {
+                                    s.dirty[succ] = 1;
+                                }
                                 changed = true;
                             }
                         }
@@ -3260,37 +3321,116 @@ fn plan_stack_slots<'tcx>(
         s.val_live_in.resize(block_count, BitSet256::default());
         s.val_live_out.clear();
         s.val_live_out.resize(block_count, BitSet256::default());
-        let mut val_changed = true;
-        while val_changed {
-            val_changed = false;
-            for &bb in rpo.iter().rev() {
+        if use_sparse {
+            s.pred_offsets.clear();
+            s.pred_offsets.resize(block_count + 1, 0);
+            for &succ in &s.succ_data {
+                s.pred_offsets[succ + 1] += 1;
+            }
+            for i in 1..=block_count {
+                s.pred_offsets[i] += s.pred_offsets[i - 1];
+            }
+            s.pred_data.clear();
+            s.pred_data.resize(s.succ_data.len(), 0);
+            for &bb in rpo {
                 let bi = bb.index();
-                let mut out = BitSet256::default();
                 let start = s.succ_offsets[bi] as usize;
                 let end = s.succ_offsets[bi + 1] as usize;
                 for idx in start..end {
-                    out.or_assign(s.val_live_in[s.succ_data[idx]]);
+                    let succ = s.succ_data[idx];
+                    let pos = s.pred_offsets[succ] as usize;
+                    s.pred_data[pos] = bi;
+                    s.pred_offsets[succ] += 1;
                 }
-                s.val_live_out[bi] = out;
-                let (kill_d, nb, cb) = s.term_call_norm[bi];
-                let after_term = if kill_d != u16::MAX {
-                    let mut live_before = BitSet256::default();
-                    if nb != u32::MAX {
-                        let mut norm = s.val_live_in[nb as usize];
-                        norm.clear(usize::from(kill_d));
-                        live_before.or_assign(norm);
-                    }
-                    if cb != u32::MAX {
-                        live_before.or_assign(s.val_live_in[cb as usize]);
-                    }
-                    live_before
-                } else {
-                    out
-                };
-                let cur = s.val_use[bi].union(after_term.union(s.term_reads[bi]).and_not(s.val_kill[bi]));
-                if cur != s.val_live_in[bi] {
-                    s.val_live_in[bi] = cur;
+            }
+            for i in (1..=block_count).rev() {
+                s.pred_offsets[i] = s.pred_offsets[i - 1];
+            }
+            s.pred_offsets[0] = 0;
+            s.dirty.fill(0);
+            let mut val_changed = false;
+            for &bb in rpo {
+                let bi = bb.index();
+                if !s.val_use[bi].is_empty() || !s.term_reads[bi].is_empty() {
+                    s.dirty[bi] = 1;
                     val_changed = true;
+                }
+            }
+            while val_changed {
+                val_changed = false;
+                for &bb in rpo.iter().rev() {
+                    let bi = bb.index();
+                    if s.dirty[bi] == 0 {
+                        continue;
+                    }
+                    s.dirty[bi] = 0;
+                    let mut out = BitSet256::default();
+                    let start = s.succ_offsets[bi] as usize;
+                    let end = s.succ_offsets[bi + 1] as usize;
+                    for idx in start..end {
+                        out.or_assign(s.val_live_in[s.succ_data[idx]]);
+                    }
+                    s.val_live_out[bi] = out;
+                    let (kill_d, nb, cb) = s.term_call_norm[bi];
+                    let after_term = if kill_d != u16::MAX {
+                        let mut live_before = BitSet256::default();
+                        if nb != u32::MAX {
+                            let mut norm = s.val_live_in[nb as usize];
+                            norm.clear(usize::from(kill_d));
+                            live_before.or_assign(norm);
+                        }
+                        if cb != u32::MAX {
+                            live_before.or_assign(s.val_live_in[cb as usize]);
+                        }
+                        live_before
+                    } else {
+                        out
+                    };
+                    let cur = s.val_use[bi].union(after_term.union(s.term_reads[bi]).and_not(s.val_kill[bi]));
+                    if cur != s.val_live_in[bi] {
+                        s.val_live_in[bi] = cur;
+                        let ps = s.pred_offsets[bi] as usize;
+                        let pe = s.pred_offsets[bi + 1] as usize;
+                        for pi in ps..pe {
+                            s.dirty[s.pred_data[pi]] = 1;
+                        }
+                        val_changed = true;
+                    }
+                }
+            }
+        } else {
+            let mut val_changed = true;
+            while val_changed {
+                val_changed = false;
+                for &bb in rpo.iter().rev() {
+                    let bi = bb.index();
+                    let mut out = BitSet256::default();
+                    let start = s.succ_offsets[bi] as usize;
+                    let end = s.succ_offsets[bi + 1] as usize;
+                    for idx in start..end {
+                        out.or_assign(s.val_live_in[s.succ_data[idx]]);
+                    }
+                    s.val_live_out[bi] = out;
+                    let (kill_d, nb, cb) = s.term_call_norm[bi];
+                    let after_term = if kill_d != u16::MAX {
+                        let mut live_before = BitSet256::default();
+                        if nb != u32::MAX {
+                            let mut norm = s.val_live_in[nb as usize];
+                            norm.clear(usize::from(kill_d));
+                            live_before.or_assign(norm);
+                        }
+                        if cb != u32::MAX {
+                            live_before.or_assign(s.val_live_in[cb as usize]);
+                        }
+                        live_before
+                    } else {
+                        out
+                    };
+                    let cur = s.val_use[bi].union(after_term.union(s.term_reads[bi]).and_not(s.val_kill[bi]));
+                    if cur != s.val_live_in[bi] {
+                        s.val_live_in[bi] = cur;
+                        val_changed = true;
+                    }
                 }
             }
         }
@@ -3327,6 +3467,7 @@ fn plan_stack_slots<'tcx>(
             };
             let term = data.terminator();
             let te = term_effects(term, &s.cand_of);
+            let t_reads = te.reads;
             let out = s.val_live_out[bi];
             if !te.is_noop_cfg {
                 let all_live = out.union(te.reads).union(te.defs).union(borrow_at_term);
@@ -3348,7 +3489,7 @@ fn plan_stack_slots<'tcx>(
             } else {
                 out
             };
-            cur_val.or_assign(te.reads);
+            cur_val.or_assign(t_reads);
             for (si, stmt) in data.statements.iter().enumerate().rev() {
                 let (reads, defs, full_kill, copy_pair, is_noop) = stmt_effects(stmt, &s.cand_of);
                 if !is_noop {
@@ -3414,6 +3555,7 @@ fn plan_stack_slots<'tcx>(
         s.cand_root[i] = uf_find(&mut s.parent, i);
     }
     s.colorable.clear();
+    let mut colorable_bits = BitSet256::default();
     for root in 0..n {
         if s.cand_root[root] != root || s.class_is_ret[root] || s.class_size[root] < SLOT_COLOR_MIN_BYTES {
             continue;
@@ -3421,6 +3563,7 @@ fn plan_stack_slots<'tcx>(
         if s.class_members_bits[root].intersects(always_live) {
             continue;
         }
+        colorable_bits.set(root);
         s.colorable.push(root);
     }
     s.root_slot.clear();
@@ -3435,7 +3578,7 @@ fn plan_stack_slots<'tcx>(
             }
             continue;
         }
-        if s.class_count[root] >= 2 && !s.colorable.contains(&root) {
+        if s.class_count[root] >= 2 && !colorable_bits.get(root) {
             let group = s.plan.shared.len();
             s.plan.shared.push((s.class_size[root], s.class_align[root]));
             s.root_slot[root] = SlotKind::Shared(group);
@@ -3459,11 +3602,20 @@ fn plan_stack_slots<'tcx>(
         s.block_gen.resize(block_count, BitSet256::default());
         s.block_kill.clear();
         s.block_kill.resize(block_count, BitSet256::default());
+        s.dirty.clear();
+        s.dirty.resize(block_count, 0);
+        let mut changed = false;
         for &bb in rpo {
             let bi = bb.index();
+            if s.bb_has_storage[bi] == 0 {
+                continue;
+            }
             let data = &fx.mir.basic_blocks[bb];
             let mut bgen = BitSet256::default();
             let mut kill = BitSet256::default();
+            if s.bb_has_storage[bi] == 0 {
+                continue;
+            }
             for stmt in &data.statements {
                 match stmt.kind {
                     StatementKind::StorageLive(l) => {
@@ -3487,16 +3639,23 @@ fn plan_stack_slots<'tcx>(
             }
             s.block_gen[bi] = bgen;
             s.block_kill[bi] = kill;
+            if !bgen.is_empty() {
+                s.dirty[bi] = 1;
+                changed = true;
+            }
         }
         s.live_in.clear();
         s.live_in.resize(block_count, BitSet256::default());
         s.live_out.clear();
         s.live_out.resize(block_count, BitSet256::default());
-        let mut changed = true;
         while changed {
             changed = false;
             for &bb in rpo {
                 let bi = bb.index();
+                if s.dirty[bi] == 0 {
+                    continue;
+                }
+                s.dirty[bi] = 0;
                 let lin = s.live_in[bi];
                 let bgen = s.block_gen[bi];
                 let kill = s.block_kill[bi];
@@ -3513,6 +3672,7 @@ fn plan_stack_slots<'tcx>(
                     for idx in start..end {
                         let succ = s.succ_data[idx];
                         if s.live_in[succ].or_assign(cur) {
+                            s.dirty[succ] = 1;
                             changed = true;
                         }
                     }

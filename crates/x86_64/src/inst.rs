@@ -1108,11 +1108,26 @@ pub enum Inst {
         src2: Xmm,
         imm: u8,
     },
+    VexPackedImmRM {
+        op: VexPackedImmOp,
+        wide: bool,
+        dst: Xmm,
+        src1: Xmm,
+        src2: Mem,
+        imm: u8,
+    },
     VexShuffleImm {
         op: VexShuffleImmOp,
         wide: bool,
         dst: Xmm,
         src: Xmm,
+        imm: u8,
+    },
+    VexShuffleImmRM {
+        op: VexShuffleImmOp,
+        wide: bool,
+        dst: Xmm,
+        src: Mem,
         imm: u8,
     },
     VexShiftImm {
@@ -1263,5 +1278,52 @@ impl FloatPredicate {
     pub fn name(self) -> &'static str {
         const NAMES: [&str; 8] = ["eq", "lt", "le", "unord", "neq", "nlt", "nle", "ord"];
         NAMES[self as usize]
+    }
+}
+
+impl Inst {
+    pub fn touches_ymm(&self) -> bool {
+        matches!(
+            *self,
+            Inst::VexLoadYmm { .. }
+                | Inst::VexStoreYmm { .. }
+                | Inst::VexLoadDquYmm { .. }
+                | Inst::VexStoreDquYmm { .. }
+                | Inst::VexLoadDqaYmm { .. }
+                | Inst::VexStoreDqaYmm { .. }
+                | Inst::VexMovYmm { .. }
+                | Inst::VexBroadcastI128 { .. }
+                | Inst::VexInsertI128 { .. }
+                | Inst::VexExtractI128 { .. }
+                | Inst::VexVarShift { wide: true, .. }
+                | Inst::VexFma { wide: true, .. }
+                | Inst::VexBroadcast { wide: true, .. }
+                | Inst::VexPackedRR { wide: true, .. }
+                | Inst::VexPackedRM { wide: true, .. }
+                | Inst::VexPackedImmRR { wide: true, .. }
+                | Inst::VexPackedImmRR {
+                    op: VexPackedImmOp::Vperm2i128,
+                    ..
+                }
+                | Inst::VexPackedImmRM { wide: true, .. }
+                | Inst::VexPackedImmRM {
+                    op: VexPackedImmOp::Vperm2i128,
+                    ..
+                }
+                | Inst::VexShuffleImm { wide: true, .. }
+                | Inst::VexShuffleImm {
+                    op: VexShuffleImmOp::Vpermq,
+                    ..
+                }
+                | Inst::VexShuffleImmRM { wide: true, .. }
+                | Inst::VexShuffleImmRM {
+                    op: VexShuffleImmOp::Vpermq,
+                    ..
+                }
+                | Inst::VexShiftImm { wide: true, .. }
+                | Inst::VexPblendvb { wide: true, .. }
+                | Inst::VexMovmsk { wide: true, .. }
+                | Inst::VexPtest { wide: true, .. }
+        )
     }
 }

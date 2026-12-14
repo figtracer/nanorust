@@ -1488,10 +1488,12 @@ impl<'l, 'a> Image<'l, 'a> {
         } else {
             Vec::new()
         };
-        let mut member_counts: Vec<usize> = Vec::new();
-        let mut placements: Vec<Vec<(u32, usize)>> = Vec::with_capacity(rows.len());
+        let total_groups: usize = rows.iter().map(Vec::len).sum();
+        let mut member_counts: Vec<usize> = Vec::with_capacity(64);
+        let mut place_offsets: Vec<usize> = Vec::with_capacity(rows.len() + 1);
+        let mut placements: Vec<(u32, usize)> = Vec::with_capacity(total_groups);
         for groups in &rows {
-            let mut obj_places = Vec::with_capacity(groups.len());
+            place_offsets.push(placements.len());
             for group in groups {
                 let index = match by_name.get(group.name) {
                     Some(&index) => index,
@@ -1524,10 +1526,10 @@ impl<'l, 'a> Image<'l, 'a> {
                 }
                 let at = member_counts[index as usize];
                 member_counts[index as usize] = at + group.sections.len();
-                obj_places.push((index, at));
+                placements.push((index, at));
             }
-            placements.push(obj_places);
         }
+        place_offsets.push(placements.len());
         for (out, &count) in self.outputs.iter_mut().zip(member_counts.iter()) {
             out.members.resize(count, (0u32, 0u32));
         }
@@ -1535,7 +1537,7 @@ impl<'l, 'a> Image<'l, 'a> {
         crate::par::for_each(rows.len(), |object_index| {
             let obj = object_index as u32;
             let groups = &rows[object_index];
-            let places = &placements[object_index];
+            let places = &placements[place_offsets[object_index]..place_offsets[object_index + 1]];
             for (group, &(out_idx, at)) in groups.iter().zip(places.iter()) {
                 let dst = (out_ptrs[out_idx as usize] as *mut (u32, u32)).wrapping_add(at);
                 for (i, &section) in group.sections.iter().enumerate() {
@@ -1869,7 +1871,7 @@ impl<'l, 'a> Image<'l, 'a> {
     fn place_members(&mut self) {
         let linker = self.linker;
         let icf = &self.icf;
-        for out in &mut self.outputs {
+        crate::par::for_each_mut(&mut self.outputs, |_, out| {
             if out.synthetic == Synthetic::None
                 && matches!(out.name, b".rodata" | b".data.rel.ro" | b".bss" | b".tbss")
                 && out.members.len() > 1
@@ -1880,7 +1882,7 @@ impl<'l, 'a> Image<'l, 'a> {
                     align_b.cmp(&align_a)
                 });
             }
-        }
+        });
         let outputs = &self.outputs;
         let track_slots = !self.section_slots.is_empty();
         let plan_weights: Vec<u64> = outputs.iter().map(|out| out.members.len() as u64).collect();
@@ -3610,7 +3612,13 @@ impl<'l, 'a> Image<'l, 'a> {
 
     fn write_sections(&self, out: &mut [u8]) -> Result<Vec<Dynamics>, LinkError> {
         let linker = self.linker;
-        let mut jobs: Vec<WriteJob> = Vec::new();
+        let est_bytes: u64 = self
+            .outputs
+            .iter()
+            .filter(|o| o.synthetic == Synthetic::None && o.kind != elf::SHT_NOBITS)
+            .map(|o| o.size)
+            .sum();
+        let mut jobs: Vec<WriteJob> = Vec::with_capacity(((est_bytes / WRITE_JOB_BYTES) as usize + self.outputs.len()).max(16));
         for (out_idx, output) in self.outputs.iter().enumerate() {
             if output.synthetic != Synthetic::None {
                 continue;

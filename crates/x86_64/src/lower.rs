@@ -8,8 +8,7 @@ use nanorust_ir::{
     ValueDef, Visibility,
 };
 use nanorust_sim_core::{Canary, armed};
-use std::collections::HashMap;
-use std::hash::{BuildHasherDefault, Hasher};
+use std::hash::{Hash, Hasher};
 
 struct ScaledAddMatch {
     base: Value,
@@ -461,11 +460,113 @@ struct CopyPair {
     size: u32,
 }
 
+const SYMBOL_TABLE_MIN_CAP: usize = 64;
+
+#[derive(Default)]
+struct SymbolLookupTable {
+    keys: Vec<RelocTarget>,
+    vals: Vec<u32>,
+    stamps: Vec<u32>,
+    epoch: u32,
+    len: usize,
+}
+
+impl SymbolLookupTable {
+    fn reset(&mut self) {
+        self.len = 0;
+        if self.stamps.is_empty() {
+            return;
+        }
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.stamps.fill(0);
+            self.epoch = 1;
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    fn hash_target(target: RelocTarget) -> usize {
+        let mut h = FxHasher::default();
+        target.hash(&mut h);
+        h.finish() as usize
+    }
+
+    fn grow(&mut self) {
+        let old_cap = self.stamps.len();
+        let new_cap = (old_cap * 2).max(SYMBOL_TABLE_MIN_CAP);
+        assert!(new_cap.is_power_of_two());
+        let old_epoch = self.epoch;
+        let old_keys = std::mem::replace(&mut self.keys, vec![RelocTarget::Extern(""); new_cap]);
+        let old_vals = std::mem::replace(&mut self.vals, vec![0; new_cap]);
+        let old_stamps = std::mem::replace(&mut self.stamps, vec![0; new_cap]);
+        self.epoch = 1;
+        let mask = new_cap - 1;
+        for i in 0..old_cap {
+            if old_stamps[i] == old_epoch {
+                let key = old_keys[i];
+                let mut slot = Self::hash_target(key) & mask;
+                while self.stamps[slot] == 1 {
+                    slot = (slot + 1) & mask;
+                }
+                self.keys[slot] = key;
+                self.vals[slot] = old_vals[i];
+                self.stamps[slot] = 1;
+            }
+        }
+    }
+
+    fn insert(&mut self, key: RelocTarget, val: u32) {
+        if self.stamps.is_empty() || (self.len + 1) * 2 > self.stamps.len() {
+            self.grow();
+        }
+        let epoch = self.epoch;
+        let mask = self.stamps.len() - 1;
+        let mut slot = Self::hash_target(key) & mask;
+        loop {
+            if self.stamps[slot] != epoch {
+                self.keys[slot] = key;
+                self.vals[slot] = val;
+                self.stamps[slot] = epoch;
+                self.len += 1;
+                return;
+            }
+            if self.keys[slot] == key {
+                self.vals[slot] = val;
+                return;
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    #[inline]
+    fn get(&self, key: RelocTarget) -> Option<u32> {
+        if self.len == 0 {
+            return None;
+        }
+        let epoch = self.epoch;
+        let mask = self.stamps.len() - 1;
+        let mut slot = Self::hash_target(key) & mask;
+        loop {
+            if self.stamps[slot] != epoch {
+                return None;
+            }
+            if self.keys[slot] == key {
+                return Some(self.vals[slot]);
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct LowerScratch {
     pub func: MachFunction<MInst>,
     pub symbols: Vec<RelocTarget>,
-    symbol_ids: HashMap<RelocTarget, u32, BuildHasherDefault<FxHasher>>,
+    symbol_ids: SymbolLookupTable,
     pub slots: Vec<(u32, u32)>,
     pub tables: Vec<Vec<u32>>,
     pub(crate) table_pool: Vec<Vec<u32>>,
@@ -483,6 +584,7 @@ pub struct LowerScratch {
     pub(crate) regs: Vec<VReg>,
     pub(crate) allow_tail_calls: bool,
     pub(crate) arg_locs: Vec<ArgLoc>,
+    pub(crate) caller_locs: Vec<ArgLoc>,
     pub(crate) call_moves: Vec<(Reg, VReg, RegClass)>,
     pub chunks: Vec<(u32, u32, VReg)>,
     sunk: Vec<Inst>,
@@ -497,6 +599,7 @@ pub struct LowerScratch {
     inst_flags: Vec<u8>,
     pub(crate) val_flags: Vec<u8>,
     scaled_adds: Vec<(u32, Value, Value, Option<Scale>, Scale, i32)>,
+    dead_shift_uses: Vec<(u32, u32)>,
     block_insts: Vec<Inst>,
     address_uses: Vec<u32>,
     addresses: Vec<(Value, i32)>,
@@ -583,7 +686,7 @@ impl<'a> Lower<'a> {
         scratch.func.clear();
         scratch.symbols.clear();
         if !scratch.symbol_ids.is_empty() {
-            scratch.symbol_ids.clear();
+            scratch.symbol_ids.reset();
         }
         scratch.slots.clear();
         scratch.slots.extend(body.slots.iter().map(|slot| (slot.size, slot.align)));
@@ -1229,7 +1332,8 @@ impl<'a> Lower<'a> {
                 }
             }
         }
-        let mut dead_shift_uses: Vec<(u32, u32)> = Vec::new();
+        let mut dead_shift_uses = std::mem::take(&mut lower.s.dead_shift_uses);
+        dead_shift_uses.clear();
         for (idx, &flags) in lower.s.inst_flags.iter().enumerate() {
             if (flags & INST_ABSORBED) == 0 {
                 continue;
@@ -1275,7 +1379,7 @@ impl<'a> Lower<'a> {
                 }
             }
         }
-        for (v_raw, absorbed_count) in dead_shift_uses {
+        for &(v_raw, absorbed_count) in &dead_shift_uses {
             let v = Value(v_raw);
             if absorbed_count == lower.s.use_counts[v.index()]
                 && let ValueDef::Result(def_inst, 0) = body.values[v.index()].def
@@ -1283,6 +1387,7 @@ impl<'a> Lower<'a> {
                 lower.s.inst_flags[def_inst.index()] |= INST_ABSORBED;
             }
         }
+        lower.s.dead_shift_uses = dead_shift_uses;
         lower.s.cand_insts = cand_insts;
         if has_expensive_const && has_backedge {
             lower.mark_hoisted_constants();
@@ -1606,8 +1711,8 @@ impl<'a> Lower<'a> {
             }
             return Symbol(id);
         }
-        if let Some(id) = self.s.symbol_ids.get(&target) {
-            return Symbol(*id);
+        if let Some(id) = self.s.symbol_ids.get(target) {
+            return Symbol(id);
         }
         let id = self.s.symbols.len() as u32;
         self.s.symbols.push(target);

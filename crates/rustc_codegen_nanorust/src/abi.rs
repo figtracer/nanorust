@@ -378,8 +378,17 @@ pub fn signature<'tcx>(tcx: TyCtxt<'tcx>, fn_abi: &FnAbi<'tcx, Ty<'tcx>>) -> R<S
         }
         other => return unsupported(format!("calling convention {other:?}")),
     };
-    let mut params = Vec::with_capacity(fn_abi.args.len() + 1);
-    let mut returns = Vec::with_capacity(2);
+    let has_sret = matches!(fn_abi.ret.mode, PassMode::Indirect { .. });
+    let mut params = if fn_abi.args.is_empty() && !has_sret {
+        Vec::new()
+    } else {
+        Vec::with_capacity(fn_abi.args.len() + usize::from(has_sret))
+    };
+    let mut returns = if matches!(fn_abi.ret.mode, PassMode::Ignore | PassMode::Indirect { .. }) {
+        Vec::new()
+    } else {
+        Vec::with_capacity(2)
+    };
     match &fn_abi.ret.mode {
         PassMode::Indirect { .. } => params.push(AbiParam {
             ty: Type::Ptr,
@@ -680,7 +689,9 @@ pub fn prelude<'tcx>(
     if leftover {
         return unsupported("parameters left over after the prelude");
     }
-    let mut shared_ptrs = Vec::with_capacity(slot_plan.shared.len());
+    let mut shared_ptrs = std::mem::take(&mut fx.shared_ptrs);
+    shared_ptrs.clear();
+    shared_ptrs.reserve(slot_plan.shared.len());
     for &(size, align) in &slot_plan.shared {
         shared_ptrs.push(fx.stack_slot(size, align)?);
     }
@@ -725,6 +736,7 @@ pub fn prelude<'tcx>(
         };
         fx.locals.push(place);
     }
+    fx.shared_ptrs = shared_ptrs;
     Ok(())
 }
 

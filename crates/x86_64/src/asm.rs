@@ -516,6 +516,31 @@ fn fmt_sse(inst: &Inst, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 write!(f, "{name} {dst}, {src1}, {src2}, {imm}")
             }
         }
+        Inst::VexPackedImmRM {
+            op,
+            wide,
+            dst,
+            src1,
+            src2,
+            imm,
+        } => {
+            let (name, is_wide) = match op {
+                crate::inst::VexPackedImmOp::Vpalignr => ("vpalignr", wide),
+                crate::inst::VexPackedImmOp::Vperm2i128 => ("vperm2i128", true),
+                crate::inst::VexPackedImmOp::Vpblendw => ("vpblendw", wide),
+                crate::inst::VexPackedImmOp::Vpblendd => ("vpblendd", wide),
+            };
+            let size = if is_wide { "ymmword ptr" } else { "xmmword ptr" };
+            let m = MemText {
+                mem: &src2,
+                size: Some(size),
+            };
+            if is_wide {
+                write!(f, "{name} ymm{}, ymm{}, {m}, {imm}", dst.number(), src1.number())
+            } else {
+                write!(f, "{name} {dst}, {src1}, {m}, {imm}")
+            }
+        }
         Inst::VexShuffleImm { op, wide, dst, src, imm } => {
             let (name, is_wide) = match op {
                 crate::inst::VexShuffleImmOp::Vpshufd => ("vpshufd", wide),
@@ -527,6 +552,24 @@ fn fmt_sse(inst: &Inst, f: &mut fmt::Formatter<'_>) -> fmt::Result {
                 write!(f, "{name} ymm{}, ymm{}, {imm}", dst.number(), src.number())
             } else {
                 write!(f, "{name} {dst}, {src}, {imm}")
+            }
+        }
+        Inst::VexShuffleImmRM { op, wide, dst, src, imm } => {
+            let (name, is_wide) = match op {
+                crate::inst::VexShuffleImmOp::Vpshufd => ("vpshufd", wide),
+                crate::inst::VexShuffleImmOp::Vpshuflw => ("vpshuflw", wide),
+                crate::inst::VexShuffleImmOp::Vpshufhw => ("vpshufhw", wide),
+                crate::inst::VexShuffleImmOp::Vpermq => ("vpermq", true),
+            };
+            let size = if is_wide { "ymmword ptr" } else { "xmmword ptr" };
+            let m = MemText {
+                mem: &src,
+                size: Some(size),
+            };
+            if is_wide {
+                write!(f, "{name} ymm{}, {m}, {imm}", dst.number())
+            } else {
+                write!(f, "{name} {dst}, {m}, {imm}")
             }
         }
         Inst::VexShiftImm { op, wide, dst, src, imm } => {

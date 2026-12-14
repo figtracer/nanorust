@@ -478,7 +478,7 @@ fn object_entries<'a>(object: &Object<'a>) -> Result<Vec<Entry<'a>>, LinkError> 
 }
 
 fn shared_entries<'a>(shared: &Shared<'a>) -> Vec<Entry<'a>> {
-    let mut entries = Vec::new();
+    let mut entries = Vec::with_capacity(shared.symbol_count() as usize);
     for index in 1..shared.symbol_count() {
         let sym = shared.symbol(index);
         if sym.binding() == elf::STB_LOCAL {
