@@ -427,7 +427,7 @@ impl Builder {
             Op::Ty => word128(hasher, self.ty_hashes[value as usize]),
             Op::Region => word128(hasher, self.region_hashes[value as usize]),
             Op::Const => word128(hasher, self.const_hashes[value as usize]),
-            Op::Str => hasher.bytes(self.string(value).as_bytes()),
+            Op::Str => hasher.bytes(self.str_bytes_of(value)),
             Op::Arg => word128(hasher, self.arg_hash(value)),
         }
     }
@@ -499,11 +499,11 @@ impl Builder {
         self.op_hash(&mut hasher, ops[0], a);
         self.op_hash(&mut hasher, ops[1], b);
         let id = self.rows(S::RegKind);
-        self.push(S::RegKind, kind as u128);
-        self.push(S::RegA, a as u128);
-        self.push(S::RegB, b as u128);
+        self.push_u8(S::RegKind, kind as u8);
+        self.push_u32(S::RegA, a);
+        self.push_u32(S::RegB, b);
         let hash = hasher.finish();
-        self.push(S::RegHash, hash);
+        self.push_u128(S::RegHash, hash);
         self.region_hashes.push(hash);
         self.regions.insert(key, id);
         id
@@ -522,13 +522,13 @@ impl Builder {
         self.list_hash(&mut hasher, list);
         word128(&mut hasher, value);
         let id = self.rows(S::ConstKind);
-        self.push(S::ConstKind, kind as u128);
-        self.push(S::ConstA, a as u128);
-        self.push(S::ConstB, b as u128);
-        self.push(S::ConstList, list as u128);
-        self.push(S::ConstValue, value);
+        self.push_u8(S::ConstKind, kind as u8);
+        self.push_u32(S::ConstA, a);
+        self.push_u32(S::ConstB, b);
+        self.push_u32(S::ConstList, list);
+        self.push_u128(S::ConstValue, value);
         let hash = hasher.finish();
-        self.push(S::ConstHash, hash);
+        self.push_u128(S::ConstHash, hash);
         self.const_hashes.push(hash);
         self.consts.insert(key, id);
         id
@@ -546,13 +546,13 @@ impl Builder {
         self.op_hash(&mut hasher, kind.term_op(), term);
         hasher.word(bound as u64);
         let id = self.rows(S::PredKind);
-        self.push(S::PredKind, kind as u128);
-        self.push(S::PredDef, def as u128);
-        self.push(S::PredList, list as u128);
-        self.push(S::PredTerm, term as u128);
-        self.push(S::PredBound, bound as u128);
+        self.push_u8(S::PredKind, kind as u8);
+        self.push_u32(S::PredDef, def);
+        self.push_u32(S::PredList, list);
+        self.push_u32(S::PredTerm, term);
+        self.push_u32(S::PredBound, bound);
         let hash = hasher.finish();
-        self.push(S::PredHash, hash);
+        self.push_u128(S::PredHash, hash);
         self.pred_hashes.push(hash);
         self.preds.insert(key, id);
         id
@@ -602,10 +602,10 @@ impl Builder {
     pub fn finish_reusable(&mut self, krate: &str, stable_crate_id: u64, out: &mut Vec<u8>) {
         let krate = self.str(krate);
         let mut by_hash: Vec<u32> = (0..self.def_hashes.len() as u32).collect();
-        by_hash.sort_by_key(|&def| self.def_hashes[def as usize]);
+        by_hash.sort_unstable_by_key(|&def| self.def_hashes[def as usize]);
         self.push_u32_slice(S::DefByHash, &by_hash);
         let mut impls: Vec<u32> = (0..self.rows(S::ImplDef)).collect();
-        impls.sort_by_key(|&row| {
+        impls.sort_unstable_by_key(|&row| {
             let trait_def = self.get_u32(S::ImplTrait, row);
             let trait_hash = if trait_def == NONE {
                 0

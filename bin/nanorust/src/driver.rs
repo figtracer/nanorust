@@ -1515,10 +1515,9 @@ pub fn cargo(args: &[String]) -> i32 {
     let (filtered_args, flags) = split_driver_flags(args);
     let parsed = parse_cargo_invocation(&filtered_args);
     let cwd = effective_cwd(parsed.cwd_override.as_deref());
-    let env_cfg = Config::from_env();
-    let force_standalone = flags.standalone || env_cfg.standalone;
-    let use_jit = flags.jit || env_cfg.test_jit;
-    let use_native = flags.native || env_cfg.native || !cargo_available();
+    let force_standalone = flags.standalone || crate::config::env_flag("NANORUST_STANDALONE");
+    let use_jit = flags.jit || crate::config::env_flag("NANORUST_TEST_JIT");
+    let use_native = flags.native || force_standalone || crate::config::env_flag("NANORUST_NATIVE") || !cargo_available();
     if use_native
         && let Some(sub) = parsed.subcommand.as_deref()
         && matches!(sub, "build" | "b" | "check" | "c" | "run" | "r" | "test" | "t")

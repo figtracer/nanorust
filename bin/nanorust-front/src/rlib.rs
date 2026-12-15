@@ -23,7 +23,9 @@ fn read_cstr_bytes(bytes: &[u8], off: usize) -> Option<&[u8]> {
     let rest = bytes.get(off..)?;
     let end = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
     let slice = &rest[..end];
-    std::str::from_utf8(slice).ok()?;
+    if !slice.is_ascii() {
+        std::str::from_utf8(slice).ok()?;
+    }
     Some(slice)
 }
 
@@ -348,6 +350,18 @@ pub fn write_rlib_to_file(path: &std::path::Path, crate_name: &str, obj_bytes: &
 }
 
 pub fn measure_rlib_bytes(crate_name: &str, obj_bytes: &[u8]) -> usize {
-    let mut prefix = Vec::new();
-    build_rlib_prefix(crate_name, obj_bytes, &mut prefix)
+    let symbols = extract_defined_symbol_slices(obj_bytes);
+    let stem_len = if crate_name.is_empty() { 5 } else { crate_name.chars().count() };
+    let member_len = stem_len + 2;
+    let long_name = member_len + 1 > 16;
+    let ext_body_len = if long_name { member_len + 2 } else { 0 };
+    let ext_total = if long_name { 60 + ext_body_len + (ext_body_len & 1) } else { 0 };
+    let mut sym_strings_len = 0usize;
+    for sym in &symbols {
+        sym_strings_len += sym.len() + 1;
+    }
+    let symtab_body_len = 4 + symbols.len() * 4 + sym_strings_len;
+    let symtab_total = 60 + symtab_body_len + (symtab_body_len & 1);
+    let obj_member_offset = 8 + symtab_total + ext_total;
+    obj_member_offset + 60 + obj_bytes.len() + (obj_bytes.len() & 1)
 }

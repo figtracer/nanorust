@@ -90,7 +90,7 @@ pub struct Ext {
     pub(crate) param_kinds_ranges: FastMap<u32, (u32, u16)>,
     resolve_trait_call_cache: FastMap<TraitCallKey, TraitCallResult>,
     pub(crate) nrx_meta_indexed_recs: usize,
-    pub(crate) nrx_meta_by_def: FastMap<(u16, u32, u8), u32>,
+    pub(crate) nrx_meta_by_def: Arc<FastMap<(u16, u32, u8), u32>>,
     nrx_rec_path_to_def: FastMap<u16, FastMap<Box<str>, u32>>,
     ext_const_miss: FastSet<u32>,
     pub(crate) ext_opaque_loaded: FastSet<u32>,
@@ -101,7 +101,7 @@ pub struct Ext {
 impl Ext {
     pub(crate) fn clear_nrx_meta_cache(&mut self) {
         self.nrx_meta_indexed_recs = 0;
-        self.nrx_meta_by_def.clear();
+        Arc::make_mut(&mut self.nrx_meta_by_def).clear();
         self.nrx_rec_path_to_def.clear();
         self.ext_const_miss.clear();
         self.ext_opaque_loaded.clear();
@@ -806,6 +806,18 @@ impl World {
     }
 
     pub fn has_trait_impl(&self, trait_hash: u128, simple: u128) -> bool {
+        if simple != 0 && self.ext.impls_by_self_built {
+            if let Some(&(start, end)) = self.ext.impls_by_self_ranges.get(&simple) {
+                for &(rec_id, row) in &self.ext.impls_by_self_pool[start as usize..end as usize] {
+                    let rec = self.ext.recs[rec_id as usize];
+                    let trait_row = rec.u32(S::ImplTrait, row as usize);
+                    if trait_row != NONE && rec.def_hash(trait_row) == trait_hash {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
         self.ext.recs.iter().any(|rec| {
             rec.trait_impls(trait_hash)
                 .any(|order| rec.u128(S::ImplSimple, rec.u32(S::ImplOrder, order) as usize) == simple)
@@ -2055,7 +2067,7 @@ impl World {
                 if bytes.len() >= 9 && &bytes[..7] == b"__nr_m:" && bytes[8] == b':' {
                     let def_row = rec.u32(S::MonoDef, row);
                     if def_row != NONE {
-                        self.ext.nrx_meta_by_def.insert((rec_id as u16, def_row, bytes[7]), row as u32);
+                        Arc::make_mut(&mut self.ext.nrx_meta_by_def).insert((rec_id as u16, def_row, bytes[7]), row as u32);
                     }
                 }
             }

@@ -932,11 +932,17 @@ fn lower_frames_sink(object: &mut UnwindSink<'_>, frames: &[Frame]) -> Result<()
             saved_states,
             entry,
         } = &mut *s;
+        let mut state = init_state;
+        let mut dirty_regs = [0u8; MAX_TRACKED_REGS];
         for (pos, &frame_i) in dwarf_idx.iter().enumerate() {
             let frame = &frames[frame_i];
             ops.clear();
             saved_states.clear();
-            let mut state = init_state;
+            state.cfa_reg = init_cfa_reg;
+            state.cfa_off = init_cfa_off;
+            state.cfa_known = init_cfa_known;
+            let mut dirty_len = 0usize;
+            let mut dirty_all = false;
             let func_name_len_check = object.symbol(frame.function).name.as_str();
             for &(offset, cfi) in &frame.cfi {
                 match cfi {
@@ -983,6 +989,14 @@ fn lower_frames_sink(object: &mut UnwindSink<'_>, frames: &[Frame]) -> Result<()
                             continue;
                         }
                         if r < MAX_TRACKED_REGS && cfa_offset != REG_INITIAL && cfa_offset != REG_UNKNOWN {
+                            if state.regs[r] == init_regs[r] && !dirty_all {
+                                if dirty_len < MAX_TRACKED_REGS {
+                                    dirty_regs[dirty_len] = r as u8;
+                                    dirty_len += 1;
+                                } else {
+                                    dirty_all = true;
+                                }
+                            }
                             state.regs[r] = cfa_offset;
                         }
                         ops.push((offset, cfi));
@@ -1010,13 +1024,22 @@ fn lower_frames_sink(object: &mut UnwindSink<'_>, frames: &[Frame]) -> Result<()
                             } else {
                                 ops.push((offset, Cfi::RestoreState));
                                 state = prev_state;
+                                dirty_all = true;
                             }
                         } else {
                             ops.push((offset, Cfi::RestoreState));
                             state.cfa_known = false;
                             state.regs.fill(REG_UNKNOWN);
+                            dirty_all = true;
                         }
                     }
+                }
+            }
+            if dirty_all {
+                state.regs = init_regs;
+            } else {
+                for &r in &dirty_regs[..dirty_len] {
+                    state.regs[r as usize] = init_regs[r as usize];
                 }
             }
             while let Some((_, remember_idx)) = saved_states.pop() {

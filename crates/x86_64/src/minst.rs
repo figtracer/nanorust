@@ -166,6 +166,9 @@ pub enum MInst {
         dst: Amode,
         src: Reg,
     },
+    PrefetchT0 {
+        src: Amode,
+    },
     Lea32 {
         dst: Reg,
         src: Amode,
@@ -739,7 +742,7 @@ impl MInst {
                 f(dst, alu_dst_kind(*op));
                 src.visit(f);
             }
-            MInst::CmpMemImm { dst, .. } | MInst::AluMemImm { dst, .. } => dst.visit(f),
+            MInst::CmpMemImm { dst, .. } | MInst::AluMemImm { dst, .. } | MInst::PrefetchT0 { src: dst } => dst.visit(f),
             MInst::AluMemReg { dst, src, .. } => {
                 f(src, Use);
                 dst.visit(f);
@@ -1039,6 +1042,7 @@ impl MInst {
             | MInst::FloatStore { .. }
             | MInst::VectorLoad { .. }
             | MInst::VectorStore { .. }
+            | MInst::PrefetchT0 { .. }
             | MInst::Lea { .. }
             | MInst::Lea32 { .. }
             | MInst::Extend { .. }
@@ -1157,7 +1161,11 @@ impl MInst {
                 let mut cursor = 1usize;
                 dst.instantiate_amode(pregs, &mut cursor);
             }
-            MInst::StoreImm { dst, .. } | MInst::CmpMemImm { dst, .. } | MInst::AluMemImm { dst, .. } | MInst::TestMemImm { dst, .. } => {
+            MInst::StoreImm { dst, .. }
+            | MInst::CmpMemImm { dst, .. }
+            | MInst::AluMemImm { dst, .. }
+            | MInst::TestMemImm { dst, .. }
+            | MInst::PrefetchT0 { src: dst } => {
                 let mut cursor = 0usize;
                 dst.instantiate_amode(pregs, &mut cursor);
             }
@@ -1292,7 +1300,8 @@ impl MInst {
             MInst::StoreImm { ref dst, .. }
             | MInst::CmpMemImm { ref dst, .. }
             | MInst::AluMemImm { ref dst, .. }
-            | MInst::TestMemImm { ref dst, .. } => {
+            | MInst::TestMemImm { ref dst, .. }
+            | MInst::PrefetchT0 { src: ref dst } => {
                 let mut cursor = 0usize;
                 (dst.gpr_use_mask(pregs, &mut cursor), 0)
             }
@@ -1396,7 +1405,8 @@ impl MachInst for MInst {
             MInst::StoreImm { ref dst, .. }
             | MInst::CmpMemImm { ref dst, .. }
             | MInst::AluMemImm { ref dst, .. }
-            | MInst::TestMemImm { ref dst, .. } => dst.push_operands(operands),
+            | MInst::TestMemImm { ref dst, .. }
+            | MInst::PrefetchT0 { src: ref dst } => dst.push_operands(operands),
             MInst::AluMem { op, dst, ref src, .. } => {
                 operands.push(Operand {
                     reg: dst,

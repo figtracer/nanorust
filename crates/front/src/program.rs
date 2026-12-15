@@ -237,21 +237,6 @@ pub fn has_macro_invocation(text: &str) -> bool {
     false
 }
 
-fn has_nested_builtin_macro(text: &str) -> bool {
-    const BUILTINS: [&str; 9] = [
-        "concat!",
-        "stringify!",
-        "cfg!",
-        "env!",
-        "option_env!",
-        "include!",
-        "include_str!",
-        "include_bytes!",
-        "module_path!",
-    ];
-    BUILTINS.iter().any(|b| text.contains(b))
-}
-
 fn expand_inline_stringify(source: &str) -> Option<String> {
     if !source.contains("stringify!") {
         return None;
@@ -506,15 +491,16 @@ pub fn expand_file_with_library(
     } else {
         text.to_string()
     };
-    let (mut source, mut file) = if has_bang || needs_rules {
-        crate::macros::expand_with_env(&pre, path, edition, overflow_checks, cfg, menv)
+    let (mut source, mut file, local_rules_after) = if has_bang || needs_rules {
+        let (s, f) = crate::macros::expand_with_env(&pre, path, edition, overflow_checks, cfg, menv);
+        let lra = s != pre && s.contains("macro_rules!");
+        (s, f, lra)
     } else {
         let mut parsed = nanorust_syntax::File::default();
         let _ = parsed.parse(&pre, edition);
-        (pre.clone(), parsed)
+        (pre, parsed, false)
     };
-    let local_rules_after = source != pre && source.contains("macro_rules!");
-    if library.is_some() || local_rules_after {
+    if (library.is_some() && has_bang) || local_rules_after {
         let cfg_pairs: Vec<(&str, Option<&str>)> = cfg.unwrap_or(&[]).iter().map(|(k, v)| (k.as_str(), v.as_deref())).collect();
         let options = nanorust_syntax::expand::Options {
             edition,
@@ -549,12 +535,10 @@ pub fn expand_file_with_library(
     }
     if has_bang || needs_rules {
         for _ in 0..3 {
-            if !has_nested_builtin_macro(&source) {
+            let Some(pre_nested) = expand_inline_stringify(&source) else {
                 break;
-            }
-            let pre_nested = expand_inline_stringify(&source);
-            let input_ref = pre_nested.as_deref().unwrap_or(&source);
-            let (next_src, next_file) = crate::macros::expand_with_env(input_ref, path, edition, overflow_checks, cfg, menv);
+            };
+            let (next_src, next_file) = crate::macros::expand_with_env(&pre_nested, path, edition, overflow_checks, cfg, menv);
             if next_src == source {
                 break;
             }
@@ -562,7 +546,7 @@ pub fn expand_file_with_library(
             file = next_file;
         }
     }
-    if source.contains("derive")
+    if (source.contains("#[derive") || source.contains("derive("))
         && let Some(derived) = crate::derive::synthesize(&source, &file, cfg)
     {
         let mut reparsed = nanorust_syntax::File::default();
@@ -620,6 +604,13 @@ pub fn build(root: SourceFile, load: &mut dyn FnMut(&str, &str, &str) -> Option<
     }
     let check_ns = clock() - start;
     let mut ctx = Ctx::new(items.files.iter().map(|file| file.path.clone()).collect());
+    ctx.file_line_starts = std::sync::Arc::new(
+        items
+            .files
+            .iter()
+            .map(|file| crate::lower::build_line_starts(&file.source))
+            .collect(),
+    );
     ctx.allow_cold_mono = true;
     for def in items.bodies.clone() {
         if !matches!(world.kind(def), DefKind::Fn | DefKind::AssocFn)
@@ -2014,7 +2005,7 @@ fn prepare_and_check_impl_with_aliases(
                     .collect();
                 order.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
                 let base_const_keys: FastSet<u32> = world.const_values.keys().copied().collect();
-                let check_snap = WorldSnapshot::from_world(&world, dep_records.clone(), impls_index.clone());
+                let check_snap = WorldSnapshot::from_world(&mut world, dep_records.clone(), impls_index.clone());
                 let base_closures = world.closures.len() as u32;
                 let next = AtomicUsize::new(0);
                 let abort = AtomicBool::new(false);
@@ -2103,6 +2094,7 @@ fn prepare_and_check_impl_with_aliases(
                         }
                     }
                 }
+                let had_new_consts = !merged_consts.is_empty();
                 merged_consts.sort_by_key(|(d, _)| *d);
                 for (md, v) in merged_consts {
                     world.const_values.entry(md).or_insert(v);
@@ -2181,37 +2173,53 @@ fn prepare_and_check_impl_with_aliases(
                             }
                             checked_map[idx] = Some(tc);
                         }
-                        Err(_) => {
-                            let scratch = retry_scratch.take().unwrap_or_else(crate::pool::take_check_scratch);
-                            let mut cx = Cx::new_with_scratch(&mut world, &items, def, scratch);
-                            let retry_res = cx.check_fn();
-                            let (t, s) = cx.into_parts();
-                            retry_scratch = Some(s);
-                            match retry_res {
-                                Ok(()) => {
-                                    let idx = def as usize;
-                                    if idx >= checked_map.len() {
-                                        checked_map.resize_with(idx + 1, || None);
+                        Err(worker_err) => {
+                            if had_new_consts {
+                                let scratch = retry_scratch.take().unwrap_or_else(crate::pool::take_check_scratch);
+                                let mut cx = Cx::new_with_scratch(&mut world, &items, def, scratch);
+                                let retry_res = cx.check_fn();
+                                let (t, s) = cx.into_parts();
+                                retry_scratch = Some(s);
+                                match retry_res {
+                                    Ok(()) => {
+                                        let idx = def as usize;
+                                        if idx >= checked_map.len() {
+                                            checked_map.resize_with(idx + 1, || None);
+                                        }
+                                        if checked_map[idx].is_none() {
+                                            checked_count += 1;
+                                        }
+                                        checked_map[idx] = Some(t);
                                     }
-                                    if checked_map[idx].is_none() {
-                                        checked_count += 1;
+                                    Err(error) => {
+                                        if strict {
+                                            panic_strict(
+                                                &crate_name_for_diag,
+                                                "check",
+                                                &world.path(def),
+                                                &format_error_span(&items, def, &error),
+                                                &error,
+                                            );
+                                        }
+                                        refused.push((world.path(def), error));
+                                        if fail_fast {
+                                            break;
+                                        }
                                     }
-                                    checked_map[idx] = Some(t);
                                 }
-                                Err(error) => {
-                                    if strict {
-                                        panic_strict(
-                                            &crate_name_for_diag,
-                                            "check",
-                                            &world.path(def),
-                                            &format_error_span(&items, def, &error),
-                                            &error,
-                                        );
-                                    }
-                                    refused.push((world.path(def), error));
-                                    if fail_fast {
-                                        break;
-                                    }
+                            } else {
+                                if strict {
+                                    panic_strict(
+                                        &crate_name_for_diag,
+                                        "check",
+                                        &world.path(def),
+                                        &format_error_span(&items, def, &worker_err),
+                                        &worker_err,
+                                    );
+                                }
+                                refused.push((world.path(def), worker_err));
+                                if fail_fast {
+                                    break;
                                 }
                             }
                         }
@@ -2352,7 +2360,15 @@ fn lower_and_finish_impl(
     let t4 = std::time::Instant::now();
     let mut module = Module::new();
     let file_names: Vec<String> = items.files.iter().map(|f| f.path.clone()).collect();
+    let file_line_starts = std::sync::Arc::new(
+        items
+            .files
+            .iter()
+            .map(|f| crate::lower::build_line_starts(&f.source))
+            .collect::<Vec<_>>(),
+    );
     let mut ctx = Ctx::new(file_names);
+    ctx.file_line_starts = std::sync::Arc::clone(&file_line_starts);
     ctx.crate_name = crate_name_for_diag.clone();
     ctx.allow_cold_mono = true;
     ctx.allow_extern_import = !fail_fast;
@@ -2578,7 +2594,7 @@ fn lower_and_finish_impl(
         }
         crate::pool::put_lower_scratch(lower_scratch);
         let decl_template = build_decl_template(&ctx, &module);
-        let snapshot = WorldSnapshot::from_world(&world, dep_records.clone(), impls_index.clone());
+        let snapshot = WorldSnapshot::from_world(&mut world, dep_records.clone(), impls_index.clone());
         let session_id = NEXT_LOWER_SESSION_ID.fetch_add(1, Ordering::Relaxed);
         let max_pool_workers = crate::pool::max_workers();
         let mut worker_maps: Vec<WorkerIdMap> = (0..max_pool_workers).map(|_| WorkerIdMap::default()).collect();
@@ -2603,6 +2619,7 @@ fn lower_and_finish_impl(
                 &snapshot,
                 &decl_template,
                 &file_paths,
+                &file_line_starts,
                 &crate_name_for_diag,
                 !fail_fast,
                 &wave_updates,
@@ -2844,7 +2861,7 @@ fn lower_and_finish_impl(
             }
             merge_state = ModuleMergeState::from_module(&module);
             let decl_template = build_decl_template(&ctx, &module);
-            let snapshot = WorldSnapshot::from_world(&world, dep_records.clone(), impls_index.clone());
+            let snapshot = WorldSnapshot::from_world(&mut world, dep_records.clone(), impls_index.clone());
             let session_id = NEXT_LOWER_SESSION_ID.fetch_add(1, Ordering::Relaxed);
             let max_pool_workers = crate::pool::max_workers();
             let worker_maps: Vec<WorkerIdMap> = (0..max_pool_workers).map(|_| WorkerIdMap::default()).collect();
@@ -2945,7 +2962,7 @@ fn lower_and_finish_impl(
                     .map(|(i, &def)| (i, ast_body_weight(&world, &items, def)))
                     .collect();
                 lc_order.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-                let lc_snap = WorldSnapshot::from_world(&world, dep_records.clone(), impls_index.clone());
+                let lc_snap = WorldSnapshot::from_world(&mut world, dep_records.clone(), impls_index.clone());
                 let base_cl = world.closures.len() as u32;
                 let lc_next = AtomicUsize::new(0);
                 let mut lc_outs: Vec<CheckWorkerOut> = (0..lc_workers).map(|_| CheckWorkerOut::default()).collect();
@@ -3135,6 +3152,7 @@ fn lower_and_finish_impl(
                 snapshot,
                 decl_template,
                 &file_paths,
+                &file_line_starts,
                 &crate_name_for_diag,
                 !fail_fast,
                 wave_updates,
@@ -3563,6 +3581,7 @@ fn with_lower_worker_session<R>(
     snapshot: &WorldSnapshot,
     decl_template: &[DeclTemplateEntry],
     file_paths: &[String],
+    file_line_starts: &std::sync::Arc<Vec<Vec<u32>>>,
     crate_name: &str,
     allow_extern_import: bool,
     wave_updates: &[(WorkerWorldDelta, Vec<ClosureSeed>, Vec<crate::world::ClosureInfo>)],
@@ -3581,7 +3600,7 @@ fn with_lower_worker_session<R>(
             None => {
                 let w_world = snapshot.materialize();
                 let mut w_module = Module::new();
-                let mut w_ctx = seed_worker_ctx(&mut w_module, decl_template, file_paths, crate_name);
+                let mut w_ctx = seed_worker_ctx(&mut w_module, decl_template, file_paths, file_line_starts, crate_name);
                 w_ctx.allow_extern_import = allow_extern_import;
                 LowerWorkerSession {
                     w_world,
@@ -4376,11 +4395,21 @@ fn build_decl_template(ctx: &Ctx, module: &Module) -> Vec<DeclTemplateEntry> {
     entries
 }
 
-fn seed_worker_ctx(module: &mut Module, decls: &[DeclTemplateEntry], paths: &[String], crate_name: &str) -> Ctx {
+fn seed_worker_ctx(
+    module: &mut Module,
+    decls: &[DeclTemplateEntry],
+    paths: &[String],
+    file_line_starts: &std::sync::Arc<Vec<Vec<u32>>>,
+    crate_name: &str,
+) -> Ctx {
     let mut ctx = Ctx::new(paths.to_vec());
+    ctx.file_line_starts = std::sync::Arc::clone(file_line_starts);
     ctx.allow_cold_mono = true;
     ctx.allow_extern_import = true;
     ctx.crate_name = crate_name.to_string();
+    module.funcs.reserve(decls.len());
+    ctx.fns.reserve(decls.len());
+    ctx.fn_by_name.reserve(decls.len());
     for entry in decls {
         let func = ctx.get_or_declare_func(module, &entry.symbol, entry.sig.clone(), Linkage::Import, Visibility::Default);
         ctx.fns.insert(
@@ -4790,6 +4819,7 @@ pub fn emit_nrx_record(program: &mut ColdProgram, crate_name: &str) -> Vec<u8> {
 }
 
 pub fn emit_nrx_record_into(program: &mut ColdProgram, crate_name: &str, out: &mut Vec<u8>) {
+    program.world.sync_nrx_meta();
     let local_defs_end = program.world.def_kind.len() as u32;
     crate::collect::materialize_pub_reexports(&mut program.world, &program.items, local_defs_end);
     let stable_crate_id = fnv1a_64(crate_name.as_bytes());
@@ -5567,7 +5597,7 @@ fn bridge_external_rlib_crates(
 }
 
 fn ensure_dep_derives(sf: SourceFile, cfg: Option<&[(String, Option<String>)]>) -> SourceFile {
-    if !sf.source.contains("derive") {
+    if !sf.source.contains("#[derive") && !sf.source.contains("derive(") {
         return sf;
     }
     let Some(derived) = crate::derive::synthesize(&sf.source, &sf.file, cfg) else {
@@ -5892,15 +5922,15 @@ impl<'a> ConstEvalMem<'a> {
                             return None;
                         }
                         out.copy_from_slice(&bytes[off..end]);
-                        if out.len() == 8 {
-                            for r in relocs {
-                                if r.offset as usize == off {
-                                    if let nanorust_ir::SymbolRef::Data(target) = r.target {
-                                        let base = CONST_EVAL_DATA_TAG | ((target.index() as u64) << 32);
-                                        let ptr = base.wrapping_add(r.addend as u64);
-                                        out.copy_from_slice(&ptr.to_le_bytes());
-                                        break;
-                                    }
+                        for r in relocs {
+                            let roff = r.offset as usize;
+                            if roff >= off && roff + 8 <= end {
+                                if let nanorust_ir::SymbolRef::Data(target) = r.target {
+                                    let base = CONST_EVAL_DATA_TAG | ((target.index() as u64) << 32);
+                                    let ptr = base.wrapping_add(r.addend as u64);
+                                    let rel = roff - off;
+                                    out[rel..rel + 8].copy_from_slice(&ptr.to_le_bytes());
+                                } else {
                                     return None;
                                 }
                             }

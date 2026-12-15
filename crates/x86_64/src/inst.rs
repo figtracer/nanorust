@@ -794,6 +794,9 @@ pub enum Inst {
         width: Width,
         dst: Mem,
     },
+    PrefetchT0 {
+        src: Mem,
+    },
     ImulRR {
         width: Width,
         dst: Gpr,

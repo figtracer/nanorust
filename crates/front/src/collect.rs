@@ -2100,7 +2100,7 @@ pub fn lower_signatures(world: &mut World, items: &mut Items) -> R<()> {
         items.params.insert(*def, params);
     }
     for (def, file) in &pending {
-        if matches!(world.kind(*def), DefKind::Fn | DefKind::AssocFn | DefKind::Impl | DefKind::Trait) {
+        if matches!(world.kind(*def), DefKind::Impl | DefKind::Trait) {
             let _ = collect_bounds(world, items, *def, *file);
         }
     }
@@ -2198,9 +2198,12 @@ pub fn lower_signatures(world: &mut World, items: &mut Items) -> R<()> {
         }
         if pass == 0 {
             for (def, file) in &pending {
-                if matches!(world.kind(*def), DefKind::Fn | DefKind::AssocFn | DefKind::Impl | DefKind::Trait) {
+                let k = world.kind(*def);
+                if matches!(k, DefKind::Impl | DefKind::Trait) {
                     std::sync::Arc::make_mut(&mut world.bounds).remove(def);
                     std::sync::Arc::make_mut(&mut world.proj_bounds).remove(def);
+                    let _ = collect_bounds(world, items, *def, *file);
+                } else if matches!(k, DefKind::Fn | DefKind::AssocFn) {
                     let _ = collect_bounds(world, items, *def, *file);
                 }
             }

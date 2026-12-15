@@ -13,6 +13,10 @@ unsafe extern "C" {
     fn dlopen(filename: *const i8, flags: i32) -> *mut u8;
     fn dlclose(handle: *mut u8) -> i32;
     fn dlerror() -> *const i8;
+    fn pthread_self() -> usize;
+    fn write(fd: i32, buf: *const std::ffi::c_void, count: usize) -> isize;
+    fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, offset: isize) -> *mut u8;
+    fn munmap(addr: *mut u8, len: usize) -> i32;
 }
 
 fn dlsym_with_handle(handle: *mut u8, name: &str) -> Option<usize> {
@@ -88,11 +92,7 @@ impl Drop for SharedLib {
 }
 
 pub fn current_thread_pointer() -> usize {
-    let tp: usize;
-    unsafe {
-        std::arch::asm!("mov {}, fs:0", out(reg) tp, options(nostack, pure, readonly));
-    }
-    tp
+    unsafe { pthread_self() }
 }
 
 #[repr(C)]
@@ -296,20 +296,7 @@ extern "C" fn jit_standalone_write_fd(fd: usize, ptr: *const u8, len: usize) -> 
     if len == 0 || ptr.is_null() {
         return 0;
     }
-    let ret: isize;
-    unsafe {
-        std::arch::asm!(
-            "syscall",
-            inlateout("rax") 1usize => ret,
-            in("rdi") fd,
-            in("rsi") ptr,
-            in("rdx") len,
-            lateout("rcx") _,
-            lateout("r11") _,
-            options(nostack)
-        );
-    }
-    ret
+    unsafe { write(fd as i32, ptr.cast::<std::ffi::c_void>(), len) }
 }
 
 extern "C" fn jit_standalone_write_stdout(ptr: *const u8, len: usize) -> isize {
@@ -321,39 +308,11 @@ extern "C" fn jit_standalone_write_stderr(ptr: *const u8, len: usize) -> isize {
 }
 
 extern "C" fn jit_standalone_mmap(len: usize) -> *mut u8 {
-    let ret: isize;
-    unsafe {
-        std::arch::asm!(
-            "syscall",
-            inlateout("rax") 9usize => ret,
-            in("rdi") 0usize,
-            in("rsi") len,
-            in("rdx") 3usize,
-            in("r10") 0x22usize,
-            in("r8") (-1isize) as usize,
-            in("r9") 0usize,
-            lateout("rcx") _,
-            lateout("r11") _,
-            options(nostack)
-        );
-    }
-    ret as *mut u8
+    unsafe { mmap(std::ptr::null_mut(), len, 3, 0x22, -1, 0) }
 }
 
 extern "C" fn jit_standalone_munmap(ptr: *mut u8, len: usize) -> isize {
-    let ret: isize;
-    unsafe {
-        std::arch::asm!(
-            "syscall",
-            inlateout("rax") 11usize => ret,
-            in("rdi") ptr,
-            in("rsi") len,
-            lateout("rcx") _,
-            lateout("r11") _,
-            options(nostack)
-        );
-    }
-    ret
+    unsafe { munmap(ptr, len) as isize }
 }
 
 pub const TLS_KIND_LOCAL: u32 = 0;

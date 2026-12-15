@@ -829,6 +829,9 @@ impl Encoder {
                 let opcode = byte_opcode(width, 0xff);
                 self.op_rm(width_prefix(width), width == Width::W64, &[opcode], 1, &dst, false, 0);
             }
+            Inst::PrefetchT0 { src } => {
+                self.op_rm(&[], false, &[0x0f, 0x18], 1, &src, false, 0);
+            }
             Inst::ImulRR { width, dst, src } => {
                 assert!(width != Width::W8, "two-operand imul has no byte form");
                 self.op_rr(

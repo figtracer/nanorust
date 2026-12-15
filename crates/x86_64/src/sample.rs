@@ -395,13 +395,14 @@ pub fn sample_instruction(rng: &mut Rng, labels: &[Label]) -> Inst {
             dst: mem(rng),
             src: gpr(rng),
         },
-        37 => match rng.below(14) {
+        37 => match rng.below(16) {
             8 => Inst::LockCmpxchg16b { dst: mem(rng) },
             9 => Inst::Cld,
             10 => Inst::Inc { width, dst: gpr(rng) },
             11 => Inst::Dec { width, dst: gpr(rng) },
             12 => Inst::IncM { width, dst: mem(rng) },
             13 => Inst::DecM { width, dst: mem(rng) },
+            14 => Inst::PrefetchT0 { src: mem(rng) },
             0 => Inst::Mfence,
             1 => Inst::Ret,
             2 => Inst::Ud2,

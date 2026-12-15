@@ -6,6 +6,53 @@ use std::collections::BTreeMap;
 
 const SLOT_TRACK_BYTES_MAX: usize = 256;
 
+struct VecOptScratch {
+    defined_in: Vec<u32>,
+    touched: Vec<bool>,
+    pred_count: Vec<u32>,
+    inst_pos: Vec<u32>,
+    layout: Vec<Block>,
+}
+
+impl VecOptScratch {
+    const fn new() -> Self {
+        Self {
+            defined_in: Vec::new(),
+            touched: Vec::new(),
+            pred_count: Vec::new(),
+            inst_pos: Vec::new(),
+            layout: Vec::new(),
+        }
+    }
+}
+
+thread_local! {
+    static VECOPT_SCRATCH: std::cell::RefCell<VecOptScratch> = const { std::cell::RefCell::new(VecOptScratch::new()) };
+}
+
+fn put_vecopt_scratch(defined_in: Vec<u32>, touched: Vec<bool>) {
+    VECOPT_SCRATCH.with(|c| {
+        let mut s = c.borrow_mut();
+        s.defined_in = defined_in;
+        s.touched = touched;
+    });
+}
+
+fn fill_defined_in(body: &Body, defined_in: &mut Vec<u32>) {
+    defined_in.clear();
+    defined_in.resize(body.values.len(), u32::MAX);
+    for &block in &body.layout {
+        for &param in &body.blocks[block.index()].params {
+            defined_in[param.index()] = block.0;
+        }
+        for &inst in &body.blocks[block.index()].insts {
+            for &v in body.inst_results(inst) {
+                defined_in[v.index()] = block.0;
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum LaneSource {
     VecLane { vec: Value, ty: Type, lane: u8 },
@@ -332,9 +379,15 @@ fn emit_inst(body: &mut Body, out: &mut Vec<Inst>, ty: Type, data: InstData) -> 
 }
 
 fn combine_zero_check_branches(body: &mut Body) -> bool {
+    if body.layout.len() < 3 {
+        return false;
+    }
     let mut changed = false;
+    let mut pred_count = VECOPT_SCRATCH.with(|c| std::mem::take(&mut c.borrow_mut().pred_count));
+    let mut layout_buf = VECOPT_SCRATCH.with(|c| std::mem::take(&mut c.borrow_mut().layout));
     loop {
-        let mut pred_count = vec![0u32; body.blocks.len()];
+        pred_count.clear();
+        pred_count.resize(body.blocks.len(), 0);
         for &b in &body.layout {
             let Some(term) = body.terminator(b) else { continue };
             match body.insts[term.index()] {
@@ -358,7 +411,9 @@ fn combine_zero_check_branches(body: &mut Body) -> bool {
             }
         }
         let mut step = false;
-        for &b in &body.layout.clone() {
+        layout_buf.clear();
+        layout_buf.extend_from_slice(&body.layout);
+        for &b in &layout_buf {
             let Some(term) = body.terminator(b) else { continue };
             let InstData::Brif {
                 cond: c1,
@@ -429,6 +484,11 @@ fn combine_zero_check_branches(body: &mut Body) -> bool {
             break;
         }
     }
+    VECOPT_SCRATCH.with(|c| {
+        let mut s = c.borrow_mut();
+        s.pred_count = pred_count;
+        s.layout = layout_buf;
+    });
     changed
 }
 
@@ -1800,19 +1860,12 @@ fn vectorize_loops_inner(
         return (true, false);
     }
     let cfg = crate::cfg::borrow_cfg(body);
-    let mut defined_in: Vec<u32> = vec![u32::MAX; body.values.len()];
-    for &block in &body.layout {
-        for &param in &body.blocks[block.index()].params {
-            defined_in[param.index()] = block.0;
-        }
-        for &inst in &body.blocks[block.index()].insts {
-            for &v in body.inst_results(inst) {
-                defined_in[v.index()] = block.0;
-            }
-        }
-    }
+    let mut defined_in = VECOPT_SCRATCH.with(|c| std::mem::take(&mut c.borrow_mut().defined_in));
+    let mut touched = VECOPT_SCRATCH.with(|c| std::mem::take(&mut c.borrow_mut().touched));
+    fill_defined_in(body, &mut defined_in);
+    touched.clear();
+    touched.resize(body.blocks.len(), false);
     let mut plans: Vec<VecLoopPlan> = Vec::new();
-    let mut touched = vec![false; body.blocks.len()];
     for &header in &cfg.rpo {
         if plans.len() >= VEC_LOOPS_MAX || touched[header.index()] {
             break;
@@ -2121,6 +2174,8 @@ fn vectorize_loops_inner(
             kind,
         });
     }
+    drop(cfg);
+    put_vecopt_scratch(defined_in, touched);
     let mut changed = false;
     for plan in &plans {
         apply_vec_loop(body, plan);
@@ -3783,17 +3838,9 @@ fn vectorize_byte_scans(body: &mut Body) -> bool {
         return false;
     }
     let cfg = crate::cfg::borrow_cfg(body);
-    let mut defined_in = vec![u32::MAX; body.values.len()];
-    for &block in &body.layout {
-        for &p in &body.blocks[block.index()].params {
-            defined_in[p.index()] = block.0;
-        }
-        for &inst in &body.blocks[block.index()].insts {
-            for &r in body.inst_results(inst) {
-                defined_in[r.index()] = block.0;
-            }
-        }
-    }
+    let mut defined_in = VECOPT_SCRATCH.with(|c| std::mem::take(&mut c.borrow_mut().defined_in));
+    let mut touched = VECOPT_SCRATCH.with(|c| std::mem::take(&mut c.borrow_mut().touched));
+    fill_defined_in(body, &mut defined_in);
     let mut movemask_blocks: Vec<Block> = Vec::new();
     for &b in &body.layout {
         if body.blocks[b.index()]
@@ -3804,7 +3851,8 @@ fn vectorize_byte_scans(body: &mut Body) -> bool {
             movemask_blocks.push(b);
         }
     }
-    let mut touched = vec![false; body.blocks.len()];
+    touched.clear();
+    touched.resize(body.blocks.len(), false);
     let mut plans: Vec<ByteScanPlan> = Vec::new();
     for &header in &cfg.rpo {
         if touched[header.index()] {
@@ -4321,6 +4369,8 @@ fn vectorize_byte_scans(body: &mut Body) -> bool {
             latch_store,
         });
     }
+    drop(cfg);
+    put_vecopt_scratch(defined_in, touched);
     if plans.is_empty() {
         return false;
     }
@@ -5678,9 +5728,14 @@ pub(crate) fn run_fp_slp(body: &mut Body, noalias: &[Option<u32>]) -> bool {
         return false;
     }
     let mut changed = false;
-    let mut inst_pos = vec![u32::MAX; body.insts.len()];
+    let mut inst_pos = VECOPT_SCRATCH.with(|c| std::mem::take(&mut c.borrow_mut().inst_pos));
+    inst_pos.clear();
+    inst_pos.resize(body.insts.len(), u32::MAX);
+    let mut layout_buf = VECOPT_SCRATCH.with(|c| std::mem::take(&mut c.borrow_mut().layout));
+    layout_buf.clear();
+    layout_buf.extend_from_slice(&body.layout);
 
-    for block in body.layout.clone() {
+    for &block in &layout_buf {
         let block_insts = &body.blocks[block.index()].insts;
         if block_insts.len() < 4 {
             continue;
@@ -5929,6 +5984,11 @@ pub(crate) fn run_fp_slp(body: &mut Body, noalias: &[Option<u32>]) -> bool {
         body.blocks[block.index()].insts = out;
         changed = true;
     }
+    VECOPT_SCRATCH.with(|c| {
+        let mut s = c.borrow_mut();
+        s.inst_pos = inst_pos;
+        s.layout = layout_buf;
+    });
 
     if changed {
         crate::dce::run(body);
@@ -7258,20 +7318,13 @@ fn apply_ew_vec_loop(body: &mut Body, plan: &EwLoopPlan) {
 fn vectorize_elementwise_loops(body: &mut Body, noalias: &[Option<u32>]) -> bool {
     use nanorust_ir::IntCC;
     let cfg = crate::cfg::borrow_cfg(body);
-    let mut defined_in: Vec<u32> = vec![u32::MAX; body.values.len()];
-    for &block in &body.layout {
-        for &param in &body.blocks[block.index()].params {
-            defined_in[param.index()] = block.0;
-        }
-        for &inst in &body.blocks[block.index()].insts {
-            for &v in body.inst_results(inst) {
-                defined_in[v.index()] = block.0;
-            }
-        }
-    }
+    let mut defined_in = VECOPT_SCRATCH.with(|c| std::mem::take(&mut c.borrow_mut().defined_in));
+    let mut touched = VECOPT_SCRATCH.with(|c| std::mem::take(&mut c.borrow_mut().touched));
+    fill_defined_in(body, &mut defined_in);
+    touched.clear();
+    touched.resize(body.blocks.len(), false);
 
     let mut plans: Vec<EwLoopPlan> = Vec::new();
-    let mut touched = vec![false; body.blocks.len()];
     for &header in &cfg.rpo {
         if plans.len() >= VEC_LOOPS_MAX || touched[header.index()] {
             break;
@@ -7576,6 +7629,7 @@ fn vectorize_elementwise_loops(body: &mut Body, noalias: &[Option<u32>]) -> bool
     }
 
     drop(cfg);
+    put_vecopt_scratch(defined_in, touched);
     if plans.is_empty() {
         return false;
     }
@@ -7805,19 +7859,16 @@ fn match_f32_fma_like(
 }
 
 fn vectorize_multi_acc_loops(module: Option<&nanorust_ir::Module>, target_features: u64, body: &mut Body) -> bool {
+    if !body.values.iter().any(|v| v.ty == Type::F32) {
+        return false;
+    }
     let allow_vec_fma = (target_features & (nanorust_ir::features::FMA | nanorust_ir::features::NEON)) != 0;
     let cfg = crate::cfg::borrow_cfg(body);
-    let mut defined_in: Vec<u32> = vec![u32::MAX; body.values.len()];
-    for &block in &body.layout {
-        for &param in &body.blocks[block.index()].params {
-            defined_in[param.index()] = block.0;
-        }
-        for &inst in &body.blocks[block.index()].insts {
-            for &v in body.inst_results(inst) {
-                defined_in[v.index()] = block.0;
-            }
-        }
-    }
+    let mut defined_in = VECOPT_SCRATCH.with(|c| std::mem::take(&mut c.borrow_mut().defined_in));
+    let mut touched = VECOPT_SCRATCH.with(|c| std::mem::take(&mut c.borrow_mut().touched));
+    fill_defined_in(body, &mut defined_in);
+    touched.clear();
+    touched.resize(body.blocks.len(), false);
 
     struct MultiAccPlan {
         header: Block,
@@ -7829,7 +7880,6 @@ fn vectorize_multi_acc_loops(module: Option<&nanorust_ir::Module>, target_featur
     }
 
     let mut plans: Vec<MultiAccPlan> = Vec::new();
-    let mut touched = vec![false; body.blocks.len()];
 
     for &header in &cfg.rpo {
         if plans.len() >= VEC_LOOPS_MAX || touched[header.index()] {
@@ -8066,6 +8116,7 @@ fn vectorize_multi_acc_loops(module: Option<&nanorust_ir::Module>, target_featur
 
     drop(cfg);
     if plans.is_empty() {
+        put_vecopt_scratch(defined_in, touched);
         return false;
     }
 
@@ -8316,6 +8367,7 @@ fn vectorize_multi_acc_loops(module: Option<&nanorust_ir::Module>, target_featur
             }
         }
     }
+    put_vecopt_scratch(defined_in, touched);
     crate::dce::run(body);
 
     true
@@ -9214,22 +9266,18 @@ fn emit_byte_class_chunk32(
 
 fn vectorize_byte_class_count_loops(body: &mut Body, target_features: u64) -> bool {
     use nanorust_ir::IntCC;
+    if !body.values.iter().any(|v| v.ty == Type::I8) {
+        return false;
+    }
     let allow_pshufb = (target_features & (nanorust_ir::features::SSSE3 | nanorust_ir::features::NEON)) != 0;
     let cfg = crate::cfg::borrow_cfg(body);
-    let mut defined_in: Vec<u32> = vec![u32::MAX; body.values.len()];
-    for &block in &body.layout {
-        for &param in &body.blocks[block.index()].params {
-            defined_in[param.index()] = block.0;
-        }
-        for &inst in &body.blocks[block.index()].insts {
-            for &v in body.inst_results(inst) {
-                defined_in[v.index()] = block.0;
-            }
-        }
-    }
+    let mut defined_in = VECOPT_SCRATCH.with(|c| std::mem::take(&mut c.borrow_mut().defined_in));
+    let mut touched = VECOPT_SCRATCH.with(|c| std::mem::take(&mut c.borrow_mut().touched));
+    fill_defined_in(body, &mut defined_in);
+    touched.clear();
+    touched.resize(body.blocks.len(), false);
 
     let mut plans: Vec<ByteClassCountPlan> = Vec::new();
-    let mut touched = vec![false; body.blocks.len()];
 
     for &header in &cfg.rpo {
         if plans.len() >= VEC_LOOPS_MAX || touched[header.index()] {
@@ -9635,6 +9683,7 @@ fn vectorize_byte_class_count_loops(body: &mut Body, target_features: u64) -> bo
     }
 
     drop(cfg);
+    put_vecopt_scratch(defined_in, touched);
     if plans.is_empty() {
         return false;
     }
@@ -10041,17 +10090,8 @@ fn match_ptr_base_plus_scaled_iv(body: &Body, v: Value, iv: Value) -> Option<(Va
 pub fn hoist_loop_guards(body: &mut Body) -> bool {
     use nanorust_ir::IntCC;
     let cfg = crate::cfg::borrow_cfg(body);
-    let mut defined_in: Vec<u32> = vec![u32::MAX; body.values.len()];
-    for &block in &body.layout {
-        for &param in &body.blocks[block.index()].params {
-            defined_in[param.index()] = block.0;
-        }
-        for &inst in &body.blocks[block.index()].insts {
-            for &v in body.inst_results(inst) {
-                defined_in[v.index()] = block.0;
-            }
-        }
-    }
+    let mut defined_in = VECOPT_SCRATCH.with(|c| std::mem::take(&mut c.borrow_mut().defined_in));
+    fill_defined_in(body, &mut defined_in);
 
     enum GuardKind {
         Bounds {
@@ -10079,7 +10119,9 @@ pub fn hoist_loop_guards(body: &mut Body) -> bool {
     }
 
     let mut plans: Vec<GuardHoistPlan> = Vec::new();
-    let mut touched = vec![false; body.blocks.len()];
+    let mut touched = VECOPT_SCRATCH.with(|c| std::mem::take(&mut c.borrow_mut().touched));
+    touched.clear();
+    touched.resize(body.blocks.len(), false);
 
     for &header in &cfg.rpo {
         if plans.len() >= 4 || touched[header.index()] {
@@ -10441,6 +10483,7 @@ pub fn hoist_loop_guards(body: &mut Body) -> bool {
     }
 
     drop(cfg);
+    put_vecopt_scratch(defined_in, touched);
     if plans.is_empty() {
         return false;
     }

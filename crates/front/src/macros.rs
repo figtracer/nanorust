@@ -98,14 +98,24 @@ fn expand_inner(
         current = next;
         file = next_file;
     }
-    if only_fns.is_none()
-        && is_standalone_mode(&current, cfg)
-        && let Some(injected) = inject_standalone_prelude(&current, &file, path)
-    {
-        let mut next_file = File::default();
-        if next_file.parse(&injected, edition).is_none() {
-            current = injected;
+    if only_fns.is_none() && is_standalone_mode(&current, cfg) {
+        for _rw in 0..3 {
+            let Some(rewritten) = rewrite_standalone_deref_index(&current, &file) else {
+                break;
+            };
+            let mut next_file = File::default();
+            if next_file.parse(&rewritten, edition).is_some() {
+                break;
+            }
+            current = rewritten;
             file = next_file;
+        }
+        if let Some(injected) = inject_standalone_prelude(&current, &file, path) {
+            let mut next_file = File::default();
+            if next_file.parse(&injected, edition).is_none() {
+                current = injected;
+                file = next_file;
+            }
         }
     }
     (current, file)
@@ -1166,11 +1176,8 @@ fn env_indicates_standalone() -> bool {
     })
 }
 
-pub(crate) fn is_standalone_mode(source: &str, cfg: Option<&[(String, Option<String>)]>) -> bool {
-    cfg.is_some_and(|c| c.iter().any(|(k, _)| k == "nanorust_standalone"))
-        || source.contains("__nanorust_panic_abort")
-        || source.contains("__nanorust_write_stdout")
-        || env_indicates_standalone()
+pub(crate) fn is_standalone_mode(_source: &str, cfg: Option<&[(String, Option<String>)]>) -> bool {
+    cfg.is_some_and(|c| c.iter().any(|(k, _)| k == "nanorust_standalone")) || env_indicates_standalone()
 }
 
 fn is_plain_int_lit(kinds: &[T], span: (usize, usize)) -> bool {
@@ -1428,6 +1435,388 @@ fn source_needs_standalone_prelude(source: &str) -> bool {
         || source.contains("None")
         || source.contains("Ok(")
         || source.contains("Err(")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SaVarKind {
+    Vec,
+    VecRef,
+    Box,
+    BoxRef,
+}
+
+fn sa_node_children(file: &File, node: usize) -> Vec<usize> {
+    let ast = &file.ast;
+    let first = (node + 1).saturating_sub(ast.size[node] as usize);
+    let mut kids = Vec::new();
+    let mut cur = node;
+    while cur > first {
+        let child = cur - 1;
+        kids.push(child);
+        cur = (child + 1).saturating_sub(ast.size[child] as usize);
+    }
+    kids.reverse();
+    kids
+}
+
+fn sa_node_span(file: &File, node: usize) -> Option<(usize, usize)> {
+    let lo = file.ast.lo[node] as usize;
+    let hi = file.ast.hi[node] as usize;
+    if lo < hi && hi <= file.tokens.kind.len() {
+        Some((file.tokens.start[lo] as usize, file.tokens.end[hi - 1] as usize))
+    } else {
+        None
+    }
+}
+
+fn sa_classify_type_text(raw: &str) -> Option<SaVarKind> {
+    let mut s = raw.trim();
+    let mut is_ref = false;
+    if let Some(rest) = s.strip_prefix('&') {
+        is_ref = true;
+        s = rest.trim_start();
+        if s.starts_with('\'') {
+            let after_lt = s.find(|c: char| !c.is_alphanumeric() && c != '_' && c != '\'').unwrap_or(s.len());
+            s = s[after_lt..].trim_start();
+        }
+        if let Some(after_mut) = s.strip_prefix("mut")
+            && after_mut.starts_with(|c: char| c.is_whitespace() || c == '(')
+        {
+            s = after_mut.trim_start();
+        }
+    }
+    for prefix in [
+        "crate::__sa_rt::",
+        "self::__sa_rt::",
+        "std::vec::",
+        "alloc::vec::",
+        "std::boxed::",
+        "alloc::boxed::",
+    ] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest;
+        }
+    }
+    if s == "Vec" || s.starts_with("Vec<") {
+        return Some(if is_ref { SaVarKind::VecRef } else { SaVarKind::Vec });
+    }
+    if s == "Box" || s.starts_with("Box<") {
+        return Some(if is_ref { SaVarKind::BoxRef } else { SaVarKind::Box });
+    }
+    None
+}
+
+fn sa_classify_expr(
+    source: &str,
+    file: &File,
+    node: usize,
+    vars: &BTreeMap<String, SaVarKind>,
+    fn_rets: &BTreeMap<String, SaVarKind>,
+    fields: &BTreeMap<String, Option<SaVarKind>>,
+) -> Option<SaVarKind> {
+    let ast = &file.ast;
+    let kind = ast.kind[node];
+    match kind {
+        N::ExprParen => {
+            let kids = sa_node_children(file, node);
+            kids.first().and_then(|&c| sa_classify_expr(source, file, c, vars, fn_rets, fields))
+        }
+        N::ExprPath => {
+            let (s, e) = sa_node_span(file, node)?;
+            let txt = source[s..e].trim();
+            vars.get(txt).copied()
+        }
+        N::ExprField => {
+            let (s, e) = sa_node_span(file, node)?;
+            let txt = source[s..e].trim();
+            let field = txt.rsplit('.').next()?.trim();
+            fields.get(field).copied().flatten()
+        }
+        N::ExprCall => {
+            let kids = sa_node_children(file, node);
+            let callee = *kids.first()?;
+            let (s, e) = sa_node_span(file, callee)?;
+            let ctxt = source[s..e].trim();
+            if ctxt.starts_with("Vec::new")
+                || ctxt.starts_with("Vec::with_capacity")
+                || ctxt.starts_with("crate::__sa_rt::Vec::new")
+                || ctxt.starts_with("crate::__sa_rt::Vec::with_capacity")
+            {
+                return Some(SaVarKind::Vec);
+            }
+            if ctxt.starts_with("Box::new")
+                || ctxt.starts_with("Box::from_raw")
+                || ctxt.starts_with("crate::__sa_rt::Box::new")
+                || ctxt.starts_with("crate::__sa_rt::Box::from_raw")
+            {
+                return Some(SaVarKind::Box);
+            }
+            let base = ctxt.split("::<").next().unwrap_or(ctxt);
+            let fn_name = base.rsplit("::").next().unwrap_or(base).trim();
+            fn_rets.get(fn_name).copied()
+        }
+        N::ExprBlock => {
+            let (s, e) = sa_node_span(file, node)?;
+            let txt = source[s..e].trim();
+            if txt.contains("crate::__sa_rt::Vec::with_capacity(") && txt.ends_with("__nr_v }") {
+                return Some(SaVarKind::Vec);
+            }
+            None
+        }
+        N::ExprMethod => {
+            let (s, e) = sa_node_span(file, node)?;
+            let txt = source[s..e].trim();
+            if txt.ends_with(".clone()") {
+                let kids = sa_node_children(file, node);
+                return kids.first().and_then(|&c| sa_classify_expr(source, file, c, vars, fn_rets, fields));
+            }
+            None
+        }
+        N::ExprRef => {
+            let kids = sa_node_children(file, node);
+            match kids.first().and_then(|&c| sa_classify_expr(source, file, c, vars, fn_rets, fields)) {
+                Some(SaVarKind::Vec) => Some(SaVarKind::VecRef),
+                Some(SaVarKind::Box) => Some(SaVarKind::BoxRef),
+                _ => None,
+            }
+        }
+        N::ExprUnary => {
+            let lo = ast.lo[node] as usize;
+            if lo < file.tokens.kind.len() && file.tokens.kind[lo] == T::Star {
+                let kids = sa_node_children(file, node);
+                match kids.first().and_then(|&c| sa_classify_expr(source, file, c, vars, fn_rets, fields)) {
+                    Some(SaVarKind::BoxRef) => Some(SaVarKind::Box),
+                    Some(SaVarKind::VecRef) => Some(SaVarKind::Vec),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn sa_is_mut_context(file: &File, parents: &[usize], mut node: usize) -> bool {
+    let ast = &file.ast;
+    for _ in 0..8 {
+        let p = parents[node];
+        if p == usize::MAX {
+            return false;
+        }
+        match ast.kind[p] {
+            N::ExprAssign | N::ExprAssignOp => {
+                let kids = sa_node_children(file, p);
+                return kids.first().copied() == Some(node);
+            }
+            N::ExprRef => {
+                let lo = ast.lo[p] as usize;
+                let hi = ast.hi[p] as usize;
+                let end = (lo + 3).min(hi).min(file.tokens.kind.len());
+                return (lo..end).any(|t| file.tokens.kind[t] == T::KwMut);
+            }
+            N::ExprParen | N::ExprField | N::ExprIndex => {
+                let kids = sa_node_children(file, p);
+                if kids.first().copied() == Some(node) {
+                    node = p;
+                    continue;
+                }
+                return false;
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn sa_extract_pat_ident(source: &str, file: &File, pat: usize) -> Option<String> {
+    let lo = file.ast.lo[pat] as usize;
+    let hi = file.ast.hi[pat] as usize;
+    let mut last_ident = None;
+    for t in lo..hi.min(file.tokens.kind.len()) {
+        let k = file.tokens.kind[t];
+        if k == T::Ident {
+            let s = file.tokens.start[t] as usize;
+            let e = file.tokens.end[t] as usize;
+            last_ident = Some(source[s..e].to_string());
+        }
+    }
+    last_ident
+}
+
+fn rewrite_standalone_deref_index(source: &str, file: &File) -> Option<String> {
+    if (!source.contains('[') && !source.contains('*')) || source.contains("mod __sa_rt") {
+        return None;
+    }
+    let ast = &file.ast;
+    let n = ast.kind.len();
+    if n == 0 {
+        return None;
+    }
+    let mut parents = vec![usize::MAX; n];
+    for node in 0..n {
+        for child in sa_node_children(file, node) {
+            parents[child] = node;
+        }
+    }
+    let mut fn_rets: BTreeMap<String, SaVarKind> = BTreeMap::new();
+    let mut fields: BTreeMap<String, Option<SaVarKind>> = BTreeMap::new();
+    for node in 0..n {
+        if ast.kind[node] == N::ItemFn {
+            let lo = ast.lo[node] as usize;
+            let hi = ast.hi[node] as usize;
+            if let Some(kw) = (lo..hi.min(file.tokens.kind.len())).find(|&t| file.tokens.kind[t] == T::KwFn)
+                && kw + 1 < hi
+                && file.tokens.kind[kw + 1] == T::Ident
+            {
+                let fname = source[file.tokens.start[kw + 1] as usize..file.tokens.end[kw + 1] as usize].to_string();
+                for child in sa_node_children(file, node) {
+                    if ast.kind[child] == N::RetTy
+                        && let Some((rs, re)) = sa_node_span(file, child)
+                    {
+                        let rtxt = source[rs..re].trim().strip_prefix("->").unwrap_or(&source[rs..re]).trim();
+                        if let Some(k) = sa_classify_type_text(rtxt) {
+                            fn_rets.insert(fname, k);
+                        }
+                        break;
+                    }
+                }
+            }
+        } else if ast.kind[node] == N::NamedField {
+            let lo = ast.lo[node] as usize;
+            let hi = ast.hi[node] as usize;
+            if let Some(colon) = (lo..hi.min(file.tokens.kind.len())).find(|&t| file.tokens.kind[t] == T::Colon)
+                && colon > lo
+                && file.tokens.kind[colon - 1] == T::Ident
+            {
+                let name = source[file.tokens.start[colon - 1] as usize..file.tokens.end[colon - 1] as usize].to_string();
+                let ty_s = file.tokens.end[colon] as usize;
+                let ty_e = file.tokens.end[hi - 1] as usize;
+                let kind = if ty_s < ty_e {
+                    sa_classify_type_text(&source[ty_s..ty_e])
+                } else {
+                    None
+                };
+                fields
+                    .entry(name)
+                    .and_modify(|prev| {
+                        if *prev != kind {
+                            *prev = None;
+                        }
+                    })
+                    .or_insert(kind);
+            }
+        }
+    }
+
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    let mut seen_pos: BTreeSet<(usize, usize)> = BTreeSet::new();
+
+    for fn_node in 0..n {
+        if ast.kind[fn_node] != N::ItemFn {
+            continue;
+        }
+        let fn_first = (fn_node + 1).saturating_sub(ast.size[fn_node] as usize);
+        let mut vars: BTreeMap<String, SaVarKind> = BTreeMap::new();
+        for child in sa_node_children(file, fn_node) {
+            if ast.kind[child] == N::Param {
+                let pkids = sa_node_children(file, child);
+                if pkids.len() >= 2
+                    && let Some(pname) = sa_extract_pat_ident(source, file, pkids[0])
+                    && let Some((ts, te)) = sa_node_span(file, pkids[1])
+                    && let Some(k) = sa_classify_type_text(&source[ts..te])
+                {
+                    vars.insert(pname, k);
+                }
+            }
+        }
+
+        let mut stmts: Vec<usize> = Vec::new();
+        for (sub, &kind) in ast.kind.iter().enumerate().take(fn_node).skip(fn_first) {
+            if kind == N::StmtLet {
+                stmts.push(sub);
+            }
+        }
+        stmts.sort_by_key(|&s| ast.lo[s]);
+        for st in stmts {
+            let kids = sa_node_children(file, st);
+            let Some(&pat) = kids.first() else {
+                continue;
+            };
+            let Some(vname) = sa_extract_pat_ident(source, file, pat) else {
+                continue;
+            };
+            let mut found = None;
+            for &ch in &kids[1..] {
+                let ck = ast.kind[ch];
+                if ck.category() == nanorust_syntax::Category::Ty
+                    && let Some((ts, te)) = sa_node_span(file, ch)
+                {
+                    found = sa_classify_type_text(&source[ts..te]);
+                } else if ck.category() == nanorust_syntax::Category::Expr && found.is_none() {
+                    found = sa_classify_expr(source, file, ch, &vars, &fn_rets, &fields);
+                }
+            }
+            if let Some(k) = found {
+                vars.insert(vname, k);
+            }
+        }
+
+        for sub in fn_first..fn_node {
+            let k = ast.kind[sub];
+            if k == N::ExprIndex {
+                let kids = sa_node_children(file, sub);
+                if kids.len() >= 2 {
+                    let base = kids[0];
+                    if matches!(
+                        sa_classify_expr(source, file, base, &vars, &fn_rets, &fields),
+                        Some(SaVarKind::Vec | SaVarKind::VecRef)
+                    ) && let Some((bs, be)) = sa_node_span(file, base)
+                    {
+                        let btxt = source[bs..be].trim();
+                        if !btxt.ends_with(".as_slice()") && !btxt.ends_with(".as_mut_slice()") && seen_pos.insert((be, be)) {
+                            let suffix = if sa_is_mut_context(file, &parents, sub) {
+                                ".as_mut_slice()"
+                            } else {
+                                ".as_slice()"
+                            };
+                            edits.push((be, be, suffix.to_string()));
+                        }
+                    }
+                }
+            } else if k == N::ExprUnary {
+                let lo = ast.lo[sub] as usize;
+                if lo < file.tokens.kind.len() && file.tokens.kind[lo] == T::Star {
+                    let kids = sa_node_children(file, sub);
+                    if let Some(&inner) = kids.first()
+                        && sa_classify_expr(source, file, inner, &vars, &fn_rets, &fields) == Some(SaVarKind::Box)
+                        && let Some((is, ie)) = sa_node_span(file, inner)
+                    {
+                        let itxt = source[is..ie].trim();
+                        if !itxt.ends_with(".as_ref()") && !itxt.ends_with(".as_mut()") {
+                            let suffix = if sa_is_mut_context(file, &parents, sub) {
+                                ".as_mut()"
+                            } else {
+                                ".as_ref()"
+                            };
+                            if ast.kind[inner] == N::ExprUnary {
+                                if seen_pos.insert((is, ie)) {
+                                    edits.push((is, ie, format!("({itxt}){suffix}")));
+                                }
+                            } else if seen_pos.insert((ie, ie)) {
+                                edits.push((ie, ie, suffix.to_string()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if edits.is_empty() {
+        return None;
+    }
+    Some(apply_edits(source, edits))
 }
 
 fn inject_standalone_prelude(source: &str, file: &File, path: &str) -> Option<String> {

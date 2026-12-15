@@ -402,7 +402,7 @@ pub fn run_compile_graph(args: &[String]) -> ExitCode {
         Option<std::sync::mpsc::SyncSender<IoWriteJob>>,
         Option<std::sync::mpsc::Receiver<IoWriteJob>>,
     ) = if emit_dir.is_some() && worker_count >= 2 {
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let (tx, rx) = std::sync::mpsc::sync_channel(4);
         (Some(tx), Some(rx))
     } else {
         (None, None)
@@ -471,35 +471,47 @@ pub fn run_compile_graph(args: &[String]) -> ExitCode {
                         let extra = collect_extra_deps(&st, id, true);
                         break WorkerTask::Stage34(id, extra);
                     }
-                    let mut popped_final = None;
-                    while let Some((_, _, Reverse(id))) = st.ready_stage12_final.pop() {
-                        if !st.stage12_started[id] {
-                            st.stage12_started[id] = true;
-                            popped_final = Some(id);
+                    while let Some(&(_, _, Reverse(id))) = st.ready_stage12_final.peek() {
+                        if st.stage12_started[id] {
+                            st.ready_stage12_final.pop();
+                        } else {
                             break;
                         }
                     }
-                    if let Some(id) = popped_final {
-                        st.in_flight += 1;
-                        st.update_busy(busy_ref);
-                        let extra = collect_extra_deps(&st, id, true);
-                        break WorkerTask::Stage12(id, extra);
-                    }
-                    if st.parked_count < max_parked {
-                        let mut popped_early = None;
-                        while let Some((_, _, Reverse(id))) = st.ready_stage12_early.pop() {
-                            if !st.stage12_started[id] {
-                                st.stage12_started[id] = true;
-                                popped_early = Some(id);
-                                break;
-                            }
+                    while let Some(&(_, _, Reverse(id))) = st.ready_stage12_early.peek() {
+                        if st.stage12_started[id] {
+                            st.ready_stage12_early.pop();
+                        } else {
+                            break;
                         }
-                        if let Some(id) = popped_early {
+                    }
+                    let top_final = st.ready_stage12_final.peek().copied();
+                    let top_early = if st.parked_count < max_parked && local_parked.is_empty() {
+                        st.ready_stage12_early.peek().copied()
+                    } else {
+                        None
+                    };
+                    let pick_early = match (top_final, top_early) {
+                        (None, Some(_)) => true,
+                        (Some((fcp, fdown, _)), Some((ecp, edown, Reverse(eid)))) => {
+                            !deps_map_ref[eid].is_empty() && (ecp, edown) > (fcp, fdown)
+                        }
+                        _ => false,
+                    };
+                    if pick_early {
+                        if let Some((_, _, Reverse(id))) = st.ready_stage12_early.pop() {
+                            st.stage12_started[id] = true;
                             st.in_flight += 1;
                             st.update_busy(busy_ref);
                             let extra = collect_extra_deps(&st, id, false);
                             break WorkerTask::Stage12(id, extra);
                         }
+                    } else if let Some((_, _, Reverse(id))) = st.ready_stage12_final.pop() {
+                        st.stage12_started[id] = true;
+                        st.in_flight += 1;
+                        st.update_busy(busy_ref);
+                        let extra = collect_extra_deps(&st, id, true);
+                        break WorkerTask::Stage12(id, extra);
                     }
                     if st.in_flight == 0 && st.parked_count == 0 {
                         return;
@@ -608,6 +620,8 @@ pub fn run_compile_graph(args: &[String]) -> ExitCode {
                                     emit_obj,
                                     strict,
                                     abort_ref,
+                                    jobs,
+                                    busy_ref,
                                     &cg_cap,
                                     intra_lock_ref,
                                     backend_lock_ref,
@@ -655,6 +669,8 @@ pub fn run_compile_graph(args: &[String]) -> ExitCode {
                         emit_obj,
                         strict,
                         abort_ref,
+                        jobs,
+                        busy_ref,
                         &cg_cap,
                         intra_lock_ref,
                         backend_lock_ref,
@@ -1142,6 +1158,8 @@ fn run_stage34(
     emit_obj: bool,
     strict: bool,
     abort: &AtomicBool,
+    jobs: usize,
+    busy_ref: &AtomicUsize,
     worker_cap: &(dyn Fn(usize) -> usize + Sync),
     intra_pool_lock: &Mutex<()>,
     backend_pool_lock: &Mutex<()>,
@@ -1191,7 +1209,6 @@ fn run_stage34(
     } else {
         1
     };
-
     let (verify_threads, _verify_lease) = if desired_cg >= 2
         && let Ok(g) = backend_pool_lock.try_lock()
     {
@@ -1261,10 +1278,24 @@ fn run_stage34(
         trim_allocator();
     }
 
-    let (cg_threads, _cg_lease) = if desired_cg >= 2
-        && let Ok(g) = backend_pool_lock.try_lock()
-    {
-        (desired_cg, Some(g))
+    let busy_be = busy_ref.load(Ordering::Relaxed);
+    let desired_be = if jobs <= 1 || defined < 16 {
+        1
+    } else if defined >= 400 {
+        jobs.min(defined / 8).max(1)
+    } else if busy_be < jobs {
+        (jobs - busy_be + 1).min(jobs).min(defined / 8).max(1)
+    } else {
+        desired_cg
+    };
+    let (cg_threads, _cg_lease) = if desired_be >= 2 {
+        if defined >= 400 {
+            (desired_be, Some(backend_pool_lock.lock().expect("backend lock")))
+        } else if let Ok(g) = backend_pool_lock.try_lock() {
+            (desired_be, Some(g))
+        } else {
+            (1, None)
+        }
     } else {
         (1, None)
     };

@@ -4318,6 +4318,7 @@ impl<'a> Lower<'a> {
     }
 
     pub(super) fn try_lower_std_call(&mut self, def: u32, values: &[(V, Ty)], ret_ty: Ty, expr: u32) -> R<Option<V>> {
+        let ret_ty = self.world.normalize_deep(ret_ty);
         if !self.world.ext.def_src.contains_key(&def) {
             return self.try_lower_standalone_intrinsic(def, values, ret_ty, expr);
         }
@@ -4568,13 +4569,26 @@ impl<'a> Lower<'a> {
             }
         }
         if name == "to_bits" && values.len() == 1 {
-            let fk = self.world.tys.kind(values[0].1);
-            if fk == K::F32 && ret_ty == Tys::U32 {
-                let fv = self.scalar(values[0].0, values[0].1)?;
+            let r_ty = values[0].1;
+            let rk = self.world.tys.kind(r_ty);
+            let f_ty = if rk.is_ref() { self.world.tys.inner(r_ty) } else { r_ty };
+            let fk = self.world.tys.kind(f_ty);
+            if fk == K::F32 && self.world.tys.kind(ret_ty) == K::U32 {
+                let fv = if rk.is_ref() {
+                    let p = self.scalar(values[0].0, r_ty)?;
+                    self.b.load(Type::F32, MemFlags::aligned(4), p, 0)
+                } else {
+                    self.scalar(values[0].0, r_ty)?
+                };
                 return Ok(Some(V::Scalar(self.b.cast(CastOp::Bitcast, Type::I32, fv))));
             }
             if fk == K::F64 && self.world.tys.kind(ret_ty) == K::U64 {
-                let fv = self.scalar(values[0].0, values[0].1)?;
+                let fv = if rk.is_ref() {
+                    let p = self.scalar(values[0].0, r_ty)?;
+                    self.b.load(Type::F64, MemFlags::aligned(8), p, 0)
+                } else {
+                    self.scalar(values[0].0, r_ty)?
+                };
                 return Ok(Some(V::Scalar(self.b.cast(CastOp::Bitcast, Type::I64, fv))));
             }
         }
@@ -5701,6 +5715,12 @@ impl<'a> Lower<'a> {
                     | "checked_add"
                     | "checked_sub"
                     | "checked_mul"
+                    | "overflowing_add"
+                    | "overflowing_sub"
+                    | "overflowing_mul"
+                    | "swap_bytes"
+                    | "reverse_bits"
+                    | "align"
                     | "checked_div"
                     | "checked_neg"
                     | "pow"
@@ -6309,7 +6329,7 @@ impl<'a> Lower<'a> {
         }
         let sk = self.world.tys.kind(src_ty);
         let dk = self.world.tys.kind(dst_ty);
-        if sk.is_int() && dk.is_int() && !matches!(sk, K::I128 | K::U128) && !matches!(dk, K::I128 | K::U128) {
+        if sk.is_int() && dk.is_int() {
             let s = self.scalar(val, src_ty)?;
             let slay = self.lay(src_ty)?;
             let dlay = self.lay(dst_ty)?;
@@ -6318,6 +6338,7 @@ impl<'a> Lower<'a> {
                 2 => Type::I16,
                 4 => Type::I32,
                 8 => Type::I64,
+                16 => Type::I128,
                 _ => return Ok(None),
             };
             if slay.size < dlay.size {
@@ -6328,7 +6349,17 @@ impl<'a> Lower<'a> {
                 return Ok(Some(V::Scalar(s)));
             }
         }
-        if sk == K::Bool && dk.is_int() && !matches!(dk, K::I128 | K::U128) {
+        if sk == K::F32 && dk == K::F64 {
+            let s = self.scalar(val, src_ty)?;
+            return Ok(Some(V::Scalar(self.b.cast(CastOp::Fpromote, Type::F64, s))));
+        }
+        if sk.is_int() && matches!(dk, K::F32 | K::F64) && !matches!(sk, K::I128 | K::U128) {
+            let s = self.scalar(val, src_ty)?;
+            let dt = if dk == K::F32 { Type::F32 } else { Type::F64 };
+            let op = if sk.is_signed() { CastOp::StoF } else { CastOp::UtoF };
+            return Ok(Some(V::Scalar(self.b.cast(op, dt, s))));
+        }
+        if sk == K::Bool && dk.is_int() {
             let s = self.scalar(val, src_ty)?;
             if let Repr::Scalar(sc) = self.lay(dst_ty)?.repr {
                 let it = crate::lower::ir_scalar(sc);
@@ -11437,8 +11468,8 @@ impl<'a> Lower<'a> {
             let cb_ty = values[1].1;
             let cb_k = self.world.tys.kind(cb_ty);
             if matches!(cb_k, K::Closure | K::FnPtr | K::FnDef) {
-                let src_elem = self.world.tys.inner(recv_ty);
-                let dst_elem = self.world.tys.inner(ret_ty);
+                let src_elem = self.world.normalize_deep(self.world.tys.inner(recv_ty));
+                let dst_elem = self.world.normalize_deep(self.world.tys.inner(ret_ty));
                 let count = self.world.tys.b(recv_ty) as u64;
                 let src_lay = self.lay(src_elem)?;
                 let dst_lay = self.lay(dst_elem)?;

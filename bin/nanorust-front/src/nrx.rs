@@ -5,7 +5,6 @@ use nanorust_front::ty::{K, Ty};
 use nanorust_front::world::{DefKind, Encoding, NONE, Pass, Prim, Repr, Scalar, World};
 use nanorust_ir::{FastMap, FastSet, Linkage, ParamKind, Signature, Type};
 use std::cell::RefCell;
-use std::collections::BTreeMap;
 
 thread_local! {
     static NRX_BUILDER_POOL: RefCell<Option<Builder>> = const { RefCell::new(None) };
@@ -48,6 +47,12 @@ fn emit_nrx_core(crate_name: &str, world: &mut World, module: Option<&nanorust_i
     world.sync_nrx_meta();
     let mut b = take_nrx_builder();
     let total_defs = world.def_kind.len();
+    let mut is_foreign = vec![false; total_defs];
+    for &d in world.ext.def_src.keys() {
+        if (d as usize) < total_defs {
+            is_foreign[d as usize] = true;
+        }
+    }
     let mut def_map = vec![NONE; total_defs];
     let stable_crate_id = fnv1a_64(crate_name.as_bytes());
     let local_krate_str = b.str(crate_name);
@@ -71,7 +76,7 @@ fn emit_nrx_core(crate_name: &str, world: &mut World, module: Option<&nanorust_i
     };
     for def in 0..total_defs {
         let def_u32 = def as u32;
-        if world.ext.def_src.contains_key(&def_u32) {
+        if is_foreign[def] {
             continue;
         }
         let kind = world.kind(def_u32);
@@ -105,28 +110,28 @@ fn emit_nrx_core(crate_name: &str, world: &mut World, module: Option<&nanorust_i
     let mut impl_defs_pre: Vec<u32> = world.impl_self.keys().copied().collect();
     impl_defs_pre.sort_unstable();
     for idef in &impl_defs_pre {
-        if (*idef as usize) < total_defs && !world.ext.def_src.contains_key(idef) {
+        if (*idef as usize) < total_defs && !is_foreign[*idef as usize] {
             push_lay_ty(world, world.impl_self[idef]);
         }
     }
 
     let mut foreign_needed: FastSet<u32> = FastSet::default();
     let mut seen_walk_tys: FastSet<Ty> = FastSet::default();
-    fn collect_foreign_in_ty(world: &World, ty: Ty, total_defs: usize, seen_tys: &mut FastSet<Ty>, out: &mut FastSet<u32>) {
+    fn collect_foreign_in_ty(world: &World, ty: Ty, is_foreign: &[bool], seen_tys: &mut FastSet<Ty>, out: &mut FastSet<u32>) {
         if ty.is_none() || !seen_tys.insert(ty) {
             return;
         }
         match world.tys.kind(ty) {
             K::Ref | K::RefMut | K::Ptr | K::PtrMut | K::Array | K::Slice => {
-                collect_foreign_in_ty(world, world.tys.inner(ty), total_defs, seen_tys, out);
+                collect_foreign_in_ty(world, world.tys.inner(ty), is_foreign, seen_tys, out);
             }
             K::ArrayConst => {
-                collect_foreign_in_ty(world, world.tys.inner(ty), total_defs, seen_tys, out);
-                collect_foreign_in_ty(world, Ty(world.tys.b(ty)), total_defs, seen_tys, out);
+                collect_foreign_in_ty(world, world.tys.inner(ty), is_foreign, seen_tys, out);
+                collect_foreign_in_ty(world, Ty(world.tys.b(ty)), is_foreign, seen_tys, out);
             }
             K::Adt | K::Alias | K::FnDef | K::Foreign => {
                 let d = world.tys.a(ty);
-                if (d as usize) < total_defs && world.ext.def_src.contains_key(&d) {
+                if (d as usize) < is_foreign.len() && is_foreign[d as usize] {
                     out.insert(d);
                 }
             }
@@ -135,10 +140,10 @@ fn emit_nrx_core(crate_name: &str, world: &mut World, module: Option<&nanorust_i
                 if let Some(preds) = world.ext.dyn_preds.get(dyn_id) {
                     for (_, _, pargs, pty) in preds {
                         for &a in pargs {
-                            collect_foreign_in_ty(world, a, total_defs, seen_tys, out);
+                            collect_foreign_in_ty(world, a, is_foreign, seen_tys, out);
                         }
                         if let Some(t) = pty {
-                            collect_foreign_in_ty(world, *t, total_defs, seen_tys, out);
+                            collect_foreign_in_ty(world, *t, is_foreign, seen_tys, out);
                         }
                     }
                 }
@@ -146,35 +151,34 @@ fn emit_nrx_core(crate_name: &str, world: &mut World, module: Option<&nanorust_i
             _ => {}
         }
         for &a in world.tys.args_of(ty) {
-            collect_foreign_in_ty(world, a, total_defs, seen_tys, out);
+            collect_foreign_in_ty(world, a, is_foreign, seen_tys, out);
         }
     }
     for def in 0..total_defs {
-        let def_u32 = def as u32;
-        if world.ext.def_src.contains_key(&def_u32) {
+        if is_foreign[def] {
             continue;
         }
-        collect_foreign_in_ty(world, world.def_ty[def], total_defs, &mut seen_walk_tys, &mut foreign_needed);
+        collect_foreign_in_ty(world, world.def_ty[def], &is_foreign, &mut seen_walk_tys, &mut foreign_needed);
         for field in &world.def_fields[def] {
-            if field.def != NONE && (field.def as usize) < total_defs && world.ext.def_src.contains_key(&field.def) {
+            if field.def != NONE && (field.def as usize) < total_defs && is_foreign[field.def as usize] {
                 foreign_needed.insert(field.def);
             }
-            collect_foreign_in_ty(world, field.ty, total_defs, &mut seen_walk_tys, &mut foreign_needed);
+            collect_foreign_in_ty(world, field.ty, &is_foreign, &mut seen_walk_tys, &mut foreign_needed);
         }
         let parent = world.def_parent[def];
-        if parent != NONE && (parent as usize) < total_defs && world.ext.def_src.contains_key(&parent) {
+        if parent != NONE && (parent as usize) < total_defs && is_foreign[parent as usize] {
             foreign_needed.insert(parent);
         }
     }
     for idef in &impl_defs_pre {
-        if (*idef as usize) < total_defs && !world.ext.def_src.contains_key(idef) {
-            collect_foreign_in_ty(world, world.impl_self[idef], total_defs, &mut seen_walk_tys, &mut foreign_needed);
+        if (*idef as usize) < total_defs && !is_foreign[*idef as usize] {
+            collect_foreign_in_ty(world, world.impl_self[idef], &is_foreign, &mut seen_walk_tys, &mut foreign_needed);
             if let Some((tdef, targs)) = world.impl_trait.get(idef) {
-                if (*tdef as usize) < total_defs && world.ext.def_src.contains_key(tdef) {
+                if (*tdef as usize) < total_defs && is_foreign[*tdef as usize] {
                     foreign_needed.insert(*tdef);
                 }
                 for &ta in targs {
-                    collect_foreign_in_ty(world, ta, total_defs, &mut seen_walk_tys, &mut foreign_needed);
+                    collect_foreign_in_ty(world, ta, &is_foreign, &mut seen_walk_tys, &mut foreign_needed);
                 }
             }
         }
@@ -182,8 +186,8 @@ fn emit_nrx_core(crate_name: &str, world: &mut World, module: Option<&nanorust_i
     for (&(mod_def, _), &target_def) in world.types_ns.iter() {
         if (mod_def as usize) < total_defs
             && (target_def as usize) < total_defs
-            && !world.ext.def_src.contains_key(&mod_def)
-            && world.ext.def_src.contains_key(&target_def)
+            && !is_foreign[mod_def as usize]
+            && is_foreign[target_def as usize]
         {
             foreign_needed.insert(target_def);
         }
@@ -191,19 +195,19 @@ fn emit_nrx_core(crate_name: &str, world: &mut World, module: Option<&nanorust_i
     for (&(mod_def, _), &target_def) in world.values_ns.iter() {
         if (mod_def as usize) < total_defs
             && (target_def as usize) < total_defs
-            && !world.ext.def_src.contains_key(&mod_def)
-            && world.ext.def_src.contains_key(&target_def)
+            && !is_foreign[mod_def as usize]
+            && is_foreign[target_def as usize]
         {
             foreign_needed.insert(target_def);
         }
     }
     for &ty in &export_layout_tys {
-        collect_foreign_in_ty(world, ty, total_defs, &mut seen_walk_tys, &mut foreign_needed);
+        collect_foreign_in_ty(world, ty, &is_foreign, &mut seen_walk_tys, &mut foreign_needed);
     }
     let mut parent_stack: Vec<u32> = foreign_needed.iter().copied().collect();
     while let Some(d) = parent_stack.pop() {
         let p = world.def_parent[d as usize];
-        if p != NONE && (p as usize) < total_defs && world.ext.def_src.contains_key(&p) && foreign_needed.insert(p) {
+        if p != NONE && (p as usize) < total_defs && is_foreign[p as usize] && foreign_needed.insert(p) {
             parent_stack.push(p);
         }
     }
@@ -212,7 +216,7 @@ fn emit_nrx_core(crate_name: &str, world: &mut World, module: Option<&nanorust_i
     let mut seg_buf: Vec<&str> = Vec::with_capacity(8);
     for (def, slot) in def_map.iter_mut().enumerate().take(total_defs) {
         let def_u32 = def as u32;
-        if world.ext.def_src.contains_key(&def_u32) {
+        if is_foreign[def] {
             continue;
         }
         let kind = map_def_kind(world.kind(def_u32));
@@ -261,8 +265,7 @@ fn emit_nrx_core(crate_name: &str, world: &mut World, module: Option<&nanorust_i
     let mut ty_memo: FastMap<Ty, u32> = FastMap::default();
 
     for def in 0..total_defs {
-        let def_u32 = def as u32;
-        if world.ext.def_src.contains_key(&def_u32) {
+        if is_foreign[def] {
             continue;
         }
         let row = def_map[def];
@@ -309,8 +312,7 @@ fn emit_nrx_core(crate_name: &str, world: &mut World, module: Option<&nanorust_i
                 b.push_u32(S::ParamDef, row);
                 b.push_u32(S::ParamDefault, NONE);
             }
-            let empty_preds = b.list(&[]);
-            b.push_u32(S::GenPreds, empty_preds);
+            b.push_u32(S::GenPreds, 0);
             b.set(S::DefGenerics, row, gen_row as u128);
         }
 
@@ -323,7 +325,7 @@ fn emit_nrx_core(crate_name: &str, world: &mut World, module: Option<&nanorust_i
 
     for def in 0..total_defs {
         let def_u32 = def as u32;
-        if world.ext.def_src.contains_key(&def_u32) {
+        if is_foreign[def] {
             continue;
         }
         let kind = world.kind(def_u32);
@@ -385,10 +387,10 @@ fn emit_nrx_core(crate_name: &str, world: &mut World, module: Option<&nanorust_i
         }
     }
 
-    let mut assoc_rows: FastMap<u32, u32> = FastMap::default();
+    let mut assoc_rows = vec![NONE; total_defs];
     for def in 0..total_defs {
         let def_u32 = def as u32;
-        if world.ext.def_src.contains_key(&def_u32) {
+        if is_foreign[def] {
             continue;
         }
         let akind = match world.kind(def_u32) {
@@ -415,24 +417,25 @@ fn emit_nrx_core(crate_name: &str, world: &mut World, module: Option<&nanorust_i
         b.push_u32(S::AssocContainer, container);
         b.push_u32(S::AssocTraitItem, NONE);
         b.push_u8(S::AssocFlags, aflags);
-        assoc_rows.insert(def_u32, arow);
+        assoc_rows[def] = arow;
     }
 
     let mut items_buf: Vec<u32> = Vec::new();
     for (def, &def_row) in def_map.iter().enumerate() {
         let def_u32 = def as u32;
-        if world.ext.def_src.contains_key(&def_u32) || world.kind(def_u32) != DefKind::Trait {
+        if is_foreign[def] || world.kind(def_u32) != DefKind::Trait {
             continue;
         }
         items_buf.clear();
         if let Some(kids) = children_by_parent.get(&def_u32) {
             for &kid in kids {
-                if let Some(&arow) = assoc_rows.get(&kid) {
+                let arow = assoc_rows[kid as usize];
+                if arow != NONE {
                     items_buf.push(arow);
                 }
             }
         }
-        let assoc_list = b.list(&items_buf);
+        let assoc_list = if items_buf.is_empty() { 0 } else { b.list(&items_buf) };
         let trow = b.rows(S::TraitDef);
         b.push_u32(S::TraitDef, def_row);
         b.push_u32(S::TraitFlags, 0);
@@ -443,7 +446,7 @@ fn emit_nrx_core(crate_name: &str, world: &mut World, module: Option<&nanorust_i
     let mut arg_ids_buf: Vec<u32> = Vec::new();
     for def in 0..total_defs {
         let def_u32 = def as u32;
-        if world.ext.def_src.contains_key(&def_u32) || world.kind(def_u32) != DefKind::Impl {
+        if is_foreign[def] || world.kind(def_u32) != DefKind::Impl {
             continue;
         }
         let Some(&self_ty) = world.impl_self.get(&def_u32) else {
@@ -464,18 +467,19 @@ fn emit_nrx_core(crate_name: &str, world: &mut World, module: Option<&nanorust_i
             }
             (trow, b.list(&arg_ids_buf))
         } else {
-            (NONE, b.list(&[]))
+            (NONE, 0)
         };
         let simple_hash = simple_self_hash(world, &b, &def_map, self_ty);
         items_buf.clear();
         if let Some(kids) = children_by_parent.get(&def_u32) {
             for &kid in kids {
-                if let Some(&arow) = assoc_rows.get(&kid) {
+                let arow = assoc_rows[kid as usize];
+                if arow != NONE {
                     items_buf.push(arow);
                 }
             }
         }
-        let assoc_list = b.list(&items_buf);
+        let assoc_list = if items_buf.is_empty() { 0 } else { b.list(&items_buf) };
         let irow = b.rows(S::ImplDef);
         b.push_u32(S::ImplDef, def_map[def]);
         b.push_u32(S::ImplTrait, trait_row);
@@ -488,30 +492,50 @@ fn emit_nrx_core(crate_name: &str, world: &mut World, module: Option<&nanorust_i
     }
 
     {
-        let mut combined_children: BTreeMap<(u32, &str, u32), u8> = BTreeMap::new();
+        let mut combined_children: Vec<(u32, &str, u32, u8)> = Vec::with_capacity(world.types_ns.len() + world.values_ns.len());
         for (&(mod_def, name_sym), &target_def) in world.types_ns.iter() {
             if (mod_def as usize) < total_defs
                 && (target_def as usize) < total_defs
-                && !world.ext.def_src.contains_key(&mod_def)
+                && !is_foreign[mod_def as usize]
                 && def_map[mod_def as usize] != NONE
                 && def_map[target_def as usize] != NONE
             {
-                let key = (def_map[mod_def as usize], world.syms.str(name_sym), def_map[target_def as usize]);
-                *combined_children.entry(key).or_insert(schema::CHILD_PUBLIC) |= schema::CHILD_NS_TYPE;
+                combined_children.push((
+                    def_map[mod_def as usize],
+                    world.syms.str(name_sym),
+                    def_map[target_def as usize],
+                    schema::CHILD_PUBLIC | schema::CHILD_NS_TYPE,
+                ));
             }
         }
         for (&(mod_def, name_sym), &target_def) in world.values_ns.iter() {
             if (mod_def as usize) < total_defs
                 && (target_def as usize) < total_defs
-                && !world.ext.def_src.contains_key(&mod_def)
+                && !is_foreign[mod_def as usize]
                 && def_map[mod_def as usize] != NONE
                 && def_map[target_def as usize] != NONE
             {
-                let key = (def_map[mod_def as usize], world.syms.str(name_sym), def_map[target_def as usize]);
-                *combined_children.entry(key).or_insert(schema::CHILD_PUBLIC) |= schema::CHILD_NS_VALUE;
+                combined_children.push((
+                    def_map[mod_def as usize],
+                    world.syms.str(name_sym),
+                    def_map[target_def as usize],
+                    schema::CHILD_PUBLIC | schema::CHILD_NS_VALUE,
+                ));
             }
         }
-        for ((mod_row, name, res_row), flags) in combined_children {
+        combined_children.sort_unstable_by(|a, c| a.0.cmp(&c.0).then_with(|| a.1.cmp(c.1)).then_with(|| a.2.cmp(&c.2)));
+        let mut ci = 0usize;
+        while ci < combined_children.len() {
+            let (mod_row, name, res_row, mut flags) = combined_children[ci];
+            ci += 1;
+            while ci < combined_children.len()
+                && combined_children[ci].0 == mod_row
+                && combined_children[ci].1 == name
+                && combined_children[ci].2 == res_row
+            {
+                flags |= combined_children[ci].3;
+                ci += 1;
+            }
             let name_id = b.str(name);
             b.push_u32(S::ChildModule, mod_row);
             b.push_u32(S::ChildName, name_id);
@@ -521,8 +545,8 @@ fn emit_nrx_core(crate_name: &str, world: &mut World, module: Option<&nanorust_i
         }
     }
 
-    let empty_list = b.list(&[]);
-    let mut exported_mono_symbols: FastSet<String> = FastSet::with_capacity_and_hasher(emitted_concrete_fns.len(), Default::default());
+    let empty_list = 0u32;
+    let mut exported_mono_symbols: FastSet<u32> = FastSet::with_capacity_and_hasher(emitted_concrete_fns.len(), Default::default());
     let mut sig_buf = String::with_capacity(64);
 
     if module.is_some() {
@@ -547,7 +571,8 @@ fn emit_nrx_core(crate_name: &str, world: &mut World, module: Option<&nanorust_i
     }
 
     for (def, symbol) in emitted_concrete_fns {
-        if !exported_mono_symbols.insert(symbol.clone()) {
+        let sym_id = b.str(&symbol);
+        if !exported_mono_symbols.insert(sym_id) {
             continue;
         }
         let sig_ty = world.def_ty[def];
@@ -568,7 +593,6 @@ fn emit_nrx_core(crate_name: &str, world: &mut World, module: Option<&nanorust_i
             b.push_u32(S::ArgAttrs, 0);
             b.open(S::ArgCastStart);
         }
-        let sym_id = b.str(&symbol);
         format_sig_into(&sig, &mut sig_buf);
         let sig_id = b.str(&sig_buf);
         b.push_u32(S::MonoDef, def_map[def]);
@@ -593,16 +617,19 @@ fn emit_nrx_core(crate_name: &str, world: &mut World, module: Option<&nanorust_i
         }
         world_monos.push((def_map[def as usize], mono_idx));
     }
-    world_monos.sort_by(|a, c| {
+    world_monos.sort_unstable_by(|a, c| {
         world.mono[a.1 as usize]
             .symbol
             .cmp(&world.mono[c.1 as usize].symbol)
             .then_with(|| a.0.cmp(&c.0))
             .then_with(|| a.1.cmp(&c.1))
     });
-    world_monos.retain(|&(_, mono_idx)| exported_mono_symbols.insert(world.mono[mono_idx as usize].symbol.clone()));
     for (def_row, mono_idx) in world_monos {
         let m = &world.mono[mono_idx as usize];
+        let sym_id = b.str(&m.symbol);
+        if !exported_mono_symbols.insert(sym_id) {
+            continue;
+        }
         let abi_row = b.rows(S::AbiConv);
         b.push_u8(S::AbiConv, 0);
         b.push_u8(S::AbiFlags, if m.can_unwind { schema::ABI_CAN_UNWIND } else { 0 });
@@ -612,7 +639,6 @@ fn emit_nrx_core(crate_name: &str, world: &mut World, module: Option<&nanorust_i
             let cast = m.arg_casts.get(idx).map(|v| v.as_slice()).unwrap_or(&[]);
             push_arg_pass(&mut b, pass, cast);
         }
-        let sym_id = b.str(&m.symbol);
         format_sig_into(&m.sig, &mut sig_buf);
         let sig_id = b.str(&sig_buf);
         b.push_u32(S::MonoDef, def_row);

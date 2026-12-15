@@ -82,29 +82,112 @@ pub enum DefKind {
     Opaque,
 }
 
-#[derive(Clone, Default)]
-pub struct Syms {
-    pub text: Vec<Box<str>>,
+#[derive(Default)]
+struct SymsBase {
+    text: Vec<Box<str>>,
     map: FastMap<Box<str>, u32>,
 }
 
+#[derive(Clone, Default)]
+pub struct Syms {
+    base: Option<std::sync::Arc<SymsBase>>,
+    extra_text: Vec<Box<str>>,
+    extra_map: FastMap<Box<str>, u32>,
+}
+
 impl Syms {
-    pub fn intern(&mut self, text: &str) -> u32 {
-        if let Some(id) = self.map.get(text) {
-            return *id;
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.base.as_ref().map_or(0, |b| b.text.len()) + self.extra_text.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn freeze(&mut self) {
+        if self.extra_text.is_empty() {
+            return;
         }
-        let id = self.text.len() as u32;
-        self.text.push(text.into());
-        self.map.insert(text.into(), id);
+        let mut text = match self.base.as_ref() {
+            Some(b) => {
+                let mut v = Vec::with_capacity(b.text.len() + self.extra_text.len());
+                v.extend(b.text.iter().cloned());
+                v
+            }
+            None => Vec::with_capacity(self.extra_text.len()),
+        };
+        let mut map = match self.base.as_ref() {
+            Some(b) => {
+                let mut m = FastMap::with_capacity_and_hasher(b.map.len() + self.extra_map.len(), Default::default());
+                for (k, &v) in &b.map {
+                    m.insert(k.clone(), v);
+                }
+                m
+            }
+            None => FastMap::with_capacity_and_hasher(self.extra_map.len(), Default::default()),
+        };
+        text.append(&mut self.extra_text);
+        for (k, v) in self.extra_map.drain() {
+            map.insert(k, v);
+        }
+        self.base = Some(std::sync::Arc::new(SymsBase { text, map }));
+    }
+
+    pub fn slice_from(&self, base_syms: u32) -> Vec<Box<str>> {
+        let total = self.len();
+        let bs = (base_syms as usize).min(total);
+        let base_len = self.base.as_ref().map_or(0, |b| b.text.len());
+        if bs >= base_len {
+            self.extra_text[bs - base_len..].to_vec()
+        } else {
+            let mut out = Vec::with_capacity(total - bs);
+            if let Some(b) = &self.base {
+                out.extend(b.text[bs..].iter().cloned());
+            }
+            out.extend(self.extra_text.iter().cloned());
+            out
+        }
+    }
+
+    pub fn intern(&mut self, text: &str) -> u32 {
+        if let Some(b) = &self.base
+            && let Some(&id) = b.map.get(text)
+        {
+            return id;
+        }
+        if !self.extra_map.is_empty()
+            && let Some(&id) = self.extra_map.get(text)
+        {
+            return id;
+        }
+        let id = self.len() as u32;
+        self.extra_text.push(text.into());
+        self.extra_map.insert(text.into(), id);
         id
     }
 
     pub fn get(&self, text: &str) -> Option<u32> {
-        self.map.get(text).copied()
+        if let Some(b) = &self.base
+            && let Some(&id) = b.map.get(text)
+        {
+            return Some(id);
+        }
+        if self.extra_map.is_empty() {
+            return None;
+        }
+        self.extra_map.get(text).copied()
     }
 
     pub fn str(&self, sym: u32) -> &str {
-        self.text.get(sym as usize).map(Box::as_ref).unwrap_or("")
+        let idx = sym as usize;
+        let base_len = self.base.as_ref().map_or(0, |b| b.text.len());
+        if idx < base_len {
+            self.base.as_ref().map(|b| b.text[idx].as_ref()).unwrap_or("")
+        } else {
+            self.extra_text.get(idx - base_len).map(Box::as_ref).unwrap_or("")
+        }
     }
 }
 
@@ -617,14 +700,14 @@ impl World {
     pub fn sync_nrx_meta(&mut self) {
         let clen = self.const_values.len();
         let olen = self.opaque_concrete.len();
-        let dlen = self.def_kind.len();
-        if clen == self.nrx_meta_consts_len && olen == self.nrx_meta_opaques_len && dlen == self.nrx_meta_defs_len {
+        let local_dlen = self.def_kind.len().saturating_sub(self.ext.def_src.len());
+        if clen == self.nrx_meta_consts_len && olen == self.nrx_meta_opaques_len && local_dlen == self.nrx_meta_defs_len {
             return;
         }
         self.nrx_meta_consts_len = clen;
         self.nrx_meta_opaques_len = olen;
-        self.nrx_meta_defs_len = dlen;
-        let total = dlen;
+        self.nrx_meta_defs_len = local_dlen;
+        let total = self.def_kind.len();
         let mut updates: Vec<(u32, Ty, String)> = Vec::new();
         for def_idx in 0..total {
             let def = def_idx as u32;
@@ -1485,7 +1568,7 @@ impl World {
     }
 
     pub fn extract_delta(&self, base_tys: u32, base_defs: u32, base_dyns: u32) -> WorkerWorldDelta {
-        self.extract_delta_with_syms(base_tys, base_defs, base_dyns, self.syms.text.len() as u32)
+        self.extract_delta_with_syms(base_tys, base_defs, base_dyns, self.syms.len() as u32)
     }
 
     pub fn extract_delta_with_syms(&self, base_tys: u32, base_defs: u32, base_dyns: u32, base_syms: u32) -> WorkerWorldDelta {
@@ -1510,8 +1593,7 @@ impl World {
         let bd = base_dyns as usize;
         let dyn_hashes = self.ext.dyn_hashes[bd..].to_vec();
         let dyn_preds = self.ext.dyn_preds[bd..].to_vec();
-        let bs = (base_syms as usize).min(self.syms.text.len());
-        let new_syms = self.syms.text[bs..].to_vec();
+        let new_syms = self.syms.slice_from(base_syms);
         let mut loaded_adts: Vec<u128> = self
             .ext
             .adt_loaded
@@ -1779,7 +1861,7 @@ pub struct WorldSnapshot {
     ext_layout_index_recs_len: usize,
     ext_layout_by_key_sorted: std::sync::Arc<[(u64, u16, u32)]>,
     ext_nrx_meta_indexed_recs: usize,
-    ext_nrx_meta_by_def: FastMap<(u16, u32, u8), u32>,
+    ext_nrx_meta_by_def: std::sync::Arc<FastMap<(u16, u32, u8), u32>>,
     ext_opaque_loaded: FastSet<u32>,
     ext_bounds_loaded: FastSet<u32>,
     ext_closure_by_sym: FastMap<Box<str>, u32>,
@@ -1789,13 +1871,14 @@ pub struct WorldSnapshot {
 }
 
 impl WorldSnapshot {
-    pub fn from_world(world: &World, _dep_records: Vec<&'static [u8]>, impls_index: Option<ImplsBySelfIndex>) -> WorldSnapshot {
+    pub fn from_world(world: &mut World, _dep_records: Vec<&'static [u8]>, impls_index: Option<ImplsBySelfIndex>) -> WorldSnapshot {
         assert!(!world.tys.has_scratch(), "cannot snapshot world while scratch overlay is active");
+        world.syms.freeze();
         WorldSnapshot {
             base_tys: world.tys.len() as u32,
             base_defs: world.def_kind.len() as u32,
             base_dyns: world.ext.dyn_hashes.len() as u32,
-            base_syms: world.syms.text.len() as u32,
+            base_syms: world.syms.len() as u32,
             tys: world.tys.clone(),
             syms: world.syms.clone(),
             def_kind: world.def_kind.clone(),
@@ -1882,7 +1965,7 @@ impl WorldSnapshot {
             ext_layout_index_recs_len: world.ext.layout_index_recs_len,
             ext_layout_by_key_sorted: std::sync::Arc::clone(&world.ext.layout_by_key_sorted),
             ext_nrx_meta_indexed_recs: world.ext.nrx_meta_indexed_recs,
-            ext_nrx_meta_by_def: world.ext.nrx_meta_by_def.clone(),
+            ext_nrx_meta_by_def: std::sync::Arc::clone(&world.ext.nrx_meta_by_def),
             ext_opaque_loaded: world.ext.ext_opaque_loaded.clone(),
             ext_bounds_loaded: world.ext.ext_bounds_loaded.clone(),
             ext_closure_by_sym: world.ext.ext_closure_by_sym.clone(),
@@ -1983,7 +2066,7 @@ impl WorldSnapshot {
         world.ext.upstream_next_dir = self.ext_upstream_next_dir;
         world.ext.implemented_cache = self.ext_implemented_cache.clone();
         world.ext.nrx_meta_indexed_recs = self.ext_nrx_meta_indexed_recs;
-        world.ext.nrx_meta_by_def = self.ext_nrx_meta_by_def.clone();
+        world.ext.nrx_meta_by_def = std::sync::Arc::clone(&self.ext_nrx_meta_by_def);
         world.ext.ext_opaque_loaded = self.ext_opaque_loaded.clone();
         world.ext.ext_bounds_loaded = self.ext_bounds_loaded.clone();
         world.ext.ext_closure_by_sym = self.ext_closure_by_sym.clone();

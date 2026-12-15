@@ -635,10 +635,14 @@ impl<'a> Cx<'a> {
         if !kind.is_infer() {
             return ty;
         }
-        let root = self.root(self.world.tys.a(ty));
+        let var = self.world.tys.a(ty);
+        let root = self.root(var);
         let value = self.var_value[root as usize];
         if value.is_none() {
             let root_kind = self.var_kind[root as usize];
+            if root == var && root_kind == kind {
+                return ty;
+            }
             return self.world.tys.var(root_kind, root);
         }
         self.shallow(value)
