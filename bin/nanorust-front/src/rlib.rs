@@ -240,7 +240,7 @@ fn sanitize_member_stem(crate_name: &str) -> String {
     stem
 }
 
-pub fn package_rlib(crate_name: &str, obj_bytes: &[u8]) -> Vec<u8> {
+fn build_rlib_prefix(crate_name: &str, obj_bytes: &[u8], out: &mut Vec<u8>) -> usize {
     let symbols = extract_defined_symbol_slices(obj_bytes);
     let member_filename = format!("{}.o", sanitize_member_stem(crate_name));
     let long_name = member_filename.len() + 1 > 16;
@@ -258,10 +258,11 @@ pub fn package_rlib(crate_name: &str, obj_bytes: &[u8]) -> Vec<u8> {
     let symtab_total = 60 + symtab_body_len + (symtab_body_len & 1);
     let obj_member_offset = 8 + symtab_total + ext_total;
     assert!(u32::try_from(obj_member_offset).is_ok());
-    let total_cap = obj_member_offset + 60 + obj_bytes.len() + 2;
-    let mut out = Vec::with_capacity(total_cap);
+    let prefix_len = obj_member_offset + 60;
+    out.clear();
+    out.reserve(prefix_len);
     out.extend_from_slice(b"!<arch>\n");
-    write_ar_header(&mut out, "/", "0", symtab_body_len);
+    write_ar_header(out, "/", "0", symtab_body_len);
     out.extend_from_slice(&(symbols.len() as u32).to_be_bytes());
     let off_be = (obj_member_offset as u32).to_be_bytes();
     for _ in 0..symbols.len() {
@@ -275,7 +276,7 @@ pub fn package_rlib(crate_name: &str, obj_bytes: &[u8]) -> Vec<u8> {
         out.push(b'\n');
     }
     if long_name {
-        write_ar_header(&mut out, "//", "0", ext_body.len());
+        write_ar_header(out, "//", "0", ext_body.len());
         out.extend_from_slice(&ext_body);
         if ext_body.len() & 1 == 1 {
             out.push(b'\n');
@@ -287,10 +288,35 @@ pub fn package_rlib(crate_name: &str, obj_bytes: &[u8]) -> Vec<u8> {
     } else {
         format!("{member_filename}/")
     };
-    write_ar_header(&mut out, &obj_header_name, "100644", obj_bytes.len());
+    write_ar_header(out, &obj_header_name, "100644", obj_bytes.len());
+    prefix_len + obj_bytes.len() + (obj_bytes.len() & 1)
+}
+
+pub fn package_rlib(crate_name: &str, obj_bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let total = build_rlib_prefix(crate_name, obj_bytes, &mut out);
+    out.reserve(total - out.len());
     out.extend_from_slice(obj_bytes);
     if obj_bytes.len() & 1 == 1 {
         out.push(b'\n');
     }
     out
+}
+
+pub fn write_rlib_to_file(path: &std::path::Path, crate_name: &str, obj_bytes: &[u8]) -> std::io::Result<usize> {
+    use std::io::Write;
+    let mut prefix = Vec::new();
+    let total = build_rlib_prefix(crate_name, obj_bytes, &mut prefix);
+    let mut file = std::fs::File::create(path)?;
+    file.write_all(&prefix)?;
+    file.write_all(obj_bytes)?;
+    if obj_bytes.len() & 1 == 1 {
+        file.write_all(b"\n")?;
+    }
+    Ok(total)
+}
+
+pub fn measure_rlib_bytes(crate_name: &str, obj_bytes: &[u8]) -> usize {
+    let mut prefix = Vec::new();
+    build_rlib_prefix(crate_name, obj_bytes, &mut prefix)
 }

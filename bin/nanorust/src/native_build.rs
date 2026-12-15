@@ -52,6 +52,7 @@ struct NativeOpts {
     verbose: bool,
     quiet: bool,
     standalone: bool,
+    jit: bool,
     test_list: bool,
     test_ignored: bool,
     test_filters: Vec<String>,
@@ -200,7 +201,7 @@ impl SysrootPaths {
     }
 }
 
-pub fn run(subcommand: &str, args: &[String], cwd: &Path, force_standalone: bool) -> i32 {
+pub fn run(subcommand: &str, args: &[String], cwd: &Path, force_standalone: bool, force_jit: bool) -> i32 {
     let started = Instant::now();
     let action = match subcommand {
         "build" | "b" => NativeAction::Build,
@@ -212,7 +213,7 @@ pub fn run(subcommand: &str, args: &[String], cwd: &Path, force_standalone: bool
             return 2;
         }
     };
-    let opts = match parse_opts(action, args, force_standalone) {
+    let opts = match parse_opts(action, args, force_standalone, force_jit) {
         Ok(o) => o,
         Err(err) => {
             eprintln!("nanorust --native: {err}");
@@ -229,7 +230,7 @@ pub fn run(subcommand: &str, args: &[String], cwd: &Path, force_standalone: bool
     }
 }
 
-fn parse_opts(action: NativeAction, args: &[String], force_standalone: bool) -> Result<NativeOpts, String> {
+fn parse_opts(action: NativeAction, args: &[String], force_standalone: bool, force_jit: bool) -> Result<NativeOpts, String> {
     let mut opts = NativeOpts {
         action,
         manifest_path: None,
@@ -247,6 +248,7 @@ fn parse_opts(action: NativeAction, args: &[String], force_standalone: bool) -> 
         verbose: false,
         quiet: false,
         standalone: force_standalone,
+        jit: force_jit,
         test_list: false,
         test_ignored: false,
         test_filters: Vec::new(),
@@ -340,6 +342,7 @@ fn parse_opts(action: NativeAction, args: &[String], force_standalone: bool) -> 
             "-v" | "--verbose" => opts.verbose = true,
             "-q" | "--quiet" => opts.quiet = true,
             "--standalone" => opts.standalone = true,
+            "--jit" => opts.jit = true,
             "--list" if action == NativeAction::Test => opts.test_list = true,
             "--ignored" if action == NativeAction::Test => opts.test_ignored = true,
             "--nocapture" | "--no-fail-fast" if action == NativeAction::Test => {}
@@ -1431,9 +1434,11 @@ fn link_native_executable(
     let tmp_out = bin_out.with_extension("native-tmp");
     let linked = if sysroot.standalone {
         let crt_path = ensure_standalone_crt_file(cache_dir)?;
+        let rt_path = ensure_standalone_rt_file(cache_dir)?;
         let mut cmd = Command::new(&ld_bin);
         cmd.args(["-m", "elf_x86_64", "-pie", "-nostdlib", "--gc-sections", "-e", "_start"])
             .arg(&crt_path)
+            .arg(&rt_path)
             .arg(bin_obj)
             .arg("--start-group");
         for rlib in dep_rlibs {
@@ -1908,6 +1913,45 @@ fn ordered_sysroot_rlibs(syslib: &Path) -> Vec<PathBuf> {
 
 fn build_panic_symbols(sysroot: &SysrootPaths) -> BTreeMap<String, (String, nanorust_ir::Signature)> {
     let mut map = BTreeMap::new();
+    if sysroot.standalone {
+        map.insert(
+            "__rust_alloc".to_string(),
+            (
+                "__nanorust_alloc".to_string(),
+                nanorust_ir::Signature::new(&[nanorust_ir::Type::I64, nanorust_ir::Type::I64], &[nanorust_ir::Type::Ptr]),
+            ),
+        );
+        map.insert(
+            "__rust_dealloc".to_string(),
+            (
+                "__nanorust_dealloc".to_string(),
+                nanorust_ir::Signature::new(&[nanorust_ir::Type::Ptr, nanorust_ir::Type::I64, nanorust_ir::Type::I64], &[]),
+            ),
+        );
+        map.insert(
+            "__rust_realloc".to_string(),
+            (
+                "__nanorust_realloc".to_string(),
+                nanorust_ir::Signature::new(
+                    &[
+                        nanorust_ir::Type::Ptr,
+                        nanorust_ir::Type::I64,
+                        nanorust_ir::Type::I64,
+                        nanorust_ir::Type::I64,
+                    ],
+                    &[nanorust_ir::Type::Ptr],
+                ),
+            ),
+        );
+        map.insert(
+            "__rust_alloc_zeroed".to_string(),
+            (
+                "__nanorust_alloc_zeroed".to_string(),
+                nanorust_ir::Signature::new(&[nanorust_ir::Type::I64, nanorust_ir::Type::I64], &[nanorust_ir::Type::Ptr]),
+            ),
+        );
+        return map;
+    }
     if let Some(prefix) = &sysroot.alloc_prefix {
         map.insert(
             "__rust_alloc".to_string(),
@@ -3320,7 +3364,7 @@ fn sort_ready_queue(ready: &mut [usize], heights: &[usize]) {
 }
 
 fn ensure_standalone_crt_file(cache_dir: &Path) -> Result<PathBuf, String> {
-    let path = cache_dir.join("nanorust_standalone_crt_v2.o");
+    let path = cache_dir.join("nanorust_standalone_crt_v3.o");
     if path.is_file() {
         return Ok(path);
     }
@@ -3329,8 +3373,434 @@ fn ensure_standalone_crt_file(cache_dir: &Path) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+fn ensure_standalone_rt_file(cache_dir: &Path) -> Result<PathBuf, String> {
+    let path = cache_dir.join("nanorust_standalone_rt_v1.o");
+    if path.is_file() {
+        return Ok(path);
+    }
+    let bytes = build_standalone_rt_obj()?;
+    write_atomic(&path, &bytes, 0o644)?;
+    Ok(path)
+}
+
+fn build_standalone_rt_obj() -> Result<Vec<u8>, String> {
+    use nanorust_ir::{
+        BinaryOp, CastOp, FuncId, Function, FunctionBuilder, InlineHint, IntCC, Linkage, MemFlags, Module, Signature, Type, Visibility,
+    };
+    let mut module = Module::new();
+
+    let mmap_sig = Signature::new(&[Type::I64], &[Type::Ptr]);
+    let mmap_id = FuncId::new(module.funcs.len());
+    module.funcs.push(Function {
+        name: "__nanorust_mmap".to_string(),
+        sig: mmap_sig,
+        linkage: Linkage::Import,
+        visibility: Visibility::Default,
+        target_features: 0,
+        inline: InlineHint::None,
+        cold: false,
+        body: None,
+    });
+
+    let munmap_sig = Signature::new(&[Type::Ptr, Type::I64], &[Type::I64]);
+    let munmap_id = FuncId::new(module.funcs.len());
+    module.funcs.push(Function {
+        name: "__nanorust_munmap".to_string(),
+        sig: munmap_sig,
+        linkage: Linkage::Import,
+        visibility: Visibility::Default,
+        target_features: 0,
+        inline: InlineHint::None,
+        cold: false,
+        body: None,
+    });
+
+    let memcpy_sig = Signature::new(&[Type::Ptr, Type::Ptr, Type::I64], &[Type::Ptr]);
+    let memcpy_id = FuncId::new(module.funcs.len());
+    {
+        let mut b = FunctionBuilder::new(&memcpy_sig);
+        let dst = b.block_params(b.entry_block())[0];
+        let src = b.block_params(b.entry_block())[1];
+        let n = b.block_params(b.entry_block())[2];
+        let zero = b.iconst(Type::I64, 0);
+        let one = b.iconst(Type::I64, 1);
+        let loop_bb = b.create_block();
+        let body_bb = b.create_block();
+        let done_bb = b.create_block();
+        let i_var = b.declare_var(Type::I64);
+        b.def_var(i_var, zero);
+        b.jump(loop_bb, &[]);
+        b.switch_to_block(loop_bb);
+        let iv = b.use_var(i_var);
+        let cond = b.icmp(IntCC::Ult, iv, n);
+        b.brif(cond, body_bb, &[], done_bb, &[]);
+        b.switch_to_block(body_bb);
+        let iv_p = b.cast(CastOp::Bitcast, Type::Ptr, iv);
+        let s_addr = b.binary(BinaryOp::Iadd, src, iv_p);
+        let d_addr = b.binary(BinaryOp::Iadd, dst, iv_p);
+        let byte = b.load(Type::I8, MemFlags::aligned(1), s_addr, 0);
+        b.store(MemFlags::aligned(1), byte, d_addr, 0);
+        let next_i = b.binary(BinaryOp::Iadd, iv, one);
+        b.def_var(i_var, next_i);
+        b.jump(loop_bb, &[]);
+        b.switch_to_block(done_bb);
+        b.ret(&[dst]);
+        module.funcs.push(Function {
+            name: "memcpy".to_string(),
+            sig: memcpy_sig.clone(),
+            linkage: Linkage::Export,
+            visibility: Visibility::Default,
+            target_features: 0,
+            inline: InlineHint::None,
+            cold: false,
+            body: Some(b.finish()),
+        });
+    }
+
+    {
+        let mut b = FunctionBuilder::new(&memcpy_sig);
+        let dst = b.block_params(b.entry_block())[0];
+        let src = b.block_params(b.entry_block())[1];
+        let n = b.block_params(b.entry_block())[2];
+        let zero = b.iconst(Type::I64, 0);
+        let one = b.iconst(Type::I64, 1);
+        let dst_i = b.cast(CastOp::Bitcast, Type::I64, dst);
+        let src_i = b.cast(CastOp::Bitcast, Type::I64, src);
+        let rev = b.icmp(IntCC::Ugt, dst_i, src_i);
+        let fwd_init = b.create_block();
+        let fwd_loop = b.create_block();
+        let fwd_body = b.create_block();
+        let bwd_init = b.create_block();
+        let bwd_loop = b.create_block();
+        let bwd_body = b.create_block();
+        let done_bb = b.create_block();
+        let i_var = b.declare_var(Type::I64);
+        b.brif(rev, bwd_init, &[], fwd_init, &[]);
+
+        b.switch_to_block(fwd_init);
+        b.def_var(i_var, zero);
+        b.jump(fwd_loop, &[]);
+        b.switch_to_block(fwd_loop);
+        let iv = b.use_var(i_var);
+        let c1 = b.icmp(IntCC::Ult, iv, n);
+        b.brif(c1, fwd_body, &[], done_bb, &[]);
+        b.switch_to_block(fwd_body);
+        let iv_p = b.cast(CastOp::Bitcast, Type::Ptr, iv);
+        let s_addr = b.binary(BinaryOp::Iadd, src, iv_p);
+        let d_addr = b.binary(BinaryOp::Iadd, dst, iv_p);
+        let byte = b.load(Type::I8, MemFlags::aligned(1), s_addr, 0);
+        b.store(MemFlags::aligned(1), byte, d_addr, 0);
+        let next_i = b.binary(BinaryOp::Iadd, iv, one);
+        b.def_var(i_var, next_i);
+        b.jump(fwd_loop, &[]);
+
+        b.switch_to_block(bwd_init);
+        b.def_var(i_var, n);
+        b.jump(bwd_loop, &[]);
+        b.switch_to_block(bwd_loop);
+        let bv = b.use_var(i_var);
+        let c2 = b.icmp(IntCC::Ne, bv, zero);
+        b.brif(c2, bwd_body, &[], done_bb, &[]);
+        b.switch_to_block(bwd_body);
+        let idx = b.binary(BinaryOp::Isub, bv, one);
+        let idx_p = b.cast(CastOp::Bitcast, Type::Ptr, idx);
+        let s_addr2 = b.binary(BinaryOp::Iadd, src, idx_p);
+        let d_addr2 = b.binary(BinaryOp::Iadd, dst, idx_p);
+        let byte2 = b.load(Type::I8, MemFlags::aligned(1), s_addr2, 0);
+        b.store(MemFlags::aligned(1), byte2, d_addr2, 0);
+        b.def_var(i_var, idx);
+        b.jump(bwd_loop, &[]);
+
+        b.switch_to_block(done_bb);
+        b.ret(&[dst]);
+        module.funcs.push(Function {
+            name: "memmove".to_string(),
+            sig: memcpy_sig,
+            linkage: Linkage::Export,
+            visibility: Visibility::Default,
+            target_features: 0,
+            inline: InlineHint::None,
+            cold: false,
+            body: Some(b.finish()),
+        });
+    }
+
+    {
+        let memset_sig = Signature::new(&[Type::Ptr, Type::I32, Type::I64], &[Type::Ptr]);
+        let mut b = FunctionBuilder::new(&memset_sig);
+        let dst = b.block_params(b.entry_block())[0];
+        let val = b.block_params(b.entry_block())[1];
+        let n = b.block_params(b.entry_block())[2];
+        let byte = b.cast(CastOp::Trunc, Type::I8, val);
+        let zero = b.iconst(Type::I64, 0);
+        let one = b.iconst(Type::I64, 1);
+        let loop_bb = b.create_block();
+        let body_bb = b.create_block();
+        let done_bb = b.create_block();
+        let i_var = b.declare_var(Type::I64);
+        b.def_var(i_var, zero);
+        b.jump(loop_bb, &[]);
+        b.switch_to_block(loop_bb);
+        let iv = b.use_var(i_var);
+        let cond = b.icmp(IntCC::Ult, iv, n);
+        b.brif(cond, body_bb, &[], done_bb, &[]);
+        b.switch_to_block(body_bb);
+        let iv_p = b.cast(CastOp::Bitcast, Type::Ptr, iv);
+        let d_addr = b.binary(BinaryOp::Iadd, dst, iv_p);
+        b.store(MemFlags::aligned(1), byte, d_addr, 0);
+        let next_i = b.binary(BinaryOp::Iadd, iv, one);
+        b.def_var(i_var, next_i);
+        b.jump(loop_bb, &[]);
+        b.switch_to_block(done_bb);
+        b.ret(&[dst]);
+        module.funcs.push(Function {
+            name: "memset".to_string(),
+            sig: memset_sig,
+            linkage: Linkage::Export,
+            visibility: Visibility::Default,
+            target_features: 0,
+            inline: InlineHint::None,
+            cold: false,
+            body: Some(b.finish()),
+        });
+    }
+
+    {
+        let memcmp_sig = Signature::new(&[Type::Ptr, Type::Ptr, Type::I64], &[Type::I32]);
+        let mut b = FunctionBuilder::new(&memcmp_sig);
+        let pa = b.block_params(b.entry_block())[0];
+        let pb = b.block_params(b.entry_block())[1];
+        let n = b.block_params(b.entry_block())[2];
+        let zero64 = b.iconst(Type::I64, 0);
+        let one64 = b.iconst(Type::I64, 1);
+        let zero32 = b.iconst(Type::I32, 0);
+        let loop_bb = b.create_block();
+        let body_bb = b.create_block();
+        let diff_bb = b.create_block();
+        let next_bb = b.create_block();
+        let done_bb = b.create_block();
+        let i_var = b.declare_var(Type::I64);
+        b.def_var(i_var, zero64);
+        b.jump(loop_bb, &[]);
+        b.switch_to_block(loop_bb);
+        let iv = b.use_var(i_var);
+        let cond = b.icmp(IntCC::Ult, iv, n);
+        b.brif(cond, body_bb, &[], done_bb, &[]);
+        b.switch_to_block(body_bb);
+        let iv_p = b.cast(CastOp::Bitcast, Type::Ptr, iv);
+        let aa = b.binary(BinaryOp::Iadd, pa, iv_p);
+        let ba = b.binary(BinaryOp::Iadd, pb, iv_p);
+        let ba8 = b.load(Type::I8, MemFlags::aligned(1), aa, 0);
+        let bb8 = b.load(Type::I8, MemFlags::aligned(1), ba, 0);
+        let eq = b.icmp(IntCC::Eq, ba8, bb8);
+        b.brif(eq, next_bb, &[], diff_bb, &[]);
+        b.switch_to_block(diff_bb);
+        let a32 = b.cast(CastOp::Zext, Type::I32, ba8);
+        let b32 = b.cast(CastOp::Zext, Type::I32, bb8);
+        let d32 = b.binary(BinaryOp::Isub, a32, b32);
+        b.ret(&[d32]);
+        b.switch_to_block(next_bb);
+        let next_i = b.binary(BinaryOp::Iadd, iv, one64);
+        b.def_var(i_var, next_i);
+        b.jump(loop_bb, &[]);
+        b.switch_to_block(done_bb);
+        b.ret(&[zero32]);
+        module.funcs.push(Function {
+            name: "memcmp".to_string(),
+            sig: memcmp_sig,
+            linkage: Linkage::Export,
+            visibility: Visibility::Default,
+            target_features: 0,
+            inline: InlineHint::None,
+            cold: false,
+            body: Some(b.finish()),
+        });
+    }
+
+    {
+        let strlen_sig = Signature::new(&[Type::Ptr], &[Type::I64]);
+        let mut b = FunctionBuilder::new(&strlen_sig);
+        let s = b.block_params(b.entry_block())[0];
+        let zero64 = b.iconst(Type::I64, 0);
+        let one64 = b.iconst(Type::I64, 1);
+        let zero8 = b.iconst(Type::I8, 0);
+        let loop_bb = b.create_block();
+        let next_bb = b.create_block();
+        let done_bb = b.create_block();
+        let i_var = b.declare_var(Type::I64);
+        b.def_var(i_var, zero64);
+        b.jump(loop_bb, &[]);
+        b.switch_to_block(loop_bb);
+        let iv = b.use_var(i_var);
+        let iv_p = b.cast(CastOp::Bitcast, Type::Ptr, iv);
+        let addr = b.binary(BinaryOp::Iadd, s, iv_p);
+        let ch = b.load(Type::I8, MemFlags::aligned(1), addr, 0);
+        let is_nul = b.icmp(IntCC::Eq, ch, zero8);
+        b.brif(is_nul, done_bb, &[], next_bb, &[]);
+        b.switch_to_block(next_bb);
+        let next_i = b.binary(BinaryOp::Iadd, iv, one64);
+        b.def_var(i_var, next_i);
+        b.jump(loop_bb, &[]);
+        b.switch_to_block(done_bb);
+        b.ret(&[iv]);
+        module.funcs.push(Function {
+            name: "strlen".to_string(),
+            sig: strlen_sig,
+            linkage: Linkage::Export,
+            visibility: Visibility::Default,
+            target_features: 0,
+            inline: InlineHint::None,
+            cold: false,
+            body: Some(b.finish()),
+        });
+    }
+
+    let alloc_sig = Signature::new(&[Type::I64, Type::I64], &[Type::Ptr]);
+    let alloc_id = FuncId::new(module.funcs.len());
+    {
+        let mut b = FunctionBuilder::new(&alloc_sig);
+        let size = b.block_params(b.entry_block())[0];
+        let align = b.block_params(b.entry_block())[1];
+        let zero64 = b.iconst(Type::I64, 0);
+        let sixteen = b.iconst(Type::I64, 16);
+        let page_add = b.iconst(Type::I64, 4095);
+        let page_mask = b.iconst(Type::I64, !4095u64 as u128);
+        let err_limit = b.iconst(Type::I64, (u64::MAX - 4095) as u128);
+        let null_p = b.iconst(Type::Ptr, 0);
+
+        let is_zst = b.icmp(IntCC::Eq, size, zero64);
+        let zst_bb = b.create_block();
+        let alloc_bb = b.create_block();
+        let err_bb = b.create_block();
+        let ok_bb = b.create_block();
+        let al_gt16 = b.icmp(IntCC::Ugt, align, sixteen);
+        let hdr = b.select(al_gt16, align, sixteen);
+        b.brif(is_zst, zst_bb, &[], alloc_bb, &[]);
+
+        b.switch_to_block(zst_bb);
+        let zst_ptr = b.cast(CastOp::Bitcast, Type::Ptr, hdr);
+        b.ret(&[zst_ptr]);
+
+        b.switch_to_block(alloc_bb);
+        let raw = b.binary(BinaryOp::Iadd, size, hdr);
+        let padded = b.binary(BinaryOp::Iadd, raw, page_add);
+        let total = b.binary(BinaryOp::Band, padded, page_mask);
+        let base = b.call(mmap_id, &[total], &[Type::Ptr])[0];
+        let base_i = b.cast(CastOp::Bitcast, Type::I64, base);
+        let failed = b.icmp(IntCC::Uge, base_i, err_limit);
+        b.brif(failed, err_bb, &[], ok_bb, &[]);
+
+        b.switch_to_block(err_bb);
+        b.ret(&[null_p]);
+
+        b.switch_to_block(ok_bb);
+        let hdr_p = b.cast(CastOp::Bitcast, Type::Ptr, hdr);
+        let ret_p = b.binary(BinaryOp::Iadd, base, hdr_p);
+        b.store(MemFlags::aligned(8), base, ret_p, -8);
+        b.store(MemFlags::aligned(8), total, ret_p, -16);
+        b.ret(&[ret_p]);
+        module.funcs.push(Function {
+            name: "__nanorust_alloc".to_string(),
+            sig: alloc_sig.clone(),
+            linkage: Linkage::Export,
+            visibility: Visibility::Default,
+            target_features: 0,
+            inline: InlineHint::None,
+            cold: false,
+            body: Some(b.finish()),
+        });
+    }
+
+    {
+        let mut b = FunctionBuilder::new(&alloc_sig);
+        let size = b.block_params(b.entry_block())[0];
+        let align = b.block_params(b.entry_block())[1];
+        let res = b.call(alloc_id, &[size, align], &[Type::Ptr])[0];
+        b.ret(&[res]);
+        module.funcs.push(Function {
+            name: "__nanorust_alloc_zeroed".to_string(),
+            sig: alloc_sig,
+            linkage: Linkage::Export,
+            visibility: Visibility::Default,
+            target_features: 0,
+            inline: InlineHint::None,
+            cold: false,
+            body: Some(b.finish()),
+        });
+    }
+
+    let dealloc_sig = Signature::new(&[Type::Ptr, Type::I64, Type::I64], &[]);
+    let dealloc_id = FuncId::new(module.funcs.len());
+    {
+        let mut b = FunctionBuilder::new(&dealloc_sig);
+        let ptr = b.block_params(b.entry_block())[0];
+        let size = b.block_params(b.entry_block())[1];
+        let zero64 = b.iconst(Type::I64, 0);
+        let ptr_i = b.cast(CastOp::Bitcast, Type::I64, ptr);
+        let min_addr = b.iconst(Type::I64, 4096);
+        let sz_nz = b.icmp(IntCC::Ne, size, zero64);
+        let ptr_ok = b.icmp(IntCC::Uge, ptr_i, min_addr);
+        let both = b.binary(BinaryOp::Band, sz_nz, ptr_ok);
+        let free_bb = b.create_block();
+        let done_bb = b.create_block();
+        b.brif(both, free_bb, &[], done_bb, &[]);
+        b.switch_to_block(free_bb);
+        let base = b.load(Type::Ptr, MemFlags::aligned(8), ptr, -8);
+        let total = b.load(Type::I64, MemFlags::aligned(8), ptr, -16);
+        let _ = b.call(munmap_id, &[base, total], &[Type::I64]);
+        b.jump(done_bb, &[]);
+        b.switch_to_block(done_bb);
+        b.ret(&[]);
+        module.funcs.push(Function {
+            name: "__nanorust_dealloc".to_string(),
+            sig: dealloc_sig,
+            linkage: Linkage::Export,
+            visibility: Visibility::Default,
+            target_features: 0,
+            inline: InlineHint::None,
+            cold: false,
+            body: Some(b.finish()),
+        });
+    }
+
+    {
+        let realloc_sig = Signature::new(&[Type::Ptr, Type::I64, Type::I64, Type::I64], &[Type::Ptr]);
+        let mut b = FunctionBuilder::new(&realloc_sig);
+        let ptr = b.block_params(b.entry_block())[0];
+        let old_size = b.block_params(b.entry_block())[1];
+        let align = b.block_params(b.entry_block())[2];
+        let new_size = b.block_params(b.entry_block())[3];
+        let zero64 = b.iconst(Type::I64, 0);
+        let new_ptr = b.call(alloc_id, &[new_size, align], &[Type::Ptr])[0];
+        let old_lt = b.icmp(IntCC::Ult, old_size, new_size);
+        let copy_len = b.select(old_lt, old_size, new_size);
+        let copy_nz = b.icmp(IntCC::Ne, copy_len, zero64);
+        let cp_bb = b.create_block();
+        let after_cp = b.create_block();
+        b.brif(copy_nz, cp_bb, &[], after_cp, &[]);
+        b.switch_to_block(cp_bb);
+        let _ = b.call(memcpy_id, &[new_ptr, ptr, copy_len], &[Type::Ptr]);
+        b.jump(after_cp, &[]);
+        b.switch_to_block(after_cp);
+        b.call(dealloc_id, &[ptr, old_size, align], &[]);
+        b.ret(&[new_ptr]);
+        module.funcs.push(Function {
+            name: "__nanorust_realloc".to_string(),
+            sig: realloc_sig,
+            linkage: Linkage::Export,
+            visibility: Visibility::Default,
+            target_features: 0,
+            inline: InlineHint::None,
+            cold: false,
+            body: Some(b.finish()),
+        });
+    }
+
+    nanorust_front::patch::compile_object(&module)
+}
+
 fn build_standalone_crt_x86_64_elf() -> Vec<u8> {
-    let mut text = Vec::with_capacity(96);
+    let mut text = Vec::with_capacity(200);
     text.extend_from_slice(&[
         0x48, 0x83, 0xe4, 0xf0, 0xe8, 0x00, 0x00, 0x00, 0x00, 0x89, 0xc7, 0xb8, 0xe7, 0x00, 0x00, 0x00, 0x0f, 0x05, 0x0f, 0x0b,
     ]);
@@ -3342,6 +3812,28 @@ fn build_standalone_crt_x86_64_elf() -> Vec<u8> {
         0x48, 0x89, 0xf2, 0x48, 0x89, 0xfe, 0xbf, 0x01, 0x00, 0x00, 0x00, 0xb8, 0x01, 0x00, 0x00, 0x00, 0x0f, 0x05, 0xc3,
     ]);
     while text.len() < 64 {
+        text.push(0x90);
+    }
+    let stderr_off = text.len() as u64;
+    text.extend_from_slice(&[
+        0x48, 0x89, 0xf2, 0x48, 0x89, 0xfe, 0xbf, 0x02, 0x00, 0x00, 0x00, 0xb8, 0x01, 0x00, 0x00, 0x00, 0x0f, 0x05, 0xc3,
+    ]);
+    while text.len() < 96 {
+        text.push(0x90);
+    }
+    let mmap_off = text.len() as u64;
+    text.extend_from_slice(&[
+        0x48, 0x89, 0xfe, 0x31, 0xff, 0xba, 0x03, 0x00, 0x00, 0x00, 0x41, 0xba, 0x22, 0x00, 0x00, 0x00, 0x49, 0xc7, 0xc0, 0xff, 0xff, 0xff,
+        0xff, 0x45, 0x31, 0xc9, 0xb8, 0x09, 0x00, 0x00, 0x00, 0x0f, 0x05, 0xc3,
+    ]);
+    let mmap_size = (text.len() as u64) - mmap_off;
+    while text.len() < 144 {
+        text.push(0x90);
+    }
+    let munmap_off = text.len() as u64;
+    text.extend_from_slice(&[0xb8, 0x0b, 0x00, 0x00, 0x00, 0x0f, 0x05, 0xc3]);
+    let munmap_size = (text.len() as u64) - munmap_off;
+    while text.len() < 160 {
         text.push(0x90);
     }
     let panic_off = text.len() as u64;
@@ -3366,6 +3858,9 @@ fn build_standalone_crt_x86_64_elf() -> Vec<u8> {
     let sym_main_name = add_str("main");
     let sym_start_name = add_str("_start");
     let sym_write_name = add_str("__nanorust_write_stdout");
+    let sym_stderr_name = add_str("__nanorust_write_stderr");
+    let sym_mmap_name = add_str("__nanorust_mmap");
+    let sym_munmap_name = add_str("__nanorust_munmap");
     let panic_names = [
         "__nanorust_panic_abort",
         "panic_bounds_check",
@@ -3400,6 +3895,9 @@ fn build_standalone_crt_x86_64_elf() -> Vec<u8> {
     push_sym(&mut symtab, sym_main_name, 0x10, 0, 0, 0);
     push_sym(&mut symtab, sym_start_name, 0x12, 1, 0, 20);
     push_sym(&mut symtab, sym_write_name, 0x12, 1, write_off, 19);
+    push_sym(&mut symtab, sym_stderr_name, 0x12, 1, stderr_off, 19);
+    push_sym(&mut symtab, sym_mmap_name, 0x12, 1, mmap_off, mmap_size);
+    push_sym(&mut symtab, sym_munmap_name, 0x12, 1, munmap_off, munmap_size);
     for off in panic_name_offs {
         push_sym(&mut symtab, off, 0x12, 1, panic_off, panic_size);
     }
@@ -3704,12 +4202,32 @@ fn run_native_tests(
             let obj_hex = oh.finish().hex();
             let obj_path = cache_dir.join(format!("test_{suite_name}_{}.o", &obj_hex[..16]));
             write_atomic(&obj_path, &obj, 0o644)?;
-            let test_bin = profile_dir.join(format!("test_{suite_name}"));
-            link_native_executable(&obj_path, &dep_rlibs, &[], &[], sysroot, config, &test_bin, cache_dir)?;
-            let status = Command::new(&test_bin)
-                .current_dir(cwd)
-                .status()
-                .map_err(|e| format!("execute test binary {}: {e}", test_bin.display()))?;
+            let status = if opts.jit
+                && sysroot.standalone
+                && let Some(jit_bin) = find_sibling_tool("nanorust-jit")
+            {
+                let crt_path = ensure_standalone_crt_file(cache_dir)?;
+                let rt_path = ensure_standalone_rt_file(cache_dir)?;
+                let mut cmd = Command::new(&jit_bin);
+                cmd.arg("run-elf").arg(&crt_path).arg(&rt_path);
+                for &did in &dep_ids {
+                    if let Some(du) = compiled[did].as_ref() {
+                        cmd.arg(&du.obj_path);
+                    }
+                }
+                cmd.arg(&obj_path)
+                    .args(["--fn", "main"])
+                    .current_dir(cwd)
+                    .status()
+                    .map_err(|e| format!("execute nanorust-jit {}: {e}", jit_bin.display()))?
+            } else {
+                let test_bin = profile_dir.join(format!("test_{suite_name}"));
+                link_native_executable(&obj_path, &dep_rlibs, &[], &[], sysroot, config, &test_bin, cache_dir)?;
+                Command::new(&test_bin)
+                    .current_dir(cwd)
+                    .status()
+                    .map_err(|e| format!("execute test binary {}: {e}", test_bin.display()))?
+            };
             total_suites += 1;
             total_tests += selected.len();
             if !status.success() {
@@ -3723,4 +4241,185 @@ fn run_native_tests(
         eprintln!("nanorust-native test: {total_suites} suites, {total_tests} tests; wall {wall_ms:.1}ms");
     }
     Ok(0)
+}
+
+fn find_sibling_tool(name: &str) -> Option<PathBuf> {
+    if let Ok(exe) = env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let cand = dir.join(name);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+        if let Ok(real) = fs::canonicalize(&exe)
+            && let Some(dir) = real.parent()
+        {
+            let cand = dir.join(name);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+pub fn run_bootstrap(args: &[String]) -> i32 {
+    let started = Instant::now();
+    let mut verify = false;
+    let mut jobs = max_threads();
+    let mut out_dir: Option<PathBuf> = None;
+    let mut manifest_path: Option<PathBuf> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--verify" => verify = true,
+            "-j" | "--jobs" => {
+                i += 1;
+                if let Some(val) = args.get(i)
+                    && let Ok(n) = val.parse::<usize>()
+                {
+                    jobs = n.max(1);
+                } else {
+                    eprintln!("nanorust bootstrap: invalid --jobs value");
+                    return 2;
+                }
+            }
+            "--out-dir" => {
+                i += 1;
+                if let Some(val) = args.get(i) {
+                    out_dir = Some(PathBuf::from(val));
+                } else {
+                    eprintln!("nanorust bootstrap: --out-dir requires a value");
+                    return 2;
+                }
+            }
+            "--manifest-path" => {
+                i += 1;
+                if let Some(val) = args.get(i) {
+                    manifest_path = Some(PathBuf::from(val));
+                } else {
+                    eprintln!("nanorust bootstrap: --manifest-path requires a value");
+                    return 2;
+                }
+            }
+            other => {
+                eprintln!("nanorust bootstrap: unsupported flag '{other}'");
+                return 2;
+            }
+        }
+        i += 1;
+    }
+    let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let manifest = match locate_manifest(manifest_path.as_deref(), &cwd) {
+        Ok(p) => p,
+        Err(err) => {
+            eprintln!("nanorust bootstrap: {err}");
+            return 1;
+        }
+    };
+    let ws_root = manifest.parent().unwrap_or(&cwd).to_path_buf();
+    let Some(front_bin) = find_sibling_tool("nanorust-front") else {
+        eprintln!("nanorust bootstrap: cannot locate sibling nanorust-front binary");
+        return 1;
+    };
+    let config = Config::from_env();
+    let base_out = out_dir.unwrap_or_else(|| ws_root.join("target").join("nanorust-bootstrap"));
+    let stage1_dir = base_out.join("stage1");
+    let stage2_dir = base_out.join("stage2");
+    let _ = fs::remove_dir_all(&stage1_dir);
+    let _ = fs::create_dir_all(&stage1_dir);
+
+    let sysroot_nrx = find_sysroot_nrx_dir(None, &config);
+    let run_stage = |out: &Path, j: usize| -> Result<String, String> {
+        let mut cmd = Command::new(&front_bin);
+        cmd.arg("compile-graph")
+            .arg(&ws_root)
+            .arg("--emit-dir")
+            .arg(out)
+            .arg("--jobs")
+            .arg(j.to_string());
+        if let Some(ref sdir) = sysroot_nrx {
+            cmd.arg("--deps").arg(sdir);
+        }
+        let output = cmd.output().map_err(|e| format!("spawn nanorust-front: {e}"))?;
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if !output.status.success() {
+            return Err(format!("compile-graph failed: {}", text.trim()));
+        }
+        Ok(text)
+    };
+
+    let t1 = Instant::now();
+    let s1_log = match run_stage(&stage1_dir, jobs) {
+        Ok(log) => log,
+        Err(err) => {
+            eprintln!("nanorust bootstrap: stage1 failed: {err}");
+            return 1;
+        }
+    };
+    let s1_ms = t1.elapsed().as_secs_f64() * 1000.0;
+    let s1_line = s1_log.lines().last().unwrap_or("").trim();
+
+    if verify {
+        let _ = fs::remove_dir_all(&stage2_dir);
+        let _ = fs::create_dir_all(&stage2_dir);
+        let t2 = Instant::now();
+        if let Err(err) = run_stage(&stage2_dir, 1) {
+            eprintln!("nanorust bootstrap: stage2 verify failed: {err}");
+            return 1;
+        }
+        let s2_ms = t2.elapsed().as_secs_f64() * 1000.0;
+        let collect_hashes = |dir: &Path| -> Result<BTreeMap<String, String>, String> {
+            let mut map = BTreeMap::new();
+            let entries = fs::read_dir(dir).map_err(|e| format!("read {}: {e}", dir.display()))?;
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file()
+                    && let Some(name) = path.file_name().and_then(|n| n.to_str())
+                {
+                    let bytes = fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+                    map.insert(name.to_string(), hash_bytes(&bytes));
+                }
+            }
+            Ok(map)
+        };
+        let (h1, h2) = match (collect_hashes(&stage1_dir), collect_hashes(&stage2_dir)) {
+            (Ok(a), Ok(b)) => (a, b),
+            (Err(e), _) | (_, Err(e)) => {
+                eprintln!("nanorust bootstrap: {e}");
+                return 1;
+            }
+        };
+        let mut mismatches = Vec::new();
+        for (k, v) in &h1 {
+            if h2.get(k) != Some(v) {
+                mismatches.push(k.clone());
+            }
+        }
+        for k in h2.keys() {
+            if !h1.contains_key(k) {
+                mismatches.push(k.clone());
+            }
+        }
+        if !mismatches.is_empty() {
+            eprintln!(
+                "nanorust bootstrap: fixed-point mismatch in {} files: {:?}",
+                mismatches.len(),
+                mismatches
+            );
+            return 1;
+        }
+        let total_ms = started.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "BOOTSTRAP_FIXED_POINT_OK files={} stage1_j{jobs}={s1_ms:.1}ms stage2_j1={s2_ms:.1}ms total={total_ms:.1}ms | {s1_line}",
+            h1.len()
+        );
+    } else {
+        println!("BOOTSTRAP_STAGE1_OK stage1_j{jobs}={s1_ms:.1}ms | {s1_line}");
+    }
+    0
 }

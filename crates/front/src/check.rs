@@ -2730,10 +2730,14 @@ impl<'a> Cx<'a> {
         let def = match path {
             Some(path) => match self.resolve_value_path(path)? {
                 ValueRes::Def(def, _) if matches!(self.world.kind(def), DefKind::Const | DefKind::AssocConst) => {
-                    if !self.world.const_values.contains_key(&def) {
+                    if !self.world.const_values.contains_key(&def) && self.world.ext_const_val(def).is_none() {
                         return unsupported("constant pattern", pat);
                     }
-                    let ty = self.world.def_ty[def as usize];
+                    let ty = if self.world.def_ty[def as usize].is_none() && self.world.ext.def_src.contains_key(&def) {
+                        self.world.ext_def_ty(def)
+                    } else {
+                        self.world.def_ty[def as usize]
+                    };
                     if ty.is_none() {
                         return unsupported("constant pattern", pat);
                     }
@@ -2762,10 +2766,14 @@ impl<'a> Cx<'a> {
                     .or_else(|| crate::collect::lookup_in(self.world, self.items, self.tycx.module, sym, false, 0))
                     .expect("path pattern");
                 if matches!(self.world.kind(def), DefKind::Const | DefKind::AssocConst) {
-                    if !self.world.const_values.contains_key(&def) {
+                    if !self.world.const_values.contains_key(&def) && self.world.ext_const_val(def).is_none() {
                         return unsupported("constant pattern", pat);
                     }
-                    let ty = self.world.def_ty[def as usize];
+                    let ty = if self.world.def_ty[def as usize].is_none() && self.world.ext.def_src.contains_key(&def) {
+                        self.world.ext_def_ty(def)
+                    } else {
+                        self.world.def_ty[def as usize]
+                    };
                     if ty.is_none() {
                         return unsupported("constant pattern", pat);
                     }
@@ -4669,6 +4677,9 @@ impl<'a> Cx<'a> {
             return Some(val.clone());
         }
         if self.is_ext(def) {
+            if let Some(v) = self.world.ext_const_val(def) {
+                return Some(v);
+            }
             return crate::collect::eval_ext_std_const(self.world, def);
         }
         let file = *self.items.def_file.get(&def)?;
@@ -10545,11 +10556,7 @@ impl<'a> Cx<'a> {
                 let mut body = parts[1];
                 if self.src.kind(body) == N::Guard {
                     let guard = self.src.children(body)[0];
-                    if self.contains_let(guard) {
-                        return unsupported("if-let guard", body);
-                    }
-                    let ty = self.check_expr(guard, Expect::Has(Tys::BOOL))?;
-                    self.coerce(guard, ty, Tys::BOOL)?;
+                    self.check_cond(guard)?;
                     body = parts[2];
                 }
                 self.diverges = false;
@@ -10581,11 +10588,7 @@ impl<'a> Cx<'a> {
             let mut body = parts[1];
             if self.src.kind(body) == N::Guard {
                 let guard = self.src.children(body)[0];
-                if self.contains_let(guard) {
-                    return unsupported("if-let guard", body);
-                }
-                let ty = self.check_expr(guard, Expect::Has(Tys::BOOL))?;
-                self.coerce(guard, ty, Tys::BOOL)?;
+                self.check_cond(guard)?;
                 body = parts[2];
             }
             self.diverges = false;

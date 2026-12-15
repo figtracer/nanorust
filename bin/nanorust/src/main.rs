@@ -35,6 +35,8 @@ const USAGE: &str = "usage: nanorust <command> [args]
       --jit              with test, run cached test objects through sibling nanorust-jit
       --native           compile and link workspace natively via nanorust-front and nanorust-ld with zero cargo and zero rustc
       --standalone       compile and link statically with zero cargo, zero rustc, zero gcc, and zero sysroot
+  bootstrap [--verify] [--jobs N] [--out-dir DIR]
+                         compile workspace natively and verify T=1 == T=N / multi-stage SHA-256 fixed point
   setup [--source DIR] [--shim [DIR]] [--shim-only [DIR]]
                          build the backend and install it into ~/.nanorust (and optional PATH shims)
   doctor                 check the toolchain, backend and store
@@ -198,6 +200,7 @@ fn run(args: &[String]) -> i32 {
         Some("doctor") => doctor::run(&args[1..]),
         Some("store") => storecmd::run(&args[1..]),
         Some("verify") => verify::run(&args[1..]),
+        Some("bootstrap") => native_build::run_bootstrap(&args[1..]),
         Some(_) => driver::cargo(args),
     }
 }

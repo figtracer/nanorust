@@ -371,6 +371,7 @@ pub struct Lower<'a> {
     current_layout_index: u32,
     pub vector: bool,
     pub recent_compare: Option<(Value, crate::regs::Cond, usize)>,
+    pub shared_flag: Option<(Value, crate::regs::Cond, u32)>,
     pub absorbed: Vec<bool>,
     has_fused: Vec<bool>,
     fused_slot: Vec<u32>,
@@ -480,6 +481,7 @@ impl<'a> Lower<'a> {
             current_layout_index: 0,
             vector,
             recent_compare: None,
+            shared_flag: None,
             absorbed: reset(&mut spare.absorbed, body.insts.len(), false),
             has_fused: reset(&mut spare.has_fused, body.insts.len(), false),
             fused_slot: {
@@ -3283,6 +3285,7 @@ impl<'a> Lower<'a> {
         let insts: &[IrInst] = &body.blocks[block.index()].insts;
         self.block_insts = insts;
         self.recent_compare = None;
+        self.shared_flag = None;
         for (index, inst) in insts.iter().enumerate() {
             self.next_inst = insts.get(index + 1).copied();
             self.inst_index = index;

@@ -1,3 +1,4 @@
+pub mod borrowck;
 pub mod check;
 pub mod collect;
 pub mod deps;

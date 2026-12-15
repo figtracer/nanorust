@@ -2074,6 +2074,16 @@ impl Lower<'_> {
             );
             return Ok(());
         }
+        if op == X86Op::Pshufb && args.len() == 2 {
+            let table = self.get_one(args[0])?;
+            let indices = self.get_one(args[1])?;
+            let mask = self.vector_const(0x8f8f_8f8f_8f8f_8f8f_8f8f_8f8f_8f8f_8f8fu128);
+            let masked = self.v3(Op3::And, Arr::B16, indices, mask);
+            let result = self.v3(Op3::Tbl, Arr::B16, table, masked);
+            let dst = self.result(inst, 0).one();
+            self.copy(RegClass::Float, dst, result);
+            return Ok(());
+        }
         if !matches!(op, X86Op::Pmaddwd | X86Op::Psadbw) || args.len() != 2 {
             return unsupported(format!("x86 operation {op} on AArch64"));
         }

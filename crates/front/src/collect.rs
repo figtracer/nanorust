@@ -1482,6 +1482,10 @@ pub fn materialize_pub_reexports(world: &mut World, items: &Items, local_defs_en
 }
 
 pub fn generic_param_names(src: &Src, node: u32) -> Vec<String> {
+    generic_param_names_and_kinds(src, node).into_iter().map(|(n, _)| n).collect()
+}
+
+fn generic_param_names_and_kinds(src: &Src, node: u32) -> Vec<(String, u8)> {
     let mut out = Vec::new();
     let lifetimes = matches!(
         src.kind(node),
@@ -1491,15 +1495,17 @@ pub fn generic_param_names(src: &Src, node: u32) -> Vec<String> {
         if src.kind(child) == N::Generics {
             for param in src.children(child) {
                 if lifetimes && src.kind(param) == N::LifetimeParam {
-                    out.push(src.text(src.lo(param)).to_string());
+                    out.push((src.text(src.lo(param)).to_string(), nanorust_export::schema::PARAM_LIFETIME));
                 }
                 if matches!(src.kind(param), N::TypeParam | N::ConstParam) {
-                    let token = if src.kind(param) == N::ConstParam {
-                        src.lo(param) + 1
+                    let is_const = src.kind(param) == N::ConstParam;
+                    let token = if is_const { src.lo(param) + 1 } else { src.lo(param) };
+                    let kind = if is_const {
+                        nanorust_export::schema::PARAM_CONST
                     } else {
-                        src.lo(param)
+                        nanorust_export::schema::PARAM_TYPE
                     };
-                    out.push(src.ident(token).to_string());
+                    out.push((src.ident(token).to_string(), kind));
                 }
             }
         }
@@ -2065,21 +2071,32 @@ pub fn lower_signatures(world: &mut World, items: &mut Items) -> R<()> {
     }
     for (def, file) in &pending {
         let node = world.def_node[*def as usize];
-        let names = generic_param_names(&items.files[*file as usize].src(), node);
+        let names_kinds = generic_param_names_and_kinds(&items.files[*file as usize].src(), node);
         let mut params: Vec<u32> = Vec::new();
+        let mut kinds: Vec<u8> = Vec::new();
         let parent = world.def_parent[*def as usize];
         if world.kind(*def) == DefKind::Trait {
             params.push(world.syms.intern("Self"));
+            kinds.push(nanorust_export::schema::PARAM_TYPE);
         }
         if matches!(world.kind(*def), DefKind::AssocFn | DefKind::AssocConst | DefKind::AssocTy)
             && let Some(inherited) = items.params.get(&parent)
         {
             params.extend(inherited);
+            if let Some(pk) = world.def_param_kinds.get(&parent) {
+                kinds.extend(pk);
+            } else {
+                kinds.resize(kinds.len() + inherited.len(), nanorust_export::schema::PARAM_TYPE);
+            }
         }
-        for name in names {
+        for (name, kind) in names_kinds {
             params.push(world.syms.intern(&name));
+            kinds.push(kind);
         }
         world.def_params[*def as usize] = params.len() as u32;
+        if kinds.iter().any(|&k| k != nanorust_export::schema::PARAM_TYPE) {
+            world.def_param_kinds.insert(*def, kinds);
+        }
         items.params.insert(*def, params);
     }
     for (def, file) in &pending {
@@ -2223,6 +2240,8 @@ pub fn lower_signatures(world: &mut World, items: &mut Items) -> R<()> {
         v.sort_unstable();
         v.dedup();
     }
+    world.preload_ext_opaque_meta();
+    world.sync_nrx_meta();
     Ok(())
 }
 
@@ -2612,10 +2631,21 @@ pub fn eval_const_with_self(
         }
         N::ExprConstBlock | N::ExprBlock | N::Block | N::StmtExpr => {
             let children = src.children(node);
-            if children.len() == 1 {
-                eval_const_with_self(world, items, file, module, self_ty, children[0], depth + 1)
+            if children.len() == 1
+                && let Some(v) = eval_const_with_self(world, items, file, module, self_ty, children[0], depth + 1)
+            {
+                return Some(v);
+            }
+            let target = if src.kind(node) == N::ExprConstBlock {
+                children.first().copied()?
             } else {
-                None
+                node
+            };
+            let mut env = Vec::new();
+            let mut budget = 65_536u32;
+            match ctfe_expr(world, items, file, module, target, &mut env, depth + 1, &mut budget)? {
+                CtfeCtrl::Val(v) | CtfeCtrl::Ret(v) => Some(v),
+                _ => None,
             }
         }
         N::ExprArray => {
@@ -3200,6 +3230,9 @@ pub fn eval_const_with_self(
             if let Some(val) = world.const_values.get(&def) {
                 return Some(val.clone());
             }
+            if let Some(val) = world.ext_const_val(def) {
+                return Some(val);
+            }
             if let Some(val) = eval_ext_std_const(world, def) {
                 return Some(val);
             }
@@ -3222,6 +3255,9 @@ pub fn eval_const_with_self(
                 if !world.def_ctor_fn[def as usize] && world.def_fields[def as usize].is_empty() {
                     return Some(ConstVal::Struct(def, Vec::new()));
                 }
+            }
+            if matches!(world.kind(def), DefKind::Fn | DefKind::AssocFn) && world.def_params[def as usize] == 0 {
+                return Some(ConstVal::Struct(def, Vec::new()));
             }
             if !matches!(world.kind(def), DefKind::Const | DefKind::AssocConst) {
                 return None;
@@ -3378,7 +3414,10 @@ fn resolve_const_path_def(world: &mut World, items: &Items, module: u32, self_ty
                     return Some(item);
                 }
             }
-            None
+            let adt_ty = world.tys.adt(parent_def, &[]);
+            let name_str = world.syms.str(name).to_string();
+            let ext_consts = world.ext_assoc_consts(adt_ty, &name_str);
+            ext_consts.first().map(|(d, _)| *d)
         }
         DefKind::Struct | DefKind::Union => {
             if let Some(imps) = world.inherent.get(&parent_def) {
@@ -3399,7 +3438,13 @@ fn resolve_const_path_def(world: &mut World, items: &Items, module: u32, self_ty
                     best = Some((imp, item));
                 }
             }
-            best.map(|(_, item)| item)
+            if let Some((_, item)) = best {
+                return Some(item);
+            }
+            let adt_ty = world.tys.adt(parent_def, &[]);
+            let name_str = world.syms.str(name).to_string();
+            let ext_consts = world.ext_assoc_consts(adt_ty, &name_str);
+            ext_consts.first().map(|(d, _)| *d)
         }
         _ => None,
     }

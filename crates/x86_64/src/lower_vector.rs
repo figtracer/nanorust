@@ -1231,6 +1231,35 @@ impl Lower<'_> {
         out
     }
 
+    pub fn lower_arm_vec(&mut self, inst: Inst, op: nanorust_ir::ArmOp, args: nanorust_ir::ValueList) -> Lowered<()> {
+        if !matches!(op, nanorust_ir::ArmOp::Fmla32 | nanorust_ir::ArmOp::Fmla64) {
+            return unsupported(format!("arm operation {op} on x86-64"));
+        }
+        let values = self.body.list(args);
+        if values.len() != 3 {
+            return unsupported(format!("arm operation {op} arg count"));
+        }
+        let dst = self.result(inst, 0).one();
+        let precision = if op == nanorust_ir::ArmOp::Fmla64 {
+            crate::regs::Precision::F64
+        } else {
+            crate::regs::Precision::F32
+        };
+        if !self.has(nanorust_ir::features::FMA) {
+            return unsupported(format!("arm.{op} without fma feature on x86-64"));
+        }
+        self.emit_vex_fma_fused(
+            crate::inst::VexFmaKind::Fmadd231,
+            precision,
+            false,
+            true,
+            dst,
+            values[0],
+            values[1],
+            values[2],
+        )
+    }
+
     pub fn lower_x86(&mut self, inst: Inst, op: X86Op, imm: u8, args: nanorust_ir::ValueList) -> Lowered<()> {
         let values = self.body.list(args);
         let dst = self.result(inst, 0).one();

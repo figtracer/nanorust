@@ -52,7 +52,7 @@ pub fn expand_only_parsed(
     only_fns: &BTreeSet<&str>,
 ) -> (String, File) {
     let menv = MacroEnv::default();
-    for _pass in 0..4 {
+    for _pass in 0..6 {
         let edits = collect_edits(&current, &file, path, overflow_checks, cfg, &menv, Some(only_fns));
         if edits.is_empty() {
             break;
@@ -82,7 +82,7 @@ fn expand_inner(
     if file.parse(&current, edition).is_some() {
         return (current, file);
     }
-    for _pass in 0..4 {
+    for _pass in 0..6 {
         let edits = collect_edits(&current, &file, path, overflow_checks, cfg, menv, only_fns);
         if edits.is_empty() {
             break;
@@ -333,6 +333,23 @@ fn collect_edits(
             }
             continue;
         }
+        if kind == N::Attr {
+            let alo = file.ast.lo[node] as usize;
+            let ahi = file.ast.hi[node] as usize;
+            if alo < ahi && ahi <= tok_len {
+                if let Some(ranges) = &ranges
+                    && !ranges.iter().any(|&(rlo, rhi)| (alo as u32) >= rlo && (ahi as u32) <= rhi)
+                {
+                    continue;
+                }
+                if let Some(repl) = expand_attr_passthrough(source, file, alo, ahi, cfg) {
+                    let s = file.tokens.start[alo] as usize;
+                    let e = file.tokens.end[ahi - 1] as usize;
+                    edits.push((s, e, repl));
+                }
+            }
+            continue;
+        }
         if kind != N::ExprMac && kind != N::StmtMac && kind != N::ItemMacCall {
             continue;
         }
@@ -387,14 +404,14 @@ fn collect_edits(
             {
                 edits.push((span_start, span_end, repl));
             } else if name == "cfg_if"
-                && let Some(repl) = expand_cfg_if_item(source, file, open + 1, close, cfg)
+                && let Some(repl) = expand_cfg_if_item(source, file, open + 1, close, cfg, false)
             {
                 edits.push((span_start, span_end, repl));
             }
             continue;
         }
         if name == "cfg_if"
-            && let Some(repl) = expand_cfg_if_item(source, file, open + 1, close, cfg)
+            && let Some(repl) = expand_cfg_if_item(source, file, open + 1, close, cfg, kind == N::ExprMac)
         {
             edits.push((span_start, span_end, repl));
             continue;
@@ -677,12 +694,13 @@ fn expand_one(
     match name {
         "matches" => {
             let parts = split_top_level(kinds, tok_start, tok_end, T::Comma);
-            if parts.len() < 2 {
+            if parts.len() < 2 || parts[1].0 >= parts[1].1 {
                 return None;
             }
             let expr = slice_text(source, file, parts[0].0, parts[0].1);
             let pat_start = file.tokens.start[parts[1].0] as usize;
-            let pat_end = file.tokens.end[parts.last()?.1 - 1] as usize;
+            let last_non_empty = parts[1..].iter().rev().find(|&&(a, b)| a < b)?;
+            let pat_end = file.tokens.end[last_non_empty.1 - 1] as usize;
             let pat = source[pat_start..pat_end].trim().trim_end_matches(',');
             if expr.is_empty() || pat.is_empty() {
                 return None;
@@ -731,9 +749,20 @@ fn expand_one(
             if cond.is_empty() {
                 return None;
             }
+            let standalone = is_standalone_mode(source, cfg);
             if parts.len() == 1 || parts[1..].iter().all(|&(a, b)| slice_text(source, file, a, b).is_empty()) {
-                let msg = string_literal(&format!("assertion failed: {cond}"));
+                let raw_msg = format!("assertion failed: {cond}");
+                if standalone {
+                    let abort = standalone_panic_expr(&raw_msg);
+                    return Some(format!("{{ if !({cond}) {{ {abort} }} }}"));
+                }
+                let msg = string_literal(&raw_msg);
                 return Some(format!("{{ if !({cond}) {{ __nr_panic({msg}) }} }}"));
+            }
+            if standalone {
+                let raw_msg = format!("assertion failed: {cond}");
+                let abort = standalone_panic_expr(&raw_msg);
+                return Some(format!("{{ if !({cond}) {{ {abort} }} }}"));
             }
             let panic_call = expand_fmt_call("__nr_panic_fmt", source, file, &parts[1..], false)?;
             Some(format!("{{ if !({cond}) {{ {panic_call} }} }}"))
@@ -752,7 +781,10 @@ fn expand_one(
                 return None;
             }
             let op = if name.ends_with("_eq") { "==" } else { "!=" };
-            let fail = if parts.len() == 2 || parts[2..].iter().all(|&(a, b)| slice_text(source, file, a, b).is_empty()) {
+            let standalone = is_standalone_mode(source, cfg);
+            let fail = if standalone {
+                standalone_panic_expr(&format!("assertion failed: {lhs} {op} {rhs}"))
+            } else if parts.len() == 2 || parts[2..].iter().all(|&(a, b)| slice_text(source, file, a, b).is_empty()) {
                 let msg = string_literal(&format!("assertion failed: {lhs} {op} {rhs}"));
                 format!("__nr_panic({msg})")
             } else {
@@ -769,12 +801,16 @@ fn expand_one(
                 "unimplemented" => "not implemented",
                 _ => "explicit panic",
             };
+            let standalone = is_standalone_mode(source, cfg);
             let parts = split_top_level(kinds, tok_start, tok_end, T::Comma);
             let non_empty: Vec<(usize, usize)> = parts
                 .into_iter()
                 .filter(|&(a, b)| !slice_text(source, file, a, b).is_empty())
                 .collect();
             if non_empty.is_empty() {
+                if standalone {
+                    return Some(standalone_panic_expr(default_msg));
+                }
                 return Some(format!("__nr_panic({})", string_literal(default_msg)));
             }
             if non_empty.len() == 1 && non_empty[0].1 == non_empty[0].0 + 1 && matches!(kinds[non_empty[0].0], T::Str | T::RawStr) {
@@ -790,8 +826,14 @@ fn expand_one(
                     } else {
                         un
                     };
+                    if standalone {
+                        return Some(standalone_panic_expr(&msg));
+                    }
                     return Some(format!("__nr_panic({})", string_literal(&msg)));
                 }
+            }
+            if standalone {
+                return Some(standalone_panic_expr(default_msg));
             }
             expand_fmt_call("__nr_panic_fmt", source, file, &non_empty, false)
         }
@@ -941,21 +983,7 @@ fn expand_one(
             Some(if has { "true".to_string() } else { "false".to_string() })
         }
         "concat" => {
-            let parts = split_top_level(kinds, tok_start, tok_end, T::Comma);
-            let mut joined = String::new();
-            for (a, b) in parts {
-                if a >= b {
-                    continue;
-                }
-                let piece = if b == a + 1 {
-                    concat_piece(kinds[a], slice_text(source, file, a, b), false)?
-                } else if b == a + 2 && kinds[a] == T::Minus && matches!(kinds[a + 1], T::Int | T::Float) {
-                    concat_piece(kinds[a + 1], slice_text(source, file, a + 1, b), true)?
-                } else {
-                    return None;
-                };
-                joined.push_str(&piece);
-            }
+            let joined = eval_concat_tokens(source, file, tok_start, tok_end)?;
             Some(string_literal(&joined))
         }
         "env" => {
@@ -1007,6 +1035,20 @@ fn expand_one(
         }
         _ => None,
     }
+}
+
+fn is_standalone_mode(source: &str, cfg: Option<&[(String, Option<String>)]>) -> bool {
+    cfg.is_some_and(|c| c.iter().any(|(k, _)| k == "nanorust_standalone")) || source.contains("__nanorust_panic_abort")
+}
+
+fn standalone_panic_expr(msg: &str) -> String {
+    let mut bytes = msg.as_bytes().to_vec();
+    bytes.push(b'\n');
+    let n = bytes.len();
+    let blit = byte_string_literal(&bytes);
+    format!(
+        "{{ let __nr_pm: &[u8; {n}] = {blit}; unsafe {{ __nanorust_write_stdout(__nr_pm as *const [u8; {n}] as *const u8, {n}usize); __nanorust_panic_abort() }} }}"
+    )
 }
 
 fn resolve_relative_path(base_file: &str, rel: &str) -> String {
@@ -1072,12 +1114,42 @@ struct FmtArgs {
     args: Vec<String>,
 }
 
+fn eval_concat_tokens(source: &str, file: &File, tok_start: usize, tok_end: usize) -> Option<String> {
+    let kinds = &file.tokens.kind;
+    let parts = split_top_level(kinds, tok_start, tok_end, T::Comma);
+    let mut joined = String::new();
+    for (a, b) in parts {
+        if a >= b {
+            continue;
+        }
+        let piece = if b == a + 1 {
+            concat_piece(kinds[a], slice_text(source, file, a, b), false)?
+        } else if b == a + 2 && kinds[a] == T::Minus && matches!(kinds[a + 1], T::Int | T::Float) {
+            concat_piece(kinds[a + 1], slice_text(source, file, a + 1, b), true)?
+        } else {
+            return None;
+        };
+        joined.push_str(&piece);
+    }
+    Some(joined)
+}
+
 fn expand_fmt_args(source: &str, file: &File, parts: &[(usize, usize)], newline: bool) -> Option<FmtArgs> {
     let &(t0, t1) = parts.first()?;
-    if t1 != t0 + 1 || !matches!(file.tokens.kind[t0], T::Str | T::RawStr) {
+    let template = if t1 == t0 + 1 && matches!(file.tokens.kind[t0], T::Str | T::RawStr) {
+        unescape(slice_text(source, file, t0, t1))?
+    } else if t1 > t0 + 3
+        && file.tokens.kind[t0].is_ident_like()
+        && slice_text(source, file, t0, t0 + 1) == "concat"
+        && file.tokens.kind[t0 + 1] == T::Bang
+        && file.tokens.kind[t0 + 2].is_open()
+        && let Some(close) = matching_close(&file.tokens.kind, t0 + 2, t1)
+        && close + 1 == t1
+    {
+        eval_concat_tokens(source, file, t0 + 3, close)?
+    } else {
         return None;
-    }
-    let template = unescape(slice_text(source, file, t0, t1))?;
+    };
     let pieces = parse_template(&template)?;
     let mut positional: Vec<String> = Vec::new();
     let mut named: Vec<(String, String)> = Vec::new();
@@ -1289,12 +1361,21 @@ fn is_simple_ident(s: &str) -> bool {
     (first.is_ascii_alphabetic() || first == '_') && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-fn eval_cfg_tokens(source: &str, file: &File, start: usize, end: usize, cfg: &[(String, Option<String>)]) -> Option<bool> {
+fn eval_cfg_tokens(source: &str, file: &File, start: usize, mut end: usize, cfg: &[(String, Option<String>)]) -> Option<bool> {
+    while end > start && file.tokens.kind[end - 1] == T::Comma {
+        end -= 1;
+    }
     if start >= end {
         return None;
     }
     let name = slice_text(source, file, start, start + 1);
     if start + 1 == end {
+        if name == "true" {
+            return Some(true);
+        }
+        if name == "false" {
+            return Some(false);
+        }
         return Some(cfg.iter().any(|(k, v)| k == name && v.is_none()));
     }
     if start + 3 == end && file.tokens.kind[start + 1] == T::Eq && matches!(file.tokens.kind[start + 2], T::Str | T::RawStr) {
@@ -1485,7 +1566,101 @@ fn default_host_cfg() -> &'static [(String, Option<String>)] {
     })
 }
 
-fn expand_cfg_if_item(source: &str, file: &File, start: usize, end: usize, cfg: Option<&[(String, Option<String>)]>) -> Option<String> {
+fn is_passthrough_attr_path(path: &str) -> bool {
+    matches!(
+        path,
+        "serde"
+            | "tracing::instrument"
+            | "instrument"
+            | "thiserror::error"
+            | "error"
+            | "clap"
+            | "arg"
+            | "command"
+            | "bytemuck"
+            | "arbitrary"
+            | "cfg_eval"
+            | "pin_project"
+            | "async_trait"
+            | "tokio::main"
+            | "tokio::test"
+            | "strum"
+            | "educe"
+            | "derivative"
+            | "schemars"
+            | "utoipa"
+            | "prost"
+            | "sqlx"
+    )
+}
+
+fn expand_attr_passthrough(source: &str, file: &File, alo: usize, ahi: usize, cfg: Option<&[(String, Option<String>)]>) -> Option<String> {
+    let kinds = &file.tokens.kind;
+    if alo + 3 > ahi || kinds[alo] != T::Pound {
+        return None;
+    }
+    let is_inner = kinds[alo + 1] == T::Bang;
+    let open_br = if is_inner { alo + 2 } else { alo + 1 };
+    if open_br >= ahi || kinds[open_br] != T::OpenBracket {
+        return None;
+    }
+    let close_br = matching_close(kinds, open_br, ahi)?;
+    let p_start = open_br + 1;
+    if p_start >= close_br {
+        return None;
+    }
+    let mut p_end = p_start;
+    while p_end < close_br && (kinds[p_end].is_ident_like() || kinds[p_end] == T::Colon) {
+        p_end += 1;
+    }
+    if p_end == p_start {
+        return None;
+    }
+    let attr_path = slice_text(source, file, p_start, p_end).replace(' ', "");
+    if attr_path == "cfg_attr" {
+        let cfg_list = cfg?;
+        if p_end >= close_br || kinds[p_end] != T::OpenParen {
+            return None;
+        }
+        let paren_close = matching_close(kinds, p_end, close_br)?;
+        let parts = split_top_level(kinds, p_end + 1, paren_close, T::Comma);
+        if parts.is_empty() {
+            return None;
+        }
+        let pred = eval_cfg_tokens(source, file, parts[0].0, parts[0].1, cfg_list)?;
+        if !pred {
+            return Some(String::new());
+        }
+        let prefix = if is_inner { "#![" } else { "#[" };
+        let mut out = String::new();
+        for &(a, b) in &parts[1..] {
+            let inner = slice_text(source, file, a, b);
+            if inner.is_empty() {
+                continue;
+            }
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(prefix);
+            out.push_str(inner);
+            out.push(']');
+        }
+        return Some(out);
+    }
+    if is_passthrough_attr_path(&attr_path) {
+        return Some(String::new());
+    }
+    None
+}
+
+fn expand_cfg_if_item(
+    source: &str,
+    file: &File,
+    start: usize,
+    end: usize,
+    cfg: Option<&[(String, Option<String>)]>,
+    wrap_braces: bool,
+) -> Option<String> {
     let cfg_list = match cfg {
         Some(c) => c,
         None => default_host_cfg(),
@@ -1510,8 +1685,16 @@ fn expand_cfg_if_item(source: &str, file: &File, start: usize, end: usize, cfg: 
             }
             let body_close = matching_close(kinds, body_open, end)?;
             if matched {
-                let s = file.tokens.end[body_open] as usize;
-                let e = file.tokens.start[body_close] as usize;
+                let s = if wrap_braces {
+                    file.tokens.start[body_open] as usize
+                } else {
+                    file.tokens.end[body_open] as usize
+                };
+                let e = if wrap_braces {
+                    file.tokens.end[body_close] as usize
+                } else {
+                    file.tokens.start[body_close] as usize
+                };
                 return Some(source[s..e].to_string());
             }
             cur = body_close + 1;
@@ -1519,15 +1702,23 @@ fn expand_cfg_if_item(source: &str, file: &File, start: usize, end: usize, cfg: 
                 cur += 1;
                 if cur < end && kinds[cur] == T::OpenBrace {
                     let else_close = matching_close(kinds, cur, end)?;
-                    let s = file.tokens.end[cur] as usize;
-                    let e = file.tokens.start[else_close] as usize;
+                    let s = if wrap_braces {
+                        file.tokens.start[cur] as usize
+                    } else {
+                        file.tokens.end[cur] as usize
+                    };
+                    let e = if wrap_braces {
+                        file.tokens.end[else_close] as usize
+                    } else {
+                        file.tokens.start[else_close] as usize
+                    };
                     return Some(source[s..e].to_string());
                 }
                 continue;
             }
-            return Some(String::new());
+            return Some(if wrap_braces { "{}".to_string() } else { String::new() });
         }
         return None;
     }
-    Some(String::new())
+    Some(if wrap_braces { "{}".to_string() } else { String::new() })
 }

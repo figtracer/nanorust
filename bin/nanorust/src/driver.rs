@@ -1517,12 +1517,13 @@ pub fn cargo(args: &[String]) -> i32 {
     let cwd = effective_cwd(parsed.cwd_override.as_deref());
     let env_cfg = Config::from_env();
     let force_standalone = flags.standalone || env_cfg.standalone;
+    let use_jit = flags.jit || env_cfg.test_jit;
     let use_native = flags.native || env_cfg.native || !cargo_available();
     if use_native
         && let Some(sub) = parsed.subcommand.as_deref()
         && matches!(sub, "build" | "b" | "check" | "c" | "run" | "r" | "test" | "t")
     {
-        return crate::native_build::run(sub, &filtered_args, &cwd, force_standalone);
+        return crate::native_build::run(sub, &filtered_args, &cwd, force_standalone, use_jit);
     }
     let selected_toolchain = select_toolchain(&parsed, &cwd);
 

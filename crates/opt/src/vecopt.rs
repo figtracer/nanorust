@@ -1763,19 +1763,41 @@ fn vectorize_fixed_zero_check(body: &mut Body) -> bool {
     changed
 }
 
-pub fn vectorize_loops_with_noalias(body: &mut Body, noalias: &[Option<u32>]) -> bool {
+pub fn vectorize_loops_with_module(
+    module: &nanorust_ir::Module,
+    func: nanorust_ir::FuncId,
+    body: &mut Body,
+    noalias: &[Option<u32>],
+) -> (bool, bool) {
+    let target_features = module.func(func).target_features;
+    vectorize_loops_inner(Some(module), target_features, body, noalias)
+}
+
+fn vectorize_loops_inner(
+    module: Option<&nanorust_ir::Module>,
+    target_features: u64,
+    body: &mut Body,
+    noalias: &[Option<u32>],
+) -> (bool, bool) {
     use nanorust_ir::{BinaryOp, IntCC};
     if body.layout.len() < 2 || body.layout.len() > 256 {
-        return false;
+        return (false, false);
     }
+    let hoisted = hoist_loop_guards(body);
     if vectorize_fixed_zero_check(body) {
-        return true;
+        return (true, true);
+    }
+    if vectorize_byte_class_count_loops(body, target_features) {
+        return (true, true);
     }
     if vectorize_elementwise_loops(body, noalias) {
-        return true;
+        return (true, true);
     }
-    if vectorize_multi_acc_loops(body) {
-        return true;
+    if vectorize_multi_acc_loops(module, target_features, body) {
+        return (true, false);
+    }
+    if hoisted {
+        return (true, false);
     }
     let cfg = crate::cfg::borrow_cfg(body);
     let mut defined_in: Vec<u32> = vec![u32::MAX; body.values.len()];
@@ -2107,7 +2129,7 @@ pub fn vectorize_loops_with_noalias(body: &mut Body, noalias: &[Option<u32>]) ->
     if vectorize_byte_scans(body) {
         changed = true;
     }
-    changed
+    (changed, changed)
 }
 
 #[derive(Clone)]
@@ -6819,31 +6841,67 @@ fn apply_ew_vec_loop(body: &mut Body, plan: &EwLoopPlan) {
         &[Type::Ptr],
     );
     let step_b = body.inst_results(step_b)[0];
-    let to_vloop = body.make_block_call(vloop, &[start_off]);
-    body.append_inst(vpre, InstData::Jump { dest: to_vloop }, &[]);
-
-    let v_off = body.append_block_param(vloop, Type::Ptr);
     let mut loads_needed: Vec<(Value, i32, u32)> = Vec::new();
     collect_ew_loads(&plan.tree, &mut loads_needed);
-    let mut base_ptrs: Vec<(Value, Value)> = Vec::new();
-    let mut get_base_ptr = |body: &mut Body, base: Value| -> Value {
-        if let Some(&(_, ptr)) = base_ptrs.iter().find(|&&(b, _)| b == base) {
-            return ptr;
+    let mut unique_bases: Vec<Value> = Vec::with_capacity(4);
+    unique_bases.push(plan.dst_base);
+    for &(base, _, _) in &loads_needed {
+        if !unique_bases.contains(&base) {
+            unique_bases.push(base);
         }
-        let p = body.append_inst(
-            vloop,
+    }
+    let use_ptr_inc = plan.lanes.is_float() && unique_bases.len() <= 3;
+    let mut vloop_base_ptrs: Vec<(Value, Value)> = Vec::with_capacity(unique_bases.len());
+    let mut ptr_inc_nexts: Vec<Value> = Vec::new();
+    let mut ptr_inc_end = start_off;
+    let mut v_off_param = start_off;
+    if use_ptr_inc {
+        let mut init_ptrs: Vec<Value> = Vec::with_capacity(unique_bases.len());
+        for &base in &unique_bases {
+            let p0 = body.append_inst(
+                vpre,
+                InstData::Binary {
+                    op: BinaryOp::Iadd,
+                    args: [base, start_off],
+                },
+                &[Type::Ptr],
+            );
+            init_ptrs.push(body.inst_results(p0)[0]);
+        }
+        let dst_end_inst = body.append_inst(
+            vpre,
             InstData::Binary {
                 op: BinaryOp::Iadd,
-                args: [base, v_off],
+                args: [plan.dst_base, end_off],
             },
             &[Type::Ptr],
         );
-        let p = body.inst_results(p)[0];
-        base_ptrs.push((base, p));
-        p
-    };
+        ptr_inc_end = body.inst_results(dst_end_inst)[0];
+        let to_vloop = body.make_block_call(vloop, &init_ptrs);
+        body.append_inst(vpre, InstData::Jump { dest: to_vloop }, &[]);
+        for &base in &unique_bases {
+            let p = body.append_block_param(vloop, Type::Ptr);
+            vloop_base_ptrs.push((base, p));
+        }
+    } else {
+        let to_vloop = body.make_block_call(vloop, &[start_off]);
+        body.append_inst(vpre, InstData::Jump { dest: to_vloop }, &[]);
+        v_off_param = body.append_block_param(vloop, Type::Ptr);
+        for &base in &unique_bases {
+            let p = body.append_inst(
+                vloop,
+                InstData::Binary {
+                    op: BinaryOp::Iadd,
+                    args: [base, v_off_param],
+                },
+                &[Type::Ptr],
+            );
+            vloop_base_ptrs.push((base, body.inst_results(p)[0]));
+        }
+    }
+    let lookup_vloop_ptr = |base: Value| -> Value { vloop_base_ptrs.iter().find(|&&(b, _)| b == base).expect("base ptr registered").1 };
 
-    let dst_ptr = get_base_ptr(body, plan.dst_base);
+    let dst_ptr = lookup_vloop_ptr(plan.dst_base);
     let pairs = (plan.unroll_factor / 2).max(1);
     type EwLoaded = Vec<(Value, i32, Value)>;
     let mut pair_loads: Vec<(EwLoaded, EwLoaded)> = Vec::with_capacity(pairs as usize);
@@ -6852,7 +6910,7 @@ fn apply_ew_vec_loop(body: &mut Body, plan: &EwLoopPlan) {
         let mut loaded0: Vec<(Value, i32, Value)> = Vec::with_capacity(loads_needed.len());
         let mut loaded1: Vec<(Value, i32, Value)> = Vec::with_capacity(loads_needed.len());
         for &(base, off, align) in &loads_needed {
-            let ptr = get_base_ptr(body, base);
+            let ptr = lookup_vloop_ptr(base);
             let l0 = body.append_inst(
                 vloop,
                 InstData::Load {
@@ -6906,59 +6964,294 @@ fn apply_ew_vec_loop(body: &mut Body, plan: &EwLoopPlan) {
         );
     }
 
-    let v_off_next = body.append_inst(
-        vloop,
-        InstData::Binary {
-            op: BinaryOp::Iadd,
-            args: [v_off, step_b],
-        },
-        &[Type::Ptr],
-    );
-    let v_off_next = body.inst_results(v_off_next)[0];
-    let c_more = body.append_inst(
-        vloop,
-        InstData::Icmp {
-            cond: IntCC::Ult,
-            args: [v_off_next, end_off],
-        },
-        &[Type::I8],
-    );
-    let c_more = body.inst_results(c_more)[0];
-    let back = body.make_block_call(vloop, &[v_off_next]);
-    let to_vexit = body.make_block_call(vexit, &[]);
-    body.append_inst(
-        vloop,
-        InstData::Brif {
-            cond: c_more,
-            then_dest: back,
-            else_dest: to_vexit,
-        },
-        &[],
-    );
+    if use_ptr_inc {
+        for &(_, p) in &vloop_base_ptrs {
+            let pn = body.append_inst(
+                vloop,
+                InstData::Binary {
+                    op: BinaryOp::Iadd,
+                    args: [p, step_b],
+                },
+                &[Type::Ptr],
+            );
+            ptr_inc_nexts.push(body.inst_results(pn)[0]);
+        }
+        let c_more = body.append_inst(
+            vloop,
+            InstData::Icmp {
+                cond: IntCC::Ne,
+                args: [ptr_inc_nexts[0], ptr_inc_end],
+            },
+            &[Type::I8],
+        );
+        let c_more = body.inst_results(c_more)[0];
+        let back = body.make_block_call(vloop, &ptr_inc_nexts);
+        let to_vexit = body.make_block_call(vexit, &[]);
+        body.append_inst(
+            vloop,
+            InstData::Brif {
+                cond: c_more,
+                then_dest: back,
+                else_dest: to_vexit,
+            },
+            &[],
+        );
+    } else {
+        let v_off_next = body.append_inst(
+            vloop,
+            InstData::Binary {
+                op: BinaryOp::Iadd,
+                args: [v_off_param, step_b],
+            },
+            &[Type::Ptr],
+        );
+        let v_off_next = body.inst_results(v_off_next)[0];
+        let c_more = body.append_inst(
+            vloop,
+            InstData::Icmp {
+                cond: IntCC::Ult,
+                args: [v_off_next, end_off],
+            },
+            &[Type::I8],
+        );
+        let c_more = body.inst_results(c_more)[0];
+        let back = body.make_block_call(vloop, &[v_off_next]);
+        let to_vexit = body.make_block_call(vexit, &[]);
+        body.append_inst(
+            vloop,
+            InstData::Brif {
+                cond: c_more,
+                then_dest: back,
+                else_dest: to_vexit,
+            },
+            &[],
+        );
+    }
 
-    let c_tail = body.append_inst(
-        vexit,
-        InstData::Icmp {
-            cond: IntCC::Ult,
-            args: [vec_end, plan.limit],
-        },
-        &[Type::I8],
-    );
-    let c_tail = body.inst_results(c_tail)[0];
-    let to_scalar_tail = body.make_block_call(plan.header, &[vec_end]);
-    let to_done = body.make_block_call(exit_block, &exit_args);
-    body.append_inst(
-        vexit,
-        InstData::Brif {
-            cond: c_tail,
-            then_dest: to_scalar_tail,
-            else_dest: to_done,
-        },
-        &[],
-    );
+    let mut extra_blks: Vec<Block> = Vec::new();
+    let v_epi_step = u128::from(plan.lanes.count()) * 2;
+    if plan.unroll_factor >= 4
+        && plan.dst_offset.checked_add(16).is_some()
+        && loads_needed.iter().all(|&(_, off, _)| off.checked_add(16).is_some())
+    {
+        let vepi_loop = body.make_block();
+        let vepi_done = body.make_block();
+        let rem_tail = body.append_inst(
+            vexit,
+            InstData::Binary {
+                op: BinaryOp::Isub,
+                args: [plan.limit, vec_end],
+            },
+            &[plan.iv_ty],
+        );
+        let rem_tail = body.inst_results(rem_tail)[0];
+        let epi_step_k = body.append_inst(
+            vexit,
+            InstData::Iconst {
+                ty: plan.iv_ty,
+                imm: v_epi_step,
+            },
+            &[plan.iv_ty],
+        );
+        let epi_step_k = body.inst_results(epi_step_k)[0];
+        let c_has_epi = body.append_inst(
+            vexit,
+            InstData::Icmp {
+                cond: IntCC::Uge,
+                args: [rem_tail, epi_step_k],
+            },
+            &[Type::I8],
+        );
+        let c_has_epi = body.inst_results(c_has_epi)[0];
+        let epi_mask_k = body.append_inst(
+            vexit,
+            InstData::Iconst {
+                ty: plan.iv_ty,
+                imm: (!((v_epi_step) - 1)) & plan.iv_ty.mask(),
+            },
+            &[plan.iv_ty],
+        );
+        let epi_count = body.append_inst(
+            vexit,
+            InstData::Binary {
+                op: BinaryOp::Band,
+                args: [rem_tail, body.inst_results(epi_mask_k)[0]],
+            },
+            &[plan.iv_ty],
+        );
+        let epi_count = body.inst_results(epi_count)[0];
+        let epi_end_iv = body.append_inst(
+            vexit,
+            InstData::Binary {
+                op: BinaryOp::Iadd,
+                args: [vec_end, epi_count],
+            },
+            &[plan.iv_ty],
+        );
+        let epi_end_iv = body.inst_results(epi_end_iv)[0];
+        let epi_bytes = ew_val_to_ptr_bytes(body, vexit, epi_count, plan.iv_ty, shift);
+        let epi_end_off = body.append_inst(
+            vexit,
+            InstData::Binary {
+                op: BinaryOp::Iadd,
+                args: [end_off, epi_bytes],
+            },
+            &[Type::Ptr],
+        );
+        let epi_end_off = body.inst_results(epi_end_off)[0];
+        let to_epi_loop = body.make_block_call(vepi_loop, &[end_off]);
+        let to_epi_done_skip = body.make_block_call(vepi_done, &[vec_end]);
+        body.append_inst(
+            vexit,
+            InstData::Brif {
+                cond: c_has_epi,
+                then_dest: to_epi_loop,
+                else_dest: to_epi_done_skip,
+            },
+            &[],
+        );
+
+        let e_off = body.append_block_param(vepi_loop, Type::Ptr);
+        let mut e_ptrs: Vec<(Value, Value)> = Vec::with_capacity(unique_bases.len());
+        for &base in &unique_bases {
+            let p = body.append_inst(
+                vepi_loop,
+                InstData::Binary {
+                    op: BinaryOp::Iadd,
+                    args: [base, e_off],
+                },
+                &[Type::Ptr],
+            );
+            e_ptrs.push((base, body.inst_results(p)[0]));
+        }
+        let e_dst_ptr = e_ptrs.iter().find(|&&(b, _)| b == plan.dst_base).expect("e_dst").1;
+        let mut e_loaded0: Vec<(Value, i32, Value)> = Vec::with_capacity(loads_needed.len());
+        let mut e_loaded1: Vec<(Value, i32, Value)> = Vec::with_capacity(loads_needed.len());
+        for &(base, off, align) in &loads_needed {
+            let ptr = e_ptrs.iter().find(|&&(b, _)| b == base).expect("e_src").1;
+            let l0 = body.append_inst(
+                vepi_loop,
+                InstData::Load {
+                    ty: Type::V128,
+                    flags: MemFlags::aligned(align),
+                    offset: off,
+                    addr: ptr,
+                },
+                &[Type::V128],
+            );
+            e_loaded0.push((base, off, body.inst_results(l0)[0]));
+            let l1 = body.append_inst(
+                vepi_loop,
+                InstData::Load {
+                    ty: Type::V128,
+                    flags: MemFlags::aligned(align),
+                    offset: off + 16,
+                    addr: ptr,
+                },
+                &[Type::V128],
+            );
+            e_loaded1.push((base, off, body.inst_results(l1)[0]));
+        }
+        let eres0 = emit_ew_node(body, vepi_loop, plan.lanes, &e_loaded0, &splats, &consts, &plan.tree);
+        let eres1 = emit_ew_node(body, vepi_loop, plan.lanes, &e_loaded1, &splats, &consts, &plan.tree);
+        body.append_inst(
+            vepi_loop,
+            InstData::Store {
+                flags: MemFlags::aligned(plan.dst_align),
+                offset: plan.dst_offset,
+                args: [eres0, e_dst_ptr],
+            },
+            &[],
+        );
+        body.append_inst(
+            vepi_loop,
+            InstData::Store {
+                flags: MemFlags::aligned(plan.dst_align),
+                offset: plan.dst_offset + 16,
+                args: [eres1, e_dst_ptr],
+            },
+            &[],
+        );
+        let k32 = body.append_inst(vepi_loop, InstData::Iconst { ty: Type::Ptr, imm: 32 }, &[Type::Ptr]);
+        let e_off_next = body.append_inst(
+            vepi_loop,
+            InstData::Binary {
+                op: BinaryOp::Iadd,
+                args: [e_off, body.inst_results(k32)[0]],
+            },
+            &[Type::Ptr],
+        );
+        let e_off_next = body.inst_results(e_off_next)[0];
+        let c_emore = body.append_inst(
+            vepi_loop,
+            InstData::Icmp {
+                cond: IntCC::Ult,
+                args: [e_off_next, epi_end_off],
+            },
+            &[Type::I8],
+        );
+        let e_back = body.make_block_call(vepi_loop, &[e_off_next]);
+        let e_to_done = body.make_block_call(vepi_done, &[epi_end_iv]);
+        body.append_inst(
+            vepi_loop,
+            InstData::Brif {
+                cond: body.inst_results(c_emore)[0],
+                then_dest: e_back,
+                else_dest: e_to_done,
+            },
+            &[],
+        );
+
+        let done_iv = body.append_block_param(vepi_done, plan.iv_ty);
+        let c_tail = body.append_inst(
+            vepi_done,
+            InstData::Icmp {
+                cond: IntCC::Ult,
+                args: [done_iv, plan.limit],
+            },
+            &[Type::I8],
+        );
+        let c_tail = body.inst_results(c_tail)[0];
+        let to_scalar_tail = body.make_block_call(plan.header, &[done_iv]);
+        let to_done = body.make_block_call(exit_block, &exit_args);
+        body.append_inst(
+            vepi_done,
+            InstData::Brif {
+                cond: c_tail,
+                then_dest: to_scalar_tail,
+                else_dest: to_done,
+            },
+            &[],
+        );
+        extra_blks.push(vepi_loop);
+        extra_blks.push(vepi_done);
+    } else {
+        let c_tail = body.append_inst(
+            vexit,
+            InstData::Icmp {
+                cond: IntCC::Ult,
+                args: [vec_end, plan.limit],
+            },
+            &[Type::I8],
+        );
+        let c_tail = body.inst_results(c_tail)[0];
+        let to_scalar_tail = body.make_block_call(plan.header, &[vec_end]);
+        let to_done = body.make_block_call(exit_block, &exit_args);
+        body.append_inst(
+            vexit,
+            InstData::Brif {
+                cond: c_tail,
+                then_dest: to_scalar_tail,
+                else_dest: to_done,
+            },
+            &[],
+        );
+    }
 
     let at = body.layout.iter().position(|&b| b == plan.header).expect("header in layout");
-    body.layout.splice(at..at, [guard, check_v, vpre, vloop, vexit]);
+    let mut spliced = vec![guard, check_v, vpre, vloop, vexit];
+    spliced.extend(extra_blks);
+    body.layout.splice(at..at, spliced);
     body.block_calls[plan.entry_call.index()].block = guard;
 }
 
@@ -7292,47 +7585,96 @@ fn vectorize_elementwise_loops(body: &mut Body, noalias: &[Option<u32>]) -> bool
     true
 }
 
-type PtrBaseKey = (u32, u32);
+type PtrTerm = (u32, u8);
+type PtrBaseKey = (PtrTerm, PtrTerm);
+
+fn unwrap_ptr_bitcast(body: &Body, mut v: Value) -> Value {
+    for _ in 0..4 {
+        v = body.resolve(v);
+        if let Some(InstData::Cast {
+            op: nanorust_ir::CastOp::Bitcast,
+            arg,
+            ..
+        }) = def_data(body, v)
+            && matches!(body.value_type(arg), Type::I64 | Type::Ptr)
+        {
+            v = arg;
+            continue;
+        }
+        break;
+    }
+    body.resolve(v)
+}
 
 fn peel_ptr_key_and_off(body: &Body, addr: Value, offset: i32) -> (PtrBaseKey, i64) {
-    let mut terms: [u32; 4] = [u32::MAX; 4];
+    let mut terms: [PtrTerm; 4] = [(u32::MAX, 0); 4];
     let mut n = 0usize;
     let mut total_off = i64::from(offset);
-    let mut stack: [Value; 8] = [Value(0); 8];
+    let mut stack: [(Value, i64); 8] = [(Value(0), 1); 8];
     let mut sp = 1usize;
-    stack[0] = body.resolve(addr);
+    stack[0] = (body.resolve(addr), 1);
     let mut steps = 0usize;
-    while sp > 0 && steps < 16 {
+    let fallback = (((body.resolve(addr).0, 1), (u32::MAX, 0)), i64::from(offset));
+    while sp > 0 && steps < 24 {
         steps += 1;
         sp -= 1;
-        let cur = body.resolve(stack[sp]);
+        let (raw_cur, scale) = stack[sp];
+        let cur = unwrap_ptr_bitcast(body, raw_cur);
         if let Some(k) = iconst_of(body, cur) {
-            total_off = total_off.wrapping_add(Type::Ptr.sign_extend(k) as i64);
+            total_off = total_off.wrapping_add((Type::Ptr.sign_extend(k) as i64).wrapping_mul(scale));
             continue;
         }
-        if let Some(InstData::Binary {
-            op: nanorust_ir::BinaryOp::Iadd,
-            args: [a, b],
-        }) = def_data(body, cur)
-            && sp + 2 <= stack.len()
-        {
-            stack[sp] = a;
-            stack[sp + 1] = b;
-            sp += 2;
-            continue;
+        if let Some(InstData::Binary { op, args: [a, b] }) = def_data(body, cur) {
+            match op {
+                nanorust_ir::BinaryOp::Iadd if sp + 2 <= stack.len() => {
+                    stack[sp] = (a, scale);
+                    stack[sp + 1] = (b, scale);
+                    sp += 2;
+                    continue;
+                }
+                nanorust_ir::BinaryOp::Isub if iconst_of(body, b).is_some() && sp < stack.len() => {
+                    let k = Type::Ptr.sign_extend(iconst_of(body, b).unwrap()) as i64;
+                    total_off = total_off.wrapping_sub(k.wrapping_mul(scale));
+                    stack[sp] = (a, scale);
+                    sp += 1;
+                    continue;
+                }
+                nanorust_ir::BinaryOp::Ishl if scale == 1 => {
+                    if let Some(sh) = iconst_of(body, b)
+                        && (1..=4).contains(&sh)
+                        && sp < stack.len()
+                    {
+                        stack[sp] = (a, 1i64 << sh);
+                        sp += 1;
+                        continue;
+                    }
+                }
+                nanorust_ir::BinaryOp::Imul if scale == 1 => {
+                    let sc = iconst_of(body, b).map(|c| (a, c)).or_else(|| iconst_of(body, a).map(|c| (b, c)));
+                    if let Some((x, c)) = sc
+                        && matches!(c, 2 | 4 | 8 | 16)
+                        && sp < stack.len()
+                    {
+                        stack[sp] = (x, c as i64);
+                        sp += 1;
+                        continue;
+                    }
+                }
+                _ => {}
+            }
         }
-        if n < terms.len() {
-            terms[n] = cur.0;
+        if n < terms.len() && (1..=16).contains(&scale) {
+            terms[n] = (cur.0, scale as u8);
             n += 1;
         } else {
-            return ((body.resolve(addr).0, u32::MAX), i64::from(offset));
+            return fallback;
         }
     }
     if n == 0 || n > 2 {
-        return ((body.resolve(addr).0, u32::MAX), i64::from(offset));
+        return fallback;
     }
     if n == 1 {
-        ((terms[0], u32::MAX), total_off)
+        ((terms[0], (u32::MAX, 0)), total_off)
     } else if terms[0] <= terms[1] {
         ((terms[0], terms[1]), total_off)
     } else {
@@ -7351,6 +7693,7 @@ struct MultiAccLane {
     key_off_b: i64,
     align_a: u32,
     align_b: u32,
+    is_fma: bool,
 }
 
 struct MultiAccGroup {
@@ -7360,48 +7703,73 @@ struct MultiAccGroup {
     off_b: i32,
     align_a: u32,
     align_b: u32,
+    is_fma: bool,
     param_idxs: [usize; 4],
     next_vals: [Value; 4],
 }
 
+fn is_inline_fmaf_call(module: Option<&nanorust_ir::Module>, data: InstData) -> bool {
+    let Some(module) = module else {
+        return false;
+    };
+    let InstData::Call {
+        callee: nanorust_ir::Callee::Direct(fid),
+        ..
+    } = data
+    else {
+        return false;
+    };
+    let f = module.func(fid);
+    f.body.is_none() && f.name == "fmaf" && f.sig.params.len() == 3 && f.sig.returns.len() == 1
+}
+
 #[allow(clippy::type_complexity)]
 fn match_f32_fma_like(
+    module: Option<&nanorust_ir::Module>,
+    allow_vec_fma: bool,
     body: &Body,
     defined_in: &[u32],
     latch: Block,
     acc: Value,
     next: Value,
-) -> Option<(PtrBaseKey, Value, i32, i64, u32, PtrBaseKey, Value, i32, i64, u32)> {
+) -> Option<(PtrBaseKey, Value, i32, i64, u32, PtrBaseKey, Value, i32, i64, u32, bool)> {
     let next = body.resolve(next);
     if defined_in.get(next.index()).copied() != Some(latch.0) {
         return None;
     }
-    let InstData::Binary {
-        op: nanorust_ir::BinaryOp::Fadd,
-        args: [a0, a1],
-    } = def_data(body, next)?
-    else {
-        return None;
+    let (m0, m1, is_fma) = match def_data(body, next)? {
+        InstData::Binary {
+            op: nanorust_ir::BinaryOp::Fadd,
+            args: [a0, a1],
+        } => {
+            let prod = if body.resolve(a0) == acc {
+                body.resolve(a1)
+            } else if body.resolve(a1) == acc {
+                body.resolve(a0)
+            } else {
+                return None;
+            };
+            if defined_in.get(prod.index()).copied() != Some(latch.0) {
+                return None;
+            }
+            let InstData::Binary {
+                op: nanorust_ir::BinaryOp::Fmul,
+                args: [x, y],
+            } = def_data(body, prod)?
+            else {
+                return None;
+            };
+            (body.resolve(x), body.resolve(y), false)
+        }
+        data @ InstData::Call { args, .. } if allow_vec_fma && is_inline_fmaf_call(module, data) => {
+            let list = body.list(args);
+            if list.len() != 3 || body.resolve(list[2]) != acc {
+                return None;
+            }
+            (body.resolve(list[0]), body.resolve(list[1]), true)
+        }
+        _ => return None,
     };
-    let prod = if body.resolve(a0) == acc {
-        body.resolve(a1)
-    } else if body.resolve(a1) == acc {
-        body.resolve(a0)
-    } else {
-        return None;
-    };
-    if defined_in.get(prod.index()).copied() != Some(latch.0) {
-        return None;
-    }
-    let InstData::Binary {
-        op: nanorust_ir::BinaryOp::Fmul,
-        args: [m0, m1],
-    } = def_data(body, prod)?
-    else {
-        return None;
-    };
-    let m0 = body.resolve(m0);
-    let m1 = body.resolve(m1);
     if defined_in.get(m0.index()).copied() != Some(latch.0) || defined_in.get(m1.index()).copied() != Some(latch.0) {
         return None;
     }
@@ -7430,13 +7798,14 @@ fn match_f32_fma_like(
     let (ka, koa) = peel_ptr_key_and_off(body, pa, oa);
     let (kb, kob) = peel_ptr_key_and_off(body, pb, ob);
     if ka <= kb {
-        Some((ka, pa, oa, koa, fa.align().min(4), kb, pb, ob, kob, fb.align().min(4)))
+        Some((ka, pa, oa, koa, fa.align().min(4), kb, pb, ob, kob, fb.align().min(4), is_fma))
     } else {
-        Some((kb, pb, ob, kob, fb.align().min(4), ka, pa, oa, koa, fa.align().min(4)))
+        Some((kb, pb, ob, kob, fb.align().min(4), ka, pa, oa, koa, fa.align().min(4), is_fma))
     }
 }
 
-fn vectorize_multi_acc_loops(body: &mut Body) -> bool {
+fn vectorize_multi_acc_loops(module: Option<&nanorust_ir::Module>, target_features: u64, body: &mut Body) -> bool {
+    let allow_vec_fma = (target_features & (nanorust_ir::features::FMA | nanorust_ir::features::NEON)) != 0;
     let cfg = crate::cfg::borrow_cfg(body);
     let mut defined_in: Vec<u32> = vec![u32::MAX; body.values.len()];
     for &block in &body.layout {
@@ -7546,6 +7915,7 @@ fn vectorize_multi_acc_loops(body: &mut Body) -> bool {
                     | InstData::Select { .. }
                     | InstData::Overflow { .. } => true,
                     InstData::Load { flags, .. } => !flags.volatile,
+                    data @ InstData::Call { .. } => allow_vec_fma && is_inline_fmaf_call(module, data),
                     _ => false,
                 })
         };
@@ -7558,7 +7928,9 @@ fn vectorize_multi_acc_loops(body: &mut Body) -> bool {
             if body.value_type(p) != Type::F32 {
                 continue;
             }
-            if let Some((ka, pa, oa, koa, aa, kb, pb, ob, kob, ab)) = match_f32_fma_like(body, &defined_in, latch, p, nv) {
+            if let Some((ka, pa, oa, koa, aa, kb, pb, ob, kob, ab, is_fma)) =
+                match_f32_fma_like(module, allow_vec_fma, body, &defined_in, latch, p, nv)
+            {
                 by_pair.entry((ka, kb)).or_default().push(MultiAccLane {
                     param_idx: pi,
                     next_val: body.resolve(nv),
@@ -7570,6 +7942,7 @@ fn vectorize_multi_acc_loops(body: &mut Body) -> bool {
                     key_off_b: kob,
                     align_a: aa,
                     align_b: ab,
+                    is_fma,
                 });
             }
         }
@@ -7617,10 +7990,12 @@ fn vectorize_multi_acc_loops(body: &mut Body) -> bool {
         for (_, mut lanes) in by_pair {
             lanes.sort_by_key(|l| (l.key_off_a, l.param_idx));
             let mut idx = 0usize;
+            let mut anchor: Option<(Value, i32, i64, Value, i32, i64)> = None;
             while idx + 4 <= lanes.len() {
                 let l0 = &lanes[idx];
                 let ok_contig = (1..4).all(|m| {
-                    lanes[idx + m].key_off_a == l0.key_off_a.wrapping_add((m as i64) * 4)
+                    lanes[idx + m].is_fma == l0.is_fma
+                        && lanes[idx + m].key_off_a == l0.key_off_a.wrapping_add((m as i64) * 4)
                         && lanes[idx + m].key_off_b == l0.key_off_b.wrapping_add((m as i64) * 4)
                 });
                 if !ok_contig {
@@ -7639,13 +8014,25 @@ fn vectorize_multi_acc_loops(body: &mut Body) -> bool {
                     idx += 1;
                     continue;
                 }
+                let (addr_a, off_a, addr_b, off_b) = if let Some((aa, oa, koa, ab, ob, kob)) = anchor
+                    && let Ok(da) = i32::try_from(l0.key_off_a.wrapping_sub(koa))
+                    && let Ok(db) = i32::try_from(l0.key_off_b.wrapping_sub(kob))
+                    && let Some(noa) = oa.checked_add(da)
+                    && let Some(nob) = ob.checked_add(db)
+                {
+                    (aa, noa, ab, nob)
+                } else {
+                    anchor = Some((l0.raw_addr_a, l0.raw_off_a, l0.key_off_a, l0.raw_addr_b, l0.raw_off_b, l0.key_off_b));
+                    (l0.raw_addr_a, l0.raw_off_a, l0.raw_addr_b, l0.raw_off_b)
+                };
                 groups.push(MultiAccGroup {
-                    addr_a: l0.raw_addr_a,
-                    addr_b: l0.raw_addr_b,
-                    off_a: l0.raw_off_a,
-                    off_b: l0.raw_off_b,
+                    addr_a,
+                    addr_b,
+                    off_a,
+                    off_b,
                     align_a: lanes[idx..idx + 4].iter().map(|l| l.align_a).min().unwrap_or(1),
                     align_b: lanes[idx..idx + 4].iter().map(|l| l.align_b).min().unwrap_or(1),
+                    is_fma: l0.is_fma,
                     param_idxs: [
                         lanes[idx].param_idx,
                         lanes[idx + 1].param_idx,
@@ -7770,31 +8157,51 @@ fn vectorize_multi_acc_loops(body: &mut Body) -> bool {
             );
             vb_list.push(body.inst_results(lb)[0]);
         }
-        let mut vp_list: Vec<Value> = Vec::with_capacity(plan.groups.len());
-        for gi in 0..plan.groups.len() {
-            let mul = body.append_inst(
-                plan.latch,
-                InstData::Vector {
-                    op: VectorOp::Mul,
-                    lanes: Lanes::F32x4,
-                    args: [va_list[gi], vb_list[gi]],
-                },
-                &[Type::V128],
-            );
-            vp_list.push(body.inst_results(mul)[0]);
-        }
         let mut v_nexts: Vec<Value> = Vec::with_capacity(plan.groups.len());
-        for gi in 0..plan.groups.len() {
-            let add = body.append_inst(
-                plan.latch,
-                InstData::Vector {
-                    op: VectorOp::Add,
-                    lanes: Lanes::F32x4,
-                    args: [v_params[gi], vp_list[gi]],
-                },
-                &[Type::V128],
-            );
-            v_nexts.push(body.inst_results(add)[0]);
+        let any_non_fma = plan.groups.iter().any(|g| !g.is_fma);
+        let mut vp_list: Vec<Value> = Vec::with_capacity(plan.groups.len());
+        if any_non_fma {
+            for (gi, g) in plan.groups.iter().enumerate() {
+                if !g.is_fma {
+                    let mul = body.append_inst(
+                        plan.latch,
+                        InstData::Vector {
+                            op: VectorOp::Mul,
+                            lanes: Lanes::F32x4,
+                            args: [va_list[gi], vb_list[gi]],
+                        },
+                        &[Type::V128],
+                    );
+                    vp_list.push(body.inst_results(mul)[0]);
+                } else {
+                    vp_list.push(Value(0));
+                }
+            }
+        }
+        for (gi, g) in plan.groups.iter().enumerate() {
+            if g.is_fma {
+                let args = body.make_list(&[va_list[gi], vb_list[gi], v_params[gi]]);
+                let fma = body.append_inst(
+                    plan.latch,
+                    InstData::Arm {
+                        op: nanorust_ir::ArmOp::Fmla32,
+                        args,
+                    },
+                    &[Type::V128],
+                );
+                v_nexts.push(body.inst_results(fma)[0]);
+            } else {
+                let add = body.append_inst(
+                    plan.latch,
+                    InstData::Vector {
+                        op: VectorOp::Add,
+                        lanes: Lanes::F32x4,
+                        args: [v_params[gi], vp_list[gi]],
+                    },
+                    &[Type::V128],
+                );
+                v_nexts.push(body.inst_results(add)[0]);
+            }
         }
         body.blocks[plan.latch.index()].insts.push(latch_term);
 
@@ -7890,6 +8297,1861 @@ fn vectorize_multi_acc_loops(body: &mut Body) -> bool {
                 body.values[old_params[i].index()].def = nanorust_ir::ValueDef::Unused;
             }
         }
+    }
+    crate::dce::run(body);
+
+    true
+}
+
+fn eval_byte_pred_dag(body: &Body, defined_in: &[u32], blk: Block, byte_val: Value, root: Value) -> Option<[bool; 256]> {
+    let mut order: Vec<Inst> = Vec::new();
+    let mut visited: Vec<Inst> = Vec::new();
+    let mut stack: Vec<(Value, bool)> = vec![(body.resolve(root), false)];
+    while let Some((v, post)) = stack.pop() {
+        let v = body.resolve(v);
+        if v == byte_val || defined_in.get(v.index()).copied() != Some(blk.0) {
+            if v != byte_val && iconst_of(body, v).is_none() {
+                return None;
+            }
+            continue;
+        }
+        let nanorust_ir::ValueDef::Result(inst, 0) = body.values[v.index()].def else {
+            return None;
+        };
+        if post {
+            if !order.contains(&inst) {
+                order.push(inst);
+            }
+            continue;
+        }
+        if visited.contains(&inst) {
+            continue;
+        }
+        if visited.len() >= 32 {
+            return None;
+        }
+        visited.push(inst);
+        stack.push((v, true));
+        match body.insts[inst.index()] {
+            InstData::Iconst { .. } => {}
+            InstData::Binary { op, args } => {
+                if !matches!(
+                    op,
+                    BinaryOp::Iadd
+                        | BinaryOp::Isub
+                        | BinaryOp::Band
+                        | BinaryOp::Bor
+                        | BinaryOp::Bxor
+                        | BinaryOp::Ishl
+                        | BinaryOp::Ushr
+                        | BinaryOp::Sshr
+                ) {
+                    return None;
+                }
+                stack.push((args[0], false));
+                stack.push((args[1], false));
+            }
+            InstData::Unary {
+                op: nanorust_ir::UnaryOp::Bnot,
+                arg,
+            } => {
+                stack.push((arg, false));
+            }
+            InstData::Cast {
+                op: nanorust_ir::CastOp::Zext | nanorust_ir::CastOp::Sext | nanorust_ir::CastOp::Trunc,
+                arg,
+                ..
+            } => {
+                stack.push((arg, false));
+            }
+            InstData::Icmp { args, .. } => {
+                stack.push((args[0], false));
+                stack.push((args[1], false));
+            }
+            InstData::Select { args } => {
+                stack.push((args[0], false));
+                stack.push((args[1], false));
+                stack.push((args[2], false));
+            }
+            _ => return None,
+        }
+    }
+    if order.is_empty() {
+        return None;
+    }
+    let mut vals: Vec<(Value, u128)> = Vec::with_capacity(order.len() + 1);
+    let mut table = [false; 256];
+    let root_r = body.resolve(root);
+    for b in 0..=255u8 {
+        vals.clear();
+        vals.push((byte_val, u128::from(b)));
+        let lookup = |vals: &[(Value, u128)], v: Value| -> Option<u128> {
+            let rv = body.resolve(v);
+            if let Some(&(_, x)) = vals.iter().find(|&&(k, _)| k == rv) {
+                return Some(x);
+            }
+            iconst_of(body, rv)
+        };
+        for &inst in &order {
+            let res_v = body.inst_results(inst)[0];
+            let res_ty = body.value_type(res_v);
+            let mask = res_ty.mask();
+            let bits = res_ty.bits();
+            let out = match body.insts[inst.index()] {
+                InstData::Iconst { imm, .. } => imm & mask,
+                InstData::Binary { op, args } => {
+                    let a = lookup(&vals, args[0])? & mask;
+                    let c = lookup(&vals, args[1])? & mask;
+                    let sh = (c as u32) & (bits - 1);
+                    match op {
+                        BinaryOp::Iadd => a.wrapping_add(c) & mask,
+                        BinaryOp::Isub => a.wrapping_sub(c) & mask,
+                        BinaryOp::Band => (a & c) & mask,
+                        BinaryOp::Bor => (a | c) & mask,
+                        BinaryOp::Bxor => (a ^ c) & mask,
+                        BinaryOp::Ishl => (a << sh) & mask,
+                        BinaryOp::Ushr => (a >> sh) & mask,
+                        BinaryOp::Sshr => {
+                            let sa = res_ty.sign_extend(a);
+                            ((sa >> sh) as u128) & mask
+                        }
+                        _ => return None,
+                    }
+                }
+                InstData::Unary {
+                    op: nanorust_ir::UnaryOp::Bnot,
+                    arg,
+                } => (!lookup(&vals, arg)?) & mask,
+                InstData::Cast { op, to, arg } => {
+                    let src_ty = body.value_type(arg);
+                    let av = lookup(&vals, arg)? & src_ty.mask();
+                    match op {
+                        nanorust_ir::CastOp::Zext | nanorust_ir::CastOp::Trunc => av & to.mask(),
+                        nanorust_ir::CastOp::Sext => (src_ty.sign_extend(av) as u128) & to.mask(),
+                        _ => return None,
+                    }
+                }
+                InstData::Icmp { cond, args } => {
+                    let cmp_ty = body.value_type(args[0]);
+                    let cm = cmp_ty.mask();
+                    let a = lookup(&vals, args[0])? & cm;
+                    let c = lookup(&vals, args[1])? & cm;
+                    let sa = cmp_ty.sign_extend(a);
+                    let sc = cmp_ty.sign_extend(c);
+                    let hit = match cond {
+                        nanorust_ir::IntCC::Eq => a == c,
+                        nanorust_ir::IntCC::Ne => a != c,
+                        nanorust_ir::IntCC::Ult => a < c,
+                        nanorust_ir::IntCC::Ule => a <= c,
+                        nanorust_ir::IntCC::Ugt => a > c,
+                        nanorust_ir::IntCC::Uge => a >= c,
+                        nanorust_ir::IntCC::Slt => sa < sc,
+                        nanorust_ir::IntCC::Sle => sa <= sc,
+                        nanorust_ir::IntCC::Sgt => sa > sc,
+                        nanorust_ir::IntCC::Sge => sa >= sc,
+                    };
+                    u128::from(hit)
+                }
+                InstData::Select { args } => {
+                    let cond = lookup(&vals, args[0])? & 1;
+                    if cond != 0 {
+                        lookup(&vals, args[1])? & mask
+                    } else {
+                        lookup(&vals, args[2])? & mask
+                    }
+                }
+                _ => return None,
+            };
+            vals.push((res_v, out));
+        }
+        let final_v = lookup(&vals, root_r)?;
+        if final_v > 1 {
+            return None;
+        }
+        table[usize::from(b)] = final_v == 1;
+    }
+    Some(table)
+}
+
+enum ByteSetStrategy {
+    EqBytes(Vec<u8>),
+    NibbleLut { lo_lut: [u8; 16], hi_lut: [u8; 16] },
+}
+
+fn build_byte_set_strategy(set: &[bool; 256], allow_pshufb: bool) -> Option<ByteSetStrategy> {
+    let mut bytes: Vec<u8> = Vec::new();
+    for (i, &hit) in set.iter().enumerate() {
+        if hit {
+            bytes.push(i as u8);
+        }
+    }
+    if bytes.is_empty() || bytes.len() == 256 {
+        return None;
+    }
+    if bytes.len() <= 4 {
+        return Some(ByteSetStrategy::EqBytes(bytes));
+    }
+    if !allow_pshufb {
+        return None;
+    }
+    let mut row_masks = [0u16; 16];
+    for &b in &bytes {
+        let hi = usize::from(b >> 4);
+        let lo = usize::from(b & 0x0f);
+        row_masks[hi] |= 1u16 << lo;
+    }
+    let mut classes: Vec<u16> = Vec::new();
+    for &rm in &row_masks {
+        if rm != 0 && !classes.contains(&rm) {
+            classes.push(rm);
+        }
+    }
+    if classes.is_empty() || classes.len() > 8 {
+        return None;
+    }
+    let mut lo_lut = [0u8; 16];
+    let mut hi_lut = [0u8; 16];
+    for (hi, &rm) in row_masks.iter().enumerate() {
+        if rm != 0 {
+            let c = classes.iter().position(|&x| x == rm).expect("class exists");
+            hi_lut[hi] = 1u8 << (c as u8);
+        }
+    }
+    for (c, &rm) in classes.iter().enumerate() {
+        for (lo, slot) in lo_lut.iter_mut().enumerate() {
+            if (rm >> lo) & 1 != 0 {
+                *slot |= 1u8 << (c as u8);
+            }
+        }
+    }
+    Some(ByteSetStrategy::NibbleLut { lo_lut, hi_lut })
+}
+
+struct ByteClassCountPlan {
+    header: Block,
+    entry_call: nanorust_ir::BlockCall,
+    iv_pos: usize,
+    acc_pos: usize,
+    iv_ty: Type,
+    acc_ty: Type,
+    limit: Value,
+    base_ptr: Option<Value>,
+    load_offset: i32,
+    strategy: ByteSetStrategy,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_byte_class_chunk32(
+    body: &mut Body,
+    blk: Block,
+    ptr: Value,
+    off: i32,
+    strategy: &ByteSetStrategy,
+    consts: &[Value],
+    acc: Value,
+    acc_ty: Type,
+) -> Value {
+    let l0 = body.append_inst(
+        blk,
+        InstData::Load {
+            ty: Type::V128,
+            flags: MemFlags::aligned(1),
+            offset: off,
+            addr: ptr,
+        },
+        &[Type::V128],
+    );
+    let v0 = body.inst_results(l0)[0];
+    let l1 = body.append_inst(
+        blk,
+        InstData::Load {
+            ty: Type::V128,
+            flags: MemFlags::aligned(1),
+            offset: off + 16,
+            addr: ptr,
+        },
+        &[Type::V128],
+    );
+    let v1 = body.inst_results(l1)[0];
+    let (m0, m1, invert_mask) = match strategy {
+        ByteSetStrategy::EqBytes(_) => {
+            let mut c0 = Value(0);
+            let mut c1 = Value(0);
+            for (ci, &kv) in consts.iter().enumerate() {
+                let e0 = body.append_inst(
+                    blk,
+                    InstData::Vector {
+                        op: VectorOp::CmpEq,
+                        lanes: Lanes::I8x16,
+                        args: [v0, kv],
+                    },
+                    &[Type::V128],
+                );
+                let e1 = body.append_inst(
+                    blk,
+                    InstData::Vector {
+                        op: VectorOp::CmpEq,
+                        lanes: Lanes::I8x16,
+                        args: [v1, kv],
+                    },
+                    &[Type::V128],
+                );
+                let ev0 = body.inst_results(e0)[0];
+                let ev1 = body.inst_results(e1)[0];
+                if ci == 0 {
+                    c0 = ev0;
+                    c1 = ev1;
+                } else {
+                    let o0 = body.append_inst(
+                        blk,
+                        InstData::Vector {
+                            op: VectorOp::Or,
+                            lanes: Lanes::I8x16,
+                            args: [c0, ev0],
+                        },
+                        &[Type::V128],
+                    );
+                    let o1 = body.append_inst(
+                        blk,
+                        InstData::Vector {
+                            op: VectorOp::Or,
+                            lanes: Lanes::I8x16,
+                            args: [c1, ev1],
+                        },
+                        &[Type::V128],
+                    );
+                    c0 = body.inst_results(o0)[0];
+                    c1 = body.inst_results(o1)[0];
+                }
+            }
+            let mm0 = body.append_inst(
+                blk,
+                InstData::Movemask {
+                    lanes: Lanes::I8x16,
+                    arg: c0,
+                },
+                &[Type::I32],
+            );
+            let mm1 = body.append_inst(
+                blk,
+                InstData::Movemask {
+                    lanes: Lanes::I8x16,
+                    arg: c1,
+                },
+                &[Type::I32],
+            );
+            (body.inst_results(mm0)[0], body.inst_results(mm1)[0], false)
+        }
+        ByteSetStrategy::NibbleLut { .. } => {
+            let v_lo_lut = consts[0];
+            let v_hi_lut = consts[1];
+            let v_mask0f = consts[2];
+            let v_zero = consts[3];
+            let k4 = consts[4];
+            let lo0 = body.append_inst(
+                blk,
+                InstData::Vector {
+                    op: VectorOp::And,
+                    lanes: Lanes::I8x16,
+                    args: [v0, v_mask0f],
+                },
+                &[Type::V128],
+            );
+            let lo1 = body.append_inst(
+                blk,
+                InstData::Vector {
+                    op: VectorOp::And,
+                    lanes: Lanes::I8x16,
+                    args: [v1, v_mask0f],
+                },
+                &[Type::V128],
+            );
+            let sh0 = body.append_inst(
+                blk,
+                InstData::VectorShift {
+                    op: nanorust_ir::VectorShiftOp::ShrU,
+                    lanes: Lanes::I16x8,
+                    args: [v0, k4],
+                },
+                &[Type::V128],
+            );
+            let sh1 = body.append_inst(
+                blk,
+                InstData::VectorShift {
+                    op: nanorust_ir::VectorShiftOp::ShrU,
+                    lanes: Lanes::I16x8,
+                    args: [v1, k4],
+                },
+                &[Type::V128],
+            );
+            let hi0 = body.append_inst(
+                blk,
+                InstData::Vector {
+                    op: VectorOp::And,
+                    lanes: Lanes::I8x16,
+                    args: [body.inst_results(sh0)[0], v_mask0f],
+                },
+                &[Type::V128],
+            );
+            let hi1 = body.append_inst(
+                blk,
+                InstData::Vector {
+                    op: VectorOp::And,
+                    lanes: Lanes::I8x16,
+                    args: [body.inst_results(sh1)[0], v_mask0f],
+                },
+                &[Type::V128],
+            );
+            let lo0_v = body.inst_results(lo0)[0];
+            let lo1_v = body.inst_results(lo1)[0];
+            let hi0_v = body.inst_results(hi0)[0];
+            let hi1_v = body.inst_results(hi1)[0];
+            let ml0_args = body.make_list(&[v_lo_lut, lo0_v]);
+            let ml0 = body.append_inst(
+                blk,
+                InstData::X86 {
+                    op: nanorust_ir::X86Op::Pshufb,
+                    imm: 0,
+                    args: ml0_args,
+                },
+                &[Type::V128],
+            );
+            let ml1_args = body.make_list(&[v_lo_lut, lo1_v]);
+            let ml1 = body.append_inst(
+                blk,
+                InstData::X86 {
+                    op: nanorust_ir::X86Op::Pshufb,
+                    imm: 0,
+                    args: ml1_args,
+                },
+                &[Type::V128],
+            );
+            let mh0_args = body.make_list(&[v_hi_lut, hi0_v]);
+            let mh0 = body.append_inst(
+                blk,
+                InstData::X86 {
+                    op: nanorust_ir::X86Op::Pshufb,
+                    imm: 0,
+                    args: mh0_args,
+                },
+                &[Type::V128],
+            );
+            let mh1_args = body.make_list(&[v_hi_lut, hi1_v]);
+            let mh1 = body.append_inst(
+                blk,
+                InstData::X86 {
+                    op: nanorust_ir::X86Op::Pshufb,
+                    imm: 0,
+                    args: mh1_args,
+                },
+                &[Type::V128],
+            );
+            let and0 = body.append_inst(
+                blk,
+                InstData::Vector {
+                    op: VectorOp::And,
+                    lanes: Lanes::I8x16,
+                    args: [body.inst_results(ml0)[0], body.inst_results(mh0)[0]],
+                },
+                &[Type::V128],
+            );
+            let and1 = body.append_inst(
+                blk,
+                InstData::Vector {
+                    op: VectorOp::And,
+                    lanes: Lanes::I8x16,
+                    args: [body.inst_results(ml1)[0], body.inst_results(mh1)[0]],
+                },
+                &[Type::V128],
+            );
+            let eq0 = body.append_inst(
+                blk,
+                InstData::Vector {
+                    op: VectorOp::CmpEq,
+                    lanes: Lanes::I8x16,
+                    args: [body.inst_results(and0)[0], v_zero],
+                },
+                &[Type::V128],
+            );
+            let eq1 = body.append_inst(
+                blk,
+                InstData::Vector {
+                    op: VectorOp::CmpEq,
+                    lanes: Lanes::I8x16,
+                    args: [body.inst_results(and1)[0], v_zero],
+                },
+                &[Type::V128],
+            );
+            let mm0 = body.append_inst(
+                blk,
+                InstData::Movemask {
+                    lanes: Lanes::I8x16,
+                    arg: body.inst_results(eq0)[0],
+                },
+                &[Type::I32],
+            );
+            let mm1 = body.append_inst(
+                blk,
+                InstData::Movemask {
+                    lanes: Lanes::I8x16,
+                    arg: body.inst_results(eq1)[0],
+                },
+                &[Type::I32],
+            );
+            (body.inst_results(mm0)[0], body.inst_results(mm1)[0], true)
+        }
+    };
+    let k16 = body.append_inst(blk, InstData::Iconst { ty: Type::I32, imm: 16 }, &[Type::I32]);
+    let hi_sh = body.append_inst(
+        blk,
+        InstData::Binary {
+            op: BinaryOp::Ishl,
+            args: [m1, body.inst_results(k16)[0]],
+        },
+        &[Type::I32],
+    );
+    let mask32 = body.append_inst(
+        blk,
+        InstData::Binary {
+            op: BinaryOp::Bor,
+            args: [m0, body.inst_results(hi_sh)[0]],
+        },
+        &[Type::I32],
+    );
+    let mask32 = body.inst_results(mask32)[0];
+    let active_mask = if invert_mask {
+        let not_m = body.append_inst(
+            blk,
+            InstData::Unary {
+                op: nanorust_ir::UnaryOp::Bnot,
+                arg: mask32,
+            },
+            &[Type::I32],
+        );
+        body.inst_results(not_m)[0]
+    } else {
+        mask32
+    };
+    let pop = body.append_inst(
+        blk,
+        InstData::Unary {
+            op: nanorust_ir::UnaryOp::Popcnt,
+            arg: active_mask,
+        },
+        &[Type::I32],
+    );
+    let pop = body.inst_results(pop)[0];
+    let pop_ext = if acc_ty == Type::I32 {
+        pop
+    } else {
+        let z = body.append_inst(
+            blk,
+            InstData::Cast {
+                op: nanorust_ir::CastOp::Zext,
+                to: acc_ty,
+                arg: pop,
+            },
+            &[acc_ty],
+        );
+        body.inst_results(z)[0]
+    };
+    let next_acc = body.append_inst(
+        blk,
+        InstData::Binary {
+            op: BinaryOp::Iadd,
+            args: [acc, pop_ext],
+        },
+        &[acc_ty],
+    );
+    body.inst_results(next_acc)[0]
+}
+
+fn vectorize_byte_class_count_loops(body: &mut Body, target_features: u64) -> bool {
+    use nanorust_ir::IntCC;
+    let allow_pshufb = (target_features & (nanorust_ir::features::SSSE3 | nanorust_ir::features::NEON)) != 0;
+    let cfg = crate::cfg::borrow_cfg(body);
+    let mut defined_in: Vec<u32> = vec![u32::MAX; body.values.len()];
+    for &block in &body.layout {
+        for &param in &body.blocks[block.index()].params {
+            defined_in[param.index()] = block.0;
+        }
+        for &inst in &body.blocks[block.index()].insts {
+            for &v in body.inst_results(inst) {
+                defined_in[v.index()] = block.0;
+            }
+        }
+    }
+
+    let mut plans: Vec<ByteClassCountPlan> = Vec::new();
+    let mut touched = vec![false; body.blocks.len()];
+
+    for &header in &cfg.rpo {
+        if plans.len() >= VEC_LOOPS_MAX || touched[header.index()] {
+            continue;
+        }
+        if body.blocks[header.index()].catch || body.blocks[header.index()].cold {
+            continue;
+        }
+        let hdr_params = &body.blocks[header.index()].params;
+        if hdr_params.len() != 2 {
+            continue;
+        }
+        let preds = cfg.preds(header);
+        if preds.len() < 2 || preds.len() > 3 {
+            continue;
+        }
+        let mut pre_list: Vec<Block> = Vec::new();
+        let mut latch_list: Vec<Block> = Vec::new();
+        for &p in preds {
+            if cfg.dominates(header, p) {
+                latch_list.push(p);
+            } else {
+                pre_list.push(p);
+            }
+        }
+        if pre_list.len() != 1 || latch_list.is_empty() {
+            continue;
+        }
+        let pre = pre_list[0];
+        let Some(pre_term) = body.terminator(pre) else {
+            continue;
+        };
+        if matches!(body.insts[pre_term.index()], InstData::Invoke { .. }) {
+            continue;
+        }
+        let mut entry_call = None;
+        let mut entry_count = 0usize;
+        crate::cfg::for_each_successor(body, pre_term, |call| {
+            if body.block_call(call).block == header {
+                entry_call = Some(call);
+                entry_count += 1;
+            }
+        });
+        let (Some(entry_call), 1) = (entry_call, entry_count) else {
+            continue;
+        };
+        let Some(hdr_term) = body.terminator(header) else {
+            continue;
+        };
+        let InstData::Brif {
+            cond,
+            then_dest,
+            else_dest,
+        } = body.insts[hdr_term.index()]
+        else {
+            continue;
+        };
+        let Some(InstData::Icmp { cond: cc, args }) = def_data(body, cond) else {
+            continue;
+        };
+        let (enter_on_true, body_blk) = if latch_list.len() == 1 && latch_list[0] == header {
+            continue;
+        } else if cfg.dominates(header, body.block_call(then_dest).block)
+            && latch_list.iter().all(|&l| cfg.dominates(body.block_call(then_dest).block, l))
+            && body.block_call(else_dest).block != header
+        {
+            (true, body.block_call(then_dest).block)
+        } else if cfg.dominates(header, body.block_call(else_dest).block)
+            && latch_list.iter().all(|&l| cfg.dominates(body.block_call(else_dest).block, l))
+            && body.block_call(then_dest).block != header
+        {
+            (false, body.block_call(else_dest).block)
+        } else {
+            continue;
+        };
+        if body_blk == header || !body.blocks[body_blk.index()].params.is_empty() || cfg.preds(body_blk) != [header] {
+            continue;
+        }
+        let enter_cc = if enter_on_true { cc } else { invert_vec_cc(cc) };
+        let (iv_pos, limit) = match enter_cc {
+            IntCC::Ult => {
+                let a = body.resolve(args[0]);
+                let b = body.resolve(args[1]);
+                if let Some(pos) = hdr_params.iter().position(|&p| p == a) {
+                    (pos, b)
+                } else {
+                    continue;
+                }
+            }
+            IntCC::Ugt => {
+                let a = body.resolve(args[0]);
+                let b = body.resolve(args[1]);
+                if let Some(pos) = hdr_params.iter().position(|&p| p == b) {
+                    (pos, a)
+                } else {
+                    continue;
+                }
+            }
+            IntCC::Ne => {
+                let a = body.resolve(args[0]);
+                let b = body.resolve(args[1]);
+                if let Some(pos) = hdr_params.iter().position(|&p| p == a) {
+                    (pos, b)
+                } else if let Some(pos) = hdr_params.iter().position(|&p| p == b) {
+                    (pos, a)
+                } else {
+                    continue;
+                }
+            }
+            _ => continue,
+        };
+        let acc_pos = 1 - iv_pos;
+        let iv = hdr_params[iv_pos];
+        let acc = hdr_params[acc_pos];
+        let iv_ty = body.value_type(iv);
+        let acc_ty = body.value_type(acc);
+        if !matches!(iv_ty, Type::Ptr | Type::I64 | Type::I32) || !matches!(acc_ty, Type::I32 | Type::I64) {
+            continue;
+        }
+        let lim_blk = defined_in.get(limit.index()).copied().unwrap_or(u32::MAX);
+        if lim_blk == header.0 || lim_blk == body_blk.0 || latch_list.iter().any(|&l| lim_blk == l.0) {
+            continue;
+        }
+        if lim_blk != u32::MAX && !cfg.dominates(Block(lim_blk), header) {
+            continue;
+        }
+
+        let body_insts = &body.blocks[body_blk.index()].insts;
+        if body_insts.is_empty() || body_insts.len() > 48 {
+            continue;
+        }
+        let mut load_found: Option<(Value, Value, i32)> = None;
+        let mut side_effect = false;
+        for &inst in &body_insts[..body_insts.len() - 1] {
+            match body.insts[inst.index()] {
+                InstData::Load {
+                    ty: Type::I8,
+                    flags,
+                    offset,
+                    addr,
+                } if !flags.volatile => {
+                    if load_found.is_some() {
+                        side_effect = true;
+                        break;
+                    }
+                    load_found = Some((body.inst_results(inst)[0], body.resolve(addr), offset));
+                }
+                data if crate::util::is_pure(&data) => {}
+                _ => {
+                    side_effect = true;
+                    break;
+                }
+            }
+        }
+        if side_effect {
+            continue;
+        }
+        let Some((loaded_byte, load_addr, load_offset)) = load_found else {
+            continue;
+        };
+        if load_offset.checked_add(48).is_none() {
+            continue;
+        }
+        let base_ptr = if iv_ty == Type::Ptr {
+            if load_addr != iv {
+                continue;
+            }
+            None
+        } else {
+            match match_vec_addr(body, &cfg, &defined_in, header, body_blk, load_addr, iv, iv_ty, 1, 1) {
+                Some(VecAddr::Indexed { base, .. }) => Some(base),
+                _ => continue,
+            }
+        };
+
+        let is_iv_step1 = |v: Value| -> bool {
+            let v = body.resolve(v);
+            match def_data(body, v) {
+                Some(InstData::Binary {
+                    op: BinaryOp::Iadd,
+                    args: [a, b],
+                }) => {
+                    let a = body.resolve(a);
+                    let b = body.resolve(b);
+                    (a == iv && iconst_of(body, b) == Some(1)) || (b == iv && iconst_of(body, a) == Some(1))
+                }
+                _ => false,
+            }
+        };
+        let is_acc_step1 = |v: Value| -> bool {
+            let v = body.resolve(v);
+            match def_data(body, v) {
+                Some(InstData::Binary {
+                    op: BinaryOp::Iadd,
+                    args: [a, b],
+                }) => {
+                    let a = body.resolve(a);
+                    let b = body.resolve(b);
+                    (a == acc && iconst_of(body, b) == Some(1)) || (b == acc && iconst_of(body, a) == Some(1))
+                }
+                _ => false,
+            }
+        };
+
+        let body_term = body_insts[body_insts.len() - 1];
+        let byte_set: Option<[bool; 256]> = match body.insts[body_term.index()] {
+            InstData::Switch { arg, table } => {
+                let sw_arg = body.resolve(arg);
+                let sw_ok = sw_arg == loaded_byte
+                    || matches!(
+                        def_data(body, sw_arg),
+                        Some(InstData::Cast {
+                            op: nanorust_ir::CastOp::Zext,
+                            arg: inner,
+                            ..
+                        }) if body.resolve(inner) == loaded_byte
+                    );
+                if !sw_ok {
+                    None
+                } else {
+                    let jt = &body.jump_tables[table.index()];
+                    let resolve_arm = |call: nanorust_ir::BlockCall| -> Option<bool> {
+                        let bc = body.block_call(call);
+                        if bc.block == header {
+                            let cargs = body.list(bc.args);
+                            if cargs.len() == 2 && is_iv_step1(cargs[iv_pos]) {
+                                let av = body.resolve(cargs[acc_pos]);
+                                if av == acc {
+                                    return Some(false);
+                                }
+                                if is_acc_step1(av) {
+                                    return Some(true);
+                                }
+                            }
+                            return None;
+                        }
+                        if !body.list(bc.args).is_empty()
+                            || !body.blocks[bc.block.index()].params.is_empty()
+                            || cfg.preds(bc.block) != [body_blk]
+                        {
+                            return None;
+                        }
+                        let ainsts = &body.blocks[bc.block.index()].insts;
+                        if ainsts.is_empty() || ainsts.len() > 4 {
+                            return None;
+                        }
+                        if !ainsts[..ainsts.len() - 1]
+                            .iter()
+                            .all(|&i| crate::util::is_pure(&body.insts[i.index()]))
+                        {
+                            return None;
+                        }
+                        let InstData::Jump { dest } = body.insts[ainsts[ainsts.len() - 1].index()] else {
+                            return None;
+                        };
+                        let mc = body.block_call(dest);
+                        if mc.block != header {
+                            return None;
+                        }
+                        let margs = body.list(mc.args);
+                        if margs.len() != 2 || !is_iv_step1(margs[iv_pos]) {
+                            return None;
+                        }
+                        let av = body.resolve(margs[acc_pos]);
+                        if av == acc {
+                            Some(false)
+                        } else if is_acc_step1(av) {
+                            Some(true)
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(def_inc) = resolve_arm(jt.default) {
+                        let mut set = [def_inc; 256];
+                        let mut all_ok = true;
+                        for &(c, call) in &jt.cases {
+                            if c >= 256 {
+                                continue;
+                            }
+                            if let Some(arm_inc) = resolve_arm(call) {
+                                set[c as usize] = arm_inc;
+                            } else {
+                                all_ok = false;
+                                break;
+                            }
+                        }
+                        if all_ok { Some(set) } else { None }
+                    } else {
+                        None
+                    }
+                }
+            }
+            InstData::Jump { dest } if body.block_call(dest).block == header => {
+                let cargs = body.block_call_args(dest);
+                if cargs.len() == 2 && is_iv_step1(cargs[iv_pos]) {
+                    let av = body.resolve(cargs[acc_pos]);
+                    let hit_root = match def_data(body, av) {
+                        Some(InstData::Binary {
+                            op: BinaryOp::Iadd,
+                            args: [a, b],
+                        }) => {
+                            let a = body.resolve(a);
+                            let b = body.resolve(b);
+                            if a == acc {
+                                Some(b)
+                            } else if b == acc {
+                                Some(a)
+                            } else {
+                                None
+                            }
+                        }
+                        Some(InstData::Select { args: [c, t, f] }) => {
+                            if is_acc_step1(t) && body.resolve(f) == acc {
+                                Some(c)
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    };
+                    hit_root.and_then(|r| eval_byte_pred_dag(body, &defined_in, body_blk, loaded_byte, r))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        let Some(byte_set) = byte_set else {
+            continue;
+        };
+        let Some(strategy) = build_byte_set_strategy(&byte_set, allow_pshufb) else {
+            continue;
+        };
+
+        touched[header.index()] = true;
+        touched[body_blk.index()] = true;
+        for &l in &latch_list {
+            touched[l.index()] = true;
+        }
+        plans.push(ByteClassCountPlan {
+            header,
+            entry_call,
+            iv_pos,
+            acc_pos,
+            iv_ty,
+            acc_ty,
+            limit,
+            base_ptr,
+            load_offset,
+            strategy,
+        });
+    }
+
+    drop(cfg);
+    if plans.is_empty() {
+        return false;
+    }
+
+    for plan in &plans {
+        let init_args = body.block_call_args(plan.entry_call).to_vec();
+        let guard = body.make_block();
+        let vpre = body.make_block();
+        let vloop = body.make_block();
+        let vepi_chk = body.make_block();
+        let vepi = body.make_block();
+
+        let g0 = body.append_block_param(guard, body.value_type(init_args[0]));
+        let g1 = body.append_block_param(guard, body.value_type(init_args[1]));
+        let g_params = [g0, g1];
+        let g_iv = g_params[plan.iv_pos];
+        let g_acc = g_params[plan.acc_pos];
+
+        let c_lt = body.append_inst(
+            guard,
+            InstData::Icmp {
+                cond: IntCC::Ult,
+                args: [g_iv, plan.limit],
+            },
+            &[Type::I8],
+        );
+        let rem = body.append_inst(
+            guard,
+            InstData::Binary {
+                op: BinaryOp::Isub,
+                args: [plan.limit, g_iv],
+            },
+            &[plan.iv_ty],
+        );
+        let rem = body.inst_results(rem)[0];
+        let k64 = body.append_inst(guard, InstData::Iconst { ty: plan.iv_ty, imm: 64 }, &[plan.iv_ty]);
+        let c_ge64 = body.append_inst(
+            guard,
+            InstData::Icmp {
+                cond: IntCC::Uge,
+                args: [rem, body.inst_results(k64)[0]],
+            },
+            &[Type::I8],
+        );
+        let c_enter = body.append_inst(
+            guard,
+            InstData::Binary {
+                op: BinaryOp::Band,
+                args: [body.inst_results(c_lt)[0], body.inst_results(c_ge64)[0]],
+            },
+            &[Type::I8],
+        );
+        let to_vpre = body.make_block_call(vpre, &[]);
+        let to_scalar_init = body.make_block_call(plan.header, &g_params);
+        body.append_inst(
+            guard,
+            InstData::Brif {
+                cond: body.inst_results(c_enter)[0],
+                then_dest: to_vpre,
+                else_dest: to_scalar_init,
+            },
+            &[],
+        );
+
+        let mask64 = body.append_inst(
+            vpre,
+            InstData::Iconst {
+                ty: plan.iv_ty,
+                imm: (!63u128) & plan.iv_ty.mask(),
+            },
+            &[plan.iv_ty],
+        );
+        let rem64 = body.append_inst(
+            vpre,
+            InstData::Binary {
+                op: BinaryOp::Band,
+                args: [rem, body.inst_results(mask64)[0]],
+            },
+            &[plan.iv_ty],
+        );
+        let vec_end = body.append_inst(
+            vpre,
+            InstData::Binary {
+                op: BinaryOp::Iadd,
+                args: [g_iv, body.inst_results(rem64)[0]],
+            },
+            &[plan.iv_ty],
+        );
+        let vec_end = body.inst_results(vec_end)[0];
+        let mut consts: Vec<Value> = Vec::new();
+        match &plan.strategy {
+            ByteSetStrategy::EqBytes(bytes) => {
+                for &b in bytes {
+                    let c = body.append_inst(
+                        vpre,
+                        InstData::Iconst {
+                            ty: Type::V128,
+                            imm: splat_u8_imm(b),
+                        },
+                        &[Type::V128],
+                    );
+                    consts.push(body.inst_results(c)[0]);
+                }
+            }
+            ByteSetStrategy::NibbleLut { lo_lut, hi_lut } => {
+                let c_lo = body.append_inst(
+                    vpre,
+                    InstData::Iconst {
+                        ty: Type::V128,
+                        imm: u128::from_le_bytes(*lo_lut),
+                    },
+                    &[Type::V128],
+                );
+                let c_hi = body.append_inst(
+                    vpre,
+                    InstData::Iconst {
+                        ty: Type::V128,
+                        imm: u128::from_le_bytes(*hi_lut),
+                    },
+                    &[Type::V128],
+                );
+                let c_m0f = body.append_inst(
+                    vpre,
+                    InstData::Iconst {
+                        ty: Type::V128,
+                        imm: splat_u8_imm(0x0f),
+                    },
+                    &[Type::V128],
+                );
+                let c_zero = body.append_inst(vpre, InstData::Iconst { ty: Type::V128, imm: 0 }, &[Type::V128]);
+                let c_k4 = body.append_inst(vpre, InstData::Iconst { ty: Type::I32, imm: 4 }, &[Type::I32]);
+                consts.push(body.inst_results(c_lo)[0]);
+                consts.push(body.inst_results(c_hi)[0]);
+                consts.push(body.inst_results(c_m0f)[0]);
+                consts.push(body.inst_results(c_zero)[0]);
+                consts.push(body.inst_results(c_k4)[0]);
+            }
+        }
+        let step64 = body.append_inst(vpre, InstData::Iconst { ty: plan.iv_ty, imm: 64 }, &[plan.iv_ty]);
+        let step64 = body.inst_results(step64)[0];
+        let to_vloop = body.make_block_call(vloop, &[g_iv, g_acc]);
+        body.append_inst(vpre, InstData::Jump { dest: to_vloop }, &[]);
+
+        let vl_iv = body.append_block_param(vloop, plan.iv_ty);
+        let vl_acc = body.append_block_param(vloop, plan.acc_ty);
+        let vl_ptr = if let Some(base) = plan.base_ptr {
+            let off_p = ew_val_to_ptr_bytes(body, vloop, vl_iv, plan.iv_ty, 0);
+            let p = body.append_inst(
+                vloop,
+                InstData::Binary {
+                    op: BinaryOp::Iadd,
+                    args: [base, off_p],
+                },
+                &[Type::Ptr],
+            );
+            body.inst_results(p)[0]
+        } else {
+            vl_iv
+        };
+        let acc1 = emit_byte_class_chunk32(body, vloop, vl_ptr, plan.load_offset, &plan.strategy, &consts, vl_acc, plan.acc_ty);
+        let acc2 = emit_byte_class_chunk32(
+            body,
+            vloop,
+            vl_ptr,
+            plan.load_offset + 32,
+            &plan.strategy,
+            &consts,
+            acc1,
+            plan.acc_ty,
+        );
+        let vl_iv_next = body.append_inst(
+            vloop,
+            InstData::Binary {
+                op: BinaryOp::Iadd,
+                args: [vl_iv, step64],
+            },
+            &[plan.iv_ty],
+        );
+        let vl_iv_next = body.inst_results(vl_iv_next)[0];
+        let c_more = body.append_inst(
+            vloop,
+            InstData::Icmp {
+                cond: IntCC::Ult,
+                args: [vl_iv_next, vec_end],
+            },
+            &[Type::I8],
+        );
+        let back = body.make_block_call(vloop, &[vl_iv_next, acc2]);
+        let to_epi_chk = body.make_block_call(vepi_chk, &[vl_iv_next, acc2]);
+        body.append_inst(
+            vloop,
+            InstData::Brif {
+                cond: body.inst_results(c_more)[0],
+                then_dest: back,
+                else_dest: to_epi_chk,
+            },
+            &[],
+        );
+
+        let ec_iv = body.append_block_param(vepi_chk, plan.iv_ty);
+        let ec_acc = body.append_block_param(vepi_chk, plan.acc_ty);
+        let rem_e = body.append_inst(
+            vepi_chk,
+            InstData::Binary {
+                op: BinaryOp::Isub,
+                args: [plan.limit, ec_iv],
+            },
+            &[plan.iv_ty],
+        );
+        let k32 = body.append_inst(vepi_chk, InstData::Iconst { ty: plan.iv_ty, imm: 32 }, &[plan.iv_ty]);
+        let c_ge32 = body.append_inst(
+            vepi_chk,
+            InstData::Icmp {
+                cond: IntCC::Uge,
+                args: [body.inst_results(rem_e)[0], body.inst_results(k32)[0]],
+            },
+            &[Type::I8],
+        );
+        let to_vepi = body.make_block_call(vepi, &[ec_iv, ec_acc]);
+        let mut hdr_args_skip = [Value(0); 2];
+        hdr_args_skip[plan.iv_pos] = ec_iv;
+        hdr_args_skip[plan.acc_pos] = ec_acc;
+        let to_hdr_skip = body.make_block_call(plan.header, &hdr_args_skip);
+        body.append_inst(
+            vepi_chk,
+            InstData::Brif {
+                cond: body.inst_results(c_ge32)[0],
+                then_dest: to_vepi,
+                else_dest: to_hdr_skip,
+            },
+            &[],
+        );
+
+        let ep_iv = body.append_block_param(vepi, plan.iv_ty);
+        let ep_acc = body.append_block_param(vepi, plan.acc_ty);
+        let ep_ptr = if let Some(base) = plan.base_ptr {
+            let off_p = ew_val_to_ptr_bytes(body, vepi, ep_iv, plan.iv_ty, 0);
+            let p = body.append_inst(
+                vepi,
+                InstData::Binary {
+                    op: BinaryOp::Iadd,
+                    args: [base, off_p],
+                },
+                &[Type::Ptr],
+            );
+            body.inst_results(p)[0]
+        } else {
+            ep_iv
+        };
+        let ep_acc_next = emit_byte_class_chunk32(body, vepi, ep_ptr, plan.load_offset, &plan.strategy, &consts, ep_acc, plan.acc_ty);
+        let k32_2 = body.append_inst(vepi, InstData::Iconst { ty: plan.iv_ty, imm: 32 }, &[plan.iv_ty]);
+        let ep_iv_next = body.append_inst(
+            vepi,
+            InstData::Binary {
+                op: BinaryOp::Iadd,
+                args: [ep_iv, body.inst_results(k32_2)[0]],
+            },
+            &[plan.iv_ty],
+        );
+        let mut hdr_args_ep = [Value(0); 2];
+        hdr_args_ep[plan.iv_pos] = body.inst_results(ep_iv_next)[0];
+        hdr_args_ep[plan.acc_pos] = ep_acc_next;
+        let to_hdr_ep = body.make_block_call(plan.header, &hdr_args_ep);
+        body.append_inst(vepi, InstData::Jump { dest: to_hdr_ep }, &[]);
+
+        crate::util::set_call(body, plan.entry_call, guard, &init_args);
+        let at = body.layout.iter().position(|&b| b == plan.header).expect("header in layout");
+        body.layout.splice(at..at, [guard, vpre, vloop, vepi_chk, vepi]);
+    }
+
+    true
+}
+
+fn match_iv_plus_small(body: &Body, v: Value, iv: Value) -> Option<u64> {
+    let v = body.resolve(v);
+    if v == iv {
+        return Some(0);
+    }
+    if let Some(InstData::Binary {
+        op: BinaryOp::Iadd,
+        args: [a, b],
+    }) = def_data(body, v)
+    {
+        let a = body.resolve(a);
+        let b = body.resolve(b);
+        if a == iv
+            && let Some(k) = iconst_of(body, b)
+            && k < 16
+        {
+            return Some(k as u64);
+        }
+        if b == iv
+            && let Some(k) = iconst_of(body, a)
+            && k < 16
+        {
+            return Some(k as u64);
+        }
+    }
+    None
+}
+
+fn match_ptr_base_plus_scaled_iv(body: &Body, v: Value, iv: Value) -> Option<(Value, u32)> {
+    let v = unwrap_ptr_bitcast(body, v);
+    let Some(InstData::Binary {
+        op: BinaryOp::Iadd,
+        args: [a, b],
+    }) = def_data(body, v)
+    else {
+        return None;
+    };
+    for (base, off) in [(a, b), (b, a)] {
+        let base = body.resolve(base);
+        let off_u = unwrap_ptr_bitcast(body, off);
+        if off_u == iv {
+            return Some((base, 0));
+        }
+        if let Some(InstData::Binary { op, args: [x, y] }) = def_data(body, off_u) {
+            match op {
+                BinaryOp::Ishl => {
+                    if unwrap_ptr_bitcast(body, x) == iv
+                        && let Some(sh) = iconst_of(body, y)
+                        && (1..=5).contains(&sh)
+                    {
+                        return Some((base, sh as u32));
+                    }
+                }
+                BinaryOp::Imul => {
+                    let pair = iconst_of(body, y).map(|c| (x, c)).or_else(|| iconst_of(body, x).map(|c| (y, c)));
+                    if let Some((idx, c)) = pair
+                        && unwrap_ptr_bitcast(body, idx) == iv
+                        && matches!(c, 2 | 4 | 8 | 16 | 32)
+                    {
+                        return Some((base, c.trailing_zeros()));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+fn hoist_loop_guards(body: &mut Body) -> bool {
+    use nanorust_ir::IntCC;
+    let cfg = crate::cfg::borrow_cfg(body);
+    let mut defined_in: Vec<u32> = vec![u32::MAX; body.values.len()];
+    for &block in &body.layout {
+        for &param in &body.blocks[block.index()].params {
+            defined_in[param.index()] = block.0;
+        }
+        for &inst in &body.blocks[block.index()].insts {
+            for &v in body.inst_results(inst) {
+                defined_in[v.index()] = block.0;
+            }
+        }
+    }
+
+    enum GuardKind {
+        Bounds { step: u64, bounds: Vec<Value> },
+        NonWrapNull { base: Value, shift: u32 },
+    }
+
+    struct GuardHoistPlan {
+        header: Block,
+        entry_call: nanorust_ir::BlockCall,
+        chain: Vec<Block>,
+        latch_dest: nanorust_ir::BlockCall,
+        exit_call: nanorust_ir::BlockCall,
+        latch_cond: Value,
+        enter_on_true: bool,
+        iv_ty: Type,
+        limit: Value,
+        kind: GuardKind,
+    }
+
+    let mut plans: Vec<GuardHoistPlan> = Vec::new();
+    let mut touched = vec![false; body.blocks.len()];
+
+    for &header in &cfg.rpo {
+        if plans.len() >= 4 || touched[header.index()] {
+            continue;
+        }
+        if body.blocks[header.index()].catch || body.blocks[header.index()].cold || cfg.edges_in[header.index()] != 2 {
+            continue;
+        }
+        let hdr_params = &body.blocks[header.index()].params;
+        if hdr_params.is_empty() || hdr_params.len() > 16 {
+            continue;
+        }
+        let preds = cfg.preds(header);
+        if preds.len() != 2 {
+            continue;
+        }
+        let (pre, latch) = if cfg.dominates(header, preds[0]) && !cfg.dominates(header, preds[1]) {
+            (preds[1], preds[0])
+        } else if cfg.dominates(header, preds[1]) && !cfg.dominates(header, preds[0]) {
+            (preds[0], preds[1])
+        } else {
+            continue;
+        };
+        if pre == header || latch == header {
+            continue;
+        }
+        let Some(pre_term) = body.terminator(pre) else {
+            continue;
+        };
+        if matches!(body.insts[pre_term.index()], InstData::Invoke { .. }) {
+            continue;
+        }
+        let mut entry_call = None;
+        let mut entry_count = 0usize;
+        crate::cfg::for_each_successor(body, pre_term, |call| {
+            if body.block_call(call).block == header {
+                entry_call = Some(call);
+                entry_count += 1;
+            }
+        });
+        let (Some(entry_call), 1) = (entry_call, entry_count) else {
+            continue;
+        };
+
+        let mut chain: Vec<Block> = vec![header];
+        let mut cur = header;
+        let mut ok_chain = true;
+        let mut bounds_checks: Vec<(Value, Value)> = Vec::new();
+        let mut null_checks: Vec<(Value, Block)> = Vec::new();
+        while cur != latch {
+            if chain.len() >= 20 {
+                ok_chain = false;
+                break;
+            }
+            let Some(term) = body.terminator(cur) else {
+                ok_chain = false;
+                break;
+            };
+            let InstData::Brif {
+                cond,
+                then_dest,
+                else_dest,
+            } = body.insts[term.index()]
+            else {
+                ok_chain = false;
+                break;
+            };
+            let tb = body.block_call(then_dest).block;
+            let eb = body.block_call(else_dest).block;
+            let Some(InstData::Icmp { cond: cc, args }) = def_data(body, cond) else {
+                ok_chain = false;
+                break;
+            };
+            if body.blocks[eb.index()].cold
+                && body.block_call_args(then_dest).is_empty()
+                && !body.blocks[tb.index()].cold
+                && cfg.preds(tb) == [cur]
+                && body.blocks[tb.index()].params.is_empty()
+            {
+                match cc {
+                    IntCC::Ult => bounds_checks.push((body.resolve(args[0]), body.resolve(args[1]))),
+                    IntCC::Ugt => bounds_checks.push((body.resolve(args[1]), body.resolve(args[0]))),
+                    _ => {
+                        ok_chain = false;
+                        break;
+                    }
+                }
+                chain.push(tb);
+                cur = tb;
+            } else if body.blocks[tb.index()].cold
+                && body.block_call_args(else_dest).is_empty()
+                && !body.blocks[eb.index()].cold
+                && cfg.preds(eb) == [cur]
+                && body.blocks[eb.index()].params.is_empty()
+            {
+                match cc {
+                    IntCC::Uge => bounds_checks.push((body.resolve(args[0]), body.resolve(args[1]))),
+                    IntCC::Ule => bounds_checks.push((body.resolve(args[1]), body.resolve(args[0]))),
+                    _ => {
+                        ok_chain = false;
+                        break;
+                    }
+                }
+                chain.push(eb);
+                cur = eb;
+            } else if matches!(cc, IntCC::Eq | IntCC::Ne) && (iconst_of(body, args[0]) == Some(0) || iconst_of(body, args[1]) == Some(0)) {
+                let ptr_v = if iconst_of(body, args[0]) == Some(0) {
+                    body.resolve(args[1])
+                } else {
+                    body.resolve(args[0])
+                };
+                let (next_b, zero_b, next_call) = if cc == IntCC::Ne {
+                    (tb, eb, then_dest)
+                } else {
+                    (eb, tb, else_dest)
+                };
+                if !body.block_call_args(next_call).is_empty()
+                    || cfg.preds(next_b) != [cur]
+                    || !body.blocks[next_b.index()].params.is_empty()
+                    || cfg.dominates(header, zero_b) && chain.contains(&zero_b)
+                {
+                    ok_chain = false;
+                    break;
+                }
+                null_checks.push((ptr_v, zero_b));
+                chain.push(next_b);
+                cur = next_b;
+            } else {
+                ok_chain = false;
+                break;
+            }
+        }
+        if !ok_chain || chain.len() < 2 || (!bounds_checks.is_empty() && !null_checks.is_empty()) {
+            continue;
+        }
+        if bounds_checks.is_empty() && null_checks.len() != 1 {
+            continue;
+        }
+
+        let Some(latch_term) = body.terminator(latch) else {
+            continue;
+        };
+        let InstData::Brif {
+            cond: latch_cond,
+            then_dest,
+            else_dest,
+        } = body.insts[latch_term.index()]
+        else {
+            continue;
+        };
+        let (enter_on_true, latch_dest, exit_call) =
+            if body.block_call(then_dest).block == header && body.block_call(else_dest).block != header {
+                (true, then_dest, else_dest)
+            } else if body.block_call(else_dest).block == header && body.block_call(then_dest).block != header {
+                (false, else_dest, then_dest)
+            } else {
+                continue;
+            };
+        let exit_blk = body.block_call(exit_call).block;
+        if chain.contains(&exit_blk) {
+            continue;
+        }
+        if let Some(&(_, zero_b)) = null_checks.first()
+            && zero_b != exit_blk
+        {
+            continue;
+        }
+
+        let total_insts: usize = chain.iter().map(|&b| body.blocks[b.index()].insts.len()).sum();
+        if total_insts > 96 {
+            continue;
+        }
+        let mut all_safe = true;
+        for &b in &chain {
+            let insts = &body.blocks[b.index()].insts;
+            for &inst in &insts[..insts.len() - 1] {
+                match body.insts[inst.index()] {
+                    InstData::Load { flags, .. } | InstData::Store { flags, .. } => {
+                        if flags.volatile {
+                            all_safe = false;
+                            break;
+                        }
+                    }
+                    InstData::Call { .. } => {}
+                    data if crate::util::is_pure(&data) => {}
+                    _ => {
+                        all_safe = false;
+                        break;
+                    }
+                }
+            }
+            if !all_safe {
+                break;
+            }
+        }
+        if !all_safe {
+            continue;
+        }
+        let mut escapes = false;
+        'esc_chk: for &blk in &body.layout {
+            if chain.contains(&blk) {
+                continue;
+            }
+            for &inst in &body.blocks[blk.index()].insts {
+                for v in body.inst_args(inst) {
+                    let db = defined_in.get(body.resolve(v).index()).copied().unwrap_or(u32::MAX);
+                    if chain.iter().any(|&cb| cb.0 == db) {
+                        escapes = true;
+                        break 'esc_chk;
+                    }
+                }
+                crate::cfg::for_each_successor(body, inst, |call| {
+                    for &v in body.block_call_args(call) {
+                        let db = defined_in.get(body.resolve(v).index()).copied().unwrap_or(u32::MAX);
+                        if chain.iter().any(|&cb| cb.0 == db) {
+                            escapes = true;
+                        }
+                    }
+                });
+                if escapes {
+                    break 'esc_chk;
+                }
+            }
+        }
+        if escapes {
+            continue;
+        }
+
+        let Some(InstData::Icmp { cond: lcc, args: largs }) = def_data(body, latch_cond) else {
+            continue;
+        };
+        let enter_cc = if enter_on_true { lcc } else { invert_vec_cc(lcc) };
+        let entry_args = body.block_call_args(entry_call);
+        let latch_args = body.block_call_args(latch_dest);
+        if entry_args.len() != hdr_params.len() || latch_args.len() != hdr_params.len() {
+            continue;
+        }
+
+        let mut iv_info: Option<(Value, Type, Value, u64)> = None;
+        for pi in 0..hdr_params.len() {
+            let p = hdr_params[pi];
+            let p_ty = body.value_type(p);
+            if p_ty != Type::I64 {
+                continue;
+            }
+            if iconst_of(body, entry_args[pi]) != Some(0) {
+                continue;
+            }
+            let next_p = body.resolve(latch_args[pi]);
+            if match_iv_plus_small(body, next_p, p) == Some(1) {
+                let lim = match enter_cc {
+                    IntCC::Ult if body.resolve(largs[0]) == next_p => Some(body.resolve(largs[1])),
+                    IntCC::Ugt if body.resolve(largs[1]) == next_p => Some(body.resolve(largs[0])),
+                    _ => None,
+                };
+                if let Some(lim) = lim {
+                    iv_info = Some((p, p_ty, lim, 1));
+                    break;
+                }
+            }
+            if let Some(pj) = hdr_params.iter().position(|&q| q == next_p)
+                && let Some(k) = iconst_of(body, entry_args[pj])
+                && matches!(k, 4 | 8)
+            {
+                let next_q = body.resolve(latch_args[pj]);
+                if match_iv_plus_small(body, next_q, next_p) == Some(k as u64) {
+                    let lim = match enter_cc {
+                        IntCC::Ule if body.resolve(largs[0]) == next_q => Some(body.resolve(largs[1])),
+                        IntCC::Uge if body.resolve(largs[1]) == next_q => Some(body.resolve(largs[0])),
+                        _ => None,
+                    };
+                    if let Some(lim) = lim {
+                        iv_info = Some((p, p_ty, lim, k as u64));
+                        break;
+                    }
+                }
+            }
+        }
+        let Some((iv, iv_ty, limit, step)) = iv_info else {
+            continue;
+        };
+        let lim_blk = defined_in.get(limit.index()).copied().unwrap_or(u32::MAX);
+        if chain.iter().any(|&cb| cb.0 == lim_blk) || (lim_blk != u32::MAX && !cfg.dominates(Block(lim_blk), header)) {
+            continue;
+        }
+
+        let kind = if !bounds_checks.is_empty() {
+            let mut uniq_bounds: Vec<Value> = Vec::new();
+            let mut b_ok = true;
+            for &(idx_v, bnd) in &bounds_checks {
+                let Some(off) = match_iv_plus_small(body, idx_v, iv) else {
+                    b_ok = false;
+                    break;
+                };
+                if off >= step {
+                    b_ok = false;
+                    break;
+                }
+                let b_blk = defined_in.get(bnd.index()).copied().unwrap_or(u32::MAX);
+                if chain.iter().any(|&cb| cb.0 == b_blk) || (b_blk != u32::MAX && !cfg.dominates(Block(b_blk), header)) {
+                    b_ok = false;
+                    break;
+                }
+                if body.value_type(bnd) != iv_ty {
+                    b_ok = false;
+                    break;
+                }
+                if bnd != limit && !uniq_bounds.contains(&bnd) {
+                    uniq_bounds.push(bnd);
+                }
+            }
+            if !b_ok || (step == 1 && uniq_bounds.is_empty()) {
+                continue;
+            }
+            GuardKind::Bounds { step, bounds: uniq_bounds }
+        } else {
+            if step != 1 {
+                continue;
+            }
+            let (ptr_v, _) = null_checks[0];
+            let Some((base, shift)) = match_ptr_base_plus_scaled_iv(body, ptr_v, iv) else {
+                continue;
+            };
+            let base_blk = defined_in.get(base.index()).copied().unwrap_or(u32::MAX);
+            if chain.iter().any(|&cb| cb.0 == base_blk) || (base_blk != u32::MAX && !cfg.dominates(Block(base_blk), header)) {
+                continue;
+            }
+            GuardKind::NonWrapNull { base, shift }
+        };
+
+        for &cb in &chain {
+            touched[cb.index()] = true;
+        }
+        plans.push(GuardHoistPlan {
+            header,
+            entry_call,
+            chain,
+            latch_dest,
+            exit_call,
+            latch_cond,
+            enter_on_true,
+            iv_ty,
+            limit,
+            kind,
+        });
+    }
+
+    drop(cfg);
+    if plans.is_empty() {
+        return false;
+    }
+
+    for plan in &plans {
+        let init_args = body.block_call_args(plan.entry_call).to_vec();
+        let hdr_params = body.blocks[plan.header.index()].params.clone();
+        let latch_args = body.block_call_args(plan.latch_dest).to_vec();
+        let exit_block = body.block_call(plan.exit_call).block;
+        let exit_args = body.block_call_args(plan.exit_call).to_vec();
+
+        let guard = body.make_block();
+        let fast = body.make_block();
+        let mut g_params: Vec<Value> = Vec::with_capacity(hdr_params.len());
+        let mut f_params: Vec<Value> = Vec::with_capacity(hdr_params.len());
+        for &p in &hdr_params {
+            let ty = body.value_type(p);
+            g_params.push(body.append_block_param(guard, ty));
+            f_params.push(body.append_block_param(fast, ty));
+        }
+
+        let mut cond_val: Option<Value> = None;
+        let mut and_cond = |body: &mut Body, c: Value| {
+            cond_val = match cond_val {
+                None => Some(c),
+                Some(prev) => {
+                    let a = body.append_inst(
+                        guard,
+                        InstData::Binary {
+                            op: BinaryOp::Band,
+                            args: [prev, c],
+                        },
+                        &[Type::I8],
+                    );
+                    Some(body.inst_results(a)[0])
+                }
+            };
+        };
+        match &plan.kind {
+            GuardKind::Bounds { step, bounds } => {
+                if *step > 1 {
+                    let max_lim = body.append_inst(
+                        guard,
+                        InstData::Iconst {
+                            ty: plan.iv_ty,
+                            imm: u128::from(u64::MAX - *step),
+                        },
+                        &[plan.iv_ty],
+                    );
+                    let c = body.append_inst(
+                        guard,
+                        InstData::Icmp {
+                            cond: IntCC::Ule,
+                            args: [plan.limit, body.inst_results(max_lim)[0]],
+                        },
+                        &[Type::I8],
+                    );
+                    and_cond(body, body.inst_results(c)[0]);
+                }
+                for &bnd in bounds {
+                    let c = body.append_inst(
+                        guard,
+                        InstData::Icmp {
+                            cond: IntCC::Ule,
+                            args: [plan.limit, bnd],
+                        },
+                        &[Type::I8],
+                    );
+                    and_cond(body, body.inst_results(c)[0]);
+                }
+            }
+            GuardKind::NonWrapNull { base, shift } => {
+                let z = body.append_inst(guard, InstData::Iconst { ty: Type::Ptr, imm: 0 }, &[Type::Ptr]);
+                let z = body.inst_results(z)[0];
+                let c_nz = body.append_inst(
+                    guard,
+                    InstData::Icmp {
+                        cond: IntCC::Ne,
+                        args: [*base, z],
+                    },
+                    &[Type::I8],
+                );
+                let dist_p = body.append_inst(
+                    guard,
+                    InstData::Binary {
+                        op: BinaryOp::Isub,
+                        args: [z, *base],
+                    },
+                    &[Type::Ptr],
+                );
+                let dist64 = body.append_inst(
+                    guard,
+                    InstData::Cast {
+                        op: nanorust_ir::CastOp::Bitcast,
+                        to: Type::I64,
+                        arg: body.inst_results(dist_p)[0],
+                    },
+                    &[Type::I64],
+                );
+                let max_elems = if *shift == 0 {
+                    body.inst_results(dist64)[0]
+                } else {
+                    let sh_k = body.append_inst(
+                        guard,
+                        InstData::Iconst {
+                            ty: Type::I64,
+                            imm: u128::from(*shift),
+                        },
+                        &[Type::I64],
+                    );
+                    let sh = body.append_inst(
+                        guard,
+                        InstData::Binary {
+                            op: BinaryOp::Ushr,
+                            args: [body.inst_results(dist64)[0], body.inst_results(sh_k)[0]],
+                        },
+                        &[Type::I64],
+                    );
+                    body.inst_results(sh)[0]
+                };
+                let c_nw = body.append_inst(
+                    guard,
+                    InstData::Icmp {
+                        cond: IntCC::Ule,
+                        args: [plan.limit, max_elems],
+                    },
+                    &[Type::I8],
+                );
+                and_cond(body, body.inst_results(c_nz)[0]);
+                and_cond(body, body.inst_results(c_nw)[0]);
+            }
+        }
+        let guard_cond = cond_val.expect("at least one guard condition");
+        let to_fast = body.make_block_call(fast, &g_params);
+        let to_slow = body.make_block_call(plan.header, &g_params);
+        body.append_inst(
+            guard,
+            InstData::Brif {
+                cond: guard_cond,
+                then_dest: to_fast,
+                else_dest: to_slow,
+            },
+            &[],
+        );
+
+        let mut vmap: Vec<(Value, Value)> = hdr_params.iter().copied().zip(f_params.iter().copied()).collect();
+        let remap = |body: &Body, vmap: &[(Value, Value)], v: Value| -> Value {
+            let rv = body.resolve(v);
+            vmap.iter().rev().find(|&&(from, _)| from == rv).map_or(rv, |&(_, to)| to)
+        };
+        for &blk in &plan.chain {
+            let insts = body.blocks[blk.index()].insts.clone();
+            for &inst in &insts[..insts.len() - 1] {
+                let mut data = body.insts[inst.index()];
+                if let InstData::Call { callee, args } = data {
+                    let mapped: Vec<Value> = body.list(args).iter().map(|&v| remap(body, &vmap, v)).collect();
+                    let new_list = body.make_list(&mapped);
+                    data = InstData::Call { callee, args: new_list };
+                } else {
+                    Body::map_direct_args(&mut data, |v| remap(body, &vmap, v));
+                }
+                let res_types: Vec<Type> = body.inst_results(inst).iter().map(|&v| body.value_type(v)).collect();
+                let fresh = body.append_inst(fast, data, &res_types);
+                let olds = body.inst_results(inst).to_vec();
+                let news = body.inst_results(fresh).to_vec();
+                for (o, n) in olds.into_iter().zip(news) {
+                    vmap.push((o, n));
+                }
+            }
+        }
+        let f_cond = remap(body, &vmap, plan.latch_cond);
+        let f_latch_args: Vec<Value> = latch_args.iter().map(|&v| remap(body, &vmap, v)).collect();
+        let f_exit_args: Vec<Value> = exit_args.iter().map(|&v| remap(body, &vmap, v)).collect();
+        let f_back = body.make_block_call(fast, &f_latch_args);
+        let f_exit = body.make_block_call(exit_block, &f_exit_args);
+        let (then_dest, else_dest) = if plan.enter_on_true { (f_back, f_exit) } else { (f_exit, f_back) };
+        body.append_inst(
+            fast,
+            InstData::Brif {
+                cond: f_cond,
+                then_dest,
+                else_dest,
+            },
+            &[],
+        );
+
+        crate::util::set_call(body, plan.entry_call, guard, &init_args);
+        let at = body.layout.iter().position(|&b| b == plan.header).expect("header in layout");
+        body.layout.splice(at..at, [guard, fast]);
     }
     crate::dce::run(body);
 

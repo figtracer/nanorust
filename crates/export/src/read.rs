@@ -39,6 +39,7 @@ fn trait_bloom_mask(h: u128) -> u64 {
 
 pub struct RecordIndex {
     trait_bloom: u64,
+    inherent_bloom: u64,
     trait_impls: FastMap<u128, (u32, u32)>,
     inherent_impls: FastMap<u128, (u32, u32)>,
     def_by_hash: FastMap<u128, u32>,
@@ -75,8 +76,9 @@ impl RecordIndex {
 
         let impl_rows = record.rows(S::ImplOrder);
         let mut trait_bloom = 0u64;
-        let mut trait_impls: FastMap<u128, (u32, u32)> = FastMap::default();
-        let mut inherent_impls: FastMap<u128, (u32, u32)> = FastMap::default();
+        let mut inherent_bloom = 0u64;
+        let mut trait_impls: FastMap<u128, (u32, u32)> = FastMap::with_capacity_and_hasher((impl_rows / 4).max(16), Default::default());
+        let mut inherent_impls: FastMap<u128, (u32, u32)> = FastMap::with_capacity_and_hasher((impl_rows / 4).max(16), Default::default());
         if impl_rows > 0 {
             let mut idx = 0usize;
             while idx < impl_rows {
@@ -109,6 +111,7 @@ impl RecordIndex {
                             }
                             j += 1;
                         }
+                        inherent_bloom |= trait_bloom_mask(s0);
                         inherent_impls.insert(s0, (s_start as u32, j as u32));
                     }
                 }
@@ -116,7 +119,7 @@ impl RecordIndex {
         }
 
         let child_rows = record.rows(S::ChildModule);
-        let mut children: FastMap<u32, (u32, u32)> = FastMap::default();
+        let mut children: FastMap<u32, (u32, u32)> = FastMap::with_capacity_and_hasher((child_rows / 8).max(16), Default::default());
         if child_rows > 0 {
             let mut idx = 0usize;
             while idx < child_rows {
@@ -132,6 +135,7 @@ impl RecordIndex {
 
         Ok(RecordIndex {
             trait_bloom,
+            inherent_bloom,
             trait_impls,
             inherent_impls,
             def_by_hash,
@@ -285,7 +289,7 @@ impl<'a> Record<'a> {
 
     pub fn open_and_index(bytes: &'a [u8]) -> Result<(Record<'a>, RecordIndex), RecordError> {
         let base = Record::open(bytes)?;
-        let index = RecordIndex::build(base, false)?;
+        let index = RecordIndex::build(base, true)?;
         Ok((base, index))
     }
 
@@ -302,9 +306,14 @@ impl<'a> Record<'a> {
     }
 
     #[inline(always)]
-    fn section_offset(&self, section: S) -> usize {
+    fn section_header(&self, section: S) -> (usize, usize) {
         let entry = HEADER_BYTES + (section as usize) * SECTION_ENTRY_BYTES;
-        unsafe { u64::from_le(self.bytes.as_ptr().add(entry).cast::<u64>().read_unaligned()) as usize }
+        unsafe {
+            let p = self.bytes.as_ptr().add(entry).cast::<u64>();
+            let offset = u64::from_le(p.read_unaligned()) as usize;
+            let rows = u64::from_le(p.add(1).read_unaligned()) as usize;
+            (offset, rows)
+        }
     }
 
     #[inline(always)]
@@ -319,8 +328,8 @@ impl<'a> Record<'a> {
 
     #[inline(always)]
     pub fn section_bytes(&self, section: S) -> &'a [u8] {
-        let offset = self.section_offset(section);
-        let len = self.rows(section) * WIDTH_BYTES[section as usize] as usize;
+        let (offset, rows) = self.section_header(section);
+        let len = rows * WIDTH_BYTES[section as usize] as usize;
         &self.bytes[offset..offset + len]
     }
 
@@ -336,9 +345,9 @@ impl<'a> Record<'a> {
             WIDTH_BYTES[section as usize] as usize == width,
             "{section:?} is not {width} bytes wide"
         );
-        let rows = self.rows(section);
+        let (offset, rows) = self.section_header(section);
         assert!(row < rows, "{section:?} row {row} past {rows}");
-        self.section_offset(section) + row * width
+        offset + row * width
     }
 
     #[inline(always)]
@@ -382,14 +391,22 @@ impl<'a> Record<'a> {
 
     #[inline(always)]
     pub fn str_bytes(&self, id: u32) -> &'a [u8] {
-        let start = if id == 0 {
-            0
-        } else {
-            self.u32(S::StrEnd, id as usize - 1) as usize
+        let idx = id as usize;
+        let (end_off, end_rows) = self.section_header(S::StrEnd);
+        assert!(idx < end_rows, "StrEnd row {idx} past {end_rows}");
+        let (start, end) = unsafe {
+            let base = self.bytes.as_ptr().add(end_off);
+            if idx == 0 {
+                let end = u32::from_le(base.cast::<u32>().read_unaligned()) as usize;
+                (0usize, end)
+            } else {
+                let pair = u64::from_le(base.add((idx - 1) * 4).cast::<u64>().read_unaligned());
+                ((pair as u32) as usize, (pair >> 32) as usize)
+            }
         };
-        let end = self.u32(S::StrEnd, id as usize) as usize;
-        let blob = self.section_bytes(S::StrBytes);
-        &blob[start..end]
+        let (str_off, str_len) = self.section_header(S::StrBytes);
+        assert!(start <= end && end <= str_len);
+        unsafe { std::slice::from_raw_parts(self.bytes.as_ptr().add(str_off + start), end - start) }
     }
 
     #[inline(always)]
@@ -404,9 +421,11 @@ impl<'a> Record<'a> {
 
     #[inline(always)]
     pub fn csr(&self, start: S, row: usize) -> Range<usize> {
-        let lo = self.u32(start, row) as usize;
-        let hi = self.u32(start, row + 1) as usize;
-        lo..hi
+        assert!(WIDTH_BYTES[start as usize] == 4, "{start:?} is not 4 bytes wide");
+        let (offset, rows) = self.section_header(start);
+        assert!(row + 1 < rows, "{start:?} row {} past {rows}", row + 1);
+        let pair = unsafe { u64::from_le(self.bytes.as_ptr().add(offset + row * 4).cast::<u64>().read_unaligned()) };
+        ((pair as u32) as usize)..((pair >> 32) as usize)
     }
 
     #[inline]
@@ -547,15 +566,28 @@ impl<'a> Record<'a> {
     #[inline]
     pub fn child(&self, module: u32, name: &str, namespace: u8) -> Option<usize> {
         let range = self.children(module);
-        let start = range.start + self.lower_bound(range.len(), |at| self.str(self.u32(S::ChildName, range.start + at)) < name);
-        (start..range.end)
-            .take_while(|&row| self.str(self.u32(S::ChildName, row)) == name)
-            .find(|&row| self.u8(S::ChildFlags, row) & namespace != 0)
+        if range.is_empty() {
+            return None;
+        }
+        let target = name.as_bytes();
+        let start = range.start + self.lower_bound(range.len(), |at| self.str_bytes(self.u32(S::ChildName, range.start + at)) < target);
+        let mut row = start;
+        while row < range.end && self.str_bytes(self.u32(S::ChildName, row)) == target {
+            if self.u8(S::ChildFlags, row) & namespace != 0 {
+                return Some(row);
+            }
+            row += 1;
+        }
+        None
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn inherent_impls(&self, simple: u128) -> Range<usize> {
         if let Some(idx) = self.index {
+            let mask = trait_bloom_mask(simple);
+            if (idx.inherent_bloom & mask) != mask {
+                return 0..0;
+            }
             return match idx.inherent_impls.get(&simple) {
                 Some(&(lo, hi)) => lo as usize..hi as usize,
                 None => 0..0,

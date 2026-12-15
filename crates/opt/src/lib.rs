@@ -755,10 +755,15 @@ fn late(
                 changed = true;
                 loop_changed = true;
             }
-            if cyc && !size_opt && vecopt::vectorize_loops_with_noalias(body, noalias) {
-                loop_xformed = true;
-                changed = true;
-                loop_changed = true;
+            if cyc && !size_opt {
+                let (v_changed, v_block_unroll) = vecopt::vectorize_loops_with_module(module, func, body, noalias);
+                if v_changed {
+                    if v_block_unroll {
+                        loop_xformed = true;
+                    }
+                    changed = true;
+                    loop_changed = true;
+                }
             }
             if !loop_xformed {
                 let unroll_rounds = if size_opt { 1 } else { 3 };
@@ -800,9 +805,14 @@ fn late(
                 if !size_opt {
                     step_ro(module, body, Pass::Cfg, observer, noalias, readonly);
                     step_ro(module, body, Pass::Dce, observer, noalias, readonly);
-                    if !loop_xformed && vecopt::vectorize_loops_with_noalias(body, noalias) {
-                        loop_xformed = true;
-                        changed = true;
+                    if !loop_xformed {
+                        let (v_changed, v_block_unroll) = vecopt::vectorize_loops_with_module(module, func, body, noalias);
+                        if v_changed {
+                            if v_block_unroll {
+                                loop_xformed = true;
+                            }
+                            changed = true;
+                        }
                     }
                 }
                 if !loop_xformed && step_ro(module, body, Pass::Unroll, observer, noalias, readonly) {

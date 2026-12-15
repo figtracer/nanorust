@@ -11,6 +11,7 @@ pub struct Def {
 pub struct Universe<'a> {
     pub records: Vec<Record<'a>>,
     by_crate: Vec<(u64, u32)>,
+    by_name: Vec<(&'a str, u32)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -41,7 +42,13 @@ impl<'a> Universe<'a> {
         if let Some(pair) = by_crate.windows(2).find(|pair| pair[0].0 == pair[1].0) {
             return Err(UniverseError::Duplicate(pair[0].0));
         }
-        Ok(Universe { records, by_crate })
+        let mut by_name: Vec<(&'a str, u32)> = records.iter().enumerate().map(|(at, record)| (record.krate(), at as u32)).collect();
+        by_name.sort_unstable_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(&b.1)));
+        Ok(Universe {
+            records,
+            by_crate,
+            by_name,
+        })
     }
 
     fn build(blobs: &[&'a [u8]], parse: fn(&'a [u8]) -> Result<Record<'a>, RecordError>) -> Result<Universe<'a>, UniverseError> {
@@ -115,10 +122,16 @@ impl<'a> Universe<'a> {
         }))
     }
 
+    #[inline]
+    fn record_by_name(&self, krate: &str) -> Option<u32> {
+        let idx = self.by_name.partition_point(|pair| pair.0 < krate);
+        self.by_name.get(idx).filter(|pair| pair.0 == krate).map(|pair| pair.1)
+    }
+
     pub fn resolve(&self, path: &str) -> Option<Def> {
         let mut segments = path.split("::");
         let krate = segments.next()?;
-        let record = self.records.iter().position(|record| record.krate() == krate)? as u32;
+        let record = self.record_by_name(krate)?;
         let mut current = self.crate_root(record)?;
         let namespaces = schema::CHILD_NS_TYPE | schema::CHILD_NS_VALUE | schema::CHILD_NS_MACRO;
         for segment in segments {
@@ -133,7 +146,7 @@ impl<'a> Universe<'a> {
     pub fn resolve_prim(&self, path: &str) -> Option<u8> {
         let mut segments = path.split("::");
         let krate = segments.next()?;
-        let record = self.records.iter().position(|record| record.krate() == krate)? as u32;
+        let record = self.record_by_name(krate)?;
         let mut current = self.crate_root(record)?;
         let rest: Vec<&str> = segments.collect();
         let (&last, prefix) = rest.split_last()?;

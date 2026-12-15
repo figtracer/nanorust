@@ -89,6 +89,25 @@ pub struct Ext {
     pub(crate) param_kinds_pool: Vec<u8>,
     pub(crate) param_kinds_ranges: FastMap<u32, (u32, u16)>,
     resolve_trait_call_cache: FastMap<TraitCallKey, TraitCallResult>,
+    pub(crate) nrx_meta_indexed_recs: usize,
+    pub(crate) nrx_meta_by_def: FastMap<(u16, u32, u8), u32>,
+    nrx_rec_path_to_def: FastMap<u16, FastMap<Box<str>, u32>>,
+    ext_const_miss: FastSet<u32>,
+    pub(crate) ext_opaque_loaded: FastSet<u32>,
+    pub(crate) ext_bounds_loaded: FastSet<u32>,
+    pub(crate) ext_closure_by_sym: FastMap<Box<str>, u32>,
+}
+
+impl Ext {
+    pub(crate) fn clear_nrx_meta_cache(&mut self) {
+        self.nrx_meta_indexed_recs = 0;
+        self.nrx_meta_by_def.clear();
+        self.nrx_rec_path_to_def.clear();
+        self.ext_const_miss.clear();
+        self.ext_opaque_loaded.clear();
+        self.ext_bounds_loaded.clear();
+        self.ext_closure_by_sym.clear();
+    }
 }
 
 type TraitCallKey = (u32, [Ty; 4], u8);
@@ -215,6 +234,7 @@ fn map_kind(kind: u8) -> Option<DefKind> {
         D::AssocFn => DefKind::AssocFn,
         D::AssocConst => DefKind::AssocConst,
         D::Impl => DefKind::Impl,
+        D::OpaqueTy => DefKind::Opaque,
         _ => DefKind::Foreign,
     })
 }
@@ -632,6 +652,9 @@ impl World {
     }
 
     fn mono_symbol_allowed(sym: &str, rec_krate: &str, loaded_crates: &BTreeSet<&str>, has_local: bool) -> bool {
+        if sym.starts_with("__nr_m:") {
+            return false;
+        }
         let Some(inst) = crate::patch::v0_instantiating_crate(sym) else {
             return true;
         };
@@ -1131,6 +1154,11 @@ impl World {
         self.ext.def_src.insert(def, (rec_id, row));
         self.def_hash.insert(def, hash);
         self.def_params[def as usize] = generics_count(&rec, rec.def_generics(row));
+        if kind == DefKind::Opaque {
+            self.tys.opaque_defs.insert(def);
+            self.load_ext_opaque_meta(def);
+        }
+        self.load_ext_bounds_meta(def);
         Some(def)
     }
 
@@ -1153,6 +1181,13 @@ impl World {
             return Some(range);
         }
         let &(rec_id, row) = self.ext.def_src.get(&def)?;
+        if let Some(meta_kinds) = self.ext_param_kinds_meta(rec_id, row) {
+            let start = self.ext.param_kinds_pool.len() as u32;
+            self.ext.param_kinds_pool.extend_from_slice(&meta_kinds);
+            let len = meta_kinds.len() as u16;
+            self.ext.param_kinds_ranges.insert(def, (start, len));
+            return Some((start, len));
+        }
         let rec = self.ext.recs[rec_id as usize];
         let start = self.ext.param_kinds_pool.len() as u32;
         generics_kinds(&rec, rec.def_generics(row), &mut self.ext.param_kinds_pool);
@@ -1214,6 +1249,13 @@ impl World {
         if let Some(done) = self.ext.adt_loaded.get(&def) {
             return *done;
         }
+        if self.kind(def) == DefKind::Opaque {
+            self.load_ext_opaque_meta(def);
+            if self.opaque_concrete.contains_key(&def) {
+                self.ext.adt_loaded.insert(def, true);
+                return true;
+            }
+        }
         let Some(&(rec_id, row)) = self.ext.def_src.get(&def) else {
             return false;
         };
@@ -1257,6 +1299,9 @@ impl World {
                 self.def_variant_idx.insert(v, i as u32);
             }
             self.def_variants[def as usize] = variants;
+        }
+        if !ok && self.load_ext_adt_fields_meta(def, rec_id, row, is_enum) {
+            ok = true;
         }
         if !ok {
             self.def_ty[def as usize] = Tys::ERROR;
@@ -1886,8 +1931,48 @@ impl World {
                 }
             }
         }
-        let (ck, inputs) = found?;
-        Some((ck, inputs, output.unwrap_or(Tys::UNIT)))
+        if let Some((ck, inputs)) = found {
+            return Some((ck, inputs, output.unwrap_or(Tys::UNIT)));
+        }
+        self.load_ext_bounds_meta(def);
+        if let Some(blist) = self.bounds.get(&def).cloned() {
+            for (bty, trait_def, bargs) in blist {
+                if bty != param_ty || bargs.is_empty() {
+                    continue;
+                }
+                let th = self.def_hash.get(&trait_def).copied();
+                let ck = if th == fn_h {
+                    Some(crate::world::ClosureKind::Fn)
+                } else if th == fn_mut_h {
+                    Some(crate::world::ClosureKind::FnMut)
+                } else if th == fn_once_h {
+                    Some(crate::world::ClosureKind::FnOnce)
+                } else {
+                    None
+                };
+                if let Some(ck) = ck {
+                    let inputs_tuple = bargs[0];
+                    let inputs = if self.tys.kind(inputs_tuple) == K::Tuple {
+                        self.tys.args_of(inputs_tuple).to_vec()
+                    } else {
+                        vec![inputs_tuple]
+                    };
+                    let out_ty = bargs
+                        .get(1)
+                        .copied()
+                        .or_else(|| {
+                            let out_sym = self.syms.get("Output")?;
+                            self.proj_bounds
+                                .get(&def)?
+                                .iter()
+                                .find_map(|&(pty, td, asym, eq)| (pty == param_ty && td == trait_def && asym == out_sym).then_some(eq))
+                        })
+                        .unwrap_or(Tys::UNIT);
+                    return Some((ck, inputs, out_ty));
+                }
+            }
+        }
+        None
     }
 
     pub fn ext_def_projections(&mut self, def: u32) -> Rc<[DefProjection]> {
@@ -1937,9 +2022,870 @@ impl World {
             };
             out.push((trait_hash, assoc_name, pred_args, term_ty));
         }
+        if out.is_empty() {
+            self.load_ext_bounds_meta(def);
+            if let Some(plist) = self.proj_bounds.get(&def).cloned() {
+                for (pty, trait_def, asym, eq_ty) in plist {
+                    if let Some(&trait_hash) = self.def_hash.get(&trait_def) {
+                        let aname = self.syms.str(asym).to_string();
+                        out.push((trait_hash, aname, vec![pty], eq_ty));
+                    }
+                }
+            }
+        }
         let rc: Rc<[DefProjection]> = Rc::from(out);
         self.ext.def_projs_cache.insert(def, Rc::clone(&rc));
         rc
+    }
+
+    fn ensure_nrx_meta_indexed(&mut self) {
+        let total = self.ext.recs.len();
+        if self.ext.nrx_meta_indexed_recs >= total {
+            return;
+        }
+        for rec_id in self.ext.nrx_meta_indexed_recs..total {
+            let rec = self.ext.recs[rec_id];
+            if Self::is_sysroot_krate(rec.krate()) {
+                continue;
+            }
+            let n = rec.rows(S::MonoDef);
+            for row in 0..n {
+                let sym = rec.str(rec.u32(S::MonoSymbol, row));
+                let bytes = sym.as_bytes();
+                if bytes.len() >= 9 && &bytes[..7] == b"__nr_m:" && bytes[8] == b':' {
+                    let def_row = rec.u32(S::MonoDef, row);
+                    if def_row != NONE {
+                        self.ext.nrx_meta_by_def.insert((rec_id as u16, def_row, bytes[7]), row as u32);
+                    }
+                }
+            }
+        }
+        self.ext.nrx_meta_indexed_recs = total;
+    }
+
+    pub fn preload_ext_opaque_meta(&mut self) {
+        self.ensure_nrx_meta_indexed();
+        let mut keys: Vec<(u16, u32)> = self
+            .ext
+            .nrx_meta_by_def
+            .keys()
+            .filter_map(|&(rec_id, def_row, tag)| if tag == b'o' { Some((rec_id, def_row)) } else { None })
+            .collect();
+        keys.sort_unstable();
+        for (rec_id, def_row) in keys {
+            let hash = self.ext.recs[rec_id as usize].def_hash(def_row);
+            let _ = self.def_for_hash(hash);
+        }
+    }
+
+    fn nrx_meta_payload(&mut self, rec_id: u16, def_row: u32, tag: u8) -> Option<&'static str> {
+        self.ensure_nrx_meta_indexed();
+        let mono_row = *self.ext.nrx_meta_by_def.get(&(rec_id, def_row, tag))?;
+        let rec = self.ext.recs[rec_id as usize];
+        let sym = rec.str(rec.u32(S::MonoSymbol, mono_row as usize));
+        let eq = sym.find('=')?;
+        Some(&sym[eq + 1..])
+    }
+
+    fn nrx_rec_local_def(&mut self, rec_id: u16, rel_path: &str) -> Option<u32> {
+        if !self.ext.nrx_rec_path_to_def.contains_key(&rec_id) {
+            let rec = self.ext.recs[rec_id as usize];
+            let krate = rec.krate();
+            let prefix_len = krate.len() + 2;
+            let n_defs = rec.rows(S::DefHash);
+            let mut map: FastMap<Box<str>, u32> = FastMap::default();
+            for row in 0..n_defs {
+                let r = row as u32;
+                if rec.def_flags(r) & schema::DEF_FOREIGN != 0 {
+                    continue;
+                }
+                let path = rec.str(rec.u32(S::DefPath, row));
+                if path.len() >= prefix_len && path.starts_with(krate) && path.as_bytes().get(krate.len()..prefix_len) == Some(b"::") {
+                    map.entry(path[prefix_len..].into()).or_insert(r);
+                } else if path == krate {
+                    map.entry("".into()).or_insert(r);
+                }
+            }
+            self.ext.nrx_rec_path_to_def.insert(rec_id, map);
+        }
+        let row = *self.ext.nrx_rec_path_to_def.get(&rec_id)?.get(rel_path)?;
+        let hash = self.ext.recs[rec_id as usize].def_hash(row);
+        self.def_for_hash(hash)
+    }
+
+    pub fn ext_const_val(&mut self, def: u32) -> Option<crate::world::ConstVal> {
+        if let Some(val) = self.const_values.get(&def) {
+            return Some(val.clone());
+        }
+        if self.ext.ext_const_miss.contains(&def) {
+            return None;
+        }
+        let &(rec_id, row) = self.ext.def_src.get(&def)?;
+        let Some(payload) = self.nrx_meta_payload(rec_id, row, b'c') else {
+            self.ext.ext_const_miss.insert(def);
+            return None;
+        };
+        let mut cur = NrxDec::new(payload.as_bytes());
+        let val = self.decode_nrx_const_val(rec_id, &mut cur, 0);
+        if let Some(v) = val {
+            self.const_values.insert(def, v.clone());
+            Some(v)
+        } else {
+            self.ext.ext_const_miss.insert(def);
+            None
+        }
+    }
+
+    fn ext_param_kinds_meta(&mut self, rec_id: u16, row: u32) -> Option<Vec<u8>> {
+        let payload = self.nrx_meta_payload(rec_id, row, b'p')?;
+        let mut out = Vec::with_capacity(payload.len());
+        for b in payload.bytes() {
+            out.push(match b {
+                b'L' => schema::PARAM_LIFETIME,
+                b'C' => schema::PARAM_CONST,
+                _ => schema::PARAM_TYPE,
+            });
+        }
+        Some(out)
+    }
+
+    fn ext_def_ty_meta(&mut self, rec_id: u16, row: u32) -> Option<Ty> {
+        let payload = self.nrx_meta_payload(rec_id, row, b't')?;
+        let mut cur = NrxDec::new(payload.as_bytes());
+        self.decode_nrx_ty(rec_id, &mut cur, 0)
+    }
+
+    fn load_ext_adt_fields_meta(&mut self, def: u32, rec_id: u16, row: u32, is_enum: bool) -> bool {
+        let Some(payload) = self.nrx_meta_payload(rec_id, row, b'f') else {
+            return false;
+        };
+        let mut cur = NrxDec::new(payload.as_bytes());
+        let Some(n_vars) = cur.read_u32() else {
+            return false;
+        };
+        if !cur.eat(b'[') {
+            return false;
+        }
+        let mut variants = Vec::with_capacity(n_vars as usize);
+        for vi in 0..n_vars {
+            if vi > 0 && !cur.eat(b',') {
+                return false;
+            }
+            let Some(vdef) = self.decode_nrx_def_ref(rec_id, &mut cur) else {
+                return false;
+            };
+            if !cur.eat(b',') {
+                return false;
+            }
+            let Some(n_fields) = cur.read_u32() else {
+                return false;
+            };
+            if !cur.eat(b'[') {
+                return false;
+            }
+            let mut fields = Vec::with_capacity(n_fields as usize);
+            for fi in 0..n_fields {
+                if fi > 0 && !cur.eat(b',') {
+                    return false;
+                }
+                let Some(fname) = cur.read_len_str() else {
+                    return false;
+                };
+                if !cur.eat(b',') {
+                    return false;
+                }
+                let Some(fty) = self.decode_nrx_ty(rec_id, &mut cur, 0) else {
+                    return false;
+                };
+                let name = self.syms.intern(fname);
+                fields.push(Field { name, ty: fty, def: NONE });
+            }
+            if !cur.eat(b']') {
+                return false;
+            }
+            if is_enum {
+                self.def_fields[vdef as usize] = fields;
+                variants.push(vdef);
+            } else {
+                self.def_fields[def as usize] = fields;
+            }
+        }
+        if !cur.eat(b']') {
+            return false;
+        }
+        if is_enum && self.def_variants[def as usize].is_empty() {
+            for (i, &v) in variants.iter().enumerate() {
+                self.def_variant_idx.insert(v, i as u32);
+            }
+            self.def_variants[def as usize] = variants;
+        }
+        true
+    }
+
+    pub fn load_ext_opaque_meta(&mut self, def: u32) {
+        if !self.ext.ext_opaque_loaded.insert(def) {
+            return;
+        }
+        let Some(&(rec_id, row)) = self.ext.def_src.get(&def) else {
+            return;
+        };
+        let Some(payload) = self.nrx_meta_payload(rec_id, row, b'o') else {
+            return;
+        };
+        let mut cur = NrxDec::new(payload.as_bytes());
+        let concrete = match cur.next_byte() {
+            Some(b'Y') => self.decode_nrx_ty(rec_id, &mut cur, 0),
+            Some(b'N') => None,
+            _ => return,
+        };
+        if !cur.eat(b';') {
+            return;
+        }
+        let Some(nb) = cur.read_u32() else {
+            return;
+        };
+        if !cur.eat(b'[') {
+            return;
+        }
+        let mut bounds = Vec::with_capacity(nb as usize);
+        for bi in 0..nb {
+            if bi > 0 && !cur.eat(b',') {
+                return;
+            }
+            let Some(tdef) = self.decode_nrx_def_ref(rec_id, &mut cur) else {
+                return;
+            };
+            if !cur.eat(b'(') {
+                return;
+            }
+            let Some(na) = cur.read_u32() else {
+                return;
+            };
+            if !cur.eat(b':') {
+                return;
+            }
+            let mut bargs = Vec::with_capacity(na as usize);
+            for ai in 0..na {
+                if ai > 0 && !cur.eat(b',') {
+                    return;
+                }
+                let Some(arg) = self.decode_nrx_ty(rec_id, &mut cur, 0) else {
+                    return;
+                };
+                bargs.push(arg);
+            }
+            if !cur.eat(b')') {
+                return;
+            }
+            bounds.push((tdef, bargs));
+        }
+        if !cur.eat(b']') || !cur.eat(b';') {
+            return;
+        }
+        let Some(np) = cur.read_u32() else {
+            return;
+        };
+        if !cur.eat(b'[') {
+            return;
+        }
+        let mut projs = Vec::with_capacity(np as usize);
+        for pi in 0..np {
+            if pi > 0 && !cur.eat(b',') {
+                return;
+            }
+            let Some(tdef) = self.decode_nrx_def_ref(rec_id, &mut cur) else {
+                return;
+            };
+            if !cur.eat(b',') {
+                return;
+            }
+            let Some(aname) = cur.read_len_str() else {
+                return;
+            };
+            if !cur.eat(b',') {
+                return;
+            }
+            let Some(eq_ty) = self.decode_nrx_ty(rec_id, &mut cur, 0) else {
+                return;
+            };
+            let asym = self.syms.intern(aname);
+            projs.push((tdef, asym, eq_ty));
+        }
+        if !cur.eat(b']') {
+            return;
+        }
+        if let Some(cty) = concrete {
+            self.opaque_concrete.insert(def, cty);
+        }
+        if !bounds.is_empty() {
+            self.opaque_bounds.insert(def, bounds);
+        }
+        if !projs.is_empty() {
+            self.opaque_proj.insert(def, projs);
+        }
+    }
+
+    pub fn load_ext_bounds_meta(&mut self, def: u32) {
+        if !self.ext.ext_bounds_loaded.insert(def) {
+            return;
+        }
+        let Some(&(rec_id, row)) = self.ext.def_src.get(&def) else {
+            return;
+        };
+        let Some(payload) = self.nrx_meta_payload(rec_id, row, b'b') else {
+            return;
+        };
+        let mut cur = NrxDec::new(payload.as_bytes());
+        let Some(nb) = cur.read_u32() else {
+            return;
+        };
+        if !cur.eat(b'[') {
+            return;
+        }
+        let mut blist = Vec::with_capacity(nb as usize);
+        for bi in 0..nb {
+            if bi > 0 && !cur.eat(b',') {
+                return;
+            }
+            let Some(bty) = self.decode_nrx_ty(rec_id, &mut cur, 0) else {
+                return;
+            };
+            if !cur.eat(b',') {
+                return;
+            }
+            let Some(tdef) = self.decode_nrx_def_ref(rec_id, &mut cur) else {
+                return;
+            };
+            if !cur.eat(b'(') {
+                return;
+            }
+            let Some(na) = cur.read_u32() else {
+                return;
+            };
+            if !cur.eat(b':') {
+                return;
+            }
+            let mut bargs = Vec::with_capacity(na as usize);
+            for ai in 0..na {
+                if ai > 0 && !cur.eat(b',') {
+                    return;
+                }
+                let Some(arg) = self.decode_nrx_ty(rec_id, &mut cur, 0) else {
+                    return;
+                };
+                bargs.push(arg);
+            }
+            if !cur.eat(b')') {
+                return;
+            }
+            blist.push((bty, tdef, bargs));
+        }
+        if !cur.eat(b']') || !cur.eat(b';') {
+            return;
+        }
+        let Some(np) = cur.read_u32() else {
+            return;
+        };
+        if !cur.eat(b'[') {
+            return;
+        }
+        let mut plist = Vec::with_capacity(np as usize);
+        for pi in 0..np {
+            if pi > 0 && !cur.eat(b',') {
+                return;
+            }
+            let Some(pty) = self.decode_nrx_ty(rec_id, &mut cur, 0) else {
+                return;
+            };
+            if !cur.eat(b',') {
+                return;
+            }
+            let Some(tdef) = self.decode_nrx_def_ref(rec_id, &mut cur) else {
+                return;
+            };
+            if !cur.eat(b',') {
+                return;
+            }
+            let Some(aname) = cur.read_len_str() else {
+                return;
+            };
+            if !cur.eat(b',') {
+                return;
+            }
+            let Some(eq_ty) = self.decode_nrx_ty(rec_id, &mut cur, 0) else {
+                return;
+            };
+            let asym = self.syms.intern(aname);
+            plist.push((pty, tdef, asym, eq_ty));
+        }
+        if !cur.eat(b']') {
+            return;
+        }
+        if !blist.is_empty() {
+            std::sync::Arc::make_mut(&mut self.bounds).insert(def, blist);
+        }
+        if !plist.is_empty() {
+            std::sync::Arc::make_mut(&mut self.proj_bounds).insert(def, plist);
+        }
+    }
+
+    fn decode_nrx_def_ref(&mut self, rec_id: u16, cur: &mut NrxDec<'_>) -> Option<u32> {
+        match cur.next_byte()? {
+            b'h' => {
+                let hash = cur.read_hex_u128_fixed()?;
+                self.def_for_hash(hash)
+            }
+            b'l' => {
+                let rel = cur.read_len_str()?;
+                self.nrx_rec_local_def(rec_id, rel)
+            }
+            _ => None,
+        }
+    }
+
+    fn decode_nrx_ty(&mut self, rec_id: u16, cur: &mut NrxDec<'_>, depth: u8) -> Option<Ty> {
+        if depth > 32 {
+            return None;
+        }
+        match cur.next_byte()? {
+            b'b' => Some(Tys::BOOL),
+            b'c' => Some(Tys::CHAR),
+            b'S' => Some(Tys::STR),
+            b'!' => Some(Tys::NEVER),
+            b'g' => Some(Tys::REGION),
+            b'E' => Some(Tys::ERROR),
+            b's' => match cur.next_byte()? {
+                b'0' => Some(Tys::prim(K::Isize)),
+                b'1' => Some(Tys::prim(K::I8)),
+                b'2' => Some(Tys::prim(K::I16)),
+                b'3' => Some(Tys::prim(K::I32)),
+                b'4' => Some(Tys::prim(K::I64)),
+                b'5' => Some(Tys::prim(K::I128)),
+                _ => None,
+            },
+            b'u' => match cur.next_byte()? {
+                b'0' => Some(Tys::prim(K::Usize)),
+                b'1' => Some(Tys::prim(K::U8)),
+                b'2' => Some(Tys::prim(K::U16)),
+                b'3' => Some(Tys::prim(K::U32)),
+                b'4' => Some(Tys::prim(K::U64)),
+                b'5' => Some(Tys::prim(K::U128)),
+                _ => None,
+            },
+            b'f' => match cur.next_byte()? {
+                b'1' => Some(Tys::prim(K::F32)),
+                b'2' => Some(Tys::prim(K::F64)),
+                _ => None,
+            },
+            b'&' => {
+                let inner = self.decode_nrx_ty(rec_id, cur, depth + 1)?;
+                Some(self.tys.reference(inner, false))
+            }
+            b'm' => {
+                let inner = self.decode_nrx_ty(rec_id, cur, depth + 1)?;
+                Some(self.tys.reference(inner, true))
+            }
+            b'*' => {
+                let inner = self.decode_nrx_ty(rec_id, cur, depth + 1)?;
+                Some(self.tys.ptr(inner, false))
+            }
+            b'M' => {
+                let inner = self.decode_nrx_ty(rec_id, cur, depth + 1)?;
+                Some(self.tys.ptr(inner, true))
+            }
+            b'[' => {
+                let inner = self.decode_nrx_ty(rec_id, cur, depth + 1)?;
+                if !cur.eat(b']') {
+                    return None;
+                }
+                Some(self.tys.slice(inner))
+            }
+            b'a' => {
+                let len = cur.read_u32()?;
+                if !cur.eat(b';') {
+                    return None;
+                }
+                let inner = self.decode_nrx_ty(rec_id, cur, depth + 1)?;
+                Some(self.tys.array(inner, len))
+            }
+            b'A' => {
+                let len_ty = self.decode_nrx_ty(rec_id, cur, depth + 1)?;
+                if !cur.eat(b';') {
+                    return None;
+                }
+                let inner = self.decode_nrx_ty(rec_id, cur, depth + 1)?;
+                Some(self.tys.array_const(inner, len_ty))
+            }
+            b'(' => {
+                let n = cur.read_u32()?;
+                if !cur.eat(b':') {
+                    return None;
+                }
+                let mut elems = Vec::with_capacity(n as usize);
+                for i in 0..n {
+                    if i > 0 && !cur.eat(b',') {
+                        return None;
+                    }
+                    elems.push(self.decode_nrx_ty(rec_id, cur, depth + 1)?);
+                }
+                if !cur.eat(b')') {
+                    return None;
+                }
+                Some(self.tys.tuple(&elems))
+            }
+            tag @ (b'd' | b'F' | b'q') => {
+                let def = self.decode_nrx_def_ref(rec_id, cur)?;
+                if !cur.eat(b'(') {
+                    return None;
+                }
+                let n = cur.read_u32()?;
+                if !cur.eat(b':') {
+                    return None;
+                }
+                let mut args = Vec::with_capacity(n as usize);
+                for i in 0..n {
+                    if i > 0 && !cur.eat(b',') {
+                        return None;
+                    }
+                    args.push(self.decode_nrx_ty(rec_id, cur, depth + 1)?);
+                }
+                if !cur.eat(b')') {
+                    return None;
+                }
+                Some(match tag {
+                    b'd' => self.tys.adt(def, &args),
+                    b'F' => self.tys.fn_def(def, &args),
+                    _ => self.tys.intern(K::Alias, def, 0, &args),
+                })
+            }
+            b'P' => {
+                let flags = cur.read_u32()?;
+                if !cur.eat(b'(') {
+                    return None;
+                }
+                let n = cur.read_u32()?;
+                if !cur.eat(b':') {
+                    return None;
+                }
+                let mut args = Vec::with_capacity(n as usize);
+                for i in 0..n {
+                    if i > 0 && !cur.eat(b',') {
+                        return None;
+                    }
+                    args.push(self.decode_nrx_ty(rec_id, cur, depth + 1)?);
+                }
+                if !cur.eat(b')') {
+                    return None;
+                }
+                Some(self.tys.fn_ptr(&args, flags))
+            }
+            b'p' => {
+                let idx = cur.read_u32()?;
+                if !cur.eat(b';') {
+                    return None;
+                }
+                Some(self.tys.param(idx))
+            }
+            b'k' => {
+                let val = cur.read_u32()?;
+                if !cur.eat(b';') {
+                    return None;
+                }
+                Some(self.tys.const_int(val))
+            }
+            b'x' => {
+                let def = self.decode_nrx_def_ref(rec_id, cur)?;
+                Some(self.tys.intern(K::Foreign, def, 0, &[]))
+            }
+            b'D' => {
+                if !cur.eat(b'(') {
+                    return None;
+                }
+                let n = cur.read_u32()?;
+                if !cur.eat(b':') {
+                    return None;
+                }
+                let mut preds = Vec::with_capacity(n as usize);
+                for i in 0..n {
+                    if i > 0 && !cur.eat(b',') {
+                        return None;
+                    }
+                    let pkind = cur.read_u32()? as u8;
+                    if !cur.eat(b',') {
+                        return None;
+                    }
+                    let pdef_hash = match cur.peek_byte()? {
+                        b'z' => {
+                            cur.pos += 1;
+                            0u128
+                        }
+                        b'h' => {
+                            cur.pos += 1;
+                            cur.read_hex_u128_fixed()?
+                        }
+                        b'l' => {
+                            cur.pos += 1;
+                            let rel = cur.read_len_str()?;
+                            let d = self.nrx_rec_local_def(rec_id, rel)?;
+                            self.def_hash.get(&d).copied().unwrap_or(d as u128)
+                        }
+                        _ => return None,
+                    };
+                    if !cur.eat(b'(') {
+                        return None;
+                    }
+                    let na = cur.read_u32()?;
+                    if !cur.eat(b':') {
+                        return None;
+                    }
+                    let mut pargs = Vec::with_capacity(na as usize);
+                    for ai in 0..na {
+                        if ai > 0 && !cur.eat(b',') {
+                            return None;
+                        }
+                        pargs.push(self.decode_nrx_ty(rec_id, cur, depth + 1)?);
+                    }
+                    if !cur.eat(b')') {
+                        return None;
+                    }
+                    let term = match cur.next_byte()? {
+                        b'Y' => Some(self.decode_nrx_ty(rec_id, cur, depth + 1)?),
+                        b'N' => None,
+                        _ => return None,
+                    };
+                    preds.push((pkind, pdef_hash, pargs, term));
+                }
+                if !cur.eat(b')') {
+                    return None;
+                }
+                Some(self.intern_dyn(preds))
+            }
+            b'L' => {
+                let kind_code = cur.read_u32()?;
+                let ckind = match kind_code {
+                    0 => crate::world::ClosureKind::Fn,
+                    1 => crate::world::ClosureKind::FnMut,
+                    _ => crate::world::ClosureKind::FnOnce,
+                };
+                if !cur.eat(b',') {
+                    return None;
+                }
+                let parent_rel = cur.read_len_str()?;
+                if !cur.eat(b',') {
+                    return None;
+                }
+                let local_ord = cur.read_u32()?;
+                if !cur.eat(b',') {
+                    return None;
+                }
+                let n_caps = cur.read_u32()?;
+                if !cur.eat(b'[') {
+                    return None;
+                }
+                let mut captures = Vec::with_capacity(n_caps as usize);
+                for ci in 0..n_caps {
+                    if ci > 0 && !cur.eat(b',') {
+                        return None;
+                    }
+                    let mcode = cur.read_u32()?;
+                    let mode = match mcode {
+                        0 => crate::world::CaptureMode::ByValue,
+                        1 => crate::world::CaptureMode::ByRef,
+                        _ => crate::world::CaptureMode::ByMutRef,
+                    };
+                    if !cur.eat(b',') {
+                        return None;
+                    }
+                    let cap_ty = self.decode_nrx_ty(rec_id, cur, depth + 1)?;
+                    captures.push(crate::world::ClosureCapture {
+                        local: ci,
+                        mode,
+                        ty: cap_ty,
+                    });
+                }
+                if !cur.eat(b']') || !cur.eat(b',') {
+                    return None;
+                }
+                let n_params = cur.read_u32()?;
+                if !cur.eat(b'[') {
+                    return None;
+                }
+                let mut params = Vec::with_capacity(n_params as usize);
+                for pi in 0..n_params {
+                    if pi > 0 && !cur.eat(b',') {
+                        return None;
+                    }
+                    params.push(self.decode_nrx_ty(rec_id, cur, depth + 1)?);
+                }
+                if !cur.eat(b']') || !cur.eat(b',') {
+                    return None;
+                }
+                let ret = self.decode_nrx_ty(rec_id, cur, depth + 1)?;
+                if !cur.eat(b'(') {
+                    return None;
+                }
+                let n_cargs = cur.read_u32()?;
+                if !cur.eat(b':') {
+                    return None;
+                }
+                let mut cargs = Vec::with_capacity(n_cargs as usize);
+                for ai in 0..n_cargs {
+                    if ai > 0 && !cur.eat(b',') {
+                        return None;
+                    }
+                    cargs.push(self.decode_nrx_ty(rec_id, cur, depth + 1)?);
+                }
+                if !cur.eat(b')') {
+                    return None;
+                }
+                let krate = self.ext.recs[rec_id as usize].krate();
+                let sym = format!("__nr_oc_{krate}::{parent_rel}::{local_ord}");
+                let cid = if let Some(&existing) = self.ext.ext_closure_by_sym.get(sym.as_str()) {
+                    existing
+                } else {
+                    let id = self.closures.len() as u32;
+                    self.closures.push(crate::world::ClosureInfo {
+                        parent_def: NONE,
+                        node: NONE,
+                        kind: ckind,
+                        is_move: true,
+                        captures,
+                        params,
+                        ret,
+                        body: NONE,
+                        param_nodes: Vec::new(),
+                    });
+                    self.extern_closure_symbols.insert(id, sym.clone());
+                    self.ext.ext_closure_by_sym.insert(sym.into(), id);
+                    id
+                };
+                Some(self.tys.closure(cid, &cargs))
+            }
+            _ => None,
+        }
+    }
+
+    fn decode_nrx_const_val(&mut self, rec_id: u16, cur: &mut NrxDec<'_>, depth: u8) -> Option<crate::world::ConstVal> {
+        use crate::world::{ConstVal, StdInitKind};
+        if depth > 32 {
+            return None;
+        }
+        match cur.next_byte()? {
+            b'I' => {
+                let v = cur.read_hex_u128_until(b';')?;
+                Some(ConstVal::Int(v))
+            }
+            b'F' => {
+                let v = cur.read_hex_u128_until(b';')?;
+                Some(ConstVal::Float(v as u64))
+            }
+            b'B' => match cur.next_byte()? {
+                b'0' => Some(ConstVal::Bool(false)),
+                b'1' => Some(ConstVal::Bool(true)),
+                _ => None,
+            },
+            b'C' => {
+                let v = cur.read_hex_u128_until(b';')?;
+                Some(ConstVal::Char(v as u32))
+            }
+            b'S' => {
+                let bytes = cur.read_len_hex_bytes()?;
+                Some(ConstVal::Str(String::from_utf8(bytes).ok()?))
+            }
+            b'Y' => Some(ConstVal::Bytes(cur.read_len_hex_bytes()?)),
+            b'W' => Some(ConstVal::RawBytes(cur.read_len_hex_bytes()?)),
+            b'A' => {
+                let n = cur.read_u32()?;
+                if !cur.eat(b'[') {
+                    return None;
+                }
+                let mut out = Vec::with_capacity(n as usize);
+                for i in 0..n {
+                    if i > 0 && !cur.eat(b',') {
+                        return None;
+                    }
+                    out.push(self.decode_nrx_const_val(rec_id, cur, depth + 1)?);
+                }
+                if !cur.eat(b']') {
+                    return None;
+                }
+                Some(ConstVal::Array(out))
+            }
+            b'P' => {
+                let count = cur.read_u32()? as usize;
+                if !cur.eat(b';') {
+                    return None;
+                }
+                let elem = self.decode_nrx_const_val(rec_id, cur, depth + 1)?;
+                Some(ConstVal::Repeat(Box::new(elem), count))
+            }
+            b'T' => {
+                let n = cur.read_u32()?;
+                if !cur.eat(b'[') {
+                    return None;
+                }
+                let mut out = Vec::with_capacity(n as usize);
+                for i in 0..n {
+                    if i > 0 && !cur.eat(b',') {
+                        return None;
+                    }
+                    out.push(self.decode_nrx_const_val(rec_id, cur, depth + 1)?);
+                }
+                if !cur.eat(b']') {
+                    return None;
+                }
+                Some(ConstVal::Tuple(out))
+            }
+            b'K' => {
+                let def = self.decode_nrx_def_ref(rec_id, cur)?;
+                if !cur.eat(b',') {
+                    return None;
+                }
+                let n = cur.read_u32()?;
+                if !cur.eat(b'[') {
+                    return None;
+                }
+                let mut fields = Vec::with_capacity(n as usize);
+                for i in 0..n {
+                    if i > 0 && !cur.eat(b',') {
+                        return None;
+                    }
+                    fields.push(self.decode_nrx_const_val(rec_id, cur, depth + 1)?);
+                }
+                if !cur.eat(b']') {
+                    return None;
+                }
+                if self.kind(def) == DefKind::Variant {
+                    let parent = self.def_parent[def as usize];
+                    if parent != NONE {
+                        self.load_adt(parent);
+                    }
+                } else {
+                    self.load_adt(def);
+                }
+                Some(ConstVal::Struct(def, fields))
+            }
+            b'R' => Some(ConstVal::Ref(Box::new(self.decode_nrx_const_val(rec_id, cur, depth + 1)?))),
+            b'Z' => match cur.next_byte()? {
+                b'0' => Some(ConstVal::StdInit(StdInitKind::Once)),
+                b'1' => Some(ConstVal::StdInit(StdInitKind::OnceLock)),
+                b'2' => Some(ConstVal::StdInit(StdInitKind::Mutex(Box::new(self.decode_nrx_const_val(
+                    rec_id,
+                    cur,
+                    depth + 1,
+                )?)))),
+                b'3' => Some(ConstVal::StdInit(StdInitKind::RwLock(Box::new(self.decode_nrx_const_val(
+                    rec_id,
+                    cur,
+                    depth + 1,
+                )?)))),
+                b'4' => Some(ConstVal::StdInit(StdInitKind::VecEmpty)),
+                b'5' => Some(ConstVal::StdInit(StdInitKind::BTreeMapEmpty)),
+                _ => None,
+            },
+            b'X' => Some(ConstVal::Uninit),
+            _ => None,
+        }
     }
 
     pub fn ext_def_ty(&mut self, def: u32) -> Ty {
@@ -1951,6 +2897,10 @@ impl World {
             return Ty::NONE;
         };
         let rec = self.ext.recs[rec_id as usize];
+        if let Some(meta_ty) = self.ext_def_ty_meta(rec_id, row) {
+            self.def_ty[def as usize] = meta_ty;
+            return meta_ty;
+        }
         let ty_id = rec.def_type(row);
         if ty_id == NONE {
             return Ty::NONE;
@@ -2211,7 +3161,7 @@ impl World {
                 let assoc = assoc as usize;
                 if rec.u8(S::AssocKind, assoc) == schema::ASSOC_FN && rec.str(rec.u32(S::AssocName, assoc)) == name {
                     let flags = rec.u8(S::AssocFlags, assoc);
-                    if flags & schema::ASSOC_HAS_VALUE == 0 {
+                    if flags & schema::ASSOC_HAS_VALUE == 0 && Self::is_sysroot_krate(rec.krate()) {
                         return None;
                     }
                     let def = self.def_for_hash(rec.def_hash(rec.u32(S::AssocDef, assoc)))?;
@@ -2686,8 +3636,11 @@ impl World {
                 }
             }
         }
-        let mut found = None;
         for blanket in [false, true] {
+            let mut found_specific: Option<Ty> = None;
+            let mut specific_ambig = false;
+            let mut found_param: Option<Ty> = None;
+            let mut param_ambig = false;
             let blanket_rc;
             let self_pool;
             let rows: &[(u16, u32)] = if blanket {
@@ -2745,18 +3698,30 @@ impl World {
                 }
                 let mut full_binds = binds;
                 full_binds.extend_from_slice(gat_args);
-                let next = self.impl_assoc_type((rec_id, row), assoc, &full_binds);
-                let next_ty = next?;
-                if let Some(prev) = found {
+                let Some(next_ty) = self.impl_assoc_type((rec_id, row), assoc, &full_binds) else {
+                    continue;
+                };
+                if self.tys.kind(self_ty) == K::Param {
+                    if let Some(prev) = found_param {
+                        if prev != next_ty {
+                            param_ambig = true;
+                        }
+                    } else {
+                        found_param = Some(next_ty);
+                    }
+                } else if let Some(prev) = found_specific {
                     if prev != next_ty {
-                        return None;
+                        specific_ambig = true;
                     }
                 } else {
-                    found = Some(next_ty);
+                    found_specific = Some(next_ty);
                 }
             }
-            if found.is_some() {
-                return found;
+            if found_specific.is_some() {
+                return if specific_ambig { None } else { found_specific };
+            }
+            if found_param.is_some() {
+                return if param_ambig { None } else { found_param };
             }
         }
         None
@@ -3909,4 +4874,112 @@ fn infer_cold_nrx_leading_lifetimes(rec: &Record, row: u32, n_params: usize) -> 
         }
     }
     0
+}
+
+struct NrxDec<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> NrxDec<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, pos: 0 }
+    }
+
+    fn peek_byte(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn next_byte(&mut self) -> Option<u8> {
+        let b = *self.bytes.get(self.pos)?;
+        self.pos += 1;
+        Some(b)
+    }
+
+    fn eat(&mut self, want: u8) -> bool {
+        if self.bytes.get(self.pos).copied() == Some(want) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn read_u32(&mut self) -> Option<u32> {
+        let start = self.pos;
+        let mut val = 0u32;
+        while let Some(&b) = self.bytes.get(self.pos) {
+            if !b.is_ascii_digit() {
+                break;
+            }
+            val = val.checked_mul(10)?.checked_add((b - b'0') as u32)?;
+            self.pos += 1;
+        }
+        (self.pos > start).then_some(val)
+    }
+
+    fn read_len_str(&mut self) -> Option<&'a str> {
+        let len = self.read_u32()? as usize;
+        if !self.eat(b':') || self.pos + len > self.bytes.len() {
+            return None;
+        }
+        let s = std::str::from_utf8(&self.bytes[self.pos..self.pos + len]).ok()?;
+        self.pos += len;
+        Some(s)
+    }
+
+    fn hex_nib(b: u8) -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    }
+
+    fn read_hex_u128_fixed(&mut self) -> Option<u128> {
+        if self.pos + 32 > self.bytes.len() {
+            return None;
+        }
+        let mut v = 0u128;
+        for _ in 0..32 {
+            let n = Self::hex_nib(self.bytes[self.pos])?;
+            self.pos += 1;
+            v = (v << 4) | u128::from(n);
+        }
+        Some(v)
+    }
+
+    fn read_hex_u128_until(&mut self, stop: u8) -> Option<u128> {
+        let start = self.pos;
+        let mut v = 0u128;
+        while let Some(&b) = self.bytes.get(self.pos) {
+            if b == stop {
+                if self.pos == start {
+                    return None;
+                }
+                self.pos += 1;
+                return Some(v);
+            }
+            let n = Self::hex_nib(b)?;
+            self.pos += 1;
+            v = (v << 4) | u128::from(n);
+        }
+        None
+    }
+
+    fn read_len_hex_bytes(&mut self) -> Option<Vec<u8>> {
+        let len = self.read_u32()? as usize;
+        if !self.eat(b':') || self.pos + len * 2 > self.bytes.len() {
+            return None;
+        }
+        let mut out = Vec::with_capacity(len);
+        for _ in 0..len {
+            let hi = Self::hex_nib(self.bytes[self.pos])?;
+            let lo = Self::hex_nib(self.bytes[self.pos + 1])?;
+            self.pos += 2;
+            out.push((hi << 4) | lo);
+        }
+        Some(out)
+    }
 }

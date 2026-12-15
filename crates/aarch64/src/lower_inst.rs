@@ -766,6 +766,13 @@ impl Lower<'_> {
         {
             return Ok(Some(self.emit_cond_cmp(is_or, cc1, a1, cc2, a2)?));
         }
+        if let Some((val, test, rem)) = self.shared_flag
+            && val == resolved
+            && rem > 0
+        {
+            self.shared_flag = if rem > 1 { Some((val, test, rem - 1)) } else { None };
+            return Ok(Some(test));
+        }
         if let Some(flag) = self.flag_conds[resolved.index()].take() {
             return Ok(Some(flag));
         }
@@ -820,6 +827,44 @@ impl Lower<'_> {
         false
     }
 
+    fn shareable_compare_uses(&self, inst: IrInst) -> Option<u32> {
+        let result = self.resolve(self.body.inst_results(inst)[0]);
+        let total = self.use_count(result);
+        if !(2..=8).contains(&total) {
+            return None;
+        }
+        let mut found = 0u32;
+        for &next in &self.block_insts[self.inst_index + 1..] {
+            if self.absorbed[next.index()] {
+                continue;
+            }
+            match self.body.insts[next.index()] {
+                InstData::Select { args } if self.resolve(args[0]) == result => {
+                    let ty = self.value_type(args[1]);
+                    if !matches!(ty, Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::Ptr | Type::F32 | Type::F64) {
+                        return None;
+                    }
+                    if self.resolve(args[1]) == result || self.resolve(args[2]) == result {
+                        return None;
+                    }
+                    found += 1;
+                    if found == total {
+                        return Some(total);
+                    }
+                }
+                InstData::Brif { cond, .. } if self.resolve(cond) == result => {
+                    found += 1;
+                    if found == total {
+                        return Some(total);
+                    }
+                    return None;
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
     fn overflow_fuses(&self, inst: IrInst) -> bool {
         let flag = self.resolve(self.body.inst_results(inst)[1]);
         if self.use_count(flag) != 1 {
@@ -865,6 +910,12 @@ impl Lower<'_> {
             }
             InstData::Icmp { cond, args } => {
                 if self.defer_compare(inst) {
+                    return Ok(());
+                }
+                if let Some(uses) = self.shareable_compare_uses(inst) {
+                    let result = self.resolve(self.body.inst_results(inst)[0]);
+                    let test = self.compare(cond, args[0], args[1])?;
+                    self.shared_flag = Some((result, test, uses));
                     return Ok(());
                 }
                 let test = self.compare(cond, args[0], args[1])?;

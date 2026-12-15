@@ -2359,8 +2359,10 @@ impl<'a> Lower<'a> {
         let mut absorbed: [Option<Inst>; ADDRESS_ABSORBED_MAX] = [None; ADDRESS_ABSORBED_MAX];
         let mut absorbed_count = 0usize;
         let mut absorb = |inst: Inst| {
-            absorbed[absorbed_count] = Some(inst);
-            absorbed_count += 1;
+            if absorbed_count < ADDRESS_ABSORBED_MAX {
+                absorbed[absorbed_count] = Some(inst);
+                absorbed_count += 1;
+            }
         };
         let mut chain = true;
         let mut strict_single = true;
@@ -2421,6 +2423,7 @@ impl<'a> Lower<'a> {
                         args: inner,
                     }) if self.imm32_of(inner[1]).is_some() || self.imm32_of(inner[0]).is_some()
                 );
+            let mut idx_chain = chain;
             let mut chosen = if base_add_right {
                 (args[1], args[0], None, Scale::S1)
             } else {
@@ -2438,6 +2441,7 @@ impl<'a> Lower<'a> {
                     if chain && single {
                         absorb(shift);
                     }
+                    idx_chain = chain && single;
                     let scale = [Scale::S1, Scale::S2, Scale::S4, Scale::S8][amount as usize];
                     chosen = (left, shifted[0], None, scale);
                     break;
@@ -2460,6 +2464,7 @@ impl<'a> Lower<'a> {
                             if chain && single {
                                 absorb(shift);
                             }
+                            idx_chain = chain && single;
                             chosen = (left, idx_val, None, scale);
                             break;
                         }
@@ -2471,6 +2476,7 @@ impl<'a> Lower<'a> {
                             if chain && single {
                                 absorb(shift);
                             }
+                            idx_chain = chain && single;
                             chosen = (left, idx_val, Some(ps), scale);
                             break;
                         }
@@ -2481,35 +2487,56 @@ impl<'a> Lower<'a> {
             let mut idx_val = self.body.resolve(chosen.1);
             let idx_scale = chosen.3;
             pre_scale = chosen.2;
-            if pre_scale.is_none()
-                && matches!(self.value_type(idx_val), Type::I64 | Type::Ptr)
-                && let Some((idx_inst, InstData::Binary { op: iop, args: iargs }, isingle)) = self.def_of(idx_val)
-            {
-                let idelta = match iop {
-                    nanorust_ir::BinaryOp::Iadd => self
-                        .imm32_of(iargs[1])
-                        .map(|imm| (iargs[0], i64::from(imm)))
-                        .or_else(|| self.imm32_of(iargs[0]).map(|imm| (iargs[1], i64::from(imm)))),
-                    nanorust_ir::BinaryOp::Isub => self.imm32_of(iargs[1]).map(|imm| (iargs[0], -i64::from(imm))),
-                    _ => None,
-                };
-                let scale_mul: i64 = match idx_scale {
-                    Scale::S1 => 1,
-                    Scale::S2 => 2,
-                    Scale::S4 => 4,
-                    Scale::S8 => 8,
-                };
-                if let Some((inner_iv, d)) = idelta
-                    && self.folded_load_of(inner_iv).is_none()
-                    && let Some(scaled_d) = d.checked_mul(scale_mul)
-                    && let Some(new_disp) = disp.checked_add(scaled_d)
-                    && i32::try_from(new_disp).is_ok()
+            if pre_scale.is_none() && matches!(self.value_type(idx_val), Type::I64 | Type::Ptr) {
+                let mut peeled_idx = idx_val;
+                let mut bitcast_inst: Option<(Inst, bool)> = None;
+                if let Some((
+                    ci,
+                    InstData::Cast {
+                        op: nanorust_ir::CastOp::Bitcast,
+                        arg,
+                        ..
+                    },
+                    csingle,
+                )) = self.def_of(peeled_idx)
+                    && matches!(self.value_type(arg), Type::I64 | Type::Ptr)
                 {
-                    if chain && isingle {
-                        absorb(idx_inst);
+                    peeled_idx = self.body.resolve(arg);
+                    bitcast_inst = Some((ci, csingle));
+                }
+                if let Some((idx_inst, InstData::Binary { op: iop, args: iargs }, isingle)) = self.def_of(peeled_idx) {
+                    let idelta = match iop {
+                        nanorust_ir::BinaryOp::Iadd => self
+                            .imm32_of(iargs[1])
+                            .map(|imm| (iargs[0], i64::from(imm)))
+                            .or_else(|| self.imm32_of(iargs[0]).map(|imm| (iargs[1], i64::from(imm)))),
+                        nanorust_ir::BinaryOp::Isub => self.imm32_of(iargs[1]).map(|imm| (iargs[0], -i64::from(imm))),
+                        _ => None,
+                    };
+                    let scale_mul: i64 = match idx_scale {
+                        Scale::S1 => 1,
+                        Scale::S2 => 2,
+                        Scale::S4 => 4,
+                        Scale::S8 => 8,
+                    };
+                    if let Some((inner_iv, d)) = idelta
+                        && self.folded_load_of(inner_iv).is_none()
+                        && let Some(scaled_d) = d.checked_mul(scale_mul)
+                        && let Some(new_disp) = disp.checked_add(scaled_d)
+                        && i32::try_from(new_disp).is_ok()
+                    {
+                        if let Some((ci, csingle)) = bitcast_inst
+                            && idx_chain
+                            && csingle
+                        {
+                            absorb(ci);
+                        }
+                        if idx_chain && isingle && bitcast_inst.is_none_or(|(_, cs)| cs) {
+                            absorb(idx_inst);
+                        }
+                        disp = new_disp;
+                        idx_val = self.body.resolve(inner_iv);
                     }
-                    disp = new_disp;
-                    idx_val = self.body.resolve(inner_iv);
                 }
             }
             index = Some((idx_val, idx_scale));
@@ -3908,6 +3935,36 @@ impl<'a> Lower<'a> {
                 }
                 _ => return false,
             }
+        }
+        if ty == Type::V128 {
+            if let InstData::Arm {
+                op: nanorust_ir::ArmOp::Fmla32 | nanorust_ir::ArmOp::Fmla64,
+                args,
+            } = self.body.insts[user.index()]
+            {
+                if self.features & nanorust_ir::features::FMA == 0 {
+                    return false;
+                }
+                let list = self.body.list(args);
+                if list.len() != 3 {
+                    return false;
+                }
+                let a = self.body.resolve(list[0]);
+                let b = self.body.resolve(list[1]);
+                let c = self.body.resolve(list[2]);
+                if a == b || c == loaded {
+                    return false;
+                }
+                let other = if b == loaded {
+                    a
+                } else if a == loaded {
+                    b
+                } else {
+                    return false;
+                };
+                return self.folded_load_of(other).is_none();
+            }
+            return false;
         }
         if !matches!(ty, Type::I32 | Type::I64 | Type::Ptr) {
             return false;

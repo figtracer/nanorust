@@ -193,6 +193,13 @@ pub enum PairKind {
         b: PairOperand,
         mask: PairOperand,
     },
+    Fma {
+        precision: crate::regs::Precision,
+        a: PairOperand,
+        b: PairOperand,
+        c: PairOperand,
+        folded_load: Option<u32>,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1676,6 +1683,59 @@ impl Lower<'_> {
                     }
                 }
 
+                if let InstData::Arm { op, args: list_lo } = d_lo
+                    && matches!(op, nanorust_ir::ArmOp::Fmla32 | nanorust_ir::ArmOp::Fmla64)
+                    && (self.features & features::FMA) != 0
+                {
+                    let v_lo = body.inst_results(i_lo)[0];
+                    let limit = (idx + LOOKAHEAD_MAX).min(len);
+                    let mut matched = None;
+                    let mut intervening_uses_lo = false;
+                    for &i_hi in &insts[(idx + 1)..limit] {
+                        if plan.inst_action[i_hi.index()] == InstAction::Skip {
+                            continue;
+                        }
+                        if plan.inst_action[i_hi.index()] == InstAction::Normal
+                            && let InstData::Arm { op: op2, args: list_hi } = body.insts[i_hi.index()]
+                            && op2 == op
+                            && !intervening_uses_lo
+                        {
+                            let a_hi = body.list(list_hi);
+                            if a_hi.len() == 3 && a_hi.iter().all(|&x| body.resolve(x) != v_lo) {
+                                matched = Some((i_hi, list_hi));
+                                break;
+                            }
+                        }
+                        body.for_each_arg(i_hi, |arg| {
+                            if body.resolve(arg) == v_lo {
+                                intervening_uses_lo = true;
+                            }
+                        });
+                    }
+                    if let Some((i_hi, list_hi)) = matched {
+                        let a_lo = body.list(list_lo);
+                        let a_hi = body.list(list_hi);
+                        let v_hi = body.inst_results(i_hi)[0];
+                        let precision = if op == nanorust_ir::ArmOp::Fmla64 {
+                            crate::regs::Precision::F64
+                        } else {
+                            crate::regs::Precision::F32
+                        };
+                        let kind = PairKind::Fma {
+                            precision,
+                            a: resolve_operand(&mut plan, a_lo[0], a_hi[0]),
+                            b: resolve_operand(&mut plan, a_lo[1], a_hi[1]),
+                            c: resolve_operand(&mut plan, a_lo[2], a_hi[2]),
+                            folded_load: None,
+                        };
+                        let pair_idx = register_pair(&mut plan, v_lo, v_hi, kind);
+                        plan.inst_action[i_lo.index()] = InstAction::Skip;
+                        plan.inst_action[i_hi.index()] = InstAction::EmitPair(pair_idx);
+                        idx += 1;
+                        continue;
+                    }
+                }
+
                 if let InstData::X86 { op, imm, args: list_lo } = d_lo
                     && matches!(
                         op,
@@ -2419,6 +2479,24 @@ impl Lower<'_> {
                             rewrite_op(&mut mask, &plan.pair_lookup);
                             plan.pairs[i].kind = PairKind::Pblendvb { a, b, mask };
                         }
+                        PairKind::Fma {
+                            precision,
+                            mut a,
+                            mut b,
+                            mut c,
+                            folded_load,
+                        } => {
+                            rewrite_op(&mut a, &plan.pair_lookup);
+                            rewrite_op(&mut b, &plan.pair_lookup);
+                            rewrite_op(&mut c, &plan.pair_lookup);
+                            plan.pairs[i].kind = PairKind::Fma {
+                                precision,
+                                a,
+                                b,
+                                c,
+                                folded_load,
+                            };
+                        }
                         _ => {}
                     }
                 }
@@ -2464,6 +2542,11 @@ impl Lower<'_> {
                     count_op(a, &mut plan.pair_uses, &mut plan.scalar_uses, &plan.value_pair);
                     count_op(b, &mut plan.pair_uses, &mut plan.scalar_uses, &plan.value_pair);
                     count_op(mask, &mut plan.pair_uses, &mut plan.scalar_uses, &plan.value_pair);
+                }
+                PairKind::Fma { a, b, c, .. } => {
+                    count_op(a, &mut plan.pair_uses, &mut plan.scalar_uses, &plan.value_pair);
+                    count_op(b, &mut plan.pair_uses, &mut plan.scalar_uses, &plan.value_pair);
+                    count_op(c, &mut plan.pair_uses, &mut plan.scalar_uses, &plan.value_pair);
                 }
                 PairKind::Alias(base) => {
                     plan.pair_uses[base as usize] += 1;
@@ -3295,6 +3378,11 @@ impl Lower<'_> {
                     mark_bcast_op(b, &mut plan.bcast_still_used);
                     mark_bcast_op(mask, &mut plan.bcast_still_used);
                 }
+                PairKind::Fma { a, b, c, .. } => {
+                    mark_bcast_op(a, &mut plan.bcast_still_used);
+                    mark_bcast_op(b, &mut plan.bcast_still_used);
+                    mark_bcast_op(c, &mut plan.bcast_still_used);
+                }
                 _ => {}
             }
         }
@@ -3635,6 +3723,28 @@ impl Lower<'_> {
                             lhs,
                             rhs,
                             imm,
+                            folded_load: Some(load_idx),
+                        };
+                    }
+                }
+                PairKind::Fma {
+                    precision,
+                    a,
+                    b,
+                    c,
+                    folded_load: None,
+                } => {
+                    let chosen = try_fold_load(&plan, b)
+                        .map(|(li, ei)| (li, ei, a))
+                        .or_else(|| try_fold_load(&plan, a).map(|(li, ei)| (li, ei, b)));
+                    if let Some((load_idx, emit_inst, reg_op)) = chosen {
+                        plan.pairs[load_idx as usize].folded_away = true;
+                        plan.inst_action[emit_inst.index()] = InstAction::Skip;
+                        plan.pairs[i].kind = PairKind::Fma {
+                            precision,
+                            a: reg_op,
+                            b: PairOperand::Pair(load_idx),
+                            c,
                             folded_load: Some(load_idx),
                         };
                     }
@@ -4230,6 +4340,48 @@ impl Lower<'_> {
                     src2: virt(rb),
                     mask: virt(rm),
                 });
+            }
+            PairKind::Fma {
+                precision,
+                a,
+                b,
+                c,
+                folded_load,
+            } => {
+                let ra = self.get_ymm_operand(a)?;
+                let rc = self.get_ymm_operand(c)?;
+                if let Some(load_idx) = folded_load {
+                    let (addr, offset, _) = load_pair_info(self.s.avx2.pairs[load_idx as usize].kind).expect("folded fma load");
+                    let src2 = self.amode(addr, offset)?;
+                    self.push(MInst::VexMovYmm {
+                        dst: virt(dst),
+                        src: virt(rc),
+                    });
+                    self.push(MInst::VexFmaMem {
+                        kind: crate::inst::VexFmaKind::Fmadd231,
+                        wide: true,
+                        precision,
+                        scalar: false,
+                        dst: virt(dst),
+                        src1: virt(ra),
+                        src2,
+                    });
+                } else {
+                    let rb = self.get_ymm_operand(b)?;
+                    self.push(MInst::VexMovYmm {
+                        dst: virt(dst),
+                        src: virt(rc),
+                    });
+                    self.push(MInst::VexFma {
+                        kind: crate::inst::VexFmaKind::Fmadd231,
+                        wide: true,
+                        precision,
+                        scalar: false,
+                        dst: virt(dst),
+                        src1: virt(ra),
+                        src2: virt(rb),
+                    });
+                }
             }
         }
         let p = self.s.avx2.pairs[pair_idx as usize];

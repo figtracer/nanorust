@@ -2085,6 +2085,12 @@ impl<'a> Lower<'a> {
     }
 
     pub(super) fn iter_item_ty_extra(&mut self, ty: Ty) -> R<Option<Ty>> {
+        if self.world.tys.kind(ty) == K::Adt
+            && self.world.path_small(self.world.tys.a(ty)) == "std::env::SplitPaths"
+            && let Some(pb_def) = self.world.path_def("std::path::PathBuf")
+        {
+            return Ok(Some(self.world.tys.adt(pb_def, &[])));
+        }
         if let Some(d) = self.drain_iter_offsets(ty)? {
             return Ok(Some(d.elem_ty));
         }
@@ -2491,6 +2497,89 @@ impl<'a> Lower<'a> {
         expr: u32,
     ) -> R<Option<V>> {
         let opt_def = self.world.tys.a(ret_ty);
+        if self.world.tys.kind(iter_ty) == K::Adt
+            && self.world.path_small(self.world.tys.a(iter_ty)) == "std::env::SplitPaths"
+            && self.world.tys.args_of(ret_ty).len() == 1
+        {
+            let pb_ty = self.world.tys.arg(ret_ty, 0);
+            if self.vec_field_offsets(pb_ty)?.is_some() {
+                let dest = self.dest(ret_ty)?;
+                let cur_ptr = self.b.load(Type::Ptr, MemFlags::aligned(8), iter_addr, 0);
+                let rem_len = self.b.load(Type::I64, MemFlags::aligned(8), iter_addr, 8);
+                let zero64 = self.b.iconst(Type::I64, 0);
+                let one64 = self.b.iconst(Type::I64, 1);
+                let neg1 = self.b.iconst(Type::I64, (-1i64) as u64 as u128);
+                let done_flag = self.b.icmp(IntCC::Slt, rem_len, zero64);
+                let none_bb = self.b.create_block();
+                let scan_init = self.b.create_block();
+                let scan_hdr = self.b.create_block();
+                let scan_body = self.b.create_block();
+                let found_bb = self.b.create_block();
+                let last_bb = self.b.create_block();
+                let join = self.b.create_block();
+                self.b.brif(done_flag, none_bb, &[], scan_init, &[]);
+
+                self.b.switch_to_block(none_bb);
+                let nv = self.construct(ret_ty, none_v, &[])?;
+                if let Some(d) = dest {
+                    self.store(d, nv, ret_ty)?;
+                }
+                self.b.jump(join, &[]);
+
+                self.b.switch_to_block(scan_init);
+                let idx_var = self.b.declare_var(Type::I64);
+                self.b.def_var(idx_var, zero64);
+                self.b.jump(scan_hdr, &[]);
+
+                self.b.switch_to_block(scan_hdr);
+                let idx = self.b.use_var(idx_var);
+                let more = self.b.icmp(IntCC::Ult, idx, rem_len);
+                self.b.brif(more, scan_body, &[], last_bb, &[]);
+
+                self.b.switch_to_block(scan_body);
+                let idx_p = self.b.cast(CastOp::Bitcast, Type::Ptr, idx);
+                let at = self.b.binary(BinaryOp::Iadd, cur_ptr, idx_p);
+                let ch = self.b.load(Type::I8, MemFlags::aligned(1), at, 0);
+                let colon = self.b.iconst(Type::I8, b':' as u128);
+                let is_col = self.b.icmp(IntCC::Eq, ch, colon);
+                let nidx = self.b.binary(BinaryOp::Iadd, idx, one64);
+                self.b.def_var(idx_var, nidx);
+                self.b.brif(is_col, found_bb, &[], scan_hdr, &[]);
+
+                self.b.switch_to_block(found_bb);
+                let Some(pb1) = self.alloc_vec_from_slice(cur_ptr, idx, pb_ty, expr)? else {
+                    return Ok(None);
+                };
+                let step = self.b.binary(BinaryOp::Iadd, idx, one64);
+                let step_p = self.b.cast(CastOp::Bitcast, Type::Ptr, step);
+                let next_ptr = self.b.binary(BinaryOp::Iadd, cur_ptr, step_p);
+                let next_rem = self.b.binary(BinaryOp::Isub, rem_len, step);
+                self.b.store(MemFlags::aligned(8), next_ptr, iter_addr, 0);
+                self.b.store(MemFlags::aligned(8), next_rem, iter_addr, 8);
+                let sv1 = self.construct(ret_ty, some_v, &[pb1])?;
+                if let Some(d) = dest {
+                    self.store(d, sv1, ret_ty)?;
+                }
+                self.b.jump(join, &[]);
+
+                self.b.switch_to_block(last_bb);
+                let Some(pb2) = self.alloc_vec_from_slice(cur_ptr, rem_len, pb_ty, expr)? else {
+                    return Ok(None);
+                };
+                self.b.store(MemFlags::aligned(8), neg1, iter_addr, 8);
+                let sv2 = self.construct(ret_ty, some_v, &[pb2])?;
+                if let Some(d) = dest {
+                    self.store(d, sv2, ret_ty)?;
+                }
+                self.b.jump(join, &[]);
+
+                self.b.switch_to_block(join);
+                return match dest {
+                    Some(d) => self.read(d, ret_ty).map(Some),
+                    None => Ok(Some(V::Zst)),
+                };
+            }
+        }
         if let Some(o) = self.once_iter_offsets(iter_ty)? {
             let inner_addr = self.ptr_add(iter_addr, o.inner_off);
             return self.emit_iter_next(inner_addr, o.inner_ty, ret_ty, expr);

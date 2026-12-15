@@ -252,7 +252,7 @@ impl Lower<'_> {
             InstData::Shuffle { args, mask } => self.lower_shuffle(inst, args, mask),
             InstData::Movemask { lanes, arg } => self.lower_movemask(inst, lanes, arg),
             InstData::X86 { op, imm, args } => self.lower_x86(inst, op, imm, args),
-            InstData::Arm { op, .. } => unsupported(format!("arm operation {op} on x86-64")),
+            InstData::Arm { op, args } => self.lower_arm_vec(inst, op, args),
             InstData::Invoke {
                 callee,
                 args,
@@ -1224,7 +1224,7 @@ impl Lower<'_> {
                 groups.push((call, vec![c as u8]));
             }
         }
-        if groups.len() < 2 || groups.len() > 8 {
+        if groups.is_empty() || groups.len() > 8 {
             return Ok(false);
         }
 
@@ -2277,6 +2277,9 @@ impl Lower<'_> {
             self.defining(c),
             Some(InstData::X86 {
                 op: nanorust_ir::X86Op::Fmadd32 | nanorust_ir::X86Op::Fmadd64,
+                ..
+            }) | Some(InstData::Arm {
+                op: nanorust_ir::ArmOp::Fmla32 | nanorust_ir::ArmOp::Fmla64,
                 ..
             }) | Some(InstData::Call { .. })
         );

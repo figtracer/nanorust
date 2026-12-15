@@ -564,6 +564,7 @@ pub fn abi_params(world: &mut World, ty: Ty, out: &mut Vec<AbiParam>) -> R<Pass>
 }
 
 pub fn fn_abi(world: &mut World, sig_ty: Ty) -> R<(Signature, Vec<Pass>, Pass)> {
+    world.sync_nrx_meta();
     let sig_ty = world.normalize_deep(sig_ty);
     let parts = world.tys.args_small(sig_ty);
     let (output, inputs) = parts.split_last().expect("output");
@@ -2233,11 +2234,44 @@ impl<'a> Lower<'a> {
                             }
                         }
                         (Some(init), None) => {
-                            let value = self.operand(init);
-                            match value {
-                                Ok(value) if !self.dead() => self.bind_irrefutable(pat, value, ty),
-                                Ok(_) => Ok(()),
-                                Err(error) => Err(error),
+                            let mut init_inner = init;
+                            while self.src.kind(init_inner) == N::ExprParen {
+                                init_inner = self.src.children(init_inner)[0];
+                            }
+                            let init_is_place = matches!(self.src.kind(init_inner), N::ExprField | N::ExprIndex)
+                                || (self.src.kind(init_inner) == N::ExprUnary && self.src.tok(self.src.lo(init_inner)) == T::Star)
+                                || (self.src.kind(init_inner) == N::ExprPath && matches!(self.t.res(init_inner), Res::Local(_)));
+                            let use_place = init_is_place && self.needs_drop(ty).unwrap_or(false) && !self.pat_moves_any(pat)?;
+                            if use_place {
+                                match self.place_or_temp(init) {
+                                    Ok(place) if !self.dead() => {
+                                        let prev_move = self.allow_pat_move;
+                                        let prev_wild = self.drop_wild_in_pat;
+                                        self.allow_pat_move = false;
+                                        self.drop_wild_in_pat = false;
+                                        let fail = self.b.create_block();
+                                        let pat_res = self.test_pat(pat, place, ty, fail);
+                                        self.allow_pat_move = prev_move;
+                                        self.drop_wild_in_pat = prev_wild;
+                                        pat_res?;
+                                        let cont = self.b.current_block();
+                                        self.b.switch_to_block(fail);
+                                        self.b.unreachable();
+                                        if let Some(cont) = cont {
+                                            self.b.switch_to_block(cont);
+                                        }
+                                        Ok(())
+                                    }
+                                    Ok(_) => Ok(()),
+                                    Err(error) => Err(error),
+                                }
+                            } else {
+                                let value = self.operand(init);
+                                match value {
+                                    Ok(value) if !self.dead() => self.bind_irrefutable(pat, value, ty),
+                                    Ok(_) => Ok(()),
+                                    Err(error) => Err(error),
+                                }
                             }
                         }
                         (None, _) => self.declare_uninit(pat, ty),
@@ -3180,7 +3214,13 @@ impl<'a> Lower<'a> {
                         } else {
                             def
                         };
-                        if let Some(val) = self.world.const_values.get(&resolved_def).cloned() {
+                        if let Some(val) = self
+                            .world
+                            .const_values
+                            .get(&resolved_def)
+                            .cloned()
+                            .or_else(|| self.world.ext_const_val(resolved_def))
+                        {
                             self.const_val(&val, ty, expr)
                         } else if let Some(val) = crate::collect::eval_ext_std_const(self.world, resolved_def) {
                             self.const_val(&val, ty, expr)
@@ -4072,6 +4112,10 @@ impl<'a> Lower<'a> {
                 self.canonical_owned(addr, ty)
             }
             ConstVal::Struct(def, fields) => {
+                if matches!(self.world.kind(*def), DefKind::Fn | DefKind::AssocFn) && fields.is_empty() && kind == K::FnPtr {
+                    let abi = self.abi_for(*def, Tys::UNIT, expr)?;
+                    return Ok(V::Scalar(self.b.func_addr(abi.func)));
+                }
                 let variant = if self.world.kind(*def) == DefKind::Variant { *def } else { NONE };
                 let (_, field_tys) = self.field_layout(ty, variant)?;
                 if field_tys.len() != fields.len() {
@@ -4242,6 +4286,15 @@ impl<'a> Lower<'a> {
                 Ok(())
             }
             ConstVal::Struct(def, fields) => {
+                if matches!(self.world.kind(*def), DefKind::Fn | DefKind::AssocFn) && fields.is_empty() && kind == K::FnPtr {
+                    let abi = self.abi_for(*def, Tys::UNIT, expr)?;
+                    relocs.push(Reloc {
+                        offset: base_off,
+                        target: SymbolRef::Func(abi.func),
+                        addend: 0,
+                    });
+                    return Ok(());
+                }
                 let variant = if self.world.kind(*def) == DefKind::Variant { *def } else { NONE };
                 let (vlay, field_tys) = self.field_layout(ty, variant)?;
                 for (i, (field, fty)) in fields.iter().zip(field_tys).enumerate() {
@@ -4574,7 +4627,7 @@ impl<'a> Lower<'a> {
     }
 
     fn test_const_pat(&mut self, def: u32, place: Place, ty: Ty, fail: Block, pat: u32) -> R<()> {
-        if let Some(val) = self.world.const_values.get(&def).cloned() {
+        if let Some(val) = self.world.const_values.get(&def).cloned().or_else(|| self.world.ext_const_val(def)) {
             return self.test_const_val(&val, place, ty, fail, pat);
         }
         if let Some((rec_id, mc_row)) = self.world.ext_const_mir(def) {
@@ -5385,6 +5438,31 @@ impl<'a> Lower<'a> {
             return false;
         }
         matches!(self.world.name(def), "make_mut")
+    }
+
+    fn hashmap_reserve_has_ext_hasher(&self, def: u32, values: &[(V, Ty)]) -> bool {
+        if self.world.name(def) != "reserve" || values.len() != 2 {
+            return false;
+        }
+        let recv_ty = values[0].1;
+        if self.world.tys.kind(recv_ty) != K::RefMut {
+            return false;
+        }
+        let map_ty = self.world.tys.inner(recv_ty);
+        if self.world.tys.kind(map_ty) != K::Adt || self.world.name(self.world.tys.a(map_ty)) != "HashMap" {
+            return false;
+        }
+        let margs = self.world.tys.args_of(map_ty);
+        let Some(&s_ty) = margs.get(2) else {
+            return false;
+        };
+        if self.world.tys.kind(s_ty) != K::Adt || self.world.name(self.world.tys.a(s_ty)) != "BuildHasherDefault" {
+            return false;
+        }
+        let Some(&h_ty) = self.world.tys.args_of(s_ty).first() else {
+            return false;
+        };
+        self.world.tys.kind(h_ty) == K::Adt && self.world.ext.def_src.contains_key(&self.world.tys.a(h_ty))
     }
 
     fn std_method_blocked_by_missing_alloc(&self, def: u32) -> bool {
@@ -8270,6 +8348,7 @@ impl<'a> Lower<'a> {
             return Ok(val);
         }
         if !self.std_method_blocked_by_missing_alloc(def)
+            && !self.hashmap_reserve_has_ext_hasher(def, &values)
             && let Some(val) = self.try_lower_std_method(def, &values, ty, expr)?
         {
             return Ok(val);
@@ -8618,14 +8697,37 @@ impl<'a> Lower<'a> {
         } else {
             let fn_sig_ty = self.world.tys.fn_ptr(&sig_inputs, 0);
             let (sig, arg_passes, ret_pass) = fn_abi(self.world, fn_sig_ty)?;
-            let symbol = format!(
-                "{}::__closure_{id}",
-                cold_fn_symbol(&self.ctx.crate_name, self.world, info.parent_def, cargs)
-            );
-            let linkage = if self.t.def == info.parent_def {
-                Linkage::Local
+            let is_exported_opaque_closure = info.parent_def != NONE
+                && !self.world.ext.def_src.contains_key(&info.parent_def)
+                && cargs.iter().all(|&t| self.world.tys.kind(t) == K::Region)
+                && self.world.opaque_owner.values().any(|&o| o == info.parent_def);
+            let (symbol, linkage) = if let Some(ext_sym) = self.world.extern_closure_symbols.get(&id).cloned() {
+                (ext_sym, Linkage::Import)
+            } else if is_exported_opaque_closure {
+                let local_ord = self.world.closures[..id as usize]
+                    .iter()
+                    .filter(|c| c.parent_def == info.parent_def)
+                    .count() as u32;
+                let mut rel = String::new();
+                self.world.push_nrx_canon_path(info.parent_def, &mut rel);
+                let sym = format!("__nr_oc_{}::{rel}::{local_ord}", self.ctx.crate_name);
+                let link = if self.t.def == info.parent_def {
+                    Linkage::Local
+                } else {
+                    Linkage::Import
+                };
+                (sym, link)
             } else {
-                Linkage::Import
+                let sym = format!(
+                    "{}::__closure_{id}",
+                    cold_fn_symbol(&self.ctx.crate_name, self.world, info.parent_def, cargs)
+                );
+                let link = if self.t.def == info.parent_def {
+                    Linkage::Local
+                } else {
+                    Linkage::Import
+                };
+                (sym, link)
             };
             let func = self
                 .ctx
@@ -14650,14 +14752,77 @@ impl<'a> Lower<'a> {
                 }
                 let guard = self.src.children(body)[0];
                 if !self.dead() {
-                    let value = self.operand(guard)?;
-                    if !self.dead() {
-                        let value = self.scalar(value, Tys::BOOL)?;
-                        self.flush_temps()?;
+                    if self.has_let(guard) {
+                        let mut clauses = Vec::new();
+                        self.flatten_and_chain(guard, &mut clauses);
+                        let guard_scope_mark = self.scopes.scope_len(arm_scope);
+                        let mut guard_fails: Vec<(Block, usize)> = Vec::new();
+                        for &clause in &clauses {
+                            if self.dead() {
+                                break;
+                            }
+                            let cur_len = self.scopes.scope_len(arm_scope);
+                            let fail_blk = if cur_len > guard_scope_mark {
+                                let fb = self.b.create_block();
+                                guard_fails.push((fb, cur_len));
+                                fb
+                            } else {
+                                next
+                            };
+                            if self.src.kind(clause) == N::ExprLet {
+                                let cparts = self.src.children(clause);
+                                let (cpat, cinit) = (cparts[0], cparts[1]);
+                                let cty = self.node_ty(cinit);
+                                let cval = self.operand(cinit)?;
+                                if self.dead() {
+                                    break;
+                                }
+                                let cplace = self.spill(cval, cty)?;
+                                self.flush_temps()?;
+                                if self.dead() {
+                                    break;
+                                }
+                                self.test_pat(cpat, cplace, cty, fail_blk)?;
+                            } else {
+                                let value = self.operand(clause)?;
+                                if !self.dead() {
+                                    let value = self.scalar(value, Tys::BOOL)?;
+                                    self.flush_temps()?;
+                                    if !self.dead() {
+                                        let pass = self.b.create_block();
+                                        self.b.brif(value, pass, &[], fail_blk, &[]);
+                                        self.b.switch_to_block(pass);
+                                    }
+                                }
+                            }
+                        }
+                        if !guard_fails.is_empty() {
+                            let pass_after = self.b.current_block();
+                            let arm_owned: Vec<Owned> = self.scopes.items[self.scopes.marks[arm_scope]..].to_vec();
+                            for (fb, flen) in guard_fails {
+                                self.b.switch_to_block(fb);
+                                if flen > guard_scope_mark {
+                                    let slice = &arm_owned[guard_scope_mark..flen];
+                                    self.drop_list(slice, false)?;
+                                }
+                                if !self.dead() {
+                                    self.b.jump(next, &[]);
+                                }
+                            }
+                            if let Some(pb) = pass_after {
+                                self.b.switch_to_block(pb);
+                            }
+                        }
+                    } else {
+                        let value = self.operand(guard)?;
                         if !self.dead() {
-                            let pass = self.b.create_block();
-                            self.b.brif(value, pass, &[], next, &[]);
-                            self.b.switch_to_block(pass);
+                            let value = self.scalar(value, Tys::BOOL)?;
+                            self.flush_temps()?;
+                            if !self.dead() {
+                                let pass = self.b.create_block();
+                                self.b.brif(value, pass, &[], next, &[]);
+                                self.b.switch_to_block(pass);
+                            }
                         }
                     }
                 }

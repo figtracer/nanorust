@@ -1196,6 +1196,8 @@ impl MInst {
             *self,
             MInst::VexLoadDquYmm { .. }
                 | MInst::VexStoreDquYmm { .. }
+                | MInst::VexFma { wide: true, .. }
+                | MInst::VexFmaMem { wide: true, .. }
                 | MInst::VexMovYmm { .. }
                 | MInst::VexBroadcastI128 { .. }
                 | MInst::VexInsertI128 { .. }
