@@ -309,6 +309,14 @@ pub struct ClosureInfo {
     pub param_nodes: Vec<u32>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub struct AdtRepr {
+    pub is_c: bool,
+    pub is_transparent: bool,
+    pub packed: Option<u32>,
+    pub align: Option<u32>,
+}
+
 pub type BoundsMap = std::sync::Arc<FastMap<u32, Vec<(Ty, u32, Vec<Ty>)>>>;
 pub type ProjBoundsMap = std::sync::Arc<FastMap<u32, Vec<(Ty, u32, u32, Ty)>>>;
 
@@ -328,6 +336,7 @@ pub struct World {
     pub def_fields: Vec<Vec<Field>>,
     pub def_discr: Vec<u128>,
     pub def_repr: FastMap<u32, (Prim, bool)>,
+    pub def_adt_repr: FastMap<u32, AdtRepr>,
     pub def_ctor_fn: Vec<bool>,
     pub types_ns: std::sync::Arc<FastMap<(u32, u32), u32>>,
     pub values_ns: std::sync::Arc<FastMap<(u32, u32), u32>>,
@@ -1503,6 +1512,26 @@ impl World {
         let dyn_preds = self.ext.dyn_preds[bd..].to_vec();
         let bs = (base_syms as usize).min(self.syms.text.len());
         let new_syms = self.syms.text[bs..].to_vec();
+        let mut loaded_adts: Vec<u128> = self
+            .ext
+            .adt_loaded
+            .iter()
+            .filter_map(|(&d, &ok)| {
+                if !ok {
+                    return None;
+                }
+                if let Some(&h) = self.def_hash.get(&d) {
+                    Some(h)
+                } else {
+                    self.ext
+                        .def_src
+                        .get(&d)
+                        .map(|&(rec_id, row)| self.ext.recs[rec_id as usize].def_hash(row))
+                }
+            })
+            .collect();
+        loaded_adts.sort_unstable();
+        loaded_adts.dedup();
         WorkerWorldDelta {
             base_tys,
             base_defs,
@@ -1517,6 +1546,7 @@ impl World {
             dyn_hashes,
             dyn_preds,
             new_syms,
+            loaded_adts,
         }
     }
 
@@ -1653,6 +1683,7 @@ pub struct WorkerWorldDelta {
     pub dyn_hashes: Vec<u128>,
     pub dyn_preds: Vec<Vec<crate::deps::DynPred>>,
     pub new_syms: Vec<Box<str>>,
+    pub loaded_adts: Vec<u128>,
 }
 
 pub type ImplsBySelfIndex = (std::sync::Arc<[(u16, u32)]>, std::sync::Arc<FastMap<u128, (u32, u32)>>);
@@ -1676,6 +1707,7 @@ pub struct WorldSnapshot {
     def_fields: Vec<Vec<Field>>,
     def_discr: Vec<u128>,
     def_repr: FastMap<u32, (Prim, bool)>,
+    def_adt_repr: FastMap<u32, AdtRepr>,
     def_ctor_fn: Vec<bool>,
     types_ns: std::sync::Arc<FastMap<(u32, u32), u32>>,
     values_ns: std::sync::Arc<FastMap<(u32, u32), u32>>,
@@ -1778,6 +1810,7 @@ impl WorldSnapshot {
             def_fields: world.def_fields.clone(),
             def_discr: world.def_discr.clone(),
             def_repr: world.def_repr.clone(),
+            def_adt_repr: world.def_adt_repr.clone(),
             def_ctor_fn: world.def_ctor_fn.clone(),
             types_ns: world.types_ns.clone(),
             values_ns: world.values_ns.clone(),
@@ -1875,6 +1908,7 @@ impl WorldSnapshot {
             def_fields: self.def_fields.clone(),
             def_discr: self.def_discr.clone(),
             def_repr: self.def_repr.clone(),
+            def_adt_repr: self.def_adt_repr.clone(),
             def_ctor_fn: self.def_ctor_fn.clone(),
             types_ns: self.types_ns.clone(),
             values_ns: self.values_ns.clone(),

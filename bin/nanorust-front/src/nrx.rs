@@ -585,7 +585,7 @@ fn emit_nrx_core(crate_name: &str, world: &mut World, module: Option<&nanorust_i
         let Some(mono) = world.mono.get(mono_idx as usize) else {
             continue;
         };
-        if !mono.local || !exported_mono_symbols.insert(mono.symbol.clone()) {
+        if !mono.local {
             continue;
         }
         if (def as usize) >= def_map.len() || def_map[def as usize] == NONE {
@@ -593,7 +593,14 @@ fn emit_nrx_core(crate_name: &str, world: &mut World, module: Option<&nanorust_i
         }
         world_monos.push((def_map[def as usize], mono_idx));
     }
-    world_monos.sort_by(|a, c| world.mono[a.1 as usize].symbol.cmp(&world.mono[c.1 as usize].symbol));
+    world_monos.sort_by(|a, c| {
+        world.mono[a.1 as usize]
+            .symbol
+            .cmp(&world.mono[c.1 as usize].symbol)
+            .then_with(|| a.0.cmp(&c.0))
+            .then_with(|| a.1.cmp(&c.1))
+    });
+    world_monos.retain(|&(_, mono_idx)| exported_mono_symbols.insert(world.mono[mono_idx as usize].symbol.clone()));
     for (def_row, mono_idx) in world_monos {
         let m = &world.mono[mono_idx as usize];
         let abi_row = b.rows(S::AbiConv);
@@ -618,7 +625,9 @@ fn emit_nrx_core(crate_name: &str, world: &mut World, module: Option<&nanorust_i
     }
 
     b.finish_reusable(crate_name, stable_crate_id, out);
-    put_nrx_builder(b);
+    if out.len() <= 512 * 1024 {
+        put_nrx_builder(b);
+    }
 }
 
 fn push_arg_pass(b: &mut Builder, pass: Pass, cast: &[(u64, Type)]) {

@@ -1080,14 +1080,13 @@ impl Lower<'_> {
         let reg = self.get_one(arg)?;
         let count = data.cases.len() as u64;
         let default_unreachable = self.unreachable_block(data.default);
-        if ty == Type::I8 && count >= 4 && !default_unreachable && self.try_lower_switch_byte_lut(reg, data)? {
-            return Ok(());
-        }
+        let mut single_target = false;
         if count >= 3 && !default_unreachable {
             let first = data.cases[0].1;
             if !same_block_call(self.body, first, data.default)
                 && data.cases.iter().all(|(_, call)| same_block_call(self.body, *call, first))
             {
+                single_target = true;
                 let ulow = data.cases[0].0;
                 let uhigh = data.cases[data.cases.len() - 1].0;
                 let uspan = uhigh - ulow + 1;
@@ -1099,7 +1098,17 @@ impl Lower<'_> {
                     };
                     return self.lower_switch_bitmask(ty, reg, low, span, first, data);
                 }
-            } else {
+                if uspan <= 128 && count >= 4 && i32::try_from(ulow as i64).is_ok() && ulow <= i32::MAX as u128 {
+                    let cases: Vec<u128> = data.cases.iter().map(|&(c, _)| c).collect();
+                    return self.lower_switch_multi_bitmask(ty, reg, &[(first, cases)], data.default);
+                }
+            }
+        }
+        if ty == Type::I8 && count >= 4 && !default_unreachable && self.try_lower_switch_byte_lut(reg, data)? {
+            return Ok(());
+        }
+        if count >= 3 && !default_unreachable && !single_target {
+            {
                 let mut groups: Vec<(nanorust_ir::BlockCall, Vec<u128>)> = Vec::new();
                 for &(c, call) in &data.cases {
                     if same_block_call(self.body, call, data.default) {
@@ -1765,18 +1774,17 @@ impl Lower<'_> {
         let wide = self.widen(false, ty, reg);
         for (gi, (target_call, cases)) in groups.iter().enumerate() {
             let is_last = gi + 1 == groups.len();
-            let next_miss = if is_last {
-                self.block_target(default_call, false)?
-            } else {
-                let nb = self.new_block_id();
-                self.s.func.edge(nb, &[]);
-                nb
-            };
+            let next_group_blk = if is_last { 0 } else { self.new_block_id() };
             if cases.len() <= 2 {
                 for (ci, &case) in cases.iter().enumerate() {
                     let is_last_case = ci + 1 == cases.len();
                     let miss = if is_last_case {
-                        next_miss
+                        if is_last {
+                            self.block_target(default_call, false)?
+                        } else {
+                            self.s.func.edge(next_group_blk, &[]);
+                            next_group_blk
+                        }
                     } else {
                         let mb = self.new_block_id();
                         self.s.func.edge(mb, &[]);
@@ -1840,9 +1848,15 @@ impl Lower<'_> {
                     dst: virt(idx),
                     imm: span as i32 - 1,
                 });
+                let range_miss = if is_last {
+                    self.block_target(default_call, false)?
+                } else {
+                    self.s.func.edge(next_group_blk, &[]);
+                    next_group_blk
+                };
                 self.push(MInst::Jcc {
                     cond: Cond::A,
-                    taken: next_miss,
+                    taken: range_miss,
                     not_taken: test,
                 });
                 self.end();
@@ -1893,15 +1907,21 @@ impl Lower<'_> {
                     });
                 }
                 let taken = self.block_target(*target_call, false)?;
+                let bt_miss = if is_last {
+                    self.block_target(default_call, false)?
+                } else {
+                    self.s.func.edge(next_group_blk, &[]);
+                    next_group_blk
+                };
                 self.push(MInst::Jcc {
                     cond: Cond::B,
                     taken,
-                    not_taken: next_miss,
+                    not_taken: bt_miss,
                 });
                 self.end();
             }
             if !is_last {
-                self.begin(next_miss, &[]);
+                self.begin(next_group_blk, &[]);
             }
         }
         Ok(())

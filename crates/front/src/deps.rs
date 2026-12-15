@@ -4229,12 +4229,15 @@ impl World {
                     if !self.match_ty(candidate.self_ty, self_ty, &mut binds) {
                         continue;
                     }
-                    if candidate.trait_args.len() != trait_args.len()
+                    let rhs_default =
+                        candidate.trait_args.len() == 1 && trait_args.len() == 2 && self.trait_defaults_rhs_to_self(trait_def);
+                    if (!rhs_default && candidate.trait_args.len() != trait_args.len())
                         || !candidate
                             .trait_args
                             .iter()
                             .zip(trait_args)
                             .all(|(a, b)| self.match_ty(*a, *b, &mut binds))
+                        || (rhs_default && !self.match_ty(candidate.self_ty, trait_args[1], &mut binds))
                     {
                         continue;
                     }

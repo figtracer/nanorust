@@ -52,17 +52,36 @@ impl RecordIndex {
         let mut validated_utf8 = false;
         if validate_utf8 {
             let str_bytes = record.section_bytes(S::StrBytes);
-            let Ok(text) = std::str::from_utf8(str_bytes) else {
-                return Err(RecordError::Utf8);
+            let is_ascii = str_bytes.is_ascii();
+            let text = if is_ascii {
+                unsafe { std::str::from_utf8_unchecked(str_bytes) }
+            } else {
+                let Ok(t) = std::str::from_utf8(str_bytes) else {
+                    return Err(RecordError::Utf8);
+                };
+                t
             };
             let n_ends = record.rows(S::StrEnd);
+            let (end_off, _) = record.section_header(S::StrEnd);
+            let base = unsafe { record.bytes.as_ptr().add(end_off) };
             let mut last = 0u32;
-            for row in 0..n_ends {
-                let end = record.u32(S::StrEnd, row);
-                if end < last || end as usize > str_bytes.len() || !text.is_char_boundary(end as usize) {
-                    return Err(RecordError::Csr(crate::section::NAMES[S::StrEnd as usize]));
+            if is_ascii {
+                let limit = str_bytes.len() as u32;
+                for row in 0..n_ends {
+                    let end = unsafe { u32::from_le(base.add(row * 4).cast::<u32>().read_unaligned()) };
+                    if end < last || end > limit {
+                        return Err(RecordError::Csr(crate::section::NAMES[S::StrEnd as usize]));
+                    }
+                    last = end;
                 }
-                last = end;
+            } else {
+                for row in 0..n_ends {
+                    let end = unsafe { u32::from_le(base.add(row * 4).cast::<u32>().read_unaligned()) };
+                    if end < last || end as usize > str_bytes.len() || !text.is_char_boundary(end as usize) {
+                        return Err(RecordError::Csr(crate::section::NAMES[S::StrEnd as usize]));
+                    }
+                    last = end;
+                }
             }
             validated_utf8 = true;
         }
@@ -570,10 +589,40 @@ impl<'a> Record<'a> {
             return None;
         }
         let target = name.as_bytes();
-        let start = range.start + self.lower_bound(range.len(), |at| self.str_bytes(self.u32(S::ChildName, range.start + at)) < target);
-        let mut row = start;
-        while row < range.end && self.str_bytes(self.u32(S::ChildName, row)) == target {
-            if self.u8(S::ChildFlags, row) & namespace != 0 {
+        let (cn_off, _) = self.section_header(S::ChildName);
+        let (cf_off, _) = self.section_header(S::ChildFlags);
+        let (se_off, se_rows) = self.section_header(S::StrEnd);
+        let (sb_off, sb_len) = self.section_header(S::StrBytes);
+        let base = self.bytes.as_ptr();
+        let name_at = |row: usize| -> &'a [u8] {
+            let id = unsafe { u32::from_le(base.add(cn_off + row * 4).cast::<u32>().read_unaligned()) } as usize;
+            assert!(id < se_rows);
+            let (s, e) = unsafe {
+                let ep = base.add(se_off);
+                if id == 0 {
+                    (0usize, u32::from_le(ep.cast::<u32>().read_unaligned()) as usize)
+                } else {
+                    let pair = u64::from_le(ep.add((id - 1) * 4).cast::<u64>().read_unaligned());
+                    ((pair as u32) as usize, (pair >> 32) as usize)
+                }
+            };
+            assert!(s <= e && e <= sb_len);
+            unsafe { std::slice::from_raw_parts(base.add(sb_off + s), e - s) }
+        };
+        let mut lo = range.start;
+        let mut hi = range.end;
+        while lo < hi {
+            let mid = lo + ((hi - lo) >> 1);
+            if name_at(mid) < target {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        let mut row = lo;
+        while row < range.end && name_at(row) == target {
+            let flags = unsafe { *base.add(cf_off + row) };
+            if flags & namespace != 0 {
                 return Some(row);
             }
             row += 1;

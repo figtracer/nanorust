@@ -2819,7 +2819,7 @@ impl<'a> Cx<'a> {
 
     fn fresh_args_into(&mut self, def: u32, out: &mut Vec<Ty>) -> R<()> {
         out.clear();
-        if self.is_ext(def) {
+        if self.world.ext.def_src.contains_key(&def) {
             if let Some((start, len)) = self.world.param_kinds_range(def) {
                 let s = start as usize;
                 let n = len as usize;
@@ -5876,6 +5876,19 @@ impl<'a> Cx<'a> {
                 if name.starts_with("__nr_") {
                     return self.check_mac_call(expr, name, args, expect);
                 }
+                if name
+                    .strip_prefix("__nanorust_")
+                    .is_some_and(|rest| matches!(rest, "write_stdout" | "panic_abort"))
+                {
+                    let has_binding = self.world.syms.get(name).is_some_and(|sym| {
+                        self.lookup_local(sym).is_some()
+                            || self.lookup_local_use(sym, false).is_some()
+                            || crate::collect::lookup_in(self.world, self.items, self.tycx.module, sym, false, 0).is_some()
+                    });
+                    if !has_binding {
+                        return self.check_mac_call(expr, name, args, expect);
+                    }
+                }
             }
         }
         let callee_ty = self.check_expr(callee, Expect::None)?;
@@ -6405,6 +6418,26 @@ impl<'a> Cx<'a> {
                 } else {
                     Ok(Tys::UNIT)
                 }
+            }
+            s if s.strip_prefix("__nanorust_") == Some("write_stdout") => {
+                if args.len() != 2 {
+                    return unsupported("write_stdout arity", expr);
+                }
+                let ptr_ty = self.world.tys.ptr(Tys::U8, false);
+                let a0 = self.check_expr(args[0], Expect::Has(ptr_ty))?;
+                self.coerce(args[0], a0, ptr_ty)?;
+                let a1 = self.check_expr(args[1], Expect::Has(Tys::USIZE))?;
+                self.coerce(args[1], a1, Tys::USIZE)?;
+                self.set_res(expr, Res::Mac(14));
+                Ok(Tys::ISIZE)
+            }
+            s if s.strip_prefix("__nanorust_") == Some("panic_abort") => {
+                if !args.is_empty() {
+                    return unsupported("panic_abort arity", expr);
+                }
+                self.set_res(expr, Res::Mac(15));
+                self.diverges = true;
+                Ok(Tys::NEVER)
             }
             _ => unsupported("unknown builtin macro", expr),
         }
@@ -9480,7 +9513,16 @@ impl<'a> Cx<'a> {
                 }
             }
             let ref_blanket = self.world.tys.kind(impl_self).is_ref() && self.world.tys.kind(self.world.tys.inner(impl_self)) == K::Param;
-            if fits && (blanket || ref_blanket) {
+            let box_blanket = self.world.tys.kind(impl_self) == K::Adt
+                && self.world.lang_def("owned_box") == Some(self.world.tys.a(impl_self))
+                && self
+                    .world
+                    .tys
+                    .args_of(impl_self)
+                    .first()
+                    .copied()
+                    .is_some_and(|t| self.world.tys.kind(t) == K::Param);
+            if fits && (blanket || ref_blanket || box_blanket) {
                 let Some(preds) = self.world.impl_trait_preds(rec_id, row) else {
                     self.rollback(snapshot);
                     continue;

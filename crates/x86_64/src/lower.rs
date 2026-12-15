@@ -2840,9 +2840,37 @@ impl<'a> Lower<'a> {
                 }
             }
         }
+        let mut deferred_select: Option<Inst> = None;
         for (index, inst) in insts.iter().enumerate() {
             if !self.s.sunk_to_block.is_empty() && self.s.sunk_to_block[inst.index()] != BLOCK_NONE {
                 continue;
+            }
+            if let Some(prev_sel) = deferred_select.take() {
+                self.inst_index = index;
+                self.next_inst = insts.get(index + 1).copied();
+                self.prev_inst = if index > 0 { Some(insts[index - 1]) } else { None };
+                self.lower_inst(*inst)?;
+                self.lower_inst(prev_sel)?;
+                continue;
+            }
+            if let Some(&next_i) = insts.get(index + 1)
+                && (self.s.sunk_to_block.is_empty() || self.s.sunk_to_block[next_i.index()] == BLOCK_NONE)
+                && let (InstData::Select { args: a0 }, InstData::Select { args: a1 }) =
+                    (body.insts[inst.index()], body.insts[next_i.index()])
+                && body.resolve(a0[0]) == body.resolve(a1[0])
+            {
+                let r0 = body.inst_results(*inst)[0];
+                let is_blk_param = |v: Value| matches!(body.values[body.resolve(v).index()].def, ValueDef::Param(b, _) if b == block);
+                if body.resolve(a1[1]) != r0
+                    && body.resolve(a1[2]) != r0
+                    && !is_blk_param(a0[1])
+                    && is_blk_param(a0[2])
+                    && is_blk_param(a1[1])
+                    && !is_blk_param(a1[2])
+                {
+                    deferred_select = Some(*inst);
+                    continue;
+                }
             }
             self.inst_index = index;
             self.next_inst = insts.get(index + 1).copied();

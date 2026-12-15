@@ -2324,7 +2324,7 @@ impl Lower<'_> {
             return;
         }
 
-        if !self.fast && !plan.i64_pair_params.is_empty() {
+        if !self.fast {
             for &block in &body.layout {
                 let bi = block.index();
                 let (p_start, p_len) = plan.i64_pair_ranges[bi];
@@ -2406,6 +2406,144 @@ impl Lower<'_> {
                 let v128_len = plan.v128_pair_params.len() as u32 - v128_start;
                 if v128_len > 0 {
                     plan.v128_pair_ranges[bi] = (v128_start, v128_len);
+                }
+            }
+            if !plan.pairs.is_empty() {
+                let mut assembled_v128_pairs: Vec<(Value, Value)> = Vec::new();
+                let mut record_op = |op: PairOperand| {
+                    if let PairOperand::Assemble(a, b) = op
+                        && !assembled_v128_pairs.contains(&(a, b))
+                    {
+                        assembled_v128_pairs.push((a, b));
+                    }
+                };
+                for p in &plan.pairs {
+                    match p.kind {
+                        PairKind::Binary { lhs, rhs, .. } | PairKind::PackedImm { lhs, rhs, .. } => {
+                            record_op(lhs);
+                            record_op(rhs);
+                        }
+                        PairKind::ShiftImm { src, .. }
+                        | PairKind::ShiftReg { src, .. }
+                        | PairKind::ShuffleImm { src, .. }
+                        | PairKind::ShuffleBytes { src, .. } => {
+                            record_op(src);
+                        }
+                        PairKind::Pblendvb { a, b, mask } => {
+                            record_op(a);
+                            record_op(b);
+                            record_op(mask);
+                        }
+                        PairKind::Fma { a, b, c, .. } => {
+                            record_op(a);
+                            record_op(b);
+                            record_op(c);
+                        }
+                        _ => {}
+                    }
+                }
+                if !assembled_v128_pairs.is_empty() {
+                    for &block in &body.layout {
+                        let bi = block.index();
+                        if block == body.entry()
+                            || self.s.incoming[bi] <= 1
+                            || body.blocks[bi].catch
+                            || (self.has_invoke && self.s.cleanup_targets[bi])
+                        {
+                            continue;
+                        }
+                        let params = body.block_params(block);
+                        if params.len() < 2 || plan.v128_pair_ranges[bi].1 != 0 {
+                            continue;
+                        }
+                        let call_start = plan.incoming_starts[bi] as usize;
+                        let call_end = plan.incoming_starts[bi + 1] as usize;
+                        if call_start == call_end {
+                            continue;
+                        }
+                        let v128_start = plan.v128_pair_params.len() as u32;
+                        let had_skip = plan.param_skip_ranges[bi].1 != 0;
+                        let mut skip_start = plan.param_skip_ranges[bi].0;
+                        let mut k = 0usize;
+                        while k + 1 < params.len() {
+                            let p0 = body.resolve(params[k]);
+                            let p1 = body.resolve(params[k + 1]);
+                            if body.value_type(p0) != Type::V128
+                                || body.value_type(p1) != Type::V128
+                                || plan.value_pair[p0.index()].0 != PAIR_NONE
+                                || plan.value_pair[p1.index()].0 != PAIR_NONE
+                                || !assembled_v128_pairs.contains(&(p0, p1))
+                            {
+                                k += 1;
+                                continue;
+                            }
+                            if had_skip && (plan.param_skip[skip_start as usize + k] || plan.param_skip[skip_start as usize + k + 1]) {
+                                k += 1;
+                                continue;
+                            }
+                            let mut all_pairable = true;
+                            let mut any_pair = false;
+                            for ci in call_start..call_end {
+                                let call = plan.incoming_calls[ci];
+                                let args = body.block_call_args(call);
+                                if k + 1 >= args.len() {
+                                    all_pairable = false;
+                                    break;
+                                }
+                                let v0 = body.resolve(args[k]);
+                                let v1 = body.resolve(args[k + 1]);
+                                if plan.lookup_pair(v0, v1).is_some() {
+                                    any_pair = true;
+                                } else if v0 == v1 {
+                                } else if let (Some(c0), Some(c1)) = (self.const_v128_of(v0, 0), self.const_v128_of(v1, 0))
+                                    && c0 == c1
+                                {
+                                } else {
+                                    all_pairable = false;
+                                    break;
+                                }
+                            }
+                            if !all_pairable || !any_pair {
+                                k += 1;
+                                continue;
+                            }
+                            if plan.param_skip_ranges[bi].1 == 0 {
+                                skip_start = plan.param_skip.len() as u32;
+                                plan.param_skip.resize(skip_start as usize + params.len(), false);
+                                plan.param_skip_ranges[bi] = (skip_start, params.len() as u32);
+                            }
+                            let vreg = self.s.func.vreg(RegClass::Float);
+                            let pair_idx = register_pair(&mut plan, p0, p1, PairKind::BlockParam { vreg });
+                            plan.pairs[pair_idx as usize].reg = Some(vreg);
+                            plan.param_skip[skip_start as usize + k + 1] = true;
+                            plan.v128_pair_params.push(V128PairParam {
+                                p0_idx: k as u32,
+                                pair_idx,
+                                vreg,
+                            });
+                            for ci in call_start..call_end {
+                                let call = plan.incoming_calls[ci];
+                                let args = body.block_call_args(call);
+                                let v0 = body.resolve(args[k]);
+                                let v1 = body.resolve(args[k + 1]);
+                                let op = if plan.lookup_pair(v0, v1).is_some() || v0 == v1 {
+                                    resolve_operand(&mut plan, v0, v1)
+                                } else {
+                                    resolve_operand(&mut plan, v0, v0)
+                                };
+                                plan.edge_entries.push(EdgeArgEntry {
+                                    call_id: call.0,
+                                    param_idx: k as u32,
+                                    src: I64EdgeSource::YmmOperand(op),
+                                });
+                            }
+                            k += 2;
+                        }
+                        let v128_len = plan.v128_pair_params.len() as u32 - v128_start;
+                        if v128_len > 0 {
+                            plan.v128_pair_ranges[bi] = (v128_start, v128_len);
+                        }
+                    }
                 }
             }
             if !plan.v128_pair_params.is_empty() {
@@ -2620,11 +2758,61 @@ impl Lower<'_> {
                             }
                             continue;
                         }
-                        body.for_each_arg(inst, |arg| {
-                            let v = body.resolve(arg);
-                            plan.scalar_uses[v.index()] += 1;
-                            plan.non_assemble_uses[v.index()] += 1;
-                        });
+                        let visit_call = |plan: &mut Avx2Plan, call: BlockCall| {
+                            let ti = body.block_call(call).block.index();
+                            let (s_start, s_len) = plan.param_skip_ranges[ti];
+                            for (ai, &arg) in body.block_call_args(call).iter().enumerate() {
+                                if s_len > 0 && plan.param_skip[s_start as usize + ai] {
+                                    continue;
+                                }
+                                if plan.find_edge_entry(call.0, ai as u32).is_some() {
+                                    continue;
+                                }
+                                let v = body.resolve(arg);
+                                plan.scalar_uses[v.index()] += 1;
+                                plan.non_assemble_uses[v.index()] += 1;
+                            }
+                        };
+                        match data {
+                            InstData::Jump { dest } => visit_call(&mut plan, dest),
+                            InstData::Brif {
+                                cond,
+                                then_dest,
+                                else_dest,
+                            } => {
+                                let v = body.resolve(cond);
+                                plan.scalar_uses[v.index()] += 1;
+                                plan.non_assemble_uses[v.index()] += 1;
+                                visit_call(&mut plan, then_dest);
+                                visit_call(&mut plan, else_dest);
+                            }
+                            InstData::Switch { arg, table } => {
+                                let v = body.resolve(arg);
+                                plan.scalar_uses[v.index()] += 1;
+                                plan.non_assemble_uses[v.index()] += 1;
+                                let jt = &body.jump_tables[table.index()];
+                                for &(_, call) in &jt.cases {
+                                    visit_call(&mut plan, call);
+                                }
+                                visit_call(&mut plan, jt.default);
+                            }
+                            InstData::Invoke { args, normal, cleanup, .. } => {
+                                for &arg in body.list(args) {
+                                    let v = body.resolve(arg);
+                                    plan.scalar_uses[v.index()] += 1;
+                                    plan.non_assemble_uses[v.index()] += 1;
+                                }
+                                visit_call(&mut plan, normal);
+                                visit_call(&mut plan, cleanup);
+                            }
+                            _ => {
+                                body.for_each_arg(inst, |arg| {
+                                    let v = body.resolve(arg);
+                                    plan.scalar_uses[v.index()] += 1;
+                                    plan.non_assemble_uses[v.index()] += 1;
+                                });
+                            }
+                        }
                     }
                     InstAction::EmitSplitBrif { hit_dest, miss_dest, .. } => {
                         for &arg in body.block_call_args(hit_dest) {
@@ -3234,10 +3422,10 @@ impl Lower<'_> {
             if p.lo != p.hi && plan.scalar_uses[p.hi.index()] > 0 {
                 plan.pairs[p_idx].hi_needs_extract = true;
                 if !self.fast && self.s.dom_valid {
-                    let def_blk = if let ValueDef::Result(def_i, 0) = body.values[p.hi.index()].def {
-                        plan.inst_block[def_i.index()]
-                    } else {
-                        crate::lower::BLOCK_NONE
+                    let def_blk = match body.values[p.hi.index()].def {
+                        ValueDef::Result(def_i, 0) => plan.inst_block[def_i.index()],
+                        ValueDef::Param(def_b, _) => def_b.index() as u32,
+                        _ => crate::lower::BLOCK_NONE,
                     };
                     if def_blk != crate::lower::BLOCK_NONE
                         && let Some(term) = body.terminator(Block(def_blk))
@@ -3262,12 +3450,51 @@ impl Lower<'_> {
                                     if !is_use_inst {
                                         continue;
                                     }
-                                    let mut used = false;
-                                    body.for_each_arg(inst, |arg| {
-                                        if body.resolve(arg) == v_hi {
-                                            used = true;
+                                    let check_call = |call: BlockCall| -> bool {
+                                        let ti = body.block_call(call).block.index();
+                                        let (s_start, s_len) = plan.param_skip_ranges[ti];
+                                        for (ai, &arg) in body.block_call_args(call).iter().enumerate() {
+                                            if s_len > 0 && plan.param_skip[s_start as usize + ai] {
+                                                continue;
+                                            }
+                                            if plan.find_edge_entry(call.0, ai as u32).is_some() {
+                                                continue;
+                                            }
+                                            if body.resolve(arg) == v_hi {
+                                                return true;
+                                            }
                                         }
-                                    });
+                                        false
+                                    };
+                                    let mut used = false;
+                                    match body.insts[inst.index()] {
+                                        InstData::Jump { dest } => used = check_call(dest),
+                                        InstData::Brif {
+                                            cond,
+                                            then_dest,
+                                            else_dest,
+                                        } => {
+                                            used = body.resolve(cond) == v_hi || check_call(then_dest) || check_call(else_dest);
+                                        }
+                                        InstData::Switch { arg, table } => {
+                                            let jt = &body.jump_tables[table.index()];
+                                            used = body.resolve(arg) == v_hi
+                                                || check_call(jt.default)
+                                                || jt.cases.iter().any(|&(_, call)| check_call(call));
+                                        }
+                                        InstData::Invoke { args, normal, cleanup, .. } => {
+                                            used = body.list(args).iter().any(|&arg| body.resolve(arg) == v_hi)
+                                                || check_call(normal)
+                                                || check_call(cleanup);
+                                        }
+                                        _ => {
+                                            body.for_each_arg(inst, |arg| {
+                                                if body.resolve(arg) == v_hi {
+                                                    used = true;
+                                                }
+                                            });
+                                        }
+                                    }
                                     if !used {
                                         continue;
                                     }
@@ -3282,9 +3509,9 @@ impl Lower<'_> {
                                         rejected = true;
                                         break;
                                     }
-                                    let hit = if self.dominates_block(t0, eb) {
+                                    let hit = if t0 != def_blk && self.dominates_block(t0, eb) {
                                         t0
-                                    } else if self.dominates_block(t1, eb) {
+                                    } else if t1 != def_blk && self.dominates_block(t1, eb) {
                                         t1
                                     } else {
                                         rejected = true;
@@ -3776,7 +4003,7 @@ impl Lower<'_> {
     pub fn avx2_push_block_params(&mut self, block: Block, out: &mut Vec<VReg>) {
         let bi = block.index();
         let params = self.body.block_params(block);
-        if !self.s.avx2.active || self.s.avx2.i64_pair_ranges[bi].1 == 0 {
+        if !self.s.avx2.active || (self.s.avx2.i64_pair_ranges[bi].1 == 0 && self.s.avx2.v128_pair_ranges[bi].1 == 0) {
             for &param in params {
                 let vals = self.result_vals(param);
                 vals.push_into(out);
@@ -3794,6 +4021,9 @@ impl Lower<'_> {
             for vi in v_start..(v_start + v_len) {
                 let vp = self.s.avx2.v128_pair_params[vi as usize];
                 if vp.p0_idx as usize == idx {
+                    if self.body.value_type(param) == Type::V128 {
+                        self.s.vals[param.index()] = Some(Vals::One(vp.vreg));
+                    }
                     out.push(vp.vreg);
                     handled = true;
                     break;
@@ -3822,7 +4052,7 @@ impl Lower<'_> {
         let data = self.body.block_call(call);
         let bi = data.block.index();
         let args = self.body.list(data.args);
-        if !self.s.avx2.active || self.s.avx2.i64_pair_ranges[bi].1 == 0 {
+        if !self.s.avx2.active || (self.s.avx2.i64_pair_ranges[bi].1 == 0 && self.s.avx2.v128_pair_ranges[bi].1 == 0) {
             for &arg in args {
                 let vals = self.get(arg)?;
                 vals.push_into(out);
@@ -3877,6 +4107,23 @@ impl Lower<'_> {
             return Ok(());
         }
         let bi = block.index();
+        let (v_start, v_len) = self.s.avx2.v128_pair_ranges[bi];
+        for vi in v_start..(v_start + v_len) {
+            let vp = self.s.avx2.v128_pair_params[vi as usize];
+            let p = self.s.avx2.pairs[vp.pair_idx as usize];
+            if p.hi_needs_extract
+                && p.hi_extract_block == crate::lower::BLOCK_NONE
+                && matches!(self.body.values[p.hi.index()].def, ValueDef::Param(_, _))
+            {
+                let hi_reg = self.float();
+                self.push(MInst::VexExtractI128 {
+                    dst: virt(hi_reg),
+                    src: virt(vp.vreg),
+                    imm: 1,
+                });
+                self.s.vals[p.hi.index()] = Some(Vals::One(hi_reg));
+            }
+        }
         if !self.s.avx2.defer_pair_start.is_empty() {
             let d0 = self.s.avx2.defer_pair_start[bi] as usize;
             let d1 = self.s.avx2.defer_pair_start[bi + 1] as usize;

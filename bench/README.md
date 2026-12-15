@@ -9,6 +9,7 @@ cargo build --release -p nanorust-bench
 target/release/nanorust-bench build --markdown                 # timing: cold, noop, edit, worktree
 target/release/nanorust-bench test                             # cargo test with each compiler, diffed against LLVM per test
 target/release/nanorust-bench census --markdown                # MIR feature census of every crate the corpus compiles
+python3 bench/ecosystem_bench.py --repos ripgrep,harnesslang,nanoversion  # cold-front and native --no-rustc ecosystem coverage
 ```
 
 Flags: `--repos a,b`, `--compilers llvm,nanorust`, `--profiles debug,release`, `--scenarios cold,noop,edit,comment,worktree` (debug), `--release-scenarios cold` (release, default cold only), `--runs N` (default 3), `--work DIR` (default `target/nanorust-bench`), `--toolchain` (default `nightly-2026-11-13`, used for every compiler so the front end is the same), `--nanorust PATH` (the `bin/nanorust` driver, default `target/release/nanorust` when it exists, or `librustc_codegen_nanorust.so`, which runs cargo with `-Zcodegen-backend`), `--timeout-seconds N`, `--jobs N` (cargo and test-harness parallelism, for shared machines), `--env NAME=VALUE` (set after the environment is cleaned, for every compiler, e.g. a component's report switch).

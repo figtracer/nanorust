@@ -24,15 +24,24 @@ struct Plan {
 }
 
 pub fn run_fixed(body: &mut Body) -> bool {
+    run_fixed_with_limit(body, UNROLLED_INSTS_MAX, false)
+}
+
+pub fn run_fixed_size(body: &mut Body) -> bool {
+    run_fixed_with_limit(body, 64, true)
+}
+
+fn run_fixed_with_limit(body: &mut Body, max_insts: usize, size_opt: bool) -> bool {
     remove_unreachable(body);
     let mut changed = false;
-    if !armed(Canary::OptUnroll) && split_shared_tail(body) {
+    if !size_opt && !armed(Canary::OptUnroll) && split_shared_tail(body) {
         remove_unreachable(body);
         changed = true;
     }
-    for _ in 0..ROUNDS_MAX {
+    let rounds = if size_opt { 2 } else { ROUNDS_MAX };
+    for _ in 0..rounds {
         let cfg = crate::cfg::borrow_cfg(body);
-        let Some(plan) = find(body, &cfg) else { break };
+        let Some(plan) = find(body, &cfg, max_insts, size_opt) else { break };
         apply(body, &plan);
         remove_unreachable(body);
         changed = true;
@@ -211,6 +220,13 @@ fn runtime_unroll(module: Option<&nanorust_ir::Module>, body: &mut Body, cfg: &C
             let body_ok = latch_insts[..latch_insts.len() - 1].iter().all(|&inst| {
                 let data = body.insts[inst.index()];
                 is_inline_fma_call(module, data)
+                    || matches!(
+                        data,
+                        InstData::Arm {
+                            op: nanorust_ir::ArmOp::Fmla32 | nanorust_ir::ArmOp::Fmla64,
+                            ..
+                        }
+                    )
                     || !matches!(
                         data,
                         InstData::Call { .. }
@@ -244,6 +260,10 @@ fn runtime_unroll(module: Option<&nanorust_ir::Module>, body: &mut Body, cfg: &C
                             data,
                             InstData::Load { .. }
                                 | InstData::Vector { .. }
+                                | InstData::Arm {
+                                    op: nanorust_ir::ArmOp::Fmla32 | nanorust_ir::ArmOp::Fmla64,
+                                    ..
+                                }
                                 | InstData::Binary {
                                     op: BinaryOp::Fadd | BinaryOp::Fsub | BinaryOp::Fmul | BinaryOp::Fdiv,
                                     ..
@@ -345,7 +365,7 @@ fn runtime_unroll(module: Option<&nanorust_ir::Module>, body: &mut Body, cfg: &C
             if post_test && has_vector && has_store {
                 continue;
             }
-            let factor = if body_len <= 10 && !has_store {
+            let factor = if body_len <= 10 && !has_store && !has_vector {
                 8
             } else if body_len <= RUNTIME_BODY_INSTS_X4_MAX {
                 RUNTIME_UNROLL_FACTOR
@@ -574,6 +594,14 @@ fn apply_runtime(body: &mut Body, plan: &RuntimePlan) {
                     .collect();
                 let new_list = body.make_list(&mapped);
                 data = InstData::Call { callee, args: new_list };
+            } else if let InstData::Arm { op, args } = data {
+                let mapped: Vec<Value> = body
+                    .list(args)
+                    .iter()
+                    .map(|&v| map.iter().rev().find(|(from, _)| *from == v).map_or(v, |(_, to)| *to))
+                    .collect();
+                let new_list = body.make_list(&mapped);
+                data = InstData::Arm { op, args: new_list };
             } else {
                 Body::map_direct_args(&mut data, |v| {
                     map.iter().rev().find(|(from, _)| *from == v).map_or(v, |(_, to)| *to)
@@ -663,7 +691,7 @@ fn apply_runtime(body: &mut Body, plan: &RuntimePlan) {
     body.layout.insert(at, guard);
 }
 
-fn find(body: &Body, cfg: &Cfg) -> Option<Plan> {
+fn find(body: &Body, cfg: &Cfg, max_insts: usize, size_opt: bool) -> Option<Plan> {
     UNROLL_SCRATCH.with(|cell| {
         let mut guard = cell.borrow_mut();
         let (_, in_loop, latches, work) = &mut *guard;
@@ -701,17 +729,22 @@ fn find(body: &Body, cfg: &Cfg) -> Option<Plan> {
             }
             let size: usize = blocks.iter().map(|block| body.blocks[block.index()].insts.len()).sum();
             let mut plan_opt = None;
-            if size <= UNROLLED_INSTS_MAX {
+            if size <= max_insts {
                 plan_opt = plan_loop(body, cfg, header, latches, blocks.clone(), in_loop);
             }
             for &b in &blocks {
                 in_loop[b.index()] = false;
             }
             if let Some(plan) = plan_opt {
-                let limit = if has_iv_branch(body, &plan) {
-                    UNROLLED_INSTS_MAX * 2
+                let has_iv_br = has_iv_branch(body, &plan);
+                let limit = if size_opt {
+                    max_insts
+                } else if has_iv_br {
+                    max_insts * 2
+                } else if size >= 64 && plan.trips > 4 {
+                    512
                 } else {
-                    UNROLLED_INSTS_MAX
+                    max_insts
                 };
                 let unrolled = size * plan.trips as usize;
                 if unrolled <= limit {

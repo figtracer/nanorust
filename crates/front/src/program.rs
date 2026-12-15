@@ -3,7 +3,9 @@ use crate::collect::{Items, SourceFile, collect, lower_signatures};
 use crate::lower::{Ctx, FnAbi, Lower, LowerScratch, cold_fn_symbol, fn_abi};
 use crate::syn::Src;
 use crate::ty::{K, Ty, Tys};
-use crate::world::{DefKind, Encoding, ImplsBySelfIndex, Layout, NONE, Pass, Prim, Repr, Scalar, WorkerWorldDelta, World, WorldSnapshot};
+use crate::world::{
+    AdtRepr, DefKind, Encoding, ImplsBySelfIndex, Layout, NONE, Pass, Prim, Repr, Scalar, WorkerWorldDelta, World, WorldSnapshot,
+};
 use crate::{Error, R};
 use nanorust_export::{Builder as ExportBuilder, S as ExportSection, schema};
 use nanorust_ir::{
@@ -235,6 +237,235 @@ pub fn has_macro_invocation(text: &str) -> bool {
     false
 }
 
+fn has_nested_builtin_macro(text: &str) -> bool {
+    const BUILTINS: [&str; 9] = [
+        "concat!",
+        "stringify!",
+        "cfg!",
+        "env!",
+        "option_env!",
+        "include!",
+        "include_str!",
+        "include_bytes!",
+        "module_path!",
+    ];
+    BUILTINS.iter().any(|b| text.contains(b))
+}
+
+fn expand_inline_stringify(source: &str) -> Option<String> {
+    if !source.contains("stringify!") {
+        return None;
+    }
+    let bytes = source.as_bytes();
+    let mut out = String::with_capacity(source.len());
+    let mut i = 0usize;
+    let mut changed = false;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            out.push_str(&source[start..i]);
+            continue;
+        }
+        if source[i..].starts_with("stringify!") && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_')) {
+            let mut j = i + "stringify!".len();
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && matches!(bytes[j], b'(' | b'[' | b'{') {
+                let open = bytes[j];
+                let close = match open {
+                    b'(' => b')',
+                    b'[' => b']',
+                    _ => b'}',
+                };
+                let inner_start = j + 1;
+                let mut depth = 1usize;
+                let mut k = inner_start;
+                while k < bytes.len() && depth > 0 {
+                    if bytes[k] == b'"' {
+                        k += 1;
+                        while k < bytes.len() {
+                            if bytes[k] == b'\\' && k + 1 < bytes.len() {
+                                k += 2;
+                                continue;
+                            }
+                            if bytes[k] == b'"' {
+                                k += 1;
+                                break;
+                            }
+                            k += 1;
+                        }
+                        continue;
+                    }
+                    if bytes[k] == open {
+                        depth += 1;
+                    } else if bytes[k] == close {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    k += 1;
+                }
+                if depth == 0 {
+                    let inner = source[inner_start..k].trim();
+                    if !inner.contains('$') {
+                        out.push('"');
+                        for ch in inner.chars() {
+                            match ch {
+                                '\\' => out.push_str("\\\\"),
+                                '"' => out.push_str("\\\""),
+                                '\n' => out.push_str("\\n"),
+                                '\r' => out.push_str("\\r"),
+                                '\t' => out.push_str("\\t"),
+                                _ => out.push(ch),
+                            }
+                        }
+                        out.push('"');
+                        i = k + 1;
+                        changed = true;
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch = source[i..].chars().next().unwrap_or(' ');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    changed.then_some(out)
+}
+
+pub fn collect_macro_use_modules(source: &str) -> Vec<String> {
+    if !source.contains("macro_use") {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut saw_macro_use = false;
+    for raw in source.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('/') {
+            continue;
+        }
+        if line.contains("macro_use") && line.contains('#') {
+            saw_macro_use = true;
+            if let Some(after_mod) = line.split("mod ").nth(1)
+                && let Some(name) = after_mod.split([';', ' ', '{', '\t']).next()
+                && !name.is_empty()
+                && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            {
+                out.push(name.to_string());
+                saw_macro_use = false;
+            }
+            continue;
+        }
+        if saw_macro_use {
+            if line.starts_with("#[") {
+                continue;
+            }
+            let stripped = line
+                .strip_prefix("pub(crate) ")
+                .or_else(|| line.strip_prefix("pub(super) "))
+                .or_else(|| line.strip_prefix("pub "))
+                .unwrap_or(line);
+            if let Some(after_mod) = stripped.strip_prefix("mod ")
+                && let Some(name) = after_mod.split([';', ' ', '{', '\t']).next()
+                && !name.is_empty()
+                && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            {
+                out.push(name.to_string());
+            }
+            saw_macro_use = false;
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+pub fn load_dep_macros(records: &[&[u8]], library: &mut nanorust_syntax::expand::Library, edition: nanorust_syntax::Edition) -> usize {
+    let Ok(universe) = nanorust_export::Universe::new(records) else {
+        return 0;
+    };
+    let mut files: FastMap<String, Option<String>> = FastMap::default();
+    let mut seen: std::collections::BTreeSet<(String, String, String)> = std::collections::BTreeSet::new();
+    let mut scratch = String::with_capacity(256);
+    let mut loaded = 0usize;
+    for (rec_idx, record) in universe.records.iter().enumerate() {
+        if nanorust_syntax::expand::STANDARD_CRATES.contains(&record.krate()) {
+            continue;
+        }
+        for row in 0..record.rows(ExportSection::ChildModule) {
+            let flags = record.u8(ExportSection::ChildFlags, row);
+            if flags & schema::CHILD_NS_MACRO == 0 || flags & schema::CHILD_PUBLIC == 0 {
+                continue;
+            }
+            let def = record.u32(ExportSection::ChildRes, row);
+            if def == schema::NONE {
+                continue;
+            }
+            let home = if record.def_flags(def) & schema::DEF_FOREIGN != 0 {
+                universe.home(nanorust_export::Def {
+                    record: rec_idx as u32,
+                    def,
+                })
+            } else {
+                nanorust_export::Def {
+                    record: rec_idx as u32,
+                    def,
+                }
+            };
+            let home_rec = &universe.records[home.record as usize];
+            if nanorust_syntax::expand::STANDARD_CRATES.contains(&home_rec.krate())
+                || home_rec.def_flags(home.def) & schema::DEF_FOREIGN != 0
+            {
+                continue;
+            }
+            let Some((file, lo, hi)) = home_rec.def_span(home.def) else {
+                continue;
+            };
+            if !files.contains_key(file) {
+                files.insert(file.to_string(), std::fs::read_to_string(file).ok());
+            }
+            let Some(text) = files
+                .get(file)
+                .and_then(|c| c.as_deref())
+                .and_then(|t| t.get(lo as usize..hi as usize))
+            else {
+                continue;
+            };
+            let module_path = record.def_path_string(record.u32(ExportSection::ChildModule, row));
+            let module = module_path.split_once("::").map(|(_, rest)| rest).unwrap_or("");
+            let child_name = record.str(record.u32(ExportSection::ChildName, row));
+            if !seen.insert((record.krate().to_string(), module.to_string(), child_name.to_string())) {
+                continue;
+            }
+            let definition: &str = if text.starts_with("macro_rules") && !text.contains("macro_export") {
+                scratch.clear();
+                scratch.push_str("#[macro_export]\n");
+                scratch.push_str(text);
+                &scratch
+            } else {
+                text
+            };
+            loaded += library.add_source_edition(record.krate(), module, definition, edition);
+        }
+    }
+    loaded
+}
+
 pub fn expand_file_with_library(
     path: &str,
     text: &str,
@@ -245,6 +476,11 @@ pub fn expand_file_with_library(
     library: Option<&nanorust_syntax::expand::Library>,
 ) -> SourceFile {
     let has_bang = has_macro_invocation(text);
+    let env_pairs: Vec<(&str, &str)> = menv
+        .env
+        .map(|m| m.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect())
+        .unwrap_or_default();
+    let env_opt = (!env_pairs.is_empty()).then_some(env_pairs.as_slice());
     let needs_rules = has_bang && (text.contains("macro_rules!") || library.is_some_and(|lib| lib.any_invoked_in(text)));
     let pre = if needs_rules {
         let cfg_pairs: Vec<(&str, Option<&str>)> = cfg.unwrap_or(&[]).iter().map(|(k, v)| (k.as_str(), v.as_deref())).collect();
@@ -253,7 +489,7 @@ pub fn expand_file_with_library(
             file_name: path,
             crate_name: "",
             cfg: &cfg_pairs,
-            env: None,
+            env: env_opt,
             library,
             read: None,
         };
@@ -285,7 +521,7 @@ pub fn expand_file_with_library(
             file_name: path,
             crate_name: "",
             cfg: &cfg_pairs,
-            env: None,
+            env: env_opt,
             library,
             read: None,
         };
@@ -307,6 +543,21 @@ pub fn expand_file_with_library(
                 break;
             }
             let (next_src, next_file) = crate::macros::expand_with_env(&next_pre, path, edition, overflow_checks, cfg, menv);
+            source = next_src;
+            file = next_file;
+        }
+    }
+    if has_bang || needs_rules {
+        for _ in 0..3 {
+            if !has_nested_builtin_macro(&source) {
+                break;
+            }
+            let pre_nested = expand_inline_stringify(&source);
+            let input_ref = pre_nested.as_deref().unwrap_or(&source);
+            let (next_src, next_file) = crate::macros::expand_with_env(input_ref, path, edition, overflow_checks, cfg, menv);
+            if next_src == source {
+                break;
+            }
             source = next_src;
             file = next_file;
         }
@@ -352,6 +603,7 @@ pub fn build(root: SourceFile, load: &mut dyn FnMut(&str, &str, &str) -> Option<
     let root_node = root.file.ast.root();
     items.push_file(root, String::new());
     collect(&mut world, &mut items, 0, root_node, 0, load)?;
+    collect_adt_reprs(&mut world, &items);
     lower_signatures(&mut world, &mut items)?;
     let mut module = Module::new();
     let mut checked: Vec<Typeck> = Vec::new();
@@ -482,6 +734,19 @@ pub fn build_crate_with_deps_timed_fail_fast(
     config: ColdConfig,
 ) -> R<(ColdProgram, ColdTimings)> {
     build_crate_with_deps_impl(root, load, deps, None, config, true, None, None, None)
+}
+
+pub fn build_crate_with_deps_timed_aliases(
+    root: SourceFile,
+    load: &mut dyn FnMut(&str, &str, &str) -> Option<SourceFile>,
+    deps: Vec<&'static [u8]>,
+    config: ColdConfig,
+    aliases: &BTreeMap<String, String>,
+    fail_fast: bool,
+) -> R<(ColdProgram, ColdTimings)> {
+    let prepared = prepare_and_check_impl_with_aliases(root, load, deps, None, config, fail_fast, None, None, None, None, aliases)?;
+    let (program, _, timings) = lower_and_finish_impl(prepared, None, None, false)?;
+    Ok((program, timings))
 }
 
 pub struct SharedDepRecord {
@@ -1234,6 +1499,87 @@ fn prepare_and_check_impl(
     pool_lock: Option<&std::sync::Mutex<()>>,
     on_early_ready: Option<&mut dyn FnMut(&mut World)>,
 ) -> R<PreparedCrate> {
+    let empty = BTreeMap::new();
+    prepare_and_check_impl_with_aliases(
+        root,
+        load,
+        deps,
+        shared_deps,
+        config,
+        fail_fast,
+        verdict_cache,
+        worker_cap,
+        pool_lock,
+        on_early_ready,
+        &empty,
+    )
+}
+
+fn inline_mod_subdir(prefix: &str, name: &str) -> Vec<String> {
+    let mut parts: Vec<String> = Vec::new();
+    for seg in prefix.split("::") {
+        if let Some(m) = seg.strip_prefix("mod ")
+            && !m.is_empty()
+        {
+            parts.push(m.to_string());
+        }
+    }
+    if parts.last().is_some_and(|last| last == name) {
+        parts.pop();
+    }
+    parts
+}
+
+fn register_extern_aliases(world: &mut World, aliases: &BTreeMap<String, String>) {
+    if aliases.is_empty() {
+        return;
+    }
+    for (alias, real_krate) in aliases {
+        let alias_sym = world.syms.intern(alias);
+        if world.workspace_crates.contains_key(&alias_sym) {
+            continue;
+        }
+        let real_sym = world.syms.intern(real_krate);
+        if let Some(&ws_def) = world.workspace_crates.get(&real_sym) {
+            world.workspace_crates.insert(alias_sym, ws_def);
+            continue;
+        }
+        let target = world
+            .ext
+            .recs
+            .iter()
+            .enumerate()
+            .find(|(_, rec)| rec.krate() == real_krate.as_str())
+            .and_then(|(rec_id, _)| {
+                world
+                    .ext
+                    .universe
+                    .as_ref()
+                    .and_then(|u| u.crate_root(rec_id as u32))
+                    .map(|d| (rec_id as u16, d.def))
+            });
+        if let Some((rec_id, root_row)) = target
+            && let Some(ext_def) = world.def_for_rec_def(rec_id, root_row)
+        {
+            world.workspace_crates.insert(alias_sym, ext_def);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_and_check_impl_with_aliases(
+    root: SourceFile,
+    load: &mut dyn FnMut(&str, &str, &str) -> Option<SourceFile>,
+    deps: Vec<&'static [u8]>,
+    shared_deps: Option<(&SharedBaseDeps, &[std::sync::Arc<SharedDepRecord>])>,
+    config: ColdConfig,
+    fail_fast: bool,
+    verdict_cache: Option<&mut crate::verdict::ItemVerdictCache>,
+    worker_cap: Option<&(dyn Fn(usize) -> usize + Sync)>,
+    pool_lock: Option<&std::sync::Mutex<()>>,
+    on_early_ready: Option<&mut dyn FnMut(&mut World)>,
+    extern_aliases: &BTreeMap<String, String>,
+) -> R<PreparedCrate> {
     let strict = ColdConfig::strict_no_fallback();
     let crate_name_for_diag = config.crate_name.clone();
     let overflow_checks_cfg = config.overflow_checks;
@@ -1265,6 +1611,7 @@ fn prepare_and_check_impl(
         bytes
     };
     let deps_preindexed = shared_deps.is_some();
+    register_extern_aliases(&mut world, extern_aliases);
     timings.load_records_ns = t0.elapsed().as_nanos() as u64;
     let t1 = std::time::Instant::now();
     let mut items = Items {
@@ -1309,19 +1656,43 @@ fn prepare_and_check_impl(
                 let dep_root_node = dep_root_sf.file.ast.root();
                 let dep_file_idx = items.files.len() as u32;
                 items.push_file(dep_root_sf, String::new());
-                let mut dep_load = |parent: &str, name: &str, _: &str| -> Option<SourceFile> {
+                let mut dep_load = |parent: &str, name: &str, prefix: &str| -> Option<SourceFile> {
                     let parent_path = std::path::Path::new(parent);
                     let dir = parent_path.parent()?;
                     let stem = parent_path.file_stem()?.to_str()?;
-                    let candidates = if matches!(stem, "lib" | "main" | "mod") {
-                        [dir.join(format!("{name}.rs")), dir.join(name).join("mod.rs")]
+                    let base = if matches!(stem, "lib" | "main" | "mod") {
+                        dir.to_path_buf()
                     } else {
-                        [dir.join(stem).join(format!("{name}.rs")), dir.join(stem).join(name).join("mod.rs")]
+                        dir.join(stem)
                     };
+                    let mut candidates = vec![base.join(format!("{name}.rs")), base.join(name).join("mod.rs")];
+                    let inline_segs = inline_mod_subdir(prefix, name);
+                    if !inline_segs.is_empty() {
+                        let mut sub = dir.to_path_buf();
+                        for seg in &inline_segs {
+                            sub.push(seg);
+                        }
+                        candidates.push(sub.join(format!("{name}.rs")));
+                        candidates.push(sub.join(name).join("mod.rs"));
+                    }
                     for candidate in candidates {
                         if let Some(sf) = dep.files.remove(&candidate) {
                             return Some(sf);
                         }
+                    }
+                    let target_rs = format!("{name}.rs");
+                    let found = dep
+                        .files
+                        .keys()
+                        .find(|p| {
+                            p.starts_with(dir)
+                                && (p.file_name().and_then(|n| n.to_str()) == Some(target_rs.as_str())
+                                    || (p.file_name().and_then(|n| n.to_str()) == Some("mod.rs")
+                                        && p.parent().and_then(|par| par.file_name()).and_then(|n| n.to_str()) == Some(name)))
+                        })
+                        .cloned();
+                    if let Some(found) = found {
+                        return dep.files.remove(&found);
                     }
                     None
                 };
@@ -1403,19 +1774,43 @@ fn prepare_and_check_impl(
                         let dep_root_node = dep_root_sf.file.ast.root();
                         let dep_file_idx = it.files.len() as u32;
                         it.push_file(dep_root_sf, String::new());
-                        let mut dep_load = |parent: &str, name: &str, _: &str| -> Option<SourceFile> {
+                        let mut dep_load = |parent: &str, name: &str, prefix: &str| -> Option<SourceFile> {
                             let parent_path = std::path::Path::new(parent);
                             let dir = parent_path.parent()?;
                             let stem = parent_path.file_stem()?.to_str()?;
-                            let candidates = if matches!(stem, "lib" | "main" | "mod") {
-                                [dir.join(format!("{name}.rs")), dir.join(name).join("mod.rs")]
+                            let base = if matches!(stem, "lib" | "main" | "mod") {
+                                dir.to_path_buf()
                             } else {
-                                [dir.join(stem).join(format!("{name}.rs")), dir.join(stem).join(name).join("mod.rs")]
+                                dir.join(stem)
                             };
+                            let mut candidates = vec![base.join(format!("{name}.rs")), base.join(name).join("mod.rs")];
+                            let inline_segs = inline_mod_subdir(prefix, name);
+                            if !inline_segs.is_empty() {
+                                let mut sub = dir.to_path_buf();
+                                for seg in &inline_segs {
+                                    sub.push(seg);
+                                }
+                                candidates.push(sub.join(format!("{name}.rs")));
+                                candidates.push(sub.join(name).join("mod.rs"));
+                            }
                             for candidate in candidates {
                                 if let Some(sf) = dep.files.remove(&candidate) {
                                     return Some(sf);
                                 }
+                            }
+                            let target_rs = format!("{name}.rs");
+                            let found = dep
+                                .files
+                                .keys()
+                                .find(|p| {
+                                    p.starts_with(dir)
+                                        && (p.file_name().and_then(|n| n.to_str()) == Some(target_rs.as_str())
+                                            || (p.file_name().and_then(|n| n.to_str()) == Some("mod.rs")
+                                                && p.parent().and_then(|par| par.file_name()).and_then(|n| n.to_str()) == Some(name)))
+                                })
+                                .cloned();
+                            if let Some(found) = found {
+                                return dep.files.remove(&found);
                             }
                             None
                         };
@@ -1451,6 +1846,7 @@ fn prepare_and_check_impl(
     if let Some(e) = collect_err {
         return Err(e);
     }
+    register_extern_aliases(&mut world, extern_aliases);
     bridge_external_rlib_crates(
         &mut world,
         &mut items,
@@ -1458,6 +1854,7 @@ fn prepare_and_check_impl(
         overflow_checks_cfg,
         cfg_for_bridge.as_deref(),
     );
+    collect_adt_reprs(&mut world, &items);
     let t2 = std::time::Instant::now();
     if let Err(e) = lower_signatures(&mut world, &mut items) {
         sig_err = Some(e);
@@ -2176,6 +2573,9 @@ fn lower_and_finish_impl(
     let mut par_state: Option<ParLowerState> = None;
     let mut per_def_instances: FastMap<u32, usize> = FastMap::default();
     if lower_workers >= 2 {
+        for tc in checked_map.iter().flatten() {
+            ensure_typeck_extern_adts(&mut world, tc);
+        }
         crate::pool::put_lower_scratch(lower_scratch);
         let decl_template = build_decl_template(&ctx, &module);
         let snapshot = WorldSnapshot::from_world(&world, dep_records.clone(), impls_index.clone());
@@ -2382,7 +2782,7 @@ fn lower_and_finish_impl(
                     break;
                 }
                 let count = per_def_instances.entry(def).or_insert(0);
-                if *count >= 64 {
+                if *count >= 512 {
                     continue;
                 }
                 *count += 1;
@@ -2439,6 +2839,9 @@ fn lower_and_finish_impl(
         }
 
         if par_state.is_none() {
+            for tc in checked_map.iter().flatten() {
+                ensure_typeck_extern_adts(&mut world, tc);
+            }
             merge_state = ModuleMergeState::from_module(&module);
             let decl_template = build_decl_template(&ctx, &module);
             let snapshot = WorldSnapshot::from_world(&world, dep_records.clone(), impls_index.clone());
@@ -2501,7 +2904,7 @@ fn lower_and_finish_impl(
         let mut active_items: Vec<ActiveMonoItem> = Vec::with_capacity(wave_items.len());
         for (def, subst, abi, sym) in wave_items {
             let count = per_def_instances.entry(def).or_insert(0);
-            if *count >= 64 {
+            if *count >= 512 {
                 continue;
             }
             *count += 1;
@@ -3199,6 +3602,11 @@ fn with_lower_worker_session<R>(
     if sess.synced_waves < wave_updates.len() {
         let mut ty_memo: Vec<Ty> = Vec::new();
         for (main_delta, new_closures, new_world_closures) in &wave_updates[sess.synced_waves..] {
+            for &h in &main_delta.loaded_adts {
+                if let Some(d) = sess.w_world.def_for_hash(h) {
+                    sess.w_world.load_adt(d);
+                }
+            }
             ty_memo.clear();
             ty_memo.resize(main_delta.kind.len(), Ty::NONE);
             for raw_info in new_world_closures {
@@ -3392,6 +3800,129 @@ fn translate_typeck_from_delta(
             if *d >= base_defs {
                 *d = world.translate_def_from_delta(delta, *d);
             }
+        }
+    }
+    ensure_typeck_extern_adts(world, tc);
+}
+
+fn ensure_typeck_extern_adts(world: &mut World, tc: &Typeck) {
+    for res in &tc.res {
+        if let Res::Def(def) = *res {
+            if (def as usize) >= world.def_kind.len() {
+                continue;
+            }
+            match world.kind(def) {
+                DefKind::Struct | DefKind::Enum | DefKind::Union => {
+                    if world.ext.def_src.contains_key(&def) && !world.ext.adt_loaded.contains_key(&def) {
+                        world.load_adt(def);
+                    }
+                }
+                DefKind::Variant => {
+                    let parent = world.def_parent[def as usize];
+                    if parent != NONE && world.ext.def_src.contains_key(&parent) && !world.ext.adt_loaded.contains_key(&parent) {
+                        world.load_adt(parent);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn parse_adt_repr_attr(src: &Src<'_>, node: u32) -> Option<AdtRepr> {
+    use nanorust_syntax::{N, T};
+    let mut repr = AdtRepr::default();
+    let mut found = false;
+    for child in src.children(node) {
+        if src.kind(child) != N::Attr {
+            continue;
+        }
+        let lo = src.lo(child);
+        let hi = src.hi(child);
+        let Some(at) = (lo..hi).find(|&t| src.tok(t) == T::Ident) else {
+            continue;
+        };
+        if src.text(at) != "repr" || at + 1 >= hi || src.tok(at + 1) != T::OpenParen {
+            continue;
+        }
+        let mut depth = 0u32;
+        let mut close = hi;
+        for t in (at + 1)..hi {
+            if src.tok(t) == T::OpenParen {
+                depth += 1;
+            } else if src.tok(t) == T::CloseParen {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    close = t;
+                    break;
+                }
+            }
+        }
+        let mut t = at + 2;
+        while t < close {
+            if src.tok(t) == T::Ident {
+                match src.text(t) {
+                    "C" => {
+                        repr.is_c = true;
+                        found = true;
+                    }
+                    "transparent" => {
+                        repr.is_transparent = true;
+                        found = true;
+                    }
+                    "packed" => {
+                        let mut val = 1u32;
+                        if t + 2 < close && src.tok(t + 1) == T::OpenParen {
+                            if let Ok(parsed) = src.text(t + 2).replace('_', "").parse::<u32>()
+                                && parsed > 0
+                            {
+                                val = parsed;
+                            }
+                            while t < close && src.tok(t) != T::CloseParen {
+                                t += 1;
+                            }
+                        }
+                        repr.packed = Some(repr.packed.map_or(val, |prev| prev.min(val)));
+                        found = true;
+                    }
+                    "align" if t + 2 < close && src.tok(t + 1) == T::OpenParen => {
+                        if let Ok(parsed) = src.text(t + 2).replace('_', "").parse::<u32>()
+                            && parsed > 0
+                        {
+                            repr.align = Some(repr.align.map_or(parsed, |prev| prev.max(parsed)));
+                            found = true;
+                        }
+                        while t < close && src.tok(t) != T::CloseParen {
+                            t += 1;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            t += 1;
+        }
+    }
+    found.then_some(repr)
+}
+
+fn collect_adt_reprs(world: &mut World, items: &Items) {
+    for def in 0..world.def_kind.len() as u32 {
+        if !matches!(world.kind(def), DefKind::Struct | DefKind::Union | DefKind::Enum) {
+            continue;
+        }
+        if world.def_adt_repr.contains_key(&def) {
+            continue;
+        }
+        let node = world.def_node[def as usize];
+        if node == NONE {
+            continue;
+        }
+        let Some(&file) = items.def_file.get(&def) else {
+            continue;
+        };
+        let src = items.files[file as usize].src();
+        if let Some(repr) = parse_adt_repr_attr(&src, node) {
+            world.def_adt_repr.insert(def, repr);
         }
     }
 }
@@ -4870,6 +5401,42 @@ pub fn emit_nrx_record_into(program: &mut ColdProgram, crate_name: &str, out: &m
     builder.finish(crate_name, stable_crate_id, out);
 }
 
+fn detect_crate_edition(root_path: &std::path::Path) -> nanorust_syntax::Edition {
+    let mut cur = root_path.parent();
+    for _ in 0..4 {
+        let Some(dir) = cur else {
+            break;
+        };
+        let manifest = dir.join("Cargo.toml");
+        if let Ok(text) = std::fs::read_to_string(&manifest) {
+            let mut in_pkg = false;
+            for raw in text.lines() {
+                let line = raw.split('#').next().unwrap_or("").trim();
+                if line.starts_with('[') {
+                    in_pkg = line == "[package]";
+                    continue;
+                }
+                if in_pkg
+                    && let Some((k, v)) = line.split_once('=')
+                    && k.trim() == "edition"
+                {
+                    let val = v.trim().trim_matches('"');
+                    return match val {
+                        "2015" => nanorust_syntax::Edition::E2015,
+                        "2018" => nanorust_syntax::Edition::E2018,
+                        "2021" => nanorust_syntax::Edition::E2021,
+                        "2024" => nanorust_syntax::Edition::E2024,
+                        _ => nanorust_syntax::Edition::E2021,
+                    };
+                }
+            }
+            break;
+        }
+        cur = dir.parent();
+    }
+    nanorust_syntax::Edition::E2021
+}
+
 fn bridge_external_rlib_crates(
     world: &mut World,
     items: &mut Items,
@@ -4895,8 +5462,8 @@ fn bridge_external_rlib_crates(
     if candidates.is_empty() {
         return;
     }
-    let edition = nanorust_syntax::Edition::E2024;
     for (rec_id, root_path) in candidates {
+        let edition = detect_crate_edition(&root_path);
         let mut rs_paths: Vec<std::path::PathBuf> = Vec::new();
         if let Some(root_dir) = root_path.parent() {
             let mut stack = vec![root_dir.to_path_buf()];
@@ -4921,17 +5488,29 @@ fn bridge_external_rlib_crates(
         rs_paths.sort();
         let mut raw_files: Vec<(std::path::PathBuf, String)> = Vec::with_capacity(rs_paths.len());
         let mut macro_lib = nanorust_syntax::expand::Library::default();
+        let mut macro_use_mods: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
         let root_dir = root_path.parent();
         for p in rs_paths {
             if let Ok(text) = std::fs::read_to_string(&p) {
-                if text.contains("macro_rules!")
-                    && let Some(rd) = root_dir
-                {
-                    let rel = p.strip_prefix(rd).ok().and_then(|r| r.to_str()).unwrap_or("");
-                    let module = nanorust_syntax::expand::module_of(rel);
-                    macro_lib.add_crate_source_edition("crate", &module, &text, edition);
+                if text.contains("macro_use") {
+                    for m in collect_macro_use_modules(&text) {
+                        macro_use_mods.insert(m);
+                    }
                 }
                 raw_files.push((p, text));
+            }
+        }
+        for (p, text) in &raw_files {
+            if text.contains("macro_rules!")
+                && let Some(rd) = root_dir
+            {
+                let rel = p.strip_prefix(rd).ok().and_then(|r| r.to_str()).unwrap_or("");
+                let module = nanorust_syntax::expand::module_of(rel);
+                macro_lib.add_crate_source_edition("crate", &module, text, edition);
+                let leaf = module.rsplit("::").next().unwrap_or(&module);
+                if !module.is_empty() && (macro_use_mods.contains(&module) || macro_use_mods.contains(leaf)) {
+                    macro_lib.add_crate_source_edition("crate", "", text, edition);
+                }
             }
         }
         let lib_ref = (!macro_lib.is_empty()).then_some(&macro_lib);

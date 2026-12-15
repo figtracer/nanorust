@@ -2959,7 +2959,7 @@ pub fn run(rustc: &str, args: &[String]) -> i32 {
         let export_on = crate::fastpath::enabled()
             && std::env::var_os("NANORUST_EXPORT").is_none()
             && eligible_export
-            && (records_requested || workspace_export);
+            && (records_requested || workspace_export || config.cold_front);
         if let Some(store) = store.as_ref()
             && std::env::var_os("NANORUST_STORE").is_none()
         {
@@ -3554,7 +3554,7 @@ pub(crate) fn enforce_rustc_policy(config: &Config, crate_name: &str, source: &s
 }
 
 fn cold_host_cfg() -> Vec<(String, Option<String>)> {
-    vec![
+    let mut cfgs = vec![
         ("unix".to_string(), None),
         ("debug_assertions".to_string(), None),
         ("overflow_checks".to_string(), None),
@@ -3564,13 +3564,44 @@ fn cold_host_cfg() -> Vec<(String, Option<String>)> {
         ("target_env".to_string(), Some("gnu".to_string())),
         ("target_endian".to_string(), Some("little".to_string())),
         ("target_pointer_width".to_string(), Some("64".to_string())),
-    ]
+        ("target_vendor".to_string(), Some("unknown".to_string())),
+        ("target_abi".to_string(), Some(String::new())),
+        ("panic".to_string(), Some("unwind".to_string())),
+    ];
+    for width in ["8", "16", "32", "64", "ptr"] {
+        cfgs.push(("target_has_atomic".to_string(), Some(width.to_string())));
+        cfgs.push(("target_has_atomic_load_store".to_string(), Some(width.to_string())));
+        cfgs.push(("target_has_atomic_equal_alignment".to_string(), Some(width.to_string())));
+    }
+    if std::env::consts::ARCH == "x86_64" {
+        cfgs.push(("target_feature".to_string(), Some("fxsr".to_string())));
+        cfgs.push(("target_feature".to_string(), Some("sse".to_string())));
+        cfgs.push(("target_feature".to_string(), Some("sse2".to_string())));
+    } else if std::env::consts::ARCH == "aarch64" {
+        cfgs.push(("target_feature".to_string(), Some("neon".to_string())));
+    }
+    cfgs
 }
 
 fn parse_cold_cfgs(args: &[String]) -> Vec<(String, Option<String>)> {
     let mut cfgs = cold_host_cfg();
     let mut index = 0usize;
     while index < args.len() {
+        let cg = if args[index] == "-C" {
+            args.get(index + 1).map(String::as_str)
+        } else {
+            args[index].strip_prefix("-C")
+        };
+        if let Some(opt) = cg {
+            if matches!(opt, "debug-assertions=off" | "debug-assertions=no" | "debug-assertions=n") {
+                cfgs.retain(|(k, _)| k != "debug_assertions");
+            } else if matches!(opt, "overflow-checks=off" | "overflow-checks=no" | "overflow-checks=n") {
+                cfgs.retain(|(k, _)| k != "overflow_checks");
+            } else if opt == "panic=abort" {
+                cfgs.retain(|(k, _)| k != "panic");
+                cfgs.push(("panic".to_string(), Some("abort".to_string())));
+            }
+        }
         let spec = if args[index] == "--cfg" {
             index += 1;
             args.get(index).map(String::as_str)
@@ -3603,6 +3634,9 @@ fn parse_cold_edition(args: &[String]) -> nanorust_syntax::Edition {
         };
         if let Some(ed) = value {
             return match ed {
+                "2015" => nanorust_syntax::Edition::E2015,
+                "2018" => nanorust_syntax::Edition::E2018,
+                "2021" => nanorust_syntax::Edition::E2021,
                 "2024" => nanorust_syntax::Edition::E2024,
                 _ => nanorust_syntax::Edition::E2021,
             };
@@ -3750,25 +3784,72 @@ fn load_sysroot_nrx(home: &Path) -> Vec<(String, &'static [u8])> {
     loaded
 }
 
-fn load_cold_dep_records(home: &Path, cwd: &str, invocation: &Invocation) -> (Vec<&'static [u8]>, std::collections::BTreeSet<String>) {
+fn load_cold_dep_records(
+    home: &Path,
+    cwd: &str,
+    invocation: &Invocation,
+    skip_ws_crates: &std::collections::BTreeSet<String>,
+    prefer_rustc_ws_export: bool,
+) -> (
+    Vec<&'static [u8]>,
+    std::collections::BTreeSet<String>,
+    std::collections::BTreeMap<String, String>,
+) {
     let extern_names: std::collections::BTreeSet<&str> = invocation.externs.iter().map(|ext| ext.name.as_str()).collect();
-    let mut preferred_stems: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut preferred_stems: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
     let mut export_dirs: Vec<PathBuf> = Vec::new();
     if let Ok(export_dir) = std::env::var("NANORUST_EXPORT")
         && !export_dir.is_empty()
     {
         export_dirs.push(PathBuf::from(export_dir));
     }
+    if let Ok(target_dir) = std::env::var("CARGO_TARGET_DIR")
+        && !target_dir.is_empty()
+    {
+        let cand = PathBuf::from(absolute(cwd, &target_dir)).join("nanorust-export");
+        if cand.is_dir() {
+            export_dirs.push(cand);
+        }
+    }
     if !invocation.out_dir.is_empty() {
         let out_dir = PathBuf::from(absolute(cwd, &invocation.out_dir));
-        if let Some(parent) = out_dir.parent() {
-            export_dirs.push(parent.join("nanorust-export"));
-            if let Some(grand) = parent.parent() {
-                export_dirs.push(grand.join("nanorust-export"));
+        for anc in out_dir.ancestors().skip(1).take(7) {
+            let cand = anc.join("nanorust-export");
+            if cand.is_dir() {
+                export_dirs.push(cand);
             }
         }
     }
     let mut candidate_files: Vec<PathBuf> = Vec::new();
+    for ext in &invocation.externs {
+        if let Some(path) = &ext.path {
+            let resolved = PathBuf::from(absolute(cwd, path));
+            if let Some(stem) = resolved.file_stem().and_then(|s| s.to_str()) {
+                let stripped = stem.strip_prefix("lib").unwrap_or(stem);
+                preferred_stems.insert(stripped.to_string(), ext.name.clone());
+                if let Some((base_name, _)) = stripped.rsplit_once('-') {
+                    preferred_stems.entry(base_name.to_string()).or_insert_with(|| ext.name.clone());
+                }
+            }
+            let beside = resolved.with_extension("nrx");
+            if beside.is_file() {
+                candidate_files.push(beside);
+            }
+            if let Some(parent) = resolved.parent() {
+                let by_name = parent.join(format!("{}.nrx", ext.name));
+                if by_name.is_file() {
+                    candidate_files.push(by_name);
+                }
+            }
+            for anc in resolved.ancestors().skip(1).take(7) {
+                let cand = anc.join("nanorust-export");
+                if cand.is_dir() {
+                    export_dirs.push(cand);
+                    break;
+                }
+            }
+        }
+    }
     export_dirs.sort();
     export_dirs.dedup();
     for dir in export_dirs {
@@ -3781,28 +3862,31 @@ fn load_cold_dep_records(home: &Path, cwd: &str, invocation: &Invocation) -> (Ve
             }
         }
     }
+    candidate_files.sort();
+    candidate_files.dedup();
+    let mut aliases = std::collections::BTreeMap::new();
     for ext in &invocation.externs {
         if let Some(path) = &ext.path {
             let resolved = PathBuf::from(absolute(cwd, path));
             if let Some(stem) = resolved.file_stem().and_then(|s| s.to_str()) {
                 let stripped = stem.strip_prefix("lib").unwrap_or(stem);
-                preferred_stems.insert(stripped.to_string());
-            }
-            let beside = resolved.with_extension("nrx");
-            if beside.is_file() {
-                candidate_files.push(beside);
-            }
-            if let Some(parent) = resolved.parent() {
-                let by_name = parent.join(format!("{}.nrx", ext.name));
-                if by_name.is_file() {
-                    candidate_files.push(by_name);
+                let real = stripped.rsplit_once('-').map_or(stripped, |(base, _)| base);
+                if !real.is_empty() && real != ext.name {
+                    aliases.insert(ext.name.clone(), real.to_string());
                 }
             }
         }
     }
-    candidate_files.sort();
-    candidate_files.dedup();
-    let mut chosen: std::collections::BTreeMap<String, (u8, usize, usize, PathBuf, &'static [u8])> = std::collections::BTreeMap::new();
+    struct ChosenDep {
+        rank_match: u8,
+        mono_rows: usize,
+        size: usize,
+        path: PathBuf,
+        bytes: &'static [u8],
+        alias: Option<String>,
+        from_rustc_export: bool,
+    }
+    let mut chosen: std::collections::BTreeMap<String, ChosenDep> = std::collections::BTreeMap::new();
     for path in candidate_files {
         let Some(bytes) = nanorust_front::import::map_file(&path) else {
             continue;
@@ -3814,23 +3898,56 @@ fn load_cold_dep_records(home: &Path, cwd: &str, invocation: &Invocation) -> (Ve
         if krate == invocation.crate_name && !extern_names.contains(krate.as_str()) {
             continue;
         }
-        let stem_match = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .is_some_and(|stem| preferred_stems.contains(stem));
-        let rank_match = u8::from(stem_match);
-        let mono_rows = rec.rows(nanorust_export::S::MonoDef);
-        let candidate = (rank_match, mono_rows, bytes.len(), path, bytes);
+        let from_rustc_export = path.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str()) == Some("nanorust-export");
+        let stem_opt = path.file_stem().and_then(|s| s.to_str());
+        let alias = stem_opt
+            .and_then(|stem| preferred_stems.get(stem).cloned())
+            .or_else(|| preferred_stems.get(&krate).cloned());
+        let stem_match = stem_opt.is_some_and(|stem| preferred_stems.contains_key(stem));
+        let candidate = ChosenDep {
+            rank_match: u8::from(stem_match),
+            mono_rows: rec.rows(nanorust_export::S::MonoDef),
+            size: bytes.len(),
+            path,
+            bytes,
+            alias,
+            from_rustc_export,
+        };
         match chosen.get(&krate) {
-            Some(prev) if (prev.0, prev.1, prev.2, &prev.3) >= (candidate.0, candidate.1, candidate.2, &candidate.3) => {}
+            Some(prev)
+                if (prev.rank_match, prev.mono_rows, prev.size, &prev.path)
+                    >= (candidate.rank_match, candidate.mono_rows, candidate.size, &candidate.path) => {}
             _ => {
                 chosen.insert(krate, candidate);
             }
         }
     }
+    let keep_ws_rustc_export = prefer_rustc_ws_export
+        && !skip_ws_crates.is_empty()
+        && skip_ws_crates
+            .iter()
+            .all(|name| chosen.get(name).is_some_and(|dep| dep.from_rustc_export));
+    if !keep_ws_rustc_export {
+        for name in skip_ws_crates {
+            chosen.remove(name);
+        }
+    }
     let mut seen = std::collections::BTreeSet::new();
+    if !keep_ws_rustc_export {
+        for (alias_name, real_name) in &aliases {
+            if skip_ws_crates.contains(real_name) {
+                seen.insert(alias_name.clone());
+            }
+        }
+    }
     let mut records = Vec::with_capacity(chosen.len() + 24);
-    for (krate, (_, _, _, _, bytes)) in chosen {
+    for (krate, ChosenDep { bytes, alias, .. }) in chosen {
+        if let Some(alias_name) = alias
+            && alias_name != krate
+        {
+            seen.insert(alias_name.clone());
+            aliases.insert(alias_name, krate.clone());
+        }
         if seen.insert(krate) {
             records.push(bytes);
         }
@@ -3840,21 +3957,72 @@ fn load_cold_dep_records(home: &Path, cwd: &str, invocation: &Invocation) -> (Ve
             records.push(bytes);
         }
     }
-    (records, seen)
+    (records, seen, aliases)
 }
 
-fn cold_manifest_dep_paths(manifest_dir: &Path) -> (Option<String>, Vec<PathBuf>) {
+fn extract_inline_path(rhs: &str) -> Option<&str> {
+    let idx = rhs.find("path")?;
+    let rest = &rhs[idx + 4..];
+    let (_, after_eq) = rest.split_once('=')?;
+    let trimmed_val = after_eq.trim();
+    let q1 = trimmed_val.find('"')?;
+    let q2 = trimmed_val[q1 + 1..].find('"')?;
+    Some(&trimmed_val[q1 + 1..q1 + 1 + q2])
+}
+
+fn find_workspace_dep_paths(start_dir: &Path) -> std::collections::BTreeMap<String, PathBuf> {
+    let mut out = std::collections::BTreeMap::new();
+    for anc in start_dir.ancestors() {
+        let manifest = anc.join("Cargo.toml");
+        let Ok(text) = fs::read_to_string(&manifest) else {
+            continue;
+        };
+        if !text.contains("[workspace]") && !text.contains("[workspace.dependencies]") {
+            continue;
+        }
+        let mut section = "";
+        for raw in text.lines() {
+            let trimmed = raw.split('#').next().unwrap_or("").trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed.starts_with('[') && trimmed.ends_with(']') {
+                section = trimmed;
+                continue;
+            }
+            if section == "[workspace.dependencies]"
+                && let Some((lhs, rhs)) = trimmed.split_once('=')
+                && let Some(rel) = extract_inline_path(rhs)
+            {
+                let key = lhs.trim().trim_matches('"').to_string();
+                let joined = anc.join(rel);
+                if let Ok(canon) = fs::canonicalize(&joined) {
+                    out.insert(key, canon);
+                }
+            }
+        }
+        break;
+    }
+    out
+}
+
+fn cold_manifest_dep_paths(
+    manifest_dir: &Path,
+    ws_deps: &std::collections::BTreeMap<String, PathBuf>,
+) -> (Option<String>, PathBuf, Vec<PathBuf>) {
     let manifest = manifest_dir.join("Cargo.toml");
+    let default_lib = manifest_dir.join("src").join("lib.rs");
     let Ok(text) = fs::read_to_string(&manifest) else {
-        return (None, Vec::new());
+        return (None, default_lib, Vec::new());
     };
     let mut section = "";
     let mut pkg_name: Option<String> = None;
     let mut lib_name: Option<String> = None;
+    let mut lib_path: Option<PathBuf> = None;
     let mut dep_dirs = Vec::new();
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+    for raw in text.lines() {
+        let trimmed = raw.split('#').next().unwrap_or("").trim();
+        if trimmed.is_empty() {
             continue;
         }
         if trimmed.starts_with('[') && trimmed.ends_with(']') {
@@ -3868,31 +4036,31 @@ fn cold_manifest_dep_paths(manifest_dir: &Path) -> (Option<String>, Vec<PathBuf>
                 pkg_name = Some(v.trim().trim_matches('"').replace('-', "_"));
             }
         } else if section == "[lib]" {
-            if let Some((k, v)) = trimmed.split_once('=')
-                && k.trim() == "name"
-            {
-                lib_name = Some(v.trim().trim_matches('"').to_string());
+            if let Some((k, v)) = trimmed.split_once('=') {
+                match k.trim() {
+                    "name" => lib_name = Some(v.trim().trim_matches('"').replace('-', "_")),
+                    "path" => lib_path = Some(manifest_dir.join(v.trim().trim_matches('"'))),
+                    _ => {}
+                }
             }
         } else if section == "[dependencies]"
-            && let Some((_, rhs)) = trimmed.split_once('=')
-            && let Some(idx) = rhs.find("path")
+            && let Some((lhs, rhs)) = trimmed.split_once('=')
         {
-            let rest = &rhs[idx + 4..];
-            if let Some((_, after_eq)) = rest.split_once('=') {
-                let trimmed_val = after_eq.trim();
-                if let Some(q1) = trimmed_val.find('"')
-                    && let Some(q2) = trimmed_val[q1 + 1..].find('"')
-                {
-                    let rel = &trimmed_val[q1 + 1..q1 + 1 + q2];
-                    let joined = manifest_dir.join(rel);
-                    if let Ok(canon) = fs::canonicalize(&joined) {
-                        dep_dirs.push(canon);
-                    }
+            let key = lhs.trim().trim_matches('"');
+            let dep_key = key.strip_suffix(".workspace").unwrap_or(key);
+            if let Some(rel) = extract_inline_path(rhs) {
+                let joined = manifest_dir.join(rel);
+                if let Ok(canon) = fs::canonicalize(&joined) {
+                    dep_dirs.push(canon);
                 }
+            } else if (key.ends_with(".workspace") || rhs.contains("workspace"))
+                && let Some(ws_path) = ws_deps.get(dep_key)
+            {
+                dep_dirs.push(ws_path.clone());
             }
         }
     }
-    (lib_name.or(pkg_name), dep_dirs)
+    (lib_name.or(pkg_name), lib_path.unwrap_or(default_lib), dep_dirs)
 }
 
 fn cold_workspace_deps(root_path: &Path) -> Vec<(String, PathBuf)> {
@@ -3908,27 +4076,35 @@ fn cold_workspace_deps(root_path: &Path) -> Vec<(String, PathBuf)> {
     let Some(start_dir) = manifest_dir else {
         return Vec::new();
     };
+    let ws_deps = find_workspace_dep_paths(&start_dir);
     let mut visited = std::collections::HashSet::new();
     let mut order = Vec::new();
     visited.insert(start_dir.clone());
-    fn visit(dir: &Path, visited: &mut std::collections::HashSet<PathBuf>, order: &mut Vec<(String, PathBuf)>, include_self: bool) {
-        let (name, deps) = cold_manifest_dep_paths(dir);
+    fn visit(
+        dir: &Path,
+        ws_deps: &std::collections::BTreeMap<String, PathBuf>,
+        visited: &mut std::collections::HashSet<PathBuf>,
+        order: &mut Vec<(String, PathBuf)>,
+        include_self: bool,
+    ) {
+        let (name, lib_rs, deps) = cold_manifest_dep_paths(dir, ws_deps);
         for dep in deps {
             if visited.insert(dep.clone()) {
-                visit(&dep, visited, order, true);
+                visit(&dep, ws_deps, visited, order, true);
             }
         }
-        if include_self && let Some(crate_name) = name {
-            let lib_rs = dir.join("src").join("lib.rs");
-            if lib_rs.is_file() {
-                order.push((crate_name, lib_rs));
-            }
+        if include_self
+            && let Some(crate_name) = name
+            && lib_rs.is_file()
+        {
+            order.push((crate_name, lib_rs));
         }
     }
+    let (_, start_lib_rs, _) = cold_manifest_dep_paths(&start_dir, &ws_deps);
     let root_canon = fs::canonicalize(root_path).ok();
-    let lib_canon = fs::canonicalize(start_dir.join("src").join("lib.rs")).ok();
+    let lib_canon = fs::canonicalize(&start_lib_rs).ok();
     let include_self = lib_canon.is_some() && root_canon != lib_canon;
-    visit(&start_dir, &mut visited, &mut order, include_self);
+    visit(&start_dir, &ws_deps, &mut visited, &mut order, include_self);
     order
 }
 
@@ -4653,9 +4829,10 @@ pub(crate) fn try_cold_front(config: &Config, invocation: &Invocation, args: &[S
     let root_path = PathBuf::from(absolute(cwd, &invocation.source));
     let edition = parse_cold_edition(args);
     let cfg = parse_cold_cfgs(args);
-    let (dep_records, loaded_dep_names) = load_cold_dep_records(&config.home, cwd, invocation);
     let ws_specs = cold_workspace_deps(&root_path);
     let ws_dep_names: std::collections::BTreeSet<String> = ws_specs.iter().map(|(name, _)| name.clone()).collect();
+    let (dep_records, loaded_dep_names, extern_aliases) =
+        load_cold_dep_records(&config.home, cwd, invocation, &ws_dep_names, is_bin && config.no_rustc);
     let missing_deps: Vec<String> = invocation
         .externs
         .iter()
@@ -4676,6 +4853,9 @@ pub(crate) fn try_cold_front(config: &Config, invocation: &Invocation, args: &[S
         read_file: Some(&disk_read),
     };
     let mut macro_lib = nanorust_syntax::expand::Library::default();
+    if !dep_records.is_empty() {
+        nanorust_front::program::load_dep_macros(&dep_records, &mut macro_lib, edition);
+    }
     let mut loaded_sources: Vec<PathBuf> = vec![root_path.clone()];
     let root_canon = fs::canonicalize(&root_path).ok();
     let root_dir_canon = root_path.parent().and_then(|dir| fs::canonicalize(dir).ok());
@@ -4684,6 +4864,9 @@ pub(crate) fn try_cold_front(config: &Config, invocation: &Invocation, args: &[S
             .iter()
             .any(|(_, dep_root)| dep_root.parent().and_then(|dir| fs::canonicalize(dir).ok()).as_ref() == Some(rd))
     });
+    let mut macro_use_mods: std::collections::BTreeSet<String> = nanorust_front::program::collect_macro_use_modules(&source_text)
+        .into_iter()
+        .collect();
     let mut raw_sources: Vec<(PathBuf, String)> = Vec::new();
     if !shares_dir && let Some(root_dir) = root_path.parent() {
         let mut stack = vec![root_dir.to_path_buf()];
@@ -4697,14 +4880,28 @@ pub(crate) fn try_cold_front(config: &Config, invocation: &Invocation, args: &[S
                 } else if path.extension().and_then(|e| e.to_str()) == Some("rs")
                     && let Ok(text) = fs::read_to_string(&path)
                 {
-                    if text.contains("macro_rules!") {
-                        let rel = path.strip_prefix(root_dir).ok().and_then(|r| r.to_str()).unwrap_or("");
-                        let module = nanorust_syntax::expand::module_of(rel);
-                        macro_lib.add_crate_source_edition("crate", &module, &text, edition);
+                    if text.contains("macro_use") {
+                        for m in nanorust_front::program::collect_macro_use_modules(&text) {
+                            macro_use_mods.insert(m);
+                        }
                     }
                     if path != root_path {
                         raw_sources.push((path, text));
                     }
+                }
+            }
+        }
+        if source_text.contains("macro_rules!") {
+            macro_lib.add_crate_source_edition("crate", "", &source_text, edition);
+        }
+        for (path, text) in &raw_sources {
+            if text.contains("macro_rules!") {
+                let rel = path.strip_prefix(root_dir).ok().and_then(|r| r.to_str()).unwrap_or("");
+                let module = nanorust_syntax::expand::module_of(rel);
+                macro_lib.add_crate_source_edition("crate", &module, text, edition);
+                let leaf = module.rsplit("::").next().unwrap_or(&module);
+                if !module.is_empty() && (macro_use_mods.contains(&module) || macro_use_mods.contains(leaf)) {
+                    macro_lib.add_crate_source_edition("crate", "", text, edition);
                 }
             }
         }
@@ -4728,6 +4925,9 @@ pub(crate) fn try_cold_front(config: &Config, invocation: &Invocation, args: &[S
             }
         }
         let mut dep_files_raw = Vec::new();
+        let mut dep_macro_use: std::collections::BTreeSet<String> = nanorust_front::program::collect_macro_use_modules(&dep_root_src)
+            .into_iter()
+            .collect();
         if let Some(dep_dir) = dep_root.parent() {
             let mut stack = vec![dep_dir.to_path_buf()];
             while let Some(dir) = stack.pop() {
@@ -4743,19 +4943,37 @@ pub(crate) fn try_cold_front(config: &Config, invocation: &Invocation, args: &[S
                             .is_none_or(|rc| fs::canonicalize(&path).ok().as_ref() != Some(rc))
                         && let Ok(text) = fs::read_to_string(&path)
                     {
-                        if text.contains("macro_rules!") {
-                            let rel = path.strip_prefix(dep_dir).ok().and_then(|r| r.to_str()).unwrap_or("");
-                            let module = nanorust_syntax::expand::module_of(rel);
-                            if !already_in_nrx {
-                                dep_lib.add_crate_source_edition("crate", &module, &text, edition);
+                        if text.contains("macro_use") {
+                            for m in nanorust_front::program::collect_macro_use_modules(&text) {
+                                dep_macro_use.insert(m);
                             }
-                            macro_lib.add_crate_source_edition(&dep_name, &module, &text, edition);
-                            exported_macros.push((dep_name.clone(), module, text.clone()));
                         }
                         if !already_in_nrx && path != dep_root {
                             dep_files_raw.push((path, text));
                         }
                     }
+                }
+            }
+            if dep_root_src.contains("macro_rules!") {
+                if !already_in_nrx {
+                    dep_lib.add_crate_source_edition("crate", "", &dep_root_src, edition);
+                }
+                macro_lib.add_crate_source_edition(&dep_name, "", &dep_root_src, edition);
+                exported_macros.push((dep_name.clone(), String::new(), dep_root_src.clone()));
+            }
+            for (path, text) in &dep_files_raw {
+                if text.contains("macro_rules!") {
+                    let rel = path.strip_prefix(dep_dir).ok().and_then(|r| r.to_str()).unwrap_or("");
+                    let module = nanorust_syntax::expand::module_of(rel);
+                    if !already_in_nrx {
+                        dep_lib.add_crate_source_edition("crate", &module, text, edition);
+                        let leaf = module.rsplit("::").next().unwrap_or(&module);
+                        if !module.is_empty() && (dep_macro_use.contains(&module) || dep_macro_use.contains(leaf)) {
+                            dep_lib.add_crate_source_edition("crate", "", text, edition);
+                        }
+                    }
+                    macro_lib.add_crate_source_edition(&dep_name, &module, text, edition);
+                    exported_macros.push((dep_name.clone(), module, text.clone()));
                 }
             }
         }
@@ -4788,15 +5006,40 @@ pub(crate) fn try_cold_front(config: &Config, invocation: &Invocation, args: &[S
         let sf = nanorust_front::program::expand_file_with_library(&path_str, &text, edition, true, Some(&cfg), &menv, lib_ref);
         preloaded.insert(path, sf);
     }
-    let mut load = |parent: &str, name: &str, _: &str| -> Option<nanorust_front::collect::SourceFile> {
+    let mut load = |parent: &str, name: &str, prefix: &str| -> Option<nanorust_front::collect::SourceFile> {
         let parent_path = Path::new(parent);
         let dir = parent_path.parent()?;
         let stem = parent_path.file_stem()?.to_str()?;
-        let candidates = if matches!(stem, "lib" | "main" | "mod") {
-            [dir.join(format!("{name}.rs")), dir.join(name).join("mod.rs")]
+        let base = if matches!(stem, "lib" | "main" | "mod") {
+            dir.to_path_buf()
         } else {
-            [dir.join(stem).join(format!("{name}.rs")), dir.join(stem).join(name).join("mod.rs")]
+            dir.join(stem)
         };
+        let mut candidates = vec![base.join(format!("{name}.rs")), base.join(name).join("mod.rs")];
+        let mut inline_segs: Vec<&str> = prefix
+            .split("::")
+            .filter_map(|seg| seg.strip_prefix("mod "))
+            .filter(|seg| !seg.is_empty())
+            .collect();
+        if inline_segs.last().copied() == Some(name) {
+            inline_segs.pop();
+        }
+        if !inline_segs.is_empty() {
+            let mut sub = dir.to_path_buf();
+            for seg in &inline_segs {
+                sub.push(seg);
+            }
+            candidates.push(sub.join(format!("{name}.rs")));
+            candidates.push(sub.join(name).join("mod.rs"));
+            if !matches!(stem, "lib" | "main" | "mod") {
+                let mut sub2 = dir.join(stem);
+                for seg in &inline_segs {
+                    sub2.push(seg);
+                }
+                candidates.push(sub2.join(format!("{name}.rs")));
+                candidates.push(sub2.join(name).join("mod.rs"));
+            }
+        }
         for candidate in candidates {
             if let Some(sf) = preloaded.remove(&candidate) {
                 loaded_sources.push(candidate);
@@ -4815,6 +5058,24 @@ pub(crate) fn try_cold_front(config: &Config, invocation: &Invocation, args: &[S
                     lib_ref,
                 ));
             }
+        }
+        let target_rs = format!("{name}.rs");
+        let mut fallback_matches: Vec<PathBuf> = preloaded
+            .keys()
+            .filter(|p| {
+                p.starts_with(dir)
+                    && (p.file_name().and_then(|n| n.to_str()) == Some(target_rs.as_str())
+                        || (p.file_name().and_then(|n| n.to_str()) == Some("mod.rs")
+                            && p.parent().and_then(|par| par.file_name()).and_then(|n| n.to_str()) == Some(name)))
+            })
+            .cloned()
+            .collect();
+        fallback_matches.sort();
+        if let Some(found) = fallback_matches.into_iter().next()
+            && let Some(sf) = preloaded.remove(&found)
+        {
+            loaded_sources.push(found);
+            return Some(sf);
         }
         None
     };
@@ -4876,11 +5137,8 @@ pub(crate) fn try_cold_front(config: &Config, invocation: &Invocation, args: &[S
         workspace_deps,
     };
     let fail_fast = !config.trace_rustc && !config.no_rustc;
-    let built = if fail_fast {
-        nanorust_front::program::build_crate_with_deps_timed_fail_fast(root, &mut load, dep_records, cold_config)
-    } else {
-        nanorust_front::program::build_crate_with_deps_timed(root, &mut load, dep_records, cold_config)
-    };
+    let built =
+        nanorust_front::program::build_crate_with_deps_timed_aliases(root, &mut load, dep_records, cold_config, &extern_aliases, fail_fast);
     let (mut program, _) = match built {
         Ok(built) => built,
         Err(error) => return skip(format!("nanorust-front error: {error:?}")),
@@ -4973,6 +5231,14 @@ pub(crate) fn try_cold_front(config: &Config, invocation: &Invocation, args: &[S
                     emitted_artifacts.push((path, "link"));
                 }
             }
+        }
+    }
+    if is_lib && let Some(primary) = primary_out.as_deref() {
+        let mut nrx_bytes = Vec::new();
+        nanorust_front::program::emit_nrx_record_into(&mut program, &crate_name, &mut nrx_bytes);
+        if !nrx_bytes.is_empty() {
+            let nrx_beside = primary.with_extension("nrx");
+            let _ = write_atomic(&nrx_beside, &nrx_bytes, 0o644);
         }
     }
     if let Some(primary) = primary_out.as_deref() {

@@ -4227,9 +4227,99 @@ impl<'a> Lower<'a> {
         Ok(Some(V::Pair(out_ptr, out_len)))
     }
 
+    fn try_lower_standalone_intrinsic(&mut self, def: u32, values: &[(V, Ty)], ret_ty: Ty, expr: u32) -> R<Option<V>> {
+        let parent = self.world.def_parent[def as usize];
+        if parent == NONE || self.world.name(parent) != "__sa_rt" {
+            return Ok(None);
+        }
+        let name = self.world.name(def).to_string();
+        match name.as_str() {
+            "sa_size_of" | "sa_align_of" if values.is_empty() && ret_ty == Tys::USIZE => {
+                let callee = self.src.children(expr)[0];
+                let cargs = self.node_args(callee);
+                if !cargs.is_none() && self.world.tys.args_of(cargs).len() == 1 {
+                    let t = self.world.tys.arg(cargs, 0);
+                    let lay = self.lay(t)?;
+                    let v = if name == "sa_size_of" { lay.size } else { lay.align as u64 };
+                    return Ok(Some(V::Scalar(self.b.iconst(Type::I64, v as u128))));
+                }
+                Ok(None)
+            }
+            "sa_ptr_read" if values.len() == 1 => {
+                let ptr = self.scalar(values[0].0, values[0].1)?;
+                self.read(Place::Mem(ptr, None), ret_ty).map(Some)
+            }
+            "sa_ptr_write" if values.len() == 2 => {
+                let ptr = self.scalar(values[0].0, values[0].1)?;
+                self.store(Place::Mem(ptr, None), values[1].0, values[1].1)?;
+                Ok(Some(V::Zst))
+            }
+            "sa_ptr_add" if values.len() == 2 && self.world.tys.kind(ret_ty).is_ptr() => {
+                let elem_ty = self.world.tys.inner(ret_ty);
+                let sz = self.lay(elem_ty)?.size;
+                let ptr = self.scalar(values[0].0, values[0].1)?;
+                if sz == 0 {
+                    return Ok(Some(V::Scalar(ptr)));
+                }
+                let cnt = self.scalar(values[1].0, values[1].1)?;
+                let byte_off = if sz == 1 {
+                    cnt
+                } else {
+                    let sc = self.b.iconst(Type::I64, sz as u128);
+                    self.b.binary(BinaryOp::Imul, cnt, sc)
+                };
+                let off_p = self.b.cast(CastOp::Bitcast, Type::Ptr, byte_off);
+                let res = self.b.binary(BinaryOp::Iadd, ptr, off_p);
+                Ok(Some(V::Scalar(res)))
+            }
+            "sa_slice_raw" | "sa_slice_raw_mut" | "sa_str_raw" if values.len() == 2 => {
+                let ptr = self.scalar(values[0].0, values[0].1)?;
+                let len = self.scalar(values[1].0, values[1].1)?;
+                Ok(Some(V::Pair(ptr, len)))
+            }
+            "sa_str_ptr" | "sa_slice_ptr" if values.len() == 1 => {
+                let (ptr, _) = self.pair(values[0].0, values[0].1)?;
+                Ok(Some(V::Scalar(ptr)))
+            }
+            "sa_str_len" | "sa_slice_len" if values.len() == 1 => {
+                let (_, len) = self.pair(values[0].0, values[0].1)?;
+                Ok(Some(V::Scalar(len)))
+            }
+            "sa_byte_eq" if values.len() == 3 => {
+                let a = self.scalar(values[0].0, values[0].1)?;
+                let b = self.scalar(values[1].0, values[1].1)?;
+                let len = self.scalar(values[2].0, values[2].1)?;
+                let eq = self.emit_memcmp_eq(a, len, b, len, 1, false);
+                Ok(Some(V::Scalar(eq)))
+            }
+            "sa_copy_nonoverlapping" if values.len() == 3 => {
+                let dst = self.scalar(values[0].0, values[0].1)?;
+                let src = self.scalar(values[1].0, values[1].1)?;
+                let len = self.scalar(values[2].0, values[2].1)?;
+                self.b.memcpy(dst, src, len);
+                Ok(Some(V::Zst))
+            }
+            "sa_copy" if values.len() == 3 => {
+                let dst = self.scalar(values[0].0, values[0].1)?;
+                let src = self.scalar(values[1].0, values[1].1)?;
+                let len = self.scalar(values[2].0, values[2].1)?;
+                self.b.memmove(dst, src, len);
+                Ok(Some(V::Zst))
+            }
+            "sa_zero_mem" if values.len() == 2 => {
+                let dst = self.scalar(values[0].0, values[0].1)?;
+                let len = self.scalar(values[1].0, values[1].1)?;
+                let z = self.b.iconst(Type::I8, 0);
+                self.b.memset(dst, z, len);
+                Ok(Some(V::Zst))
+            }
+            _ => Ok(None),
+        }
+    }
+
     pub(super) fn try_lower_std_call(&mut self, def: u32, values: &[(V, Ty)], ret_ty: Ty, expr: u32) -> R<Option<V>> {
         if !self.world.ext.def_src.contains_key(&def) {
-            return Ok(None);
+            return self.try_lower_standalone_intrinsic(def, values, ret_ty, expr);
         }
         let name = self.world.name(def).to_string();
         let path = self.world.path_small(def);

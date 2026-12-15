@@ -109,17 +109,31 @@ struct DagState {
 }
 
 impl DagState {
-    fn update_busy(&self, busy_ref: &AtomicUsize, max_parked: usize) {
-        let s34: usize = self.ready_stage34.iter().map(BinaryHeap::len).sum();
-        let early_avail = if self.parked_count < max_parked {
-            self.ready_stage12_early.len().min(max_parked - self.parked_count)
-        } else {
-            0
-        };
-        busy_ref.store(
-            self.in_flight + s34 + self.ready_stage12_final.len() + early_avail,
-            Ordering::Relaxed,
-        );
+    fn update_busy(&self, busy_ref: &AtomicUsize) {
+        busy_ref.store(self.in_flight, Ordering::Relaxed);
+    }
+}
+
+struct IoWriteJob {
+    node_id: usize,
+    crate_name: String,
+    rlib_path: PathBuf,
+    nrx_path: PathBuf,
+    obj_path: Option<PathBuf>,
+    obj: Vec<u8>,
+    nrx_owned: Option<Vec<u8>>,
+    nrx_static: Option<&'static [u8]>,
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+unsafe extern "C" {
+    fn malloc_trim(pad: usize) -> i32;
+}
+
+fn trim_allocator() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        let _ = malloc_trim(0);
     }
 }
 
@@ -135,43 +149,40 @@ struct ParkedEntry {
 
 fn estimate_node_weight(node: &GraphNode) -> u64 {
     let mut bytes = std::fs::metadata(&node.root).map_or(1024, |m| m.len());
-    if node.root.file_name().and_then(|s| s.to_str()) == Some("lib.rs")
-        && let Ok(text) = std::fs::read_to_string(&node.root)
-        && let Some(dir) = node.root.parent()
-    {
-        for line in text.lines() {
-            let t = line.trim();
-            let rest = t.strip_prefix("pub mod ").or_else(|| t.strip_prefix("mod "));
-            if let Some(rest) = rest {
-                let name = rest.trim_end_matches(';').trim();
-                if !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-                    let f1 = dir.join(format!("{name}.rs"));
-                    let f2 = dir.join(name).join("mod.rs");
-                    if let Ok(m) = std::fs::metadata(&f1) {
-                        bytes = bytes.saturating_add(m.len());
-                    } else if let Ok(m) = std::fs::metadata(&f2) {
+    if let Some(root_dir) = node.root.parent() {
+        let mut stack = vec![root_dir.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p == node.root {
+                    continue;
+                }
+                if let Ok(ft) = entry.file_type() {
+                    if ft.is_dir() {
+                        stack.push(p);
+                    } else if ft.is_file()
+                        && p.extension().and_then(|e| e.to_str()) == Some("rs")
+                        && let Ok(m) = entry.metadata()
+                    {
                         bytes = bytes.saturating_add(m.len());
                     }
                 }
-            }
-        }
-    } else if let Some(dir) = node.root.parent()
-        && let Ok(entries) = std::fs::read_dir(dir)
-    {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p != node.root
-                && p.extension().and_then(|e| e.to_str()) == Some("rs")
-                && let Ok(m) = std::fs::metadata(&p)
-            {
-                bytes = bytes.saturating_add(m.len());
             }
         }
     }
     bytes.max(1024)
 }
 
-fn compute_critical_priorities(nodes: &[GraphNode], levels: &[Vec<usize>]) -> (Vec<Vec<usize>>, Vec<(u64, usize)>) {
+struct CriticalPriorities {
+    dependents: Vec<Vec<usize>>,
+    priorities: Vec<(u64, usize)>,
+    self_weights: Vec<u64>,
+}
+
+fn compute_critical_priorities(nodes: &[GraphNode], levels: &[Vec<usize>]) -> CriticalPriorities {
     let n = nodes.len();
     let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); n];
     for node in nodes {
@@ -198,7 +209,11 @@ fn compute_critical_priorities(nodes: &[GraphNode], levels: &[Vec<usize>]) -> (V
         }
     }
     let priorities = (0..n).map(|i| (cp_weight[i], downstream_count[i])).collect();
-    (dependents, priorities)
+    CriticalPriorities {
+        dependents,
+        priorities,
+        self_weights: self_weight,
+    }
 }
 
 pub fn run_compile_graph(args: &[String]) -> ExitCode {
@@ -330,12 +345,17 @@ pub fn run_compile_graph(args: &[String]) -> ExitCode {
         }
     };
     let transitive_deps = compute_transitive_deps(&graph.nodes);
-    let (dependents, priorities) = compute_critical_priorities(&graph.nodes, &graph.levels);
+    let CriticalPriorities {
+        dependents,
+        priorities,
+        self_weights,
+    } = compute_critical_priorities(&graph.nodes, &graph.levels);
     let host_cfg = default_host_cfg();
 
     let n_nodes = graph.nodes.len();
     let worker_count = jobs.min(n_nodes.max(1)).max(1);
-    let max_parked = if worker_count <= 1 { 0 } else { worker_count };
+
+    let max_parked = if worker_count <= 1 { 0 } else { 1 };
     let mut init_ready: BinaryHeap<(u64, usize, Reverse<usize>)> = BinaryHeap::new();
     let mut remaining_deps = vec![0usize; n_nodes];
     for node in &graph.nodes {
@@ -373,8 +393,22 @@ pub fn run_compile_graph(args: &[String]) -> ExitCode {
     let trans_ref = &transitive_deps;
     let deps_map_ref = &dependents;
     let prio_ref = &priorities;
+    let weights_ref = &self_weights;
     let base_ref = &shared_base;
     let emit_dir_ref = emit_dir.as_deref();
+    let io_error: Mutex<Option<String>> = Mutex::new(None);
+    let io_rlib_lens: Arc<Vec<AtomicUsize>> = Arc::new((0..n_nodes).map(|_| AtomicUsize::new(0)).collect());
+    let (io_tx, io_rx): (
+        Option<std::sync::mpsc::SyncSender<IoWriteJob>>,
+        Option<std::sync::mpsc::Receiver<IoWriteJob>>,
+    ) = if emit_dir.is_some() && worker_count >= 2 {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        (Some(tx), Some(rx))
+    } else {
+        (None, None)
+    };
+    let io_tx_ref = io_tx.as_ref();
+    let io_err_ref = &io_error;
     let host_cfg_ref = &host_cfg;
     let busy_ref = &busy_crates;
     let intra_lock_ref = &intra_pool_lock;
@@ -411,9 +445,12 @@ pub fn run_compile_graph(args: &[String]) -> ExitCode {
     };
 
     let run_worker = |worker_idx: usize| {
-        let cg_cap = |_min_heavy: usize| -> usize {
+        let cg_cap = |min_heavy: usize| -> usize {
             if jobs <= 1 {
                 return 1;
+            }
+            if min_heavy == usize::MAX {
+                return jobs;
             }
             let busy = busy_ref.load(Ordering::Relaxed);
             if busy < jobs { (jobs - busy + 1).min(jobs) } else { 1 }
@@ -430,7 +467,7 @@ pub fn run_compile_graph(args: &[String]) -> ExitCode {
                         st.parked_owner[id] = None;
                         st.parked_count -= 1;
                         st.in_flight += 1;
-                        st.update_busy(busy_ref, max_parked);
+                        st.update_busy(busy_ref);
                         let extra = collect_extra_deps(&st, id, true);
                         break WorkerTask::Stage34(id, extra);
                     }
@@ -444,7 +481,7 @@ pub fn run_compile_graph(args: &[String]) -> ExitCode {
                     }
                     if let Some(id) = popped_final {
                         st.in_flight += 1;
-                        st.update_busy(busy_ref, max_parked);
+                        st.update_busy(busy_ref);
                         let extra = collect_extra_deps(&st, id, true);
                         break WorkerTask::Stage12(id, extra);
                     }
@@ -459,7 +496,7 @@ pub fn run_compile_graph(args: &[String]) -> ExitCode {
                         }
                         if let Some(id) = popped_early {
                             st.in_flight += 1;
-                            st.update_busy(busy_ref, max_parked);
+                            st.update_busy(busy_ref);
                             let extra = collect_extra_deps(&st, id, false);
                             break WorkerTask::Stage12(id, extra);
                         }
@@ -487,7 +524,7 @@ pub fn run_compile_graph(args: &[String]) -> ExitCode {
                         st.ready_stage12_early.push((cp, down, Reverse(v)));
                     }
                 }
-                st.update_busy(busy_ref, max_parked);
+                st.update_busy(busy_ref);
                 cvar_ref.notify_all();
             };
 
@@ -517,7 +554,7 @@ pub fn run_compile_graph(args: &[String]) -> ExitCode {
                         }
                     }
                 }
-                st.update_busy(busy_ref, max_parked);
+                st.update_busy(busy_ref);
                 cvar_ref.notify_all();
             };
 
@@ -542,6 +579,7 @@ pub fn run_compile_graph(args: &[String]) -> ExitCode {
                         &mut on_early,
                     ) {
                         Ok(entry) => {
+                            let is_giant = weights_ref[node_id] >= 3_000_000;
                             let immediate_final_deps = {
                                 let mut st = lock_ref.lock().expect("dag lock");
                                 if st.remaining_final_deps[node_id] == 0 {
@@ -550,7 +588,7 @@ pub fn run_compile_graph(args: &[String]) -> ExitCode {
                                     st.parked_owner[node_id] = Some(worker_idx);
                                     st.parked_count += 1;
                                     st.in_flight -= 1;
-                                    st.update_busy(busy_ref, max_parked);
+                                    st.update_busy(busy_ref);
                                     cvar_ref.notify_all();
                                     None
                                 }
@@ -565,6 +603,7 @@ pub fn run_compile_graph(args: &[String]) -> ExitCode {
                                     base_ref,
                                     &final_deps,
                                     has_dependents,
+                                    is_giant,
                                     emit_dir_ref,
                                     emit_obj,
                                     strict,
@@ -572,6 +611,7 @@ pub fn run_compile_graph(args: &[String]) -> ExitCode {
                                     &cg_cap,
                                     intra_lock_ref,
                                     backend_lock_ref,
+                                    io_tx_ref,
                                     &mut on_final,
                                 );
                                 publish_final(node_id, outcome.dep_record.clone());
@@ -579,7 +619,7 @@ pub fn run_compile_graph(args: &[String]) -> ExitCode {
                                 st.in_flight -= 1;
                                 st.completed += 1;
                                 st.outcomes[node_id] = Some(outcome);
-                                st.update_busy(busy_ref, max_parked);
+                                st.update_busy(busy_ref);
                                 cvar_ref.notify_all();
                             } else {
                                 local_parked.insert(node_id, entry);
@@ -591,7 +631,7 @@ pub fn run_compile_graph(args: &[String]) -> ExitCode {
                             st.in_flight -= 1;
                             st.completed += 1;
                             st.outcomes[node_id] = Some(*outcome);
-                            st.update_busy(busy_ref, max_parked);
+                            st.update_busy(busy_ref);
                             cvar_ref.notify_all();
                         }
                     }
@@ -599,6 +639,7 @@ pub fn run_compile_graph(args: &[String]) -> ExitCode {
                 WorkerTask::Stage34(node_id, final_deps) => {
                     let node = &nodes_ref[node_id];
                     let has_dependents = !deps_map_ref[node_id].is_empty();
+                    let is_giant = weights_ref[node_id] >= 3_000_000;
                     let entry = local_parked.remove(&node_id).expect("parked crate");
                     let mut on_final = |rec: Option<Arc<SharedDepRecord>>| {
                         publish_final(node_id, rec);
@@ -609,6 +650,7 @@ pub fn run_compile_graph(args: &[String]) -> ExitCode {
                         base_ref,
                         &final_deps,
                         has_dependents,
+                        is_giant,
                         emit_dir_ref,
                         emit_obj,
                         strict,
@@ -616,6 +658,7 @@ pub fn run_compile_graph(args: &[String]) -> ExitCode {
                         &cg_cap,
                         intra_lock_ref,
                         backend_lock_ref,
+                        io_tx_ref,
                         &mut on_final,
                     );
                     publish_final(node_id, outcome.dep_record.clone());
@@ -623,12 +666,46 @@ pub fn run_compile_graph(args: &[String]) -> ExitCode {
                     st.in_flight -= 1;
                     st.completed += 1;
                     st.outcomes[node_id] = Some(outcome);
-                    st.update_busy(busy_ref, max_parked);
+                    st.update_busy(busy_ref);
                     cvar_ref.notify_all();
                 }
             }
         }
     };
+
+    let io_lens_worker = Arc::clone(&io_rlib_lens);
+    let io_handle = io_rx.map(|rx| {
+        std::thread::Builder::new()
+            .name("graph-io".to_string())
+            .spawn(move || -> Option<String> {
+                for job in rx {
+                    match rlib::write_rlib_to_file(&job.rlib_path, &job.crate_name, &job.obj) {
+                        Ok(len) => io_lens_worker[job.node_id].store(len, Ordering::Relaxed),
+                        Err(err) => return Some(format!("write {}: {err}", job.rlib_path.display())),
+                    }
+                    let nrx_slice: &[u8] = match (&job.nrx_owned, job.nrx_static) {
+                        (_, Some(s)) => s,
+                        (Some(v), None) => v.as_slice(),
+                        (None, None) => &[],
+                    };
+                    if let Err(err) = std::fs::write(&job.nrx_path, nrx_slice) {
+                        return Some(format!("write {}: {err}", job.nrx_path.display()));
+                    }
+                    if let Some(obj_path) = &job.obj_path
+                        && let Err(err) = std::fs::write(obj_path, &job.obj)
+                    {
+                        return Some(format!("write {}: {err}", obj_path.display()));
+                    }
+                    let big = job.obj.len() >= 3 * 1024 * 1024;
+                    drop(job);
+                    if big {
+                        trim_allocator();
+                    }
+                }
+                None
+            })
+            .expect("spawn graph io thread")
+    });
 
     if worker_count <= 1 {
         run_worker(0);
@@ -651,8 +728,29 @@ pub fn run_compile_graph(args: &[String]) -> ExitCode {
             }
         });
     }
+    drop(io_tx);
+    if let Some(handle) = io_handle
+        && let Ok(Some(err)) = handle.join()
+    {
+        *io_err_ref.lock().expect("io err lock") = Some(err);
+    }
+    if let Some(err) = io_error.into_inner().expect("io err into_inner") {
+        if strict {
+            panic!("strict compile-graph failed: {err}");
+        }
+        eprintln!("compile-graph: {err}");
+        return ExitCode::from(1);
+    }
 
-    let outcomes = dag_lock.into_inner().expect("dag into_inner").outcomes;
+    let mut outcomes = dag_lock.into_inner().expect("dag into_inner").outcomes;
+    for (idx, slot) in outcomes.iter_mut().enumerate() {
+        let len = io_rlib_lens[idx].load(Ordering::Relaxed);
+        if len > 0
+            && let Some(outcome) = slot.as_mut()
+        {
+            outcome.rlib_bytes = len;
+        }
+    }
     let mut total_compiled = 0usize;
     let mut total_failed = 0usize;
     let mut total_bodies = 0usize;
@@ -765,23 +863,46 @@ fn expand_or_parse_source(
     expand_file_with_library(path, &text, edition, true, Some(cfg), menv, lib_ref)
 }
 
-fn collect_root_mod_paths(root_source: &str, root_dir: &Path, raw_files_map: &HashMap<PathBuf, String>) -> Vec<PathBuf> {
+fn collect_mod_paths(root_path: &Path, root_source: &str, raw_files_map: &HashMap<PathBuf, String>) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    for line in root_source.lines() {
-        let t = line.trim();
-        let rest = t
-            .strip_prefix("pub mod ")
-            .or_else(|| t.strip_prefix("pub(crate) mod "))
-            .or_else(|| t.strip_prefix("mod "));
-        if let Some(rest) = rest {
+    let mut seen: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    let mut queue: std::collections::VecDeque<(PathBuf, &str)> = std::collections::VecDeque::new();
+    queue.push_back((root_path.to_path_buf(), root_source));
+    while let Some((parent_path, src)) = queue.pop_front() {
+        let Some(dir) = parent_path.parent() else {
+            continue;
+        };
+        let stem = parent_path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        let is_dir_mod = matches!(stem, "lib" | "main" | "mod");
+        for line in src.lines() {
+            let t = line.trim();
+            let rest = t
+                .strip_prefix("pub mod ")
+                .or_else(|| t.strip_prefix("pub(crate) mod "))
+                .or_else(|| t.strip_prefix("pub(super) mod "))
+                .or_else(|| t.strip_prefix("mod "));
+            let Some(rest) = rest else {
+                continue;
+            };
+            if !rest.ends_with(';') {
+                continue;
+            }
             let name = rest.trim_end_matches(';').trim();
-            if !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-                let f1 = root_dir.join(format!("{name}.rs"));
-                let f2 = root_dir.join(name).join("mod.rs");
-                if raw_files_map.contains_key(&f1) {
-                    out.push(f1);
-                } else if raw_files_map.contains_key(&f2) {
-                    out.push(f2);
+            if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                continue;
+            }
+            let candidates = if is_dir_mod {
+                [dir.join(format!("{name}.rs")), dir.join(name).join("mod.rs")]
+            } else {
+                [dir.join(stem).join(format!("{name}.rs")), dir.join(stem).join(name).join("mod.rs")]
+            };
+            for candidate in candidates {
+                if let Some(child_src) = raw_files_map.get(&candidate) {
+                    if seen.insert(candidate.clone()) {
+                        out.push(candidate.clone());
+                        queue.push_back((candidate, child_src.as_str()));
+                    }
+                    break;
                 }
             }
         }
@@ -876,9 +997,15 @@ fn run_stage12(
 
     let lib_ref = (!macro_lib.is_empty()).then_some(&macro_lib);
     let mut preloaded: HashMap<PathBuf, nanorust_front::collect::SourceFile> = HashMap::new();
-    if let Some(root_dir) = node.root.parent() {
-        let mod_paths = collect_root_mod_paths(&source, root_dir, &raw_files_map);
-        let parse_min = if mod_paths.len() >= 10 { usize::MAX } else { 1 };
+    if node.root.parent().is_some() {
+        let mod_paths = collect_mod_paths(&node.root, &source, &raw_files_map);
+        let parse_min = if mod_paths.len() >= 8 {
+            usize::MAX
+        } else if mod_paths.len() >= 4 {
+            2
+        } else {
+            1
+        };
         let cap_parse = worker_cap(parse_min);
         if cap_parse >= 2
             && mod_paths.len() >= 4
@@ -1010,6 +1137,7 @@ fn run_stage34(
     base_deps: &SharedBaseDeps,
     final_deps: &[Arc<SharedDepRecord>],
     has_dependents: bool,
+    is_giant: bool,
     emit_dir: Option<&Path>,
     emit_obj: bool,
     strict: bool,
@@ -1017,6 +1145,7 @@ fn run_stage34(
     worker_cap: &(dyn Fn(usize) -> usize + Sync),
     intra_pool_lock: &Mutex<()>,
     backend_pool_lock: &Mutex<()>,
+    io_tx: Option<&std::sync::mpsc::SyncSender<IoWriteJob>>,
     publish_nrx: &mut dyn FnMut(Option<Arc<SharedDepRecord>>),
 ) -> NodeOutcome {
     let started = entry.started;
@@ -1027,6 +1156,9 @@ fn run_stage34(
             panic!("strict compile-graph failed on crate {}: {msg}", node.crate_name);
         }
         return fail_outcome(node, started, msg);
+    }
+    if is_giant {
+        trim_allocator();
     }
     let (mut built, to_verify, _cold_timings) = match lower_and_finish_crate(entry.prepared, Some(worker_cap), Some(intra_pool_lock), true)
     {
@@ -1047,58 +1179,38 @@ fn run_stage34(
         nanorust_backend::Target::X86_64Linux
     };
     let defined = built.module.funcs.iter().filter(|f| f.body.is_some()).count();
-    let cg_min = if defined >= 500 { 2 } else { 1 };
+    let cg_min = if defined >= 600 {
+        usize::MAX
+    } else if defined >= 250 {
+        2
+    } else {
+        1
+    };
     let desired_cg = if defined >= 16 {
         worker_cap(cg_min).min(defined / 8).max(1)
     } else {
         1
     };
-    let (cg_threads, _cg_lease) = if desired_cg >= 2
+
+    let (verify_threads, _verify_lease) = if desired_cg >= 2
         && let Ok(g) = backend_pool_lock.try_lock()
     {
         (desired_cg, Some(g))
     } else {
         (1, None)
     };
-    let empty_precompiled = BTreeMap::new();
-    let obj = match nanorust_backend::compile_module_threads(
-        &built.module,
-        target,
-        nanorust_backend::OptLevel::None,
-        &empty_precompiled,
-        cg_threads,
-    ) {
-        Ok(obj) => obj,
-        Err(nanorust_backend::BackendError::Verify(_)) => {
-            verify_and_prune_cold_program(&mut built, &node.crate_name, &to_verify, strict);
-            match nanorust_backend::compile_module_threads(
-                &built.module,
-                target,
-                nanorust_backend::OptLevel::None,
-                &empty_precompiled,
-                cg_threads,
-            ) {
-                Ok(obj) => obj,
-                Err(err) => {
-                    let msg = format!("codegen error: codegen failed: {err:?}");
-                    if strict {
-                        abort.store(true, Ordering::Release);
-                        panic!("strict compile-graph failed on crate {}: {msg}", node.crate_name);
-                    }
-                    return fail_outcome(node, started, msg);
-                }
-            }
-        }
-        Err(err) => {
-            let msg = format!("codegen error: codegen failed: {err:?}");
+    if nanorust_ir::verify_module_threads(&built.module, verify_threads).is_err() {
+        verify_and_prune_cold_program(&mut built, &node.crate_name, &to_verify, strict);
+        if let Err(err) = nanorust_ir::verify_module_threads(&built.module, verify_threads) {
+            let msg = format!("codegen error: verify failed: {err:?}");
             if strict {
                 abort.store(true, Ordering::Release);
                 panic!("strict compile-graph failed on crate {}: {msg}", node.crate_name);
             }
             return fail_outcome(node, started, msg);
         }
-    };
-    drop(_cg_lease);
+    }
+    drop(_verify_lease);
 
     if strict {
         if built.signature_errors > 0 || !built.refused.is_empty() {
@@ -1109,7 +1221,7 @@ fn run_stage34(
 
     let nrx_bytes = nrx::emit_nrx(&node.crate_name, &mut built);
     let nrx_len = nrx_bytes.len();
-    let (nrx_slice, dep_record): (&[u8], Option<Arc<SharedDepRecord>>) = if has_dependents {
+    let (nrx_owned, nrx_leak_opt, dep_record) = if has_dependents {
         let nrx_leak: &'static [u8] = Box::leak(nrx_bytes.into_boxed_slice());
         let rec = match SharedDepRecord::from_bytes(nrx_leak, true) {
             Ok(rec) => Arc::new(rec),
@@ -1118,24 +1230,71 @@ fn run_stage34(
                 panic!("compile-graph produced invalid .nrx for {}: {err:?}", node.crate_name);
             }
         };
-        publish_nrx(Some(Arc::clone(&rec)));
-        (nrx_leak, Some(rec))
+        if !is_giant {
+            publish_nrx(Some(Arc::clone(&rec)));
+        }
+        (None, Some(nrx_leak), Some(rec))
     } else {
         if let Err(err) = nanorust_export::Record::parse(&nrx_bytes) {
             abort.store(true, Ordering::Release);
             panic!("compile-graph produced invalid .nrx for {}: {err:?}", node.crate_name);
         }
-        publish_nrx(None);
-        (&nrx_bytes, None)
+        if !is_giant {
+            publish_nrx(None);
+        }
+        (Some(nrx_bytes), None, None)
     };
 
     let bodies_count = built.bodies;
     let checked_count = built.checked;
     let lowered_count = built.lowered;
-    let funcs_count = built.module.funcs.len();
     let sig_err_count = built.signature_errors;
     let refused_count = built.refused.len();
-    drop(built);
+    let module = built.module;
+    let funcs_count = module.funcs.len();
+    drop(built.world);
+    drop(built.items);
+    drop(built.precompiled);
+    drop(built.unresolved_extern_counts);
+    drop(built.refused);
+    if funcs_count >= 1000 {
+        trim_allocator();
+    }
+
+    let (cg_threads, _cg_lease) = if desired_cg >= 2
+        && let Ok(g) = backend_pool_lock.try_lock()
+    {
+        (desired_cg, Some(g))
+    } else {
+        (1, None)
+    };
+    let empty_precompiled = BTreeMap::new();
+    let obj = match nanorust_backend::compile_verified_module_threads(
+        &module,
+        target,
+        nanorust_backend::OptLevel::None,
+        &empty_precompiled,
+        cg_threads,
+    ) {
+        Ok(obj) => obj,
+        Err(err) => {
+            let msg = format!("codegen error: codegen failed: {err:?}");
+            if strict {
+                abort.store(true, Ordering::Release);
+                panic!("strict compile-graph failed on crate {}: {msg}", node.crate_name);
+            }
+            return fail_outcome(node, started, msg);
+        }
+    };
+    drop(_cg_lease);
+    drop(module);
+    let obj_len = obj.len();
+    if funcs_count >= 1000 {
+        trim_allocator();
+    }
+    if is_giant {
+        publish_nrx(dep_record.clone());
+    }
 
     let rlib_len: usize;
     if let Some(dir) = emit_dir {
@@ -1146,28 +1305,47 @@ fn run_stage34(
         };
         let rlib_path = dir.join(format!("lib{stem}.rlib"));
         let nrx_path = dir.join(format!("{stem}.nrx"));
-        match rlib::write_rlib_to_file(&rlib_path, &node.crate_name, &obj) {
-            Ok(len) => rlib_len = len,
-            Err(err) => {
-                let msg = format!("write {}: {err}", rlib_path.display());
+        let obj_path = emit_obj.then(|| dir.join(format!("{}.o", node.crate_name)));
+        if let Some(tx) = io_tx {
+            rlib_len = 0;
+            let _ = tx.send(IoWriteJob {
+                node_id: node.id,
+                crate_name: node.crate_name.clone(),
+                rlib_path,
+                nrx_path,
+                obj_path,
+                obj,
+                nrx_owned,
+                nrx_static: nrx_leak_opt,
+            });
+        } else {
+            let nrx_slice: &[u8] = match (&nrx_owned, nrx_leak_opt) {
+                (_, Some(s)) => s,
+                (Some(v), None) => v.as_slice(),
+                (None, None) => &[],
+            };
+            match rlib::write_rlib_to_file(&rlib_path, &node.crate_name, &obj) {
+                Ok(len) => rlib_len = len,
+                Err(err) => {
+                    let msg = format!("write {}: {err}", rlib_path.display());
+                    if strict {
+                        abort.store(true, Ordering::Release);
+                        panic!("strict compile-graph failed on crate {}: {msg}", node.crate_name);
+                    }
+                    return fail_outcome(node, started, msg);
+                }
+            }
+            if let Err(err) = std::fs::write(&nrx_path, nrx_slice) {
+                let msg = format!("write {}: {err}", nrx_path.display());
                 if strict {
                     abort.store(true, Ordering::Release);
                     panic!("strict compile-graph failed on crate {}: {msg}", node.crate_name);
                 }
                 return fail_outcome(node, started, msg);
             }
-        }
-        if let Err(err) = std::fs::write(&nrx_path, nrx_slice) {
-            let msg = format!("write {}: {err}", nrx_path.display());
-            if strict {
-                abort.store(true, Ordering::Release);
-                panic!("strict compile-graph failed on crate {}: {msg}", node.crate_name);
-            }
-            return fail_outcome(node, started, msg);
-        }
-        if emit_obj {
-            let obj_path = dir.join(format!("{}.o", node.crate_name));
-            if let Err(err) = std::fs::write(&obj_path, &obj) {
+            if let Some(obj_path) = &obj_path
+                && let Err(err) = std::fs::write(obj_path, &obj)
+            {
                 let msg = format!("write {}: {err}", obj_path.display());
                 if strict {
                     abort.store(true, Ordering::Release);
@@ -1175,9 +1353,19 @@ fn run_stage34(
                 }
                 return fail_outcome(node, started, msg);
             }
+            drop(obj);
+            drop(nrx_owned);
+            if funcs_count >= 1800 || obj_len >= 16 * 1024 * 1024 {
+                trim_allocator();
+            }
         }
     } else {
         rlib_len = rlib::measure_rlib_bytes(&node.crate_name, &obj);
+        drop(obj);
+        drop(nrx_owned);
+        if funcs_count >= 400 || obj_len >= 2 * 1024 * 1024 {
+            trim_allocator();
+        }
     }
 
     NodeOutcome {
@@ -1191,7 +1379,7 @@ fn run_stage34(
         refused: refused_count,
         rlib_bytes: rlib_len,
         nrx_bytes: nrx_len,
-        obj_bytes: obj.len(),
+        obj_bytes: obj_len,
         elapsed_ms: started.elapsed().as_secs_f64() * 1e3,
         error: None,
         dep_record,

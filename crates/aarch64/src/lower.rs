@@ -161,6 +161,11 @@ pub enum Fused {
         shift: Shift,
         amount: u8,
     },
+    PopcntMovemaskPair {
+        c0: Value,
+        c1: Value,
+        invert: bool,
+    },
     CondSelOp {
         op: crate::inst::CselOp,
         cond: Value,
@@ -1446,6 +1451,120 @@ impl<'a> Lower<'a> {
                         }
                     }
                     continue;
+                }
+                if let InstData::Unary {
+                    op: nanorust_ir::UnaryOp::Popcnt,
+                    arg: pop_arg,
+                } = body.insts[inst.index()]
+                    && body.value_type(pop_arg) == Type::I32
+                {
+                    let mut cur_val = lower.resolve(pop_arg);
+                    let mut invert = false;
+                    let mut bnot_inst = None;
+                    if let Some(bn) = can_absorb(&lower, cur_val)
+                        && let InstData::Unary {
+                            op: nanorust_ir::UnaryOp::Bnot,
+                            arg: inner,
+                        } = body.insts[bn.index()]
+                    {
+                        invert = true;
+                        bnot_inst = Some(bn);
+                        cur_val = lower.resolve(inner);
+                    }
+                    if let ValueDef::Result(bor_inst, 0) = body.values[cur_val.index()].def
+                        && lower.use_counts[cur_val.index()] == 1
+                        && !pinned[bor_inst.index()]
+                        && !lower.absorbed[bor_inst.index()]
+                        && let InstData::Binary {
+                            op: BinaryOp::Bor,
+                            args: bor_args,
+                        } = body.insts[bor_inst.index()]
+                    {
+                        let match_mm = |v: Value| -> Option<(IrInst, Value)> {
+                            let mm_inst = can_absorb(&lower, v)?;
+                            let InstData::Movemask {
+                                lanes: nanorust_ir::Lanes::I8x16,
+                                arg,
+                            } = body.insts[mm_inst.index()]
+                            else {
+                                return None;
+                            };
+                            Some((mm_inst, arg))
+                        };
+                        let match_mm_pair = |lo_v: Value, hi_sh_v: Value| -> Option<(IrInst, Option<IrInst>, IrInst, Value, Value)> {
+                            let (mm0_inst, c0) = match_mm(lo_v)?;
+                            let sh_inst = can_absorb(&lower, hi_sh_v)?;
+                            let InstData::Binary {
+                                op: BinaryOp::Ishl,
+                                args: sh_args,
+                            } = body.insts[sh_inst.index()]
+                            else {
+                                return None;
+                            };
+                            if lower.const_of(sh_args[1]) != Some(16) {
+                                return None;
+                            }
+                            let (mm1_inst, c1) = match_mm(sh_args[0])?;
+                            Some((mm0_inst, Some(sh_inst), mm1_inst, c0, c1))
+                        };
+                        fn is_byte_mask_vec(body: &Body, v: Value, depth: u8) -> bool {
+                            if depth == 0 {
+                                return false;
+                            }
+                            let rv = body.resolve(v);
+                            let ValueDef::Result(prod, 0) = body.values[rv.index()].def else {
+                                return false;
+                            };
+                            match body.insts[prod.index()] {
+                                InstData::Vector {
+                                    op: nanorust_ir::VectorOp::CmpEq | nanorust_ir::VectorOp::CmpGtS,
+                                    lanes: nanorust_ir::Lanes::I8x16,
+                                    ..
+                                } => true,
+                                InstData::Vector {
+                                    op: nanorust_ir::VectorOp::Or | nanorust_ir::VectorOp::And | nanorust_ir::VectorOp::Xor,
+                                    lanes: nanorust_ir::Lanes::I8x16,
+                                    args,
+                                } => is_byte_mask_vec(body, args[0], depth - 1) && is_byte_mask_vec(body, args[1], depth - 1),
+                                _ => false,
+                            }
+                        }
+                        let matched = if let Some(Fused::LogicShifted {
+                            op: LogicOp::Orr,
+                            lhs,
+                            rhs,
+                            shift: Shift::Lsl,
+                            amount: 16,
+                        }) = lower.fused_of(bor_inst)
+                        {
+                            match (match_mm(lhs), match_mm(rhs)) {
+                                (Some((mm0_inst, c0)), Some((mm1_inst, c1))) => Some((mm0_inst, None, mm1_inst, c0, c1)),
+                                _ => None,
+                            }
+                        } else if !lower.has_fused[bor_inst.index()] {
+                            match_mm_pair(bor_args[0], bor_args[1]).or_else(|| match_mm_pair(bor_args[1], bor_args[0]))
+                        } else {
+                            None
+                        };
+                        if let Some((mm0_inst, sh_inst, mm1_inst, c0, c1)) = matched
+                            && is_byte_mask_vec(body, c0, 6)
+                            && is_byte_mask_vec(body, c1, 6)
+                        {
+                            if let Some(bn) = bnot_inst {
+                                lower.absorbed[bn.index()] = true;
+                            }
+                            lower.has_fused[bor_inst.index()] = false;
+                            lower.absorbed[bor_inst.index()] = true;
+                            lower.absorbed[mm0_inst.index()] = true;
+                            if let Some(sh) = sh_inst {
+                                lower.absorbed[sh.index()] = true;
+                            }
+                            lower.absorbed[mm1_inst.index()] = true;
+                            lower.set_fused(inst, Fused::PopcntMovemaskPair { c0, c1, invert });
+                            lower.vector = true;
+                            continue;
+                        }
+                    }
                 }
                 if let InstData::Shuffle { args: sargs, mask } = body.insts[inst.index()] {
                     let bytes = body.shuffles[mask as usize];
@@ -2832,16 +2951,17 @@ impl<'a> Lower<'a> {
     }
 
     pub fn is_remat(&self, value: Value) -> bool {
-        matches!(
-            self.defining(value),
+        match self.defining(value) {
+            Some(InstData::Iconst { ty: Type::V128, .. }) => self.use_count(value) <= 1,
             Some(
                 InstData::Iconst { .. }
-                    | InstData::Fconst { .. }
-                    | InstData::StackAddr { .. }
-                    | InstData::FuncAddr { .. }
-                    | InstData::DataAddr { .. }
-            )
-        )
+                | InstData::Fconst { .. }
+                | InstData::StackAddr { .. }
+                | InstData::FuncAddr { .. }
+                | InstData::DataAddr { .. },
+            ) => true,
+            _ => false,
+        }
     }
 
     pub fn get(&mut self, value: Value) -> Lowered<Vals> {

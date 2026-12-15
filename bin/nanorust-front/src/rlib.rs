@@ -66,6 +66,7 @@ fn extract_elf64_symbol_slices(bytes: &[u8]) -> Vec<&[u8]> {
         let Some(str_idx) = read_u32_le(bytes, hdr + 40).map(|v| v as usize) else {
             continue;
         };
+        let sh_info = read_u32_le(bytes, hdr + 44).map(|v| v as usize).unwrap_or(0);
         let Some(entsize) = read_u64_le(bytes, hdr + 56).map(|v| v as usize) else {
             continue;
         };
@@ -83,8 +84,9 @@ fn extract_elf64_symbol_slices(bytes: &[u8]) -> Vec<&[u8]> {
             continue;
         };
         let count = sym_size / entsize;
-        out.reserve(count);
-        for s in 0..count {
+        let start = sh_info.min(count);
+        out.reserve(count - start);
+        for s in start..count {
             let off = sym_off + s * entsize;
             let Some(st_name) = read_u32_le(bytes, off).map(|v| v as usize) else {
                 break;
@@ -304,14 +306,43 @@ pub fn package_rlib(crate_name: &str, obj_bytes: &[u8]) -> Vec<u8> {
 }
 
 pub fn write_rlib_to_file(path: &std::path::Path, crate_name: &str, obj_bytes: &[u8]) -> std::io::Result<usize> {
-    use std::io::Write;
+    use std::io::{IoSlice, Write};
     let mut prefix = Vec::new();
     let total = build_rlib_prefix(crate_name, obj_bytes, &mut prefix);
     let mut file = std::fs::File::create(path)?;
-    file.write_all(&prefix)?;
-    file.write_all(obj_bytes)?;
-    if obj_bytes.len() & 1 == 1 {
-        file.write_all(b"\n")?;
+    let pad: &[u8] = if obj_bytes.len() & 1 == 1 { b"\n" } else { b"" };
+    let mut parts: [&[u8]; 3] = [&prefix, obj_bytes, pad];
+    let mut idx = 0usize;
+    while idx < parts.len() {
+        if parts[idx].is_empty() {
+            idx += 1;
+            continue;
+        }
+        let mut iov = [IoSlice::new(&[]), IoSlice::new(&[]), IoSlice::new(&[])];
+        let mut count = 0usize;
+        for part in &parts[idx..] {
+            if !part.is_empty() {
+                iov[count] = IoSlice::new(part);
+                count += 1;
+            }
+        }
+        match file.write_vectored(&iov[..count]) {
+            Ok(0) => return Err(std::io::Error::new(std::io::ErrorKind::WriteZero, "failed to write rlib")),
+            Ok(mut n) => {
+                while idx < parts.len() && n > 0 {
+                    if n >= parts[idx].len() {
+                        n -= parts[idx].len();
+                        parts[idx] = &[];
+                        idx += 1;
+                    } else {
+                        parts[idx] = &parts[idx][n..];
+                        n = 0;
+                    }
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
     }
     Ok(total)
 }

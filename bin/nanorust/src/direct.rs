@@ -661,8 +661,10 @@ fn infer_target_dir(units: &Units) -> Option<PathBuf> {
     units.units.iter().find_map(|unit| {
         unit.outputs.first().and_then(|output| {
             Path::new(output).ancestors().find_map(|directory| {
-                let is_profile =
-                    directory.join(".cargo-lock").is_file() || directory.join("incremental").is_dir() || directory.join("deps").is_dir();
+                let is_profile = directory.join(".cargo-lock").is_file()
+                    || directory.join("incremental").is_dir()
+                    || directory.join("deps").is_dir()
+                    || directory.join("build").is_dir();
                 if is_profile {
                     directory.parent().map(Path::to_path_buf)
                 } else {
@@ -2925,7 +2927,12 @@ pub fn check_from_build(plan: &Plan) -> Outcome {
             && invocation.crate_types.iter().all(|kind| {
                 matches!(
                     kind,
-                    nanorust::invocation::CrateType::Lib | nanorust::invocation::CrateType::Rlib | nanorust::invocation::CrateType::Bin
+                    nanorust::invocation::CrateType::Lib
+                        | nanorust::invocation::CrateType::Rlib
+                        | nanorust::invocation::CrateType::Bin
+                        | nanorust::invocation::CrateType::Cdylib
+                        | nanorust::invocation::CrateType::Dylib
+                        | nanorust::invocation::CrateType::Staticlib
                 )
             });
         if !supported_types {

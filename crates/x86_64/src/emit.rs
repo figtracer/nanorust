@@ -11594,7 +11594,26 @@ pub fn emit_function(
             scratch.loop_heads.resize(live_backedge.len(), false);
         }
         for (h, &live) in scratch.loop_heads.iter_mut().zip(live_backedge.iter()) {
-            *h = live;
+            *h &= live;
+        }
+        if scratch.loop_header.len() == func.blocks.len() {
+            for bi in 0..func.blocks.len() {
+                let hdr = scratch.loop_header[bi];
+                if hdr == u32::MAX || !scratch.loop_heads[hdr as usize] {
+                    continue;
+                }
+                if bi != hdr as usize && scratch.loop_heads[bi] {
+                    scratch.loop_heads[hdr as usize] = false;
+                    continue;
+                }
+                let blk = func.blocks[bi];
+                for inst in &func.insts[blk.insts_start as usize..blk.insts_end as usize] {
+                    if matches!(inst, MInst::Call { .. } | MInst::TlsGetAddr { .. }) {
+                        scratch.loop_heads[hdr as usize] = false;
+                        break;
+                    }
+                }
+            }
         }
         scratch.placed = live_backedge;
     }
