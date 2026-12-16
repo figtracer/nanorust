@@ -674,6 +674,8 @@ struct LibraryMacro {
 #[derive(Clone, Debug, Default)]
 pub struct Library {
     macros: Vec<LibraryMacro>,
+    by_name: BTreeMap<String, Vec<usize>>,
+    crates: BTreeSet<String>,
 }
 
 pub const LIBRARY_CRATES: [&str; 3] = ["std", "alloc", "core"];
@@ -704,36 +706,38 @@ impl Library {
     }
 
     pub fn any_invoked_in(&self, text: &str) -> bool {
-        if self.macros.is_empty() || !text.contains('!') {
+        if self.macros.is_empty() {
             return false;
         }
         let bytes = text.as_bytes();
-        for m in &self.macros {
-            let needle = m.name.as_bytes();
-            if needle.is_empty() {
-                continue;
+        let mut offset = 0;
+        while let Some(rel) = bytes[offset..].iter().position(|&b| b == b'!') {
+            let bang = offset + rel;
+            let mut end = bang;
+            while end > 0 && bytes[end - 1].is_ascii_whitespace() {
+                end -= 1;
             }
-            let mut offset = 0;
-            while let Some(pos) = text[offset..].find(&m.name) {
-                let start = offset + pos;
-                let end = start + needle.len();
-                let left_ok = start == 0 || !(bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
-                if left_ok {
-                    let mut i = end;
-                    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                        i += 1;
-                    }
-                    if i < bytes.len() && bytes[i] == b'!' {
-                        return true;
-                    }
+            let mut start = end;
+            while start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_') {
+                start -= 1;
+            }
+            if start < end {
+                if self.by_name.contains_key(&text[start..end]) {
+                    return true;
                 }
-                offset = end;
+                if start >= 2 && bytes[start - 1] == b'#' && bytes[start - 2] == b'r' && self.by_name.contains_key(&text[start - 2..end]) {
+                    return true;
+                }
             }
+            offset = bang + 1;
         }
         false
     }
 
     fn add_source_inner(&mut self, krate: &str, module: &str, source: &str, edition: Edition, include_local: bool) -> usize {
+        if !source.contains("macro") {
+            return 0;
+        }
         let mut tokens = Tokens::default();
         lex(source, Edition::E2024, &mut tokens);
         if !tokens.errors.is_empty() {
@@ -762,11 +766,11 @@ impl Library {
                 }
             }
             let rules_form = kind == T::Ident
-                && stream.tok(at).text == "macro_rules"
                 && at + 3 < count
                 && tokens.kind[at + 1] == T::Bang
                 && tokens.kind[at + 2].is_ident_like()
-                && tokens.kind[at + 3].is_open();
+                && tokens.kind[at + 3].is_open()
+                && &source[tokens.start[at] as usize..tokens.end[at] as usize] == "macro_rules";
             let macro_form = kind == T::KwMacro && at + 2 < count && tokens.kind[at + 1].is_ident_like() && tokens.kind[at + 2].is_open();
             if !(rules_form || macro_form) || stack.last().is_some_and(|&open| tokens.kind[open] != T::OpenBrace) {
                 at += 1;
@@ -843,6 +847,11 @@ impl Library {
                 }
             };
             let module = if exported { String::new() } else { module.to_string() };
+            let idx = self.macros.len();
+            if !self.crates.contains(krate) {
+                self.crates.insert(krate.to_string());
+            }
+            self.by_name.entry(name.clone()).or_default().push(idx);
             self.macros.push(LibraryMacro {
                 krate: krate.to_string(),
                 module,
@@ -856,10 +865,12 @@ impl Library {
     }
 
     fn find(&self, krate: Option<&str>, module: &str, name: &str) -> Option<&LibraryMacro> {
+        let indices = self.by_name.get(name)?;
         let exact = |krate: &str, module: &str| {
-            self.macros
+            indices
                 .iter()
-                .find(|candidate| candidate.krate == krate && candidate.module == module && candidate.name == name)
+                .map(|&idx| &self.macros[idx])
+                .find(|candidate| candidate.krate == krate && candidate.module == module)
         };
         match krate {
             None => LIBRARY_CRATES
@@ -869,15 +880,17 @@ impl Library {
             Some(krate) => exact(krate, module)
                 .or_else(|| exact(krate, ""))
                 .or_else(|| {
-                    self.macros
+                    indices
                         .iter()
-                        .find(|candidate| candidate.krate == krate && candidate.name == name)
+                        .map(|&idx| &self.macros[idx])
+                        .find(|candidate| candidate.krate == krate)
                 })
                 .or_else(|| {
                     if LIBRARY_CRATES.contains(&krate) {
-                        self.macros
+                        indices
                             .iter()
-                            .find(|candidate| candidate.name == name && LIBRARY_CRATES.contains(&candidate.krate.as_str()))
+                            .map(|&idx| &self.macros[idx])
+                            .find(|candidate| LIBRARY_CRATES.contains(&candidate.krate.as_str()))
                     } else {
                         None
                     }
@@ -890,7 +903,7 @@ impl Library {
     }
 
     pub fn has_crate(&self, krate: &str) -> bool {
-        self.macros.iter().any(|candidate| candidate.krate == krate)
+        self.crates.contains(krate)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1397,9 +1410,14 @@ pub fn expand(source: &str, edition: Edition) -> Result<Expansion, ExpandError> 
     expand_with(source, &options)
 }
 
+enum DefRef<'a> {
+    Rules(&'a [Rule]),
+    Builtin(&'a str),
+}
+
 pub fn expand_with(source: &str, options: &Options) -> Result<Expansion, ExpandError> {
     let edition = options.edition;
-    let original = crate::spans::Positions::new(source);
+    let mut original: Option<crate::spans::Positions> = None;
     let mut text = source.to_string();
     let mut tokens = Tokens::default();
     lex_with(&text, edition, true, &mut tokens);
@@ -1419,7 +1437,9 @@ pub fn expand_with(source: &str, options: &Options) -> Result<Expansion, ExpandE
     let mut unsupported: Vec<String> = Vec::new();
     let mut frozen: BTreeSet<(u32, u32, String)> = BTreeSet::new();
     for pass in 0..PASSES_MAX {
-        lex_with(&text, edition, true, &mut tokens);
+        if pass > 0 {
+            lex_with(&text, edition, true, &mut tokens);
+        }
         let count = tokens.kind.len() - 1;
         if origins.len() != count {
             origins_exact = false;
@@ -1437,9 +1457,14 @@ pub fn expand_with(source: &str, options: &Options) -> Result<Expansion, ExpandE
                 near: text[near_start..near_end].to_string(),
             });
         }
-        parents(&ast, &mut parent);
+        let mut parents_built = false;
         let mut chosen: Vec<Replacement> = Vec::new();
-        if let Some(stripped) = strip_cfg(&text, &tokens, &ast, &parent, options).filter(|_| !options.cfg.is_empty()) {
+        let stripped = if !options.cfg.is_empty() {
+            strip_cfg(&text, &tokens, &ast, &mut parent, &mut parents_built, options)
+        } else {
+            None
+        };
+        if let Some(stripped) = stripped {
             for (start, stop, replacement) in stripped {
                 let first = tokens.start.partition_point(|&token_start| (token_start as usize) < start);
                 let origin = origins.get(first).copied().unwrap_or((0, 0));
@@ -1467,6 +1492,10 @@ pub fn expand_with(source: &str, options: &Options) -> Result<Expansion, ExpandE
                         let open = at + 2;
                         let close = stream.close(open);
                         let Some(rules) = parse_rules(&stream, open, close) else { continue };
+                        if !parents_built {
+                            parents(&ast, &mut parent);
+                            parents_built = true;
+                        }
                         let scope_end = macro_scope_end(&ast, &tokens, &text, &parent, node);
                         macros.push(Macro {
                             name,
@@ -1515,22 +1544,27 @@ pub fn expand_with(source: &str, options: &Options) -> Result<Expansion, ExpandE
             }
             let mut imports: Vec<(String, Vec<String>)> = Vec::new();
             let mut import_scopes: Vec<u32> = Vec::new();
-            for node in 0..ast.kind.len() {
-                if ast.kind[node] == N::ItemUse {
-                    let mut scope = parent[node];
-                    while scope != u32::MAX && !matches!(ast.kind[scope as usize], N::Block | N::ItemMod | N::File) {
-                        scope = parent[scope as usize];
-                    }
-                    let lo = crate::spans::skip_outer_attrs(&tokens, ast.lo[node], ast.hi[node]) as usize;
-                    let mut at = lo;
-                    while tokens.kind[at] != T::KwUse {
-                        at += 1;
-                    }
-                    use_imports(&stream, at + 1, ast.hi[node] as usize - 1, &mut Vec::new(), &mut imports);
-                    import_scopes.resize(imports.len(), scope);
+            if !invocations.is_empty() {
+                if !parents_built {
+                    parents(&ast, &mut parent);
                 }
+                for node in 0..ast.kind.len() {
+                    if ast.kind[node] == N::ItemUse {
+                        let mut scope = parent[node];
+                        while scope != u32::MAX && !matches!(ast.kind[scope as usize], N::Block | N::ItemMod | N::File) {
+                            scope = parent[scope as usize];
+                        }
+                        let lo = crate::spans::skip_outer_attrs(&tokens, ast.lo[node], ast.hi[node]) as usize;
+                        let mut at = lo;
+                        while tokens.kind[at] != T::KwUse {
+                            at += 1;
+                        }
+                        use_imports(&stream, at + 1, ast.hi[node] as usize - 1, &mut Vec::new(), &mut imports);
+                        import_scopes.resize(imports.len(), scope);
+                    }
+                }
+                invocations.sort_by_key(|invocation| (invocation.path_lo, std::cmp::Reverse(invocation.replace_hi)));
             }
-            invocations.sort_by_key(|invocation| (invocation.path_lo, std::cmp::Reverse(invocation.replace_hi)));
             let mut covered_until = 0u32;
             for invocation in &invocations {
                 if invocation.path_lo < covered_until {
@@ -1592,9 +1626,9 @@ pub fn expand_with(source: &str, options: &Options) -> Result<Expansion, ExpandE
                     None
                 };
                 let (definition, crate_path, definition_edition) = match (local, library) {
-                    (Some(local), _) => (Definition::Rules(local.rules.clone()), "crate".to_string(), edition),
+                    (Some(local), _) => (DefRef::Rules(&local.rules), "crate".to_string(), edition),
                     (None, Some(found)) if found.krate == "core" && found.name == "offset_of" => {
-                        (Definition::Builtin("offset_of".to_string()), "::core".to_string(), found.edition)
+                        (DefRef::Builtin("offset_of"), "::core".to_string(), found.edition)
                     }
                     (None, Some(found)) => {
                         let cpath = if found.krate == "crate" {
@@ -1602,7 +1636,11 @@ pub fn expand_with(source: &str, options: &Options) -> Result<Expansion, ExpandE
                         } else {
                             format!("::{}", found.krate)
                         };
-                        (found.definition.clone(), cpath, found.edition)
+                        let def = match &found.definition {
+                            Definition::Rules(rules) => DefRef::Rules(rules),
+                            Definition::Builtin(name) => DefRef::Builtin(name.as_str()),
+                        };
+                        (def, cpath, found.edition)
                     }
                     (None, None) => continue,
                 };
@@ -1646,9 +1684,9 @@ pub fn expand_with(source: &str, options: &Options) -> Result<Expansion, ExpandE
                 };
                 let here_edition = contexts[here_context as usize].edition;
                 let mut output: Vec<Tok> = Vec::new();
-                let is_builtin = matches!(definition, Definition::Builtin(_));
-                match &definition {
-                    Definition::Rules(rules) => {
+                let is_builtin = matches!(definition, DefRef::Builtin(_));
+                match definition {
+                    DefRef::Rules(rules) => {
                         let mut matched = false;
                         for rule in rules {
                             let mut bindings = BTreeMap::new();
@@ -1673,13 +1711,14 @@ pub fn expand_with(source: &str, options: &Options) -> Result<Expansion, ExpandE
                             });
                         }
                     }
-                    Definition::Builtin(builtin_name) if KEPT_BUILTINS.contains(&builtin_name.as_str()) => {
+                    DefRef::Builtin(builtin_name) if KEPT_BUILTINS.contains(&builtin_name) => {
                         frozen.insert((root, here_context, invocation.name.clone()));
                         covered_until = invocation.replace_hi;
                         continue;
                     }
-                    Definition::Builtin(builtin_name) => {
-                        let (line, column) = original.line_col(source, (root as usize).min(source.len()) as u32);
+                    DefRef::Builtin(builtin_name) => {
+                        let positions = original.get_or_insert_with(|| crate::spans::Positions::new(source));
+                        let (line, column) = positions.line_col(source, (root as usize).min(source.len()) as u32);
                         let mut module_path = vec![options.crate_name.to_string()];
                         let mut up = parent[invocation.node as usize];
                         let mut modules = Vec::new();
@@ -1784,7 +1823,7 @@ pub fn expand_with(source: &str, options: &Options) -> Result<Expansion, ExpandE
             }
         }
         if chosen.is_empty() {
-            let (final_text, final_origins) = finalize(&text, edition, &origins);
+            let (final_text, final_origins) = finalize_with_tokens(text, &tokens, origins);
             return Ok(Expansion {
                 source: final_text,
                 expanded,
@@ -1827,7 +1866,8 @@ pub fn expand_with(source: &str, options: &Options) -> Result<Expansion, ExpandE
         text = next;
         origins = next_origins;
     }
-    let (final_text, final_origins) = finalize(&text, edition, &origins);
+    lex_with(&text, edition, true, &mut tokens);
+    let (final_text, final_origins) = finalize_with_tokens(text, &tokens, origins);
     Ok(Expansion {
         source: final_text,
         expanded,
@@ -1840,7 +1880,14 @@ pub fn expand_with(source: &str, options: &Options) -> Result<Expansion, ExpandE
     })
 }
 
-fn strip_cfg(text: &str, tokens: &Tokens, ast: &Ast, parent: &[u32], options: &Options) -> Option<Vec<(usize, usize, String)>> {
+fn strip_cfg(
+    text: &str,
+    tokens: &Tokens,
+    ast: &Ast,
+    parent: &mut Vec<u32>,
+    parents_built: &mut bool,
+    options: &Options,
+) -> Option<Vec<(usize, usize, String)>> {
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
     let stream = Stream {
         source: text,
@@ -1855,7 +1902,7 @@ fn strip_cfg(text: &str, tokens: &Tokens, ast: &Ast, parent: &[u32], options: &O
         if hi < lo + 4 || tokens.kind[lo + 1] != T::OpenBracket {
             continue;
         }
-        let name = stream.tok(lo + 2).text;
+        let name = &text[tokens.start[lo + 2] as usize..tokens.end[lo + 2] as usize];
         if (name != "cfg" && name != "cfg_attr") || tokens.kind[lo + 3] != T::OpenParen {
             continue;
         }
@@ -1904,6 +1951,10 @@ fn strip_cfg(text: &str, tokens: &Tokens, ast: &Ast, parent: &[u32], options: &O
         if value {
             edits.push((attribute_start, attribute_stop, String::new()));
             continue;
+        }
+        if !*parents_built {
+            parents(ast, parent);
+            *parents_built = true;
         }
         let owner = parent[node];
         if owner == u32::MAX {
@@ -2078,10 +2129,11 @@ pub fn macro_definitions(text: &str, options: &Options) -> Option<Vec<MacroSpan>
     }
     let mut parent = Vec::new();
     parents(&ast, &mut parent);
+    let mut parents_built = true;
     let stripped: Vec<(u32, u32)> = if options.cfg.is_empty() {
         Vec::new()
     } else {
-        strip_cfg(text, &tokens, &ast, &parent, options)
+        strip_cfg(text, &tokens, &ast, &mut parent, &mut parents_built, options)
             .unwrap_or_default()
             .into_iter()
             .filter(|(_, _, replacement)| replacement.is_empty())
@@ -2126,13 +2178,18 @@ pub fn macro_definitions(text: &str, options: &Options) -> Option<Vec<MacroSpan>
     Some(out)
 }
 
-fn finalize(text: &str, edition: Edition, origins: &[(u32, u32)]) -> (String, Vec<(u32, u32)>) {
-    let mut tokens = Tokens::default();
-    lex_with(text, edition, true, &mut tokens);
+fn finalize_with_tokens(text: String, tokens: &Tokens, mut origins: Vec<(u32, u32)>) -> (String, Vec<(u32, u32)>) {
+    let count = tokens.kind.len() - 1;
+    if !text.contains(INVISIBLE_OPEN_TEXT) && !text.contains(INVISIBLE_CLOSE_TEXT) && !text.contains(FORMAT_ARGS_CALL) {
+        if origins.len() != count {
+            origins.resize(count, (0, 0));
+        }
+        return (text, origins);
+    }
     let mut out = String::with_capacity(text.len());
     let mut out_origins = Vec::with_capacity(origins.len());
     let mut at = 0;
-    for index in 0..tokens.kind.len() - 1 {
+    for index in 0..count {
         let (start, end) = (tokens.start[index] as usize, tokens.end[index] as usize);
         let origin = origins.get(index).copied().unwrap_or((0, 0));
         out_origins.push(origin);

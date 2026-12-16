@@ -225,8 +225,8 @@ struct CompiledSlab {
 }
 
 const SLAB_POOL_MAX: usize = 2;
-const SLAB_RETAIN_BYTES_MAX: usize = 1024 * 1024;
-const OBJECT_SCRATCH_MAX_SECTIONS: usize = 2048;
+const SLAB_RETAIN_BYTES_MAX: usize = 24 * 1024 * 1024;
+const OBJECT_SCRATCH_MAX_SECTIONS: usize = 32768;
 const SLAB_NONE: (u16, u32) = (u16::MAX, 0);
 
 impl CompiledSlab {
@@ -259,6 +259,10 @@ impl CompiledSlab {
         let reloc_hint = func_hint.saturating_mul(2);
         if self.relocs.capacity() < reloc_hint {
             self.relocs.reserve(reloc_hint - self.relocs.len());
+        }
+        let code_hint = func_hint.saturating_mul(512).min(16 * 1024 * 1024);
+        if self.code.capacity() < code_hint {
+            self.code.reserve(code_hint - self.code.len());
         }
     }
 
@@ -1383,6 +1387,7 @@ fn compile_module_precompiled_mode(
                 opt != OptLevel::None,
                 extra,
                 1,
+                verify,
             );
             let [slab] = slabs;
             return_worker_slab(slab, true);
@@ -1685,6 +1690,7 @@ fn compile_module_threads_mode(
         opt != OptLevel::None,
         extra,
         threads,
+        verify,
     );
     for (i, slab) in slabs.into_iter().enumerate() {
         return_worker_slab(slab, i == 0);
@@ -1816,6 +1822,7 @@ pub fn compile_module_in_place(
         opt != OptLevel::None,
         extra,
         threads,
+        true,
     );
     for (i, slab) in slabs.into_iter().enumerate() {
         return_worker_slab(slab, i == 0);
@@ -1859,6 +1866,7 @@ pub fn generate_module_threads(
         opt != OptLevel::None,
         &[],
         threads,
+        true,
     );
     for (i, slab) in slabs.into_iter().enumerate() {
         return_worker_slab(slab, i == 0);
@@ -2605,6 +2613,7 @@ pub fn write_object_owned_extra(
         true,
         extra,
         1,
+        true,
     )
 }
 
@@ -2627,6 +2636,7 @@ pub fn write_object_owned_for_opt(
         opt != OptLevel::None,
         extra,
         1,
+        true,
     )
 }
 
@@ -2648,6 +2658,7 @@ pub fn write_object_extra(
         true,
         extra,
         1,
+        true,
     )
 }
 
@@ -2670,6 +2681,7 @@ pub fn write_object_for_opt(
         opt != OptLevel::None,
         extra,
         1,
+        true,
     )
 }
 
@@ -3382,6 +3394,7 @@ fn write_object_core(
     enable_icf: bool,
     extra: &[(&str, &[u8])],
     threads: usize,
+    validate_object: bool,
 ) -> Result<Vec<u8>, BackendError> {
     OBJECT_SCRATCH.with(|cell| {
         if let Ok(mut scratch) = cell.try_borrow_mut() {
@@ -3396,6 +3409,7 @@ fn write_object_core(
                 enable_icf,
                 extra,
                 threads,
+                validate_object,
             )
         } else {
             let mut scratch = ObjectScratch::new();
@@ -3410,6 +3424,7 @@ fn write_object_core(
                 enable_icf,
                 extra,
                 threads,
+                validate_object,
             )
         }
     })
@@ -3427,6 +3442,7 @@ fn write_object_with_scratch(
     enable_icf: bool,
     extra: &[(&str, &[u8])],
     threads: usize,
+    validate_object: bool,
 ) -> Result<Vec<u8>, BackendError> {
     assert!(compiled.len() == module.funcs.len(), "one compile result per function");
     let data_order = &mut scratch.data_order;
@@ -4242,6 +4258,48 @@ fn write_object_with_scratch(
             if rlen == 0 {
                 continue;
             }
+            if !merged && !enable_icf {
+                object.section_mut(section).relocations.reserve(rlen);
+                for ri in 0..rlen {
+                    let (reloc_offset, reloc_kind, reloc_target, reloc_addend) = code.reloc_at(ri);
+                    let (symbol, extra_addend) = match reloc_target {
+                        TargetRef::Symbol(SymbolRef::Func(f)) => {
+                            let fi = f.index();
+                            let sym = match scratch.func_symbols[fi] {
+                                Some(s) => s,
+                                None => {
+                                    let s = object.import(&module.funcs[fi].name, SymbolKind::Func);
+                                    scratch.func_symbols[fi] = Some(s);
+                                    s
+                                }
+                            };
+                            (sym, 0)
+                        }
+                        TargetRef::Symbol(SymbolRef::Data(d)) => {
+                            let di = d.index();
+                            let sym = match scratch.data_symbols[di] {
+                                Some(s) => s,
+                                None => {
+                                    let declared = &module.datas[di];
+                                    let kind = if declared.tls { SymbolKind::Tls } else { SymbolKind::Data };
+                                    let s = object.import(&declared.name, kind);
+                                    scratch.data_symbols[di] = Some(s);
+                                    s
+                                }
+                            };
+                            (sym, scratch.data_sym_addends[di])
+                        }
+                        TargetRef::Extern(name) => (scratch.extern_symbols[scratch.externs.get(name).expect("code extern")], 0),
+                    };
+                    object.section_mut(section).relocations.push(Relocation {
+                        offset_bytes: reloc_offset,
+                        symbol,
+                        addend: reloc_addend + extra_addend,
+                        kind: reloc_kind,
+                    });
+                }
+                continue;
+            }
             if !merged {
                 object.section_mut(section).relocations.reserve(rlen);
             }
@@ -4462,9 +4520,12 @@ fn write_object_with_scratch(
             worker_pool().run_scoped(w, &|wid, _| work(wid, w));
         };
         let par_opt: Option<nanorust_object::ParallelRunner<'_>> = if threads > 1 { Some(&run_par) } else { None };
-        let result = object
-            .write_elf_borrowed_parallel(&borrowed, threads, par_opt)
-            .map_err(BackendError::Object);
+        let result = if validate_object {
+            object.write_elf_borrowed_parallel(&borrowed, threads, par_opt)
+        } else {
+            object.write_elf_borrowed_parallel_unchecked(&borrowed, threads, par_opt)
+        }
+        .map_err(BackendError::Object);
         if object.sections.len() <= OBJECT_SCRATCH_MAX_SECTIONS {
             scratch.object = Some(object);
         }

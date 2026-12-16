@@ -75,7 +75,16 @@ impl Lower<'_> {
                 Ok(())
             }
             InstData::Fcmp { cond, args } => self.lower_fcmp(inst, cond, args),
-            InstData::Select { args } => self.lower_select(inst, args),
+            InstData::Select { args } => {
+                if self.s.dual_select_skip == Some(inst) {
+                    self.s.dual_select_skip = None;
+                    return Ok(());
+                }
+                if self.try_lower_dual_select(inst, args)? {
+                    return Ok(());
+                }
+                self.lower_select(inst, args)
+            }
             InstData::Cast { op, to, arg } => self.lower_cast(inst, op, to, arg),
             InstData::Load { ty, offset, addr, flags } if !flags.volatile && self.try_forward_load(inst, ty, offset, addr)? => Ok(()),
             InstData::Load { .. } if self.load_folds(inst) => {
@@ -274,7 +283,198 @@ impl Lower<'_> {
     }
 
     fn icmp_fuses(&self, inst: Inst) -> bool {
-        self.icmp_user(inst, self.current_inst_index()).is_some()
+        let idx = self.current_inst_index();
+        self.icmp_user(inst, idx).is_some() || self.icmp_dual_select(inst, idx).is_some()
+    }
+
+    fn icmp_dual_select(&self, inst: Inst, start_index: usize) -> Option<(Inst, Inst)> {
+        if self.fast || !crate::lower::has_avx512(self.features) {
+            return None;
+        }
+        let insts = self.block_insts();
+        if insts.get(start_index).copied() != Some(inst) {
+            return None;
+        }
+        let &terminator = insts.last()?;
+        if self.is_sunk_to_terminator(inst, terminator)
+            || self.is_absorbed(inst)
+            || (!self.s.sunk_to_block.is_empty() && self.s.sunk_to_block[inst.index()] != crate::lower::BLOCK_NONE)
+        {
+            return None;
+        }
+        let InstData::Icmp { args: cmp_args, .. } = self.body.insts[inst.index()] else {
+            return None;
+        };
+        if self.value_type(cmp_args[0]) == Type::I128 {
+            return None;
+        }
+        let result = self.body.inst_results(inst)[0];
+        if self.use_count(result) != 2 {
+            return None;
+        }
+        let limit = insts.len().min(start_index + 48);
+        for pos in (start_index + 1)..limit {
+            let other = insts[pos];
+            if let InstData::Select { args: a0 } = self.body.insts[other.index()]
+                && self.body.resolve(a0[0]) == result
+            {
+                if pos + 1 >= insts.len() {
+                    return None;
+                }
+                let next = insts[pos + 1];
+                if self.is_sunk_to_terminator(other, terminator)
+                    || self.is_sunk_to_terminator(next, terminator)
+                    || self.is_absorbed(other)
+                    || self.is_absorbed(next)
+                    || (!self.s.sunk_to_block.is_empty()
+                        && (self.s.sunk_to_block[other.index()] != crate::lower::BLOCK_NONE
+                            || self.s.sunk_to_block[next.index()] != crate::lower::BLOCK_NONE))
+                {
+                    return None;
+                }
+                let InstData::Select { args: a1 } = self.body.insts[next.index()] else {
+                    return None;
+                };
+                if self.body.resolve(a1[0]) != result {
+                    return None;
+                }
+                if self.body.resolve(a0[1]) == result
+                    || self.body.resolve(a0[2]) == result
+                    || self.body.resolve(a1[1]) == result
+                    || self.body.resolve(a1[2]) == result
+                {
+                    return None;
+                }
+                let ty0 = self.value_type(a0[1]);
+                let ty1 = self.value_type(a1[1]);
+                let ok_ty = |t: Type| matches!(t, Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::Ptr);
+                if !ok_ty(ty0) || !ok_ty(ty1) {
+                    return None;
+                }
+                let r0 = self.body.inst_results(other)[0];
+                if self.body.resolve(a1[1]) == r0 || self.body.resolve(a1[2]) == r0 {
+                    return None;
+                }
+                if self.folded_load_of(a0[1]).is_some()
+                    || self.folded_load_of(a0[2]).is_some()
+                    || self.folded_load_of(a1[1]).is_some()
+                    || self.folded_load_of(a1[2]).is_some()
+                {
+                    return None;
+                }
+                return Some((other, next));
+            }
+            if self.is_sunk_to_terminator(other, terminator) || self.is_absorbed(other) {
+                continue;
+            }
+            let pure = match self.body.insts[other.index()] {
+                InstData::Binary { op, .. } => !matches!(
+                    op,
+                    nanorust_ir::BinaryOp::Udiv | nanorust_ir::BinaryOp::Sdiv | nanorust_ir::BinaryOp::Urem | nanorust_ir::BinaryOp::Srem
+                ),
+                InstData::Iconst { .. }
+                | InstData::Fconst { .. }
+                | InstData::Unary { .. }
+                | InstData::Icmp { .. }
+                | InstData::Fcmp { .. }
+                | InstData::Select { .. }
+                | InstData::Cast { .. }
+                | InstData::Load {
+                    flags: nanorust_ir::MemFlags { volatile: false, .. },
+                    ..
+                }
+                | InstData::StackAddr { .. }
+                | InstData::FuncAddr { .. }
+                | InstData::DataAddr { .. } => true,
+                _ => false,
+            };
+            if !pure {
+                return None;
+            }
+        }
+        None
+    }
+
+    fn try_lower_dual_select(&mut self, inst: Inst, args0: [Value; 3]) -> Lowered<bool> {
+        if self.fast || !crate::lower::has_avx512(self.features) {
+            return Ok(false);
+        }
+        let cond = self.body.resolve(args0[0]);
+        if self.use_count(cond) != 2 {
+            return Ok(false);
+        }
+        let nanorust_ir::ValueDef::Result(def, _) = self.body.values[cond.index()].def else {
+            return Ok(false);
+        };
+        let InstData::Icmp { cond: icc, args: compared } = self.body.insts[def.index()] else {
+            return Ok(false);
+        };
+        let cur = self.current_inst_index();
+        let insts = self.block_insts();
+        let start = cur.saturating_sub(48);
+        let Some(rel) = insts[start..cur].iter().rposition(|&i| i == def) else {
+            return Ok(false);
+        };
+        let Some((s0, s1)) = self.icmp_dual_select(def, start + rel) else {
+            return Ok(false);
+        };
+        if s0 != inst {
+            return Ok(false);
+        }
+        let InstData::Select { args: args1 } = self.body.insts[s1.index()] else {
+            return Ok(false);
+        };
+        let ty0 = self.value_type(args0[1]);
+        let ty1 = self.value_type(args1[1]);
+        let inv0 = matches!(
+            self.body.values[self.body.resolve(args0[1]).index()].def,
+            nanorust_ir::ValueDef::Param(_, _)
+        ) && !matches!(
+            self.body.values[self.body.resolve(args0[2]).index()].def,
+            nanorust_ir::ValueDef::Param(_, _)
+        );
+        let inv1 = matches!(
+            self.body.values[self.body.resolve(args1[1]).index()].def,
+            nanorust_ir::ValueDef::Param(_, _)
+        ) && !matches!(
+            self.body.values[self.body.resolve(args1[2]).index()].def,
+            nanorust_ir::ValueDef::Param(_, _)
+        );
+        let (base0_v, src0_v) = if inv0 { (args0[1], args0[2]) } else { (args0[2], args0[1]) };
+        let (base1_v, src1_v) = if inv1 { (args1[1], args1[2]) } else { (args1[2], args1[1]) };
+        let base0 = self.get_one(base0_v)?;
+        let src0 = self.get_one(src0_v)?;
+        let base1 = self.get_one(base1_v)?;
+        let src1 = self.get_one(src1_v)?;
+        let dst0 = self.result(inst, 0).one();
+        let dst1 = self.result(s1, 0).one();
+        self.copy(RegClass::Int, dst0, base0);
+        self.copy(RegClass::Int, dst1, base1);
+        let flag = self.emit_icmp(icc, compared)?;
+        let w0 = if matches!(ty0, Type::I64 | Type::Ptr) {
+            Width::W64
+        } else {
+            Width::W32
+        };
+        let w1 = if matches!(ty1, Type::I64 | Type::Ptr) {
+            Width::W64
+        } else {
+            Width::W32
+        };
+        self.push(MInst::Cmov {
+            cond: if inv0 { flag.invert() } else { flag },
+            width: w0,
+            dst: virt(dst0),
+            src: virt(src0),
+        });
+        self.push(MInst::Cmov {
+            cond: if inv1 { flag.invert() } else { flag },
+            width: w1,
+            dst: virt(dst1),
+            src: virt(src1),
+        });
+        self.s.dual_select_skip = Some(s1);
+        Ok(true)
     }
 
     fn icmp_user(&self, inst: Inst, start_index: usize) -> Option<Inst> {

@@ -192,6 +192,8 @@ pub struct ScratchTys {
     flags: Vec<u8>,
     hashes: Vec<u64>,
     buckets: Vec<u32>,
+    written_slots: Vec<u32>,
+    buckets_dirty_full: bool,
     pub dyn_hashes: Vec<u128>,
     pub dyn_preds: Vec<Vec<crate::deps::DynPred>>,
     dyn_index: nanorust_ir::FastMap<u128, u32>,
@@ -217,6 +219,8 @@ impl ScratchTys {
             flags: Vec::with_capacity(128),
             hashes: Vec::with_capacity(128),
             buckets: vec![u32::MAX; SCRATCH_BUCKETS_INIT],
+            written_slots: Vec::with_capacity(128),
+            buckets_dirty_full: false,
             dyn_hashes: Vec::new(),
             dyn_preds: Vec::new(),
             dyn_index: nanorust_ir::FastMap::default(),
@@ -225,6 +229,9 @@ impl ScratchTys {
     }
 
     pub fn clear(&mut self) {
+        if self.kind.is_empty() && self.dyn_hashes.is_empty() && self.var_slots.is_empty() && !self.buckets_dirty_full {
+            return;
+        }
         self.kind.clear();
         self.a.clear();
         self.b.clear();
@@ -235,9 +242,15 @@ impl ScratchTys {
         self.hashes.clear();
         if self.buckets.len() > SCRATCH_BUCKETS_SHRINK_MAX {
             self.buckets = vec![u32::MAX; SCRATCH_BUCKETS_INIT];
+        } else if !self.buckets_dirty_full && self.written_slots.len() * 8 < self.buckets.len() {
+            for &s in &self.written_slots {
+                self.buckets[s as usize] = u32::MAX;
+            }
         } else {
             self.buckets.fill(u32::MAX);
         }
+        self.written_slots.clear();
+        self.buckets_dirty_full = false;
         if self.kind.capacity() > SCRATCH_VEC_SHRINK_MAX {
             self.kind.shrink_to(512);
             self.a.shrink_to(512);
@@ -245,13 +258,16 @@ impl ScratchTys {
             self.args_start.shrink_to(513);
             self.flags.shrink_to(512);
             self.hashes.shrink_to(512);
+            self.written_slots.shrink_to(512);
         }
         if self.args.capacity() > SCRATCH_VEC_SHRINK_MAX * 2 {
             self.args.shrink_to(1024);
         }
-        self.dyn_hashes.clear();
-        self.dyn_preds.clear();
-        self.dyn_index.clear();
+        if !self.dyn_hashes.is_empty() {
+            self.dyn_hashes.clear();
+            self.dyn_preds.clear();
+            self.dyn_index.clear();
+        }
         self.var_slots.clear();
         if self.var_slots.capacity() > SCRATCH_VEC_SHRINK_MAX {
             self.var_slots.shrink_to(384);
@@ -320,6 +336,7 @@ impl ScratchTys {
         }
         let mask = self.buckets.len() - 1;
         let mut slot = (hash as usize) & mask;
+        let empty_args = args.is_empty();
         loop {
             let entry = self.buckets[slot];
             if entry == u32::MAX {
@@ -330,7 +347,11 @@ impl ScratchTys {
                 && self.kind[index] == kind
                 && self.a[index] == a
                 && self.b[index] == b
-                && self.args_at(index) == args
+                && if empty_args {
+                    self.args_start[index] == self.args_start[index + 1]
+                } else {
+                    self.args_at(index) == args
+                }
             {
                 if extra_flags != 0 {
                     self.flags[index] |= extra_flags;
@@ -351,8 +372,13 @@ impl ScratchTys {
         self.hashes.push(hash);
         if (id + 1) * 8 >= self.buckets.len() * 5 {
             self.grow_buckets();
+            self.buckets_dirty_full = true;
+            self.written_slots.clear();
         } else {
             self.buckets[slot] = id as u32;
+            if !self.buckets_dirty_full {
+                self.written_slots.push(slot as u32);
+            }
         }
         Ty::from_scratch_index(id)
     }
@@ -379,6 +405,7 @@ pub struct Tys {
     flags: Vec<u8>,
     hashes: Vec<u64>,
     buckets: Vec<u32>,
+    ref_cache: Vec<(Ty, Ty)>,
     pub opaque_defs: FastSet<u32>,
     scratch: Option<Box<ScratchTys>>,
 }
@@ -395,13 +422,14 @@ impl Clone for Tys {
             flags: self.flags.clone(),
             hashes: self.hashes.clone(),
             buckets: self.buckets.clone(),
+            ref_cache: self.ref_cache.clone(),
             opaque_defs: self.opaque_defs.clone(),
             scratch: None,
         }
     }
 }
 
-#[inline]
+#[inline(always)]
 fn mix(hash: u64, value: u64) -> u64 {
     (hash ^ value).wrapping_mul(0x0100_0000_01b3).rotate_left(29) ^ (value >> 7)
 }
@@ -421,6 +449,7 @@ impl Default for Tys {
             flags: Vec::with_capacity(1024),
             hashes: Vec::with_capacity(1024),
             buckets: vec![u32::MAX; 4096],
+            ref_cache: Vec::new(),
             opaque_defs: FastSet::default(),
             scratch: None,
         };
@@ -688,8 +717,7 @@ impl Tys {
     #[inline(always)]
     pub fn args_of(&self, ty: Ty) -> &[Ty] {
         if (ty.0 & SCRATCH_BIT) != 0 {
-            let s = self.scratch.as_ref().expect("scratch overlay missing");
-            s.args_at(ty.scratch_index())
+            self.scratch.as_ref().expect("scratch overlay missing").args_at(ty.scratch_index())
         } else {
             let index = ty.0 as usize;
             &self.args[self.args_start[index] as usize..self.args_start[index + 1] as usize]
@@ -704,7 +732,29 @@ impl Tys {
         self.intern(K::Tuple, 0, 0, elems)
     }
 
+    #[inline]
     pub fn reference(&mut self, pointee: Ty, mutable: bool) -> Ty {
+        if (pointee.0 & SCRATCH_BIT) == 0 {
+            let idx = pointee.0 as usize;
+            if idx < self.ref_cache.len() {
+                let cached = if mutable { self.ref_cache[idx].1 } else { self.ref_cache[idx].0 };
+                if !cached.is_none() {
+                    return cached;
+                }
+            }
+            let ty = self.intern(if mutable { K::RefMut } else { K::Ref }, pointee.0, 0, &[]);
+            if (ty.0 & SCRATCH_BIT) == 0 {
+                if idx >= self.ref_cache.len() {
+                    self.ref_cache.resize(idx + 1, (Ty::NONE, Ty::NONE));
+                }
+                if mutable {
+                    self.ref_cache[idx].1 = ty;
+                } else {
+                    self.ref_cache[idx].0 = ty;
+                }
+            }
+            return ty;
+        }
         self.intern(if mutable { K::RefMut } else { K::Ref }, pointee.0, 0, &[])
     }
 
@@ -795,7 +845,7 @@ impl Tys {
         self.flags_of(ty) & FLAG_DYN != 0
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn flags_of(&self, ty: Ty) -> u8 {
         if (ty.0 & SCRATCH_BIT) != 0 {
             self.scratch.as_ref().expect("scratch overlay missing").flags[ty.scratch_index()]

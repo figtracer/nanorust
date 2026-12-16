@@ -126,7 +126,16 @@ impl<'a> Lower<'a> {
         Ok(false)
     }
 
-    pub(crate) fn sysroot_runtime_symbol(&self, name: &str) -> Option<(String, Signature)> {
+    pub(crate) fn sysroot_runtime_symbol(&mut self, name: &str) -> Option<(String, Signature)> {
+        if let Some(cached) = self.ctx.sysroot_rt_syms.get(name) {
+            return cached.clone();
+        }
+        let res = self.sysroot_runtime_symbol_uncached(name);
+        self.ctx.sysroot_rt_syms.insert(name.to_string(), res.clone());
+        res
+    }
+
+    fn sysroot_runtime_symbol_uncached(&self, name: &str) -> Option<(String, Signature)> {
         let (direct_suffix, rdl_suffix, sig) = match name {
             "__rust_alloc" => (
                 "12___rust_alloc",
@@ -888,6 +897,10 @@ impl<'a> Lower<'a> {
             return Ok(None);
         }
         let adt = self.world.tys.a(ty);
+        let nm = self.world.name(adt);
+        if nm != "Iter" && nm != "IterMut" {
+            return Ok(None);
+        }
         let p = self.world.path_small(adt);
         let is_iter = p == "core::slice::iter::Iter" || p == "core::slice::Iter";
         let is_mut = !is_iter && (p == "core::slice::iter::IterMut" || p == "core::slice::IterMut");
@@ -935,6 +948,9 @@ impl<'a> Lower<'a> {
             return Ok(None);
         }
         let adt = self.world.tys.a(ty);
+        if self.world.name(adt) != "Enumerate" {
+            return Ok(None);
+        }
         let p = self.world.path_small(adt);
         if p != "core::iter::adapters::enumerate::Enumerate" && p != "core::iter::Enumerate" {
             return Ok(None);
@@ -960,6 +976,9 @@ impl<'a> Lower<'a> {
             return Ok(None);
         }
         let adt = self.world.tys.a(ty);
+        if self.world.name(adt) != "Zip" {
+            return Ok(None);
+        }
         let p = self.world.path_small(adt);
         if p != "core::iter::adapters::zip::Zip" && p != "core::iter::Zip" {
             return Ok(None);
@@ -1292,6 +1311,9 @@ impl<'a> Lower<'a> {
             return Ok(None);
         }
         let adt = self.world.tys.a(ty);
+        if self.world.name(adt) != "IntoIter" {
+            return Ok(None);
+        }
         let p = self.world.path_small(adt);
         if p != "core::array::iter::IntoIter" && p != "core::array::IntoIter" {
             return Ok(None);
@@ -1350,6 +1372,10 @@ impl<'a> Lower<'a> {
             return Ok(None);
         }
         let adt = self.world.tys.a(ty);
+        let nm = self.world.name(adt);
+        if nm != "IntoIter" && nm != "ArgsOs" {
+            return Ok(None);
+        }
         let p = self.world.path_small(adt);
         if p == "std::env::ArgsOs"
             && let Some((in_off, sys_ty)) = self.field_offset_by_name(ty, "inner")?
@@ -1402,6 +1428,9 @@ impl<'a> Lower<'a> {
             return Ok(None);
         }
         let adt = self.world.tys.a(ty);
+        if !matches!(self.world.name(adt), "IntoIter" | "Iter" | "IterMut") {
+            return Ok(None);
+        }
         let p = self.world.path_small(adt);
         if !matches!(
             p.as_str(),
@@ -1439,6 +1468,10 @@ impl<'a> Lower<'a> {
             return Ok(None);
         }
         let adt = self.world.tys.a(ty);
+        let nm = self.world.name(adt);
+        if nm != "Flatten" && nm != "FlatMap" {
+            return Ok(None);
+        }
         let p = self.world.path_small(adt);
         if p != "core::iter::adapters::flatten::Flatten"
             && p != "core::iter::Flatten"
@@ -1496,6 +1529,9 @@ impl<'a> Lower<'a> {
             return Ok(None);
         }
         let adt = self.world.tys.a(ty);
+        if self.world.name(adt) != "Chain" {
+            return Ok(None);
+        }
         let p = self.world.path_small(adt);
         if p != "core::iter::adapters::chain::Chain" && p != "core::iter::Chain" {
             return Ok(None);
@@ -1534,6 +1570,9 @@ impl<'a> Lower<'a> {
             return Ok(None);
         }
         let adt = self.world.tys.a(ty);
+        if self.world.name(adt) != "Skip" {
+            return Ok(None);
+        }
         let p = self.world.path_small(adt);
         if p != "core::iter::adapters::skip::Skip" && p != "core::iter::Skip" {
             return Ok(None);
@@ -1552,6 +1591,9 @@ impl<'a> Lower<'a> {
             return Ok(None);
         }
         let adt = self.world.tys.a(ty);
+        if self.world.name(adt) != "Rev" {
+            return Ok(None);
+        }
         let p = self.world.path_small(adt);
         if p != "core::iter::adapters::rev::Rev" && p != "core::iter::Rev" {
             return Ok(None);
@@ -1567,6 +1609,9 @@ impl<'a> Lower<'a> {
             return Ok(None);
         }
         let adt = self.world.tys.a(ty);
+        if self.world.name(adt) != "FromFn" {
+            return Ok(None);
+        }
         let p = self.world.path_small(adt);
         if p != "core::iter::sources::from_fn::FromFn" && p != "core::iter::FromFn" {
             return Ok(None);
@@ -3160,7 +3205,7 @@ impl<'a> Lower<'a> {
             return Ok(None);
         }
         let adt = self.world.tys.a(ty);
-        if self.world.path_small(adt) != "core::cell::RefCell" {
+        if self.world.name(adt) != "RefCell" || self.world.path_small(adt) != "core::cell::RefCell" {
             return Ok(None);
         }
         let args = self.world.tys.args_of(ty);
@@ -4338,6 +4383,9 @@ impl<'a> Lower<'a> {
         let ret_ty = self.world.normalize_deep(ret_ty);
         if !self.world.ext.def_src.contains_key(&def) {
             return self.try_lower_standalone_intrinsic(def, values, ret_ty, expr);
+        }
+        if !self.is_std_ext_def(def) {
+            return Ok(None);
         }
         let name = self.world.name(def).to_string();
         let path = self.world.path_small(def);
@@ -6569,7 +6617,7 @@ impl<'a> Lower<'a> {
     }
 
     pub(super) fn try_lower_std_method(&mut self, def: u32, values: &[(V, Ty)], ret_ty: Ty, expr: u32) -> R<Option<V>> {
-        if values.is_empty() || !self.world.ext.def_src.contains_key(&def) {
+        if values.is_empty() || !self.is_std_ext_def(def) {
             return Ok(None);
         }
         let name = self.world.name(def).to_string();
@@ -18531,7 +18579,7 @@ impl<'a> Lower<'a> {
                 .ctx
                 .get_or_declare_func(self.module, &drop_name, drop_sig.clone(), Linkage::Local, Visibility::Default);
             if self.module.func(drop_id).body.is_none() {
-                let dabi = std::rc::Rc::new(crate::lower::FnAbi {
+                let dabi = std::sync::Arc::new(crate::lower::FnAbi {
                     can_unwind: false,
                     func: drop_id,
                     args: vec![crate::world::Pass::Direct],
@@ -18631,7 +18679,7 @@ impl<'a> Lower<'a> {
         if self.module.func(fid).body.is_some() {
             return Ok(Some(fid));
         }
-        let abi = std::rc::Rc::new(crate::lower::FnAbi {
+        let abi = std::sync::Arc::new(crate::lower::FnAbi {
             can_unwind: false,
             func: fid,
             args: vec![crate::world::Pass::Direct, crate::world::Pass::Direct],

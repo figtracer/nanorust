@@ -499,10 +499,10 @@ impl Object {
 
     pub fn clear_for_target(&mut self, target: Target) {
         self.target = target;
-        const POOL_MAX: usize = 2048;
+        const POOL_MAX: usize = 16384;
         const BUF_MAX: usize = 64 * 1024;
         for mut sec in self.sections.drain(..) {
-            if self.section_pool.len() < POOL_MAX && sec.bytes.capacity() <= BUF_MAX && sec.relocations.capacity() <= 64 {
+            if self.section_pool.len() < POOL_MAX && sec.bytes.capacity() <= BUF_MAX && sec.relocations.capacity() <= 256 {
                 sec.name.clear();
                 sec.bytes.clear();
                 sec.relocations.clear();
@@ -1057,9 +1057,30 @@ impl Object {
         threads: usize,
         run_parallel: Option<ParallelRunner<'_>>,
     ) -> Result<Vec<u8>, ObjectError> {
+        self.write_elf_borrowed_parallel_mode(borrowed, threads, run_parallel, true)
+    }
+
+    pub fn write_elf_borrowed_parallel_unchecked(
+        &self,
+        borrowed: &[Option<&[u8]>],
+        threads: usize,
+        run_parallel: Option<ParallelRunner<'_>>,
+    ) -> Result<Vec<u8>, ObjectError> {
+        self.write_elf_borrowed_parallel_mode(borrowed, threads, run_parallel, false)
+    }
+
+    fn write_elf_borrowed_parallel_mode(
+        &self,
+        borrowed: &[Option<&[u8]>],
+        threads: usize,
+        run_parallel: Option<ParallelRunner<'_>>,
+        validate: bool,
+    ) -> Result<Vec<u8>, ObjectError> {
         assert_eq!(self.target.format(), Format::Elf);
         if self.frames.is_empty() {
-            self.validate_with_overlay_borrowed(&[], &[], borrowed)?;
+            if validate {
+                self.validate_with_overlay_borrowed(&[], &[], borrowed)?;
+            }
             return elf::write_with_overlay_borrowed(self, &[], &[], &[], borrowed, threads, run_parallel);
         }
         std::thread_local! {
@@ -1070,7 +1091,9 @@ impl Object {
             let mut overlay = cell.borrow_mut();
             let res = (|| {
                 unwind::lower_frames_overlay(self, &mut overlay)?;
-                self.validate_with_overlay_borrowed(&overlay.sections, &overlay.symbols, borrowed)?;
+                if validate {
+                    self.validate_with_overlay_borrowed(&overlay.sections, &overlay.symbols, borrowed)?;
+                }
                 elf::write_with_overlay_borrowed(
                     self,
                     &overlay.sections,
@@ -1351,6 +1374,15 @@ impl StringTable {
         if self.bytes.len() != prev_len {
             self.insert_alias(name, offset + prefix.len() as u32);
         }
+        offset
+    }
+
+    #[inline(always)]
+    pub fn append_raw_prefixed(&mut self, prefix: &[u8], name: &[u8]) -> u32 {
+        let offset = self.bytes.len() as u32;
+        self.bytes.extend_from_slice(prefix);
+        self.bytes.extend_from_slice(name);
+        self.bytes.push(0);
         offset
     }
 }

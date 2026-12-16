@@ -5,8 +5,8 @@ use nanorust_ir::{BinaryOp, Block, BlockCall, Body, CastOp, Inst, InstData, IntC
 use nanorust_sim_core::{Canary, armed};
 use std::cell::RefCell;
 
-const FACTS_MAX: usize = 96;
-const TRANSITIVE_FACTS_MAX: usize = 72;
+const FACTS_MAX: usize = 384;
+const TRANSITIVE_FACTS_MAX: usize = 320;
 const DIFF_HOPS_MAX: usize = 16;
 
 fn mask_covering(value: u128) -> u128 {
@@ -774,8 +774,8 @@ impl Facts {
     }
 
     fn bfs_le(&self, start: Value, target: Value) -> Option<bool> {
-        const BFS_MAX_NODES: usize = 24;
-        const BFS_MAX_DEPTH: u8 = 6;
+        const BFS_MAX_NODES: usize = 48;
+        const BFS_MAX_DEPTH: u8 = 16;
         let step_from = |f: &Fact, src: Value| -> Option<(Value, bool)> {
             match f.cond {
                 IntCC::Ult if f.a == src => Some((f.b, true)),
@@ -852,7 +852,7 @@ impl Facts {
                 cond: IntCC::Ule,
             },
         );
-        let mut extra: [(Value, bool); 12] = [(res, false); 12];
+        let mut extra: [(Value, bool); 32] = [(res, false); 32];
         let mut extra_len = 0usize;
         let mut record_bound = |u: Value, strict: bool| {
             if u == res || u == t || u == f {
@@ -889,12 +889,14 @@ impl Facts {
                 record_bound(u, strict);
             }
         }
-        let mut stack: [(Value, u8); 8] = [(t, 0), (f, 0), (res, 0), (res, 0), (res, 0), (res, 0), (res, 0), (res, 0)];
+        let mut stack: [(Value, u8); 32] = [(res, 0); 32];
+        stack[0] = (t, 0);
+        stack[1] = (f, 0);
         let mut sp = 2usize;
         while sp > 0 {
             sp -= 1;
             let (cur, depth) = stack[sp];
-            if depth >= 4 {
+            if depth >= 24 {
                 continue;
             }
             if let Some(InstData::Select { args: sargs }) = def_data(body, cur)
@@ -915,6 +917,9 @@ impl Facts {
             }
         }
         for &(u, strict) in &extra[..extra_len] {
+            if !strict && self.known_ule_direct(res, u) {
+                continue;
+            }
             let cond = if strict { IntCC::Ult } else { IntCC::Ule };
             self.push_fact(body, Fact { a: res, b: u, cond });
         }
@@ -937,7 +942,7 @@ impl Facts {
                 cond: IntCC::Ule,
             },
         );
-        let mut extra: [(Value, bool); 12] = [(res, false); 12];
+        let mut extra: [(Value, bool); 32] = [(res, false); 32];
         let mut extra_len = 0usize;
         let mut record_bound = |l: Value, strict: bool| {
             if l == res || l == t || l == f {
@@ -1157,7 +1162,7 @@ impl Facts {
                 return Some(ans);
             }
         }
-        if a_imm.is_none() && b_imm.is_none() && self.list.len() <= 64 {
+        if a_imm.is_none() && b_imm.is_none() && self.list.len() <= TRANSITIVE_FACTS_MAX {
             if let Some(ans) = self.query_transitive(cond, a, b) {
                 return Some(ans);
             }

@@ -595,6 +595,7 @@ pub struct LowerScratch {
     pub(crate) table_pool: Vec<Vec<u32>>,
     pub(crate) switch_targets: Vec<(u32, u32)>,
     pub(crate) rmw_stores: Vec<(u32, crate::inst::AluOp, Value)>,
+    pub(crate) dual_select_skip: Option<Inst>,
     pub(crate) coalesced_stores: Vec<(u32, i32, u8, i32)>,
     pub constants: Vec<u128>,
     pub constants256: Vec<u128>,
@@ -2830,6 +2831,7 @@ impl<'a> Lower<'a> {
         self.s.deferred_sunk.clear();
         self.s.recent_stores.clear();
         self.s.rmw_stores.clear();
+        self.s.dual_select_skip = None;
         self.s.coalesced_stores.clear();
         self.s.coalesced_copies.clear();
         self.s.coalesced_zero_fills.clear();
@@ -2876,7 +2878,8 @@ impl<'a> Lower<'a> {
                 self.lower_inst(prev_sel)?;
                 continue;
             }
-            if let Some(&next_i) = insts.get(index + 1)
+            if !crate::lower::has_avx512(self.features)
+                && let Some(&next_i) = insts.get(index + 1)
                 && (self.s.sunk_to_block.is_empty() || self.s.sunk_to_block[next_i.index()] == BLOCK_NONE)
                 && let (InstData::Select { args: a0 }, InstData::Select { args: a1 }) =
                     (body.insts[inst.index()], body.insts[next_i.index()])

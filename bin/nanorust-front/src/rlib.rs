@@ -19,11 +19,11 @@ fn read_u64_le(bytes: &[u8], off: usize) -> Option<u64> {
 }
 
 #[inline]
-fn read_cstr_bytes(bytes: &[u8], off: usize) -> Option<&[u8]> {
+fn read_cstr_bytes(bytes: &[u8], off: usize, all_ascii: bool) -> Option<&[u8]> {
     let rest = bytes.get(off..)?;
     let end = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
     let slice = &rest[..end];
-    if !slice.is_ascii() {
+    if !all_ascii && !slice.is_ascii() {
         std::str::from_utf8(slice).ok()?;
     }
     Some(slice)
@@ -85,6 +85,7 @@ fn extract_elf64_symbol_slices(bytes: &[u8]) -> Vec<&[u8]> {
         let Some(strtab) = bytes.get(str_off..str_off.saturating_add(str_size)) else {
             continue;
         };
+        let strtab_ascii = strtab.is_ascii();
         let count = sym_size / entsize;
         let start = sh_info.min(count);
         out.reserve(count - start);
@@ -103,7 +104,7 @@ fn extract_elf64_symbol_slices(bytes: &[u8]) -> Vec<&[u8]> {
             if st_name == 0 || st_shndx == 0 || (bind != 1 && bind != 2) {
                 continue;
             }
-            if let Some(name) = read_cstr_bytes(strtab, st_name)
+            if let Some(name) = read_cstr_bytes(strtab, st_name, strtab_ascii)
                 && !name.is_empty()
             {
                 out.push(name);
@@ -148,6 +149,7 @@ fn extract_macho64_symbol_slices(bytes: &[u8]) -> Vec<&[u8]> {
                 break;
             };
             if let Some(strtab) = bytes.get(stroff..stroff.saturating_add(strsize)) {
+                let strtab_ascii = strtab.is_ascii();
                 out.reserve(nsyms);
                 for s in 0..nsyms {
                     let ent = symoff + s * 16;
@@ -164,7 +166,7 @@ fn extract_macho64_symbol_slices(bytes: &[u8]) -> Vec<&[u8]> {
                         && !is_stab
                         && kind != 0
                         && n_strx != 0
-                        && let Some(name) = read_cstr_bytes(strtab, n_strx)
+                        && let Some(name) = read_cstr_bytes(strtab, n_strx, strtab_ascii)
                         && !name.is_empty()
                     {
                         out.push(name);

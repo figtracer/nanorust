@@ -533,6 +533,8 @@ pub(crate) struct UnwindOverlay {
     pub sections: Vec<crate::Section>,
     pub symbols: Vec<Symbol>,
     pub groups: Vec<crate::Group>,
+    sec_pool: Vec<crate::Section>,
+    sym_pool: Vec<Symbol>,
 }
 
 impl UnwindOverlay {
@@ -541,12 +543,29 @@ impl UnwindOverlay {
             sections: Vec::new(),
             symbols: Vec::new(),
             groups: Vec::new(),
+            sec_pool: Vec::new(),
+            sym_pool: Vec::new(),
         }
     }
 
     pub(crate) fn clear(&mut self) {
-        self.sections.clear();
-        self.symbols.clear();
+        for mut sec in self.sections.drain(..) {
+            if self.sec_pool.len() < 16 && sec.bytes.capacity() <= 512 * 1024 {
+                sec.name.clear();
+                sec.bytes.clear();
+                sec.relocations.clear();
+                sec.zero_fill_bytes = 0;
+                sec.group = None;
+                sec.retain = false;
+                self.sec_pool.push(sec);
+            }
+        }
+        for mut sym in self.symbols.drain(..) {
+            if self.sym_pool.len() < 4096 && sym.name.capacity() <= 64 {
+                sym.name.clear();
+                self.sym_pool.push(sym);
+            }
+        }
         self.groups.clear();
     }
 }
@@ -623,16 +642,24 @@ impl<'a> UnwindSink<'a> {
             UnwindSink::InPlace(object) => object.add_section(name, kind, align_bytes),
             UnwindSink::Overlay { base, extra } => {
                 let id = SectionId((base.sections.len() + extra.sections.len()) as u32);
-                extra.sections.push(crate::Section {
-                    name: name.to_string(),
-                    kind,
-                    align_bytes,
-                    bytes: Vec::new(),
-                    zero_fill_bytes: 0,
-                    relocations: Vec::new(),
-                    group: None,
-                    retain: false,
-                });
+                let sec = if let Some(mut recycled) = extra.sec_pool.pop() {
+                    recycled.name.push_str(name);
+                    recycled.kind = kind;
+                    recycled.align_bytes = align_bytes;
+                    recycled
+                } else {
+                    crate::Section {
+                        name: name.to_string(),
+                        kind,
+                        align_bytes,
+                        bytes: Vec::new(),
+                        zero_fill_bytes: 0,
+                        relocations: Vec::new(),
+                        group: None,
+                        retain: false,
+                    }
+                };
+                extra.sections.push(sec);
                 id
             }
         }
@@ -735,17 +762,38 @@ fn local_alias(sink: &mut UnwindSink<'_>, symbol: SymbolId, section_aliases: &mu
     if let Some(alias) = section_aliases[section.index()] {
         return (alias, addend);
     }
-    let alias = sink.add_symbol(Symbol {
-        name: String::from(EH_ALIAS_NAME),
-        binding: Binding::Local,
-        visibility: Visibility::Default,
-        kind: SymbolKind::NoType,
-        definition: Definition::Defined {
-            section,
-            offset_bytes: 0,
-            size_bytes: 0,
-        },
-    });
+    let alias = match sink {
+        UnwindSink::Overlay { base, extra } => {
+            let id = SymbolId((base.symbols.len() + extra.symbols.len()) as u32);
+            let sym = if let Some(mut recycled) = extra.sym_pool.pop() {
+                recycled.name.push_str(EH_ALIAS_NAME);
+                recycled.binding = Binding::Local;
+                recycled.visibility = Visibility::Default;
+                recycled.kind = SymbolKind::NoType;
+                recycled.definition = Definition::Defined {
+                    section,
+                    offset_bytes: 0,
+                    size_bytes: 0,
+                };
+                recycled
+            } else {
+                Symbol {
+                    name: String::from(EH_ALIAS_NAME),
+                    binding: Binding::Local,
+                    visibility: Visibility::Default,
+                    kind: SymbolKind::NoType,
+                    definition: Definition::Defined {
+                        section,
+                        offset_bytes: 0,
+                        size_bytes: 0,
+                    },
+                }
+            };
+            extra.symbols.push(sym);
+            id
+        }
+        UnwindSink::InPlace(object) => object.define(EH_ALIAS_NAME, Binding::Local, SymbolKind::NoType, section, 0, 0),
+    };
     section_aliases[section.index()] = Some(alias);
     (alias, addend)
 }

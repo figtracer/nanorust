@@ -50,7 +50,7 @@ pub struct FunctionBuilderScratch {
     small_defs: Vec<SmallVarDefs>,
     defs: FastMap<u64, Value>,
     sealed: Vec<bool>,
-    preds: Vec<Vec<(Block, BlockCall, u32)>>,
+    preds: Vec<Vec<(Block, BlockCall)>>,
     incomplete: Vec<Vec<(Variable, Value)>>,
     variable_params: Vec<u32>,
     chain: Vec<Block>,
@@ -68,16 +68,20 @@ pub struct FunctionBuilder {
     has_aliases: bool,
     const_cache_len: u8,
     const_cache_next: u8,
-    const_cache: [(Type, u128, Value); 8],
+    const_cache_imm: [u128; 8],
+    const_cache_ty: [Type; 8],
+    const_cache_val: [Value; 8],
     slot_cache_len: u8,
     slot_cache_next: u8,
-    slot_cache: [(StackSlot, i32, Value); 8],
+    slot_cache_slot: [StackSlot; 8],
+    slot_cache_off: [i32; 8],
+    slot_cache_val: [Value; 8],
     variables: Vec<Type>,
     var_def_block: Vec<u32>,
     small_defs: Vec<SmallVarDefs>,
     defs: FastMap<u64, Value>,
     sealed: Vec<bool>,
-    preds: Vec<Vec<(Block, BlockCall, u32)>>,
+    preds: Vec<Vec<(Block, BlockCall)>>,
     incomplete: Vec<Vec<(Variable, Value)>>,
     variable_params: Vec<u32>,
     chain: Vec<Block>,
@@ -96,7 +100,9 @@ impl FunctionBuilder {
         scratch.variables.clear();
         scratch.var_def_block.clear();
         scratch.small_defs.clear();
-        scratch.defs.clear();
+        if !scratch.defs.is_empty() {
+            scratch.defs.clear();
+        }
         scratch.sealed.clear();
         scratch.variable_params.clear();
         scratch.chain.clear();
@@ -111,10 +117,14 @@ impl FunctionBuilder {
             has_aliases: false,
             const_cache_len: 0,
             const_cache_next: 0,
-            const_cache: [(Type::I8, 0, Value(0)); 8],
+            const_cache_imm: [0; 8],
+            const_cache_ty: [Type::I8; 8],
+            const_cache_val: [Value(0); 8],
             slot_cache_len: 0,
             slot_cache_next: 0,
-            slot_cache: [(StackSlot(0), 0, Value(0)); 8],
+            slot_cache_slot: [StackSlot(0); 8],
+            slot_cache_off: [0; 8],
+            slot_cache_val: [Value(0); 8],
             variables: scratch.variables,
             var_def_block: scratch.var_def_block,
             small_defs: scratch.small_defs,
@@ -162,10 +172,12 @@ impl FunctionBuilder {
         }
     }
 
+    #[inline(always)]
     pub fn entry_block(&self) -> Block {
         Block(0)
     }
 
+    #[inline]
     pub fn create_block(&mut self) -> Block {
         let index = self.blocks_used;
         let block = self.body.make_block();
@@ -222,6 +234,7 @@ impl FunctionBuilder {
         self.slot_cache_next = 0;
     }
 
+    #[inline]
     pub fn switch_to_block(&mut self, block: Block) {
         assert!(self.body.terminator(block).is_none(), "switching to a terminated block");
         self.current = Some(block);
@@ -231,19 +244,23 @@ impl FunctionBuilder {
         self.slot_cache_next = 0;
     }
 
+    #[inline(always)]
     pub fn current_block(&self) -> Option<Block> {
         self.current
     }
 
+    #[inline(always)]
     pub fn is_terminated(&self) -> bool {
         self.current.is_none()
     }
 
+    #[inline]
     pub fn create_slot(&mut self, size: u32, align: u32) -> StackSlot {
         assert!(align.is_power_of_two(), "slot alignment must be a power of two");
         self.body.make_slot(size, align)
     }
 
+    #[inline]
     pub fn declare_var(&mut self, ty: Type) -> Variable {
         let var = Variable(self.variables.len() as u32);
         self.variables.push(ty);
@@ -252,8 +269,14 @@ impl FunctionBuilder {
         var
     }
 
+    #[inline(always)]
     pub fn var_type(&self, var: Variable) -> Type {
         self.variables[var.0 as usize]
+    }
+
+    #[inline(always)]
+    fn resolve_val(&self, value: Value) -> Value {
+        if self.has_aliases { self.body.resolve(value) } else { value }
     }
 
     #[inline(always)]
@@ -303,6 +326,7 @@ impl FunctionBuilder {
         self.defs.get(&def_key(block, var)).copied()
     }
 
+    #[inline]
     pub fn def_var(&mut self, var: Variable, value: Value) {
         let block = self.current.expect("def_var outside a block");
         assert!(self.body.value_type(value) == self.var_type(var), "def_var type mismatch");
@@ -315,27 +339,31 @@ impl FunctionBuilder {
         self.write_def(block, var, value);
     }
 
+    #[inline]
     pub fn use_var(&mut self, var: Variable) -> Value {
         let block = self.current.expect("use_var outside a block");
+        if let Some(value) = self.lookup_def(block, var) {
+            return self.resolve_val(value);
+        }
         self.read_var(var, block)
     }
 
     fn read_var(&mut self, var: Variable, block: Block) -> Value {
         if let Some(value) = self.lookup_def(block, var) {
-            return self.body.resolve(value);
+            return self.resolve_val(value);
         }
         let single_def_blk = self.var_def_block[var.0 as usize];
         if self.sealing_all
             && single_def_blk == 0
             && let Some(value) = self.lookup_def(Block(0), var)
         {
-            return self.body.resolve(value);
+            return self.resolve_val(value);
         }
         let start = self.chain.len();
         let mut at = block;
         let found = loop {
             if let Some(value) = self.lookup_def(at, var) {
-                break self.body.resolve(value);
+                break self.resolve_val(value);
             }
             if !self.sealed[at.index()] {
                 let param = self.add_variable_param(at, var);
@@ -420,9 +448,9 @@ impl FunctionBuilder {
             return param;
         }
         if pred_count == 1 {
-            let (pred, call, _) = self.preds[block.index()][0];
+            let (pred, call) = self.preds[block.index()][0];
             let raw = self.read_var(var, pred);
-            let resolved = self.body.resolve(raw);
+            let resolved = self.resolve_val(raw);
             if resolved != param {
                 self.remove_unfilled_param(block, param, resolved);
                 return resolved;
@@ -442,7 +470,7 @@ impl FunctionBuilder {
             } else {
                 overflow_vals.push(raw);
             }
-            let value = self.body.resolve(raw);
+            let value = self.resolve_val(raw);
             if value == param || Some(value) == same {
                 continue;
             }
@@ -463,9 +491,20 @@ impl FunctionBuilder {
         param
     }
 
+    #[inline]
     fn push_block_call_arg(&mut self, call: BlockCall, value: Value) {
         let data = self.body.block_calls[call.index()];
-        if data.args.start as usize + data.args.len() == self.body.pool.len() && !data.args.is_empty() {
+        if data.args.is_empty() {
+            let start = self.body.pool.len();
+            assert!(start < u32::MAX as usize, "value pool overflow");
+            self.body.pool.push(value);
+            self.body.block_calls[call.index()].args = ValueList {
+                start: start as u32,
+                len: 1,
+            };
+            return;
+        }
+        if data.args.start as usize + data.args.len() == self.body.pool.len() {
             self.body.pool.push(value);
             self.body.block_calls[call.index()].args.len += 1;
             return;
@@ -480,21 +519,25 @@ impl FunctionBuilder {
     }
 
     pub fn seal_block(&mut self, block: Block) {
-        if self.sealed[block.index()] {
+        let bi = block.index();
+        if self.sealed[bi] {
             return;
         }
-        self.sealed[block.index()] = true;
-        let mut pending = std::mem::take(&mut self.incomplete[block.index()]);
+        self.sealed[bi] = true;
+        if self.incomplete[bi].is_empty() {
+            return;
+        }
+        let mut pending = std::mem::take(&mut self.incomplete[bi]);
         for &(var, param) in &pending {
             if let ValueDef::Alias(_) = self.body.values[param.index()].def {
                 continue;
             }
             if self.sealing_all
                 && self.var_def_block[var.0 as usize] == 0
-                && !self.preds[block.index()].is_empty()
+                && !self.preds[bi].is_empty()
                 && let Some(val) = self.lookup_def(Block(0), var)
             {
-                let resolved = self.body.resolve(val);
+                let resolved = self.resolve_val(val);
                 if resolved != param {
                     self.remove_unfilled_param(block, param, resolved);
                     continue;
@@ -503,12 +546,16 @@ impl FunctionBuilder {
             self.add_param_operands(var, block, param);
         }
         pending.clear();
-        self.incomplete[block.index()] = pending;
+        self.incomplete[bi] = pending;
     }
 
     pub fn seal_all_blocks(&mut self) {
+        let len = self.body.blocks.len();
+        if len <= 1 {
+            return;
+        }
         self.sealing_all = true;
-        for index in 0..self.body.blocks.len() {
+        for index in 1..len {
             self.seal_block(Block::new(index));
         }
         self.sealing_all = false;
@@ -568,23 +615,23 @@ impl FunctionBuilder {
         let inst = self.body.append_inst(block, data, result_types);
         if data.is_terminator() {
             match data {
-                InstData::Jump { dest } => self.record_pred(block, dest, 0),
+                InstData::Jump { dest } => self.record_pred(block, dest),
                 InstData::Brif { then_dest, else_dest, .. } => {
-                    self.record_pred(block, then_dest, 0);
-                    self.record_pred(block, else_dest, 0);
+                    self.record_pred(block, then_dest);
+                    self.record_pred(block, else_dest);
                 }
                 InstData::Invoke { normal, cleanup, .. } => {
-                    self.record_pred(block, normal, 0);
-                    self.record_pred(block, cleanup, 1);
+                    self.record_pred(block, normal);
+                    self.record_pred(block, cleanup);
                 }
                 InstData::Switch { table, .. } => {
                     let count = self.body.jump_tables[table.index()].cases.len();
                     for i in 0..count {
                         let call = self.body.jump_tables[table.index()].cases[i].1;
-                        self.record_pred(block, call, 0);
+                        self.record_pred(block, call);
                     }
                     let default = self.body.jump_tables[table.index()].default;
-                    self.record_pred(block, default, 0);
+                    self.record_pred(block, default);
                 }
                 _ => {}
             }
@@ -593,41 +640,47 @@ impl FunctionBuilder {
         inst
     }
 
-    fn record_pred(&mut self, from: Block, call: BlockCall, skip: u32) {
+    #[inline]
+    fn record_pred(&mut self, from: Block, call: BlockCall) {
         let target = self.body.block_calls[call.index()].block;
         assert!(!self.sealed[target.index()], "branch to a sealed block");
-        self.preds[target.index()].push((from, call, skip));
+        self.preds[target.index()].push((from, call));
     }
 
-    #[inline]
+    #[inline(always)]
     fn ins0(&mut self, data: InstData) {
         let block = self.current.expect("instruction outside a block");
         self.body.append_inst0(block, data);
     }
 
-    #[inline]
+    #[inline(always)]
     fn ins1(&mut self, data: InstData, ty: Type) -> Value {
         let block = self.current.expect("instruction outside a block");
         self.body.append_inst1(block, data, ty)
     }
 
+    #[inline]
     pub fn iconst(&mut self, ty: Type, imm: u128) -> Value {
         assert!(!ty.is_float(), "iconst of a float type");
         let masked = imm & ty.mask();
         if self.compact {
             let n = self.const_cache_len as usize;
-            for &(c_ty, c_imm, c_val) in &self.const_cache[..n] {
-                if c_ty == ty && c_imm == masked {
-                    return c_val;
+            for i in 0..n {
+                if self.const_cache_imm[i] == masked && self.const_cache_ty[i] == ty {
+                    return self.const_cache_val[i];
                 }
             }
             let value = self.ins1(InstData::Iconst { ty, imm: masked }, ty);
             if n < 8 {
-                self.const_cache[n] = (ty, masked, value);
+                self.const_cache_ty[n] = ty;
+                self.const_cache_imm[n] = masked;
+                self.const_cache_val[n] = value;
                 self.const_cache_len = (n + 1) as u8;
             } else {
                 let idx = self.const_cache_next as usize;
-                self.const_cache[idx] = (ty, masked, value);
+                self.const_cache_ty[idx] = ty;
+                self.const_cache_imm[idx] = masked;
+                self.const_cache_val[idx] = value;
                 self.const_cache_next = ((idx + 1) & 7) as u8;
             }
             return value;
@@ -635,24 +688,29 @@ impl FunctionBuilder {
         self.ins1(InstData::Iconst { ty, imm: masked }, ty)
     }
 
+    #[inline]
     pub fn fconst(&mut self, ty: Type, bits: u64) -> Value {
         assert!(ty.is_float(), "fconst of an int type");
         self.ins1(InstData::Fconst { ty, bits }, ty)
     }
 
+    #[inline]
     pub fn f64const(&mut self, value: f64) -> Value {
         self.fconst(Type::F64, value.to_bits())
     }
 
+    #[inline]
     pub fn f32const(&mut self, value: f32) -> Value {
         self.fconst(Type::F32, u64::from(value.to_bits()))
     }
 
+    #[inline]
     pub fn unary(&mut self, op: UnaryOp, arg: Value) -> Value {
         let ty = self.body.value_type(arg);
         self.ins1(InstData::Unary { op, arg }, ty)
     }
 
+    #[inline]
     pub fn binary(&mut self, op: BinaryOp, lhs: Value, rhs: Value) -> Value {
         if self.compact {
             match op {
@@ -724,14 +782,17 @@ impl FunctionBuilder {
         (results[0], results[1])
     }
 
+    #[inline]
     pub fn icmp(&mut self, cond: IntCC, lhs: Value, rhs: Value) -> Value {
         self.ins1(InstData::Icmp { cond, args: [lhs, rhs] }, Type::I8)
     }
 
+    #[inline]
     pub fn fcmp(&mut self, cond: FloatCC, lhs: Value, rhs: Value) -> Value {
         self.ins1(InstData::Fcmp { cond, args: [lhs, rhs] }, Type::I8)
     }
 
+    #[inline]
     pub fn select(&mut self, cond: Value, if_true: Value, if_false: Value) -> Value {
         let ty = self.body.value_type(if_true);
         self.ins1(
@@ -802,6 +863,7 @@ impl FunctionBuilder {
         self.ins1(InstData::Arm { op, args }, op.result_type())
     }
 
+    #[inline]
     pub fn cast(&mut self, op: CastOp, to: Type, arg: Value) -> Value {
         if self.compact && op == CastOp::Bitcast {
             if self.body.value_type(arg) == to {
@@ -817,10 +879,12 @@ impl FunctionBuilder {
         self.ins1(InstData::Cast { op, to, arg }, to)
     }
 
+    #[inline]
     pub fn load(&mut self, ty: Type, flags: MemFlags, addr: Value, offset: i32) -> Value {
         self.ins1(InstData::Load { ty, flags, offset, addr }, ty)
     }
 
+    #[inline]
     pub fn store(&mut self, flags: MemFlags, value: Value, addr: Value, offset: i32) {
         self.ins0(InstData::Store {
             flags,
@@ -829,21 +893,26 @@ impl FunctionBuilder {
         });
     }
 
+    #[inline]
     pub fn stack_addr(&mut self, slot: StackSlot, offset: i32) -> Value {
         if self.compact {
             let n = self.slot_cache_len as usize;
-            for &(s_slot, s_off, s_val) in &self.slot_cache[..n] {
-                if s_slot == slot && s_off == offset {
-                    return s_val;
+            for i in 0..n {
+                if self.slot_cache_slot[i] == slot && self.slot_cache_off[i] == offset {
+                    return self.slot_cache_val[i];
                 }
             }
             let value = self.ins1(InstData::StackAddr { slot, offset }, Type::Ptr);
             if n < 8 {
-                self.slot_cache[n] = (slot, offset, value);
+                self.slot_cache_slot[n] = slot;
+                self.slot_cache_off[n] = offset;
+                self.slot_cache_val[n] = value;
                 self.slot_cache_len = (n + 1) as u8;
             } else {
                 let idx = self.slot_cache_next as usize;
-                self.slot_cache[idx] = (slot, offset, value);
+                self.slot_cache_slot[idx] = slot;
+                self.slot_cache_off[idx] = offset;
+                self.slot_cache_val[idx] = value;
                 self.slot_cache_next = ((idx + 1) & 7) as u8;
             }
             return value;
@@ -851,14 +920,17 @@ impl FunctionBuilder {
         self.ins1(InstData::StackAddr { slot, offset }, Type::Ptr)
     }
 
+    #[inline]
     pub fn func_addr(&mut self, func: FuncId) -> Value {
         self.ins1(InstData::FuncAddr { func }, Type::Ptr)
     }
 
+    #[inline]
     pub fn data_addr(&mut self, data: DataId, offset: i32) -> Value {
         self.ins1(InstData::DataAddr { data, offset }, Type::Ptr)
     }
 
+    #[inline]
     pub fn tls_addr(&mut self, data: DataId) -> Value {
         self.ins1(InstData::TlsAddr { data }, Type::Ptr)
     }
@@ -968,14 +1040,17 @@ impl FunctionBuilder {
         out.extend_from_slice(self.body.inst_results(inst));
     }
 
+    #[inline]
     pub fn memcpy(&mut self, dst: Value, src: Value, len: Value) {
         self.ins0(InstData::Memcpy { args: [dst, src, len] });
     }
 
+    #[inline]
     pub fn memmove(&mut self, dst: Value, src: Value, len: Value) {
         self.ins0(InstData::Memmove { args: [dst, src, len] });
     }
 
+    #[inline]
     pub fn memset(&mut self, dst: Value, byte: Value, len: Value) {
         self.ins0(InstData::Memset { args: [dst, byte, len] });
     }
@@ -1030,14 +1105,16 @@ impl FunctionBuilder {
         self.ins0(InstData::Fence { order });
     }
 
+    #[inline]
     pub fn jump(&mut self, block: Block, args: &[Value]) {
         let cur = self.current.expect("instruction outside a block");
         let dest = self.body.make_block_call(block, args);
         self.body.append_inst0(cur, InstData::Jump { dest });
-        self.record_pred(cur, dest, 0);
+        self.record_pred(cur, dest);
         self.current = None;
     }
 
+    #[inline]
     pub fn brif(&mut self, cond: Value, then_block: Block, then_args: &[Value], else_block: Block, else_args: &[Value]) {
         let cur = self.current.expect("instruction outside a block");
         let then_dest = self.body.make_block_call(then_block, then_args);
@@ -1050,8 +1127,8 @@ impl FunctionBuilder {
                 else_dest,
             },
         );
-        self.record_pred(cur, then_dest, 0);
-        self.record_pred(cur, else_dest, 0);
+        self.record_pred(cur, then_dest);
+        self.record_pred(cur, else_dest);
         self.current = None;
     }
 
@@ -1067,6 +1144,7 @@ impl FunctionBuilder {
         self.ins(InstData::Switch { arg, table }, &[]);
     }
 
+    #[inline]
     pub fn ret(&mut self, values: &[Value]) {
         let cur = self.current.expect("instruction outside a block");
         let args: ValueList = self.body.make_list(values);
@@ -1074,12 +1152,14 @@ impl FunctionBuilder {
         self.current = None;
     }
 
+    #[inline]
     pub fn unreachable(&mut self) {
         let cur = self.current.expect("instruction outside a block");
         self.body.append_inst0(cur, InstData::Unreachable);
         self.current = None;
     }
 
+    #[inline]
     pub fn trap(&mut self) {
         let cur = self.current.expect("instruction outside a block");
         self.body.append_inst0(cur, InstData::Trap);

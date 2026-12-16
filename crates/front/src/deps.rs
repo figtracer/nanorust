@@ -30,29 +30,29 @@ pub struct Ext {
     pub universe: Option<Arc<nanorust_export::Universe<'static>>>,
     pub impls_by_self: FastMap<u128, Vec<(u16, u32)>>,
     pub monos_by_def: FastMap<u128, Vec<(u16, u32)>>,
-    pub lang: FastMap<String, u128>,
+    pub lang: Arc<FastMap<String, u128>>,
 
     pub def_of_hash: FastMap<u128, u32>,
     pub def_src: FastMap<u32, (u16, u32)>,
     pub ty_memo: FastMap<(u16, u32), Ty>,
     pub adt_loaded: FastMap<u32, bool>,
     pub drop_memo: Vec<u8>,
-    pub prelude: FastMap<(u32, bool), u32>,
+    pub prelude: Arc<FastMap<(u32, bool), u32>>,
     pub local_rec: Option<u16>,
-    pub local_shards: FastSet<u16>,
+    pub local_shards: Arc<FastSet<u16>>,
     pub dyn_hashes: Vec<u128>,
     pub dyn_preds: Vec<Vec<DynPred>>,
     pub dyn_index: FastMap<u128, u32>,
-    pub krates: FastSet<String>,
+    pub krates: Arc<FastSet<String>>,
     pub scope_traits: FastMap<u32, Rc<[u32]>>,
     pub blanket_cache: FastMap<u128, Rc<[(u16, u32)]>>,
     pub inherent: FastMap<u128, Rc<[(u16, u32)]>>,
     pub mono_index: FastMap<u128, FastMap<Ty, (u16, u32)>>,
-    pub mono_recs: Vec<u16>,
-    pub layout_recs: Vec<u16>,
+    pub mono_recs: Arc<Vec<u16>>,
+    pub layout_recs: Arc<Vec<u16>>,
     pub local_root_def: Option<u32>,
-    pub local_mod_children: Option<FastMap<(u32, String), u32>>,
-    pub upstream_shard_dirs: Vec<std::path::PathBuf>,
+    pub local_mod_children: Option<Arc<FastMap<(u32, String), u32>>>,
+    pub upstream_shard_dirs: Arc<Vec<std::path::PathBuf>>,
     pub upstream_next_dir: usize,
     cache_recs_len: usize,
     cache_local_impls: usize,
@@ -96,6 +96,8 @@ pub struct Ext {
     pub(crate) ext_opaque_loaded: FastSet<u32>,
     pub(crate) ext_bounds_loaded: FastSet<u32>,
     pub(crate) ext_closure_by_sym: FastMap<Box<str>, u32>,
+    lang_def_fast: [u32; 20],
+    lang_def_fast_init: bool,
 }
 
 impl Ext {
@@ -413,15 +415,15 @@ impl World {
             if Some(index) == local {
                 self.ext.local_rec = Some(id);
             } else {
-                self.ext.krates.insert(rec.krate().to_string());
+                Arc::make_mut(&mut self.ext.krates).insert(rec.krate().to_string());
             }
             if rec.rows(S::MonoDef) > 0 {
-                self.ext.mono_recs.push(id);
+                Arc::make_mut(&mut self.ext.mono_recs).push(id);
             }
             for row in 0..rec.rows(S::LangName) {
                 let name = rec.str(rec.u32(S::LangName, row)).to_string();
                 let def = rec.u32(S::LangDef, row);
-                self.ext.lang.entry(name).or_insert(rec.def_hash(def));
+                Arc::make_mut(&mut self.ext.lang).entry(name).or_insert(rec.def_hash(def));
             }
             self.ext.recs.push(*rec);
         }
@@ -497,6 +499,7 @@ impl World {
             self.ext.param_kinds_pool.clear();
             self.ext.param_kinds_ranges.clear();
             self.ext.resolve_trait_call_cache.clear();
+            self.ext.lang_def_fast_init = false;
             self.refresh_marker_hashes();
         }
         let local_impls = self.impl_self.len();
@@ -777,6 +780,13 @@ impl World {
                 }
             }
         }
+        for &(start, end) in ranges.values() {
+            let s = start as usize;
+            let e = end as usize;
+            if e - s > 1 {
+                pool[s..e].sort_unstable_by_key(|x| x.0);
+            }
+        }
         (pool, ranges)
     }
 
@@ -811,9 +821,20 @@ impl World {
     pub fn has_trait_impl(&self, trait_hash: u128, simple: u128) -> bool {
         if simple != 0 && self.ext.impls_by_self_built {
             if let Some(&(start, end)) = self.ext.impls_by_self_ranges.get(&simple) {
+                let slice = &self.ext.impls_by_self_pool[start as usize..end as usize];
                 let trait_lo = trait_hash as u64;
-                for &(th, rec_id, row) in &self.ext.impls_by_self_pool[start as usize..end as usize] {
+                let mut i = if slice.len() > 8 {
+                    slice.partition_point(|e| e.0 < trait_lo)
+                } else {
+                    0
+                };
+                while i < slice.len() {
+                    let (th, rec_id, row) = slice[i];
+                    i += 1;
                     if th != trait_lo {
+                        if th > trait_lo {
+                            break;
+                        }
                         continue;
                     }
                     let rec = self.ext.recs[rec_id as usize];
@@ -1773,7 +1794,7 @@ impl World {
             }
         }
         let def = self.def_for_hash(found_hash?)?;
-        self.trait_items.insert((trait_def, sym), def);
+        Arc::make_mut(&mut self.trait_items).insert((trait_def, sym), def);
         Some(def)
     }
 
@@ -2147,7 +2168,7 @@ impl World {
         let mut cur = NrxDec::new(payload.as_bytes());
         let val = self.decode_nrx_const_val(rec_id, &mut cur, 0);
         if let Some(v) = val {
-            self.const_values.insert(def, v.clone());
+            Arc::make_mut(&mut self.const_values).insert(def, v.clone());
             Some(v)
         } else {
             self.ext.ext_const_miss.insert(def);
@@ -2334,13 +2355,13 @@ impl World {
             return;
         }
         if let Some(cty) = concrete {
-            self.opaque_concrete.insert(def, cty);
+            Arc::make_mut(&mut self.opaque_concrete).insert(def, cty);
         }
         if !bounds.is_empty() {
-            self.opaque_bounds.insert(def, bounds);
+            Arc::make_mut(&mut self.opaque_bounds).insert(def, bounds);
         }
         if !projs.is_empty() {
-            self.opaque_proj.insert(def, projs);
+            Arc::make_mut(&mut self.opaque_proj).insert(def, projs);
         }
     }
 
@@ -2774,7 +2795,7 @@ impl World {
                         body: NONE,
                         param_nodes: Vec::new(),
                     });
-                    self.extern_closure_symbols.insert(id, sym.clone());
+                    Arc::make_mut(&mut self.extern_closure_symbols).insert(id, sym.clone());
                     self.ext.ext_closure_by_sym.insert(sym.into(), id);
                     id
                 };
@@ -3876,10 +3897,22 @@ impl World {
         if simple_key != 0 {
             self.ensure_impls_by_self_index();
             if let Some(&(start, end)) = self.ext.impls_by_self_ranges.get(&simple_key) {
+                let s = start as usize;
+                let e = end as usize;
+                let slice = &self.ext.impls_by_self_pool[s..e];
                 let trait_lo = trait_hash as u64;
-                for i in start as usize..end as usize {
-                    let (th, rec_id, row) = self.ext.impls_by_self_pool[i];
+                let mut i = if slice.len() > 8 {
+                    slice.partition_point(|x| x.0 < trait_lo)
+                } else {
+                    0
+                };
+                while i < slice.len() {
+                    let (th, rec_id, row) = slice[i];
+                    i += 1;
                     if th != trait_lo {
+                        if th > trait_lo {
+                            break;
+                        }
                         continue;
                     }
                     let rec = self.ext.recs[rec_id as usize];
@@ -3950,15 +3983,56 @@ impl World {
         res
     }
 
+    #[inline]
     pub fn lang_def(&mut self, name: &str) -> Option<u32> {
-        let hash = self.ext.lang.get(name).copied().or_else(|| match name {
-            "eq" => self.trait_hash_of("core::cmp::PartialEq"),
-            "partial_ord" => self.trait_hash_of("core::cmp::PartialOrd"),
-            "ord" => self.trait_hash_of("core::cmp::Ord"),
-            "clone" => self.trait_hash_of("core::clone::Clone"),
-            _ => None,
-        })?;
-        self.def_for_hash(hash)
+        let slot = match name {
+            "copy" => 0usize,
+            "drop" => 1,
+            "sized" => 2,
+            "deref" => 3,
+            "deref_mut" => 4,
+            "index" => 5,
+            "index_mut" => 6,
+            "fn" => 7,
+            "fn_mut" => 8,
+            "fn_once" => 9,
+            "eq" => 10,
+            "partial_ord" => 11,
+            "ord" => 12,
+            "clone" => 13,
+            "add" => 14,
+            "sub" => 15,
+            "mul" => 16,
+            "div" => 17,
+            "rem" => 18,
+            "neg" => 19,
+            _ => usize::MAX,
+        };
+        const UNSET: u32 = u32::MAX - 1;
+        if slot < 20 {
+            if !self.ext.lang_def_fast_init {
+                self.ext.lang_def_fast = [UNSET; 20];
+                self.ext.lang_def_fast_init = true;
+            }
+            let cached = self.ext.lang_def_fast[slot];
+            if cached != UNSET {
+                return (cached != NONE).then_some(cached);
+            }
+        }
+        let res = (|| {
+            let hash = self.ext.lang.get(name).copied().or_else(|| match name {
+                "eq" => self.trait_hash_of("core::cmp::PartialEq"),
+                "partial_ord" => self.trait_hash_of("core::cmp::PartialOrd"),
+                "ord" => self.trait_hash_of("core::cmp::Ord"),
+                "clone" => self.trait_hash_of("core::clone::Clone"),
+                _ => None,
+            })?;
+            self.def_for_hash(hash)
+        })();
+        if slot < 20 {
+            self.ext.lang_def_fast[slot] = res.unwrap_or(NONE);
+        }
+        res
     }
 
     pub fn try_parts(&mut self, ty: Ty) -> Option<(Ty, Ty)> {
@@ -4383,10 +4457,10 @@ impl World {
                 let id = self.ext.recs.len() as u16;
                 self.ext.recs.push(rec);
                 if rec.rows(S::MonoDef) > 0 {
-                    self.ext.mono_recs.push(id);
+                    Arc::make_mut(&mut self.ext.mono_recs).push(id);
                 }
                 if rec.rows(S::LayTy) > 0 {
-                    self.ext.layout_recs.push(id);
+                    Arc::make_mut(&mut self.ext.layout_recs).push(id);
                 }
                 added = true;
             }
@@ -4529,7 +4603,7 @@ impl World {
             return Vec::new();
         };
         let mut rows: Vec<(u16, u32)> = Vec::new();
-        for &rec_id in &self.ext.mono_recs {
+        for &rec_id in self.ext.mono_recs.iter() {
             let rec = self.ext.recs[rec_id as usize];
             let Some(local_def) = rec.find_def(hash) else {
                 continue;
@@ -4602,13 +4676,26 @@ impl World {
     }
 
     pub fn needs_drop(&mut self, ty: Ty) -> Option<bool> {
+        let kind0 = self.tys.kind(ty);
+        if kind0.is_scalar_prim()
+            || matches!(
+                kind0,
+                K::Ref | K::RefMut | K::Ptr | K::PtrMut | K::FnDef | K::FnPtr | K::Str | K::Slice | K::Never | K::Region | K::ConstInt
+            )
+        {
+            return Some(false);
+        }
         if !ty.is_scratch()
             && let Some(&cached) = self.ext.drop_memo.get(ty.0 as usize)
             && cached != 0
         {
             return Some(cached == 2);
         }
-        if !self.ext.layout_recs.is_empty() && self.layout_id(ty).is_none() && self.tys.kind(ty) == K::Adt {
+        if kind0 == K::Adt
+            && !self.ext.layout_recs.is_empty()
+            && self.layout_id(ty).is_none()
+            && self.ext.def_src.contains_key(&self.tys.a(ty))
+        {
             let _ = crate::import::lookup_layout(self, ty);
         }
         if let Some(id) = self.layout_id(ty)

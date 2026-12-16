@@ -1657,8 +1657,81 @@ pub(crate) fn try_compile_fast_leaf(state: &mut FastLeafState, code: &mut Vec<u8
 
 const ALL_HW_REGS: [u8; 11] = [R8, R9, R11, RDX, RDI, RSI, 12, 13, 14, 15, 3];
 
+#[repr(C)]
+pub(crate) struct DebugBuf {
+    ptr: *mut u8,
+    end: *mut u8,
+    base: *const u8,
+}
+
+impl DebugBuf {
+    #[inline(always)]
+    pub(crate) fn open(out: &mut Vec<u8>, hint: usize) -> Self {
+        if out.capacity() - out.len() < hint {
+            out.reserve(hint);
+        }
+        let base = out.as_ptr();
+        let ptr = unsafe { out.as_mut_ptr().add(out.len()) };
+        let end = unsafe { out.as_mut_ptr().add(out.capacity()) };
+        Self { ptr, end, base }
+    }
+
+    #[inline(always)]
+    pub(crate) fn ensure(&mut self, out: &mut Vec<u8>, need: usize) {
+        if (self.end as usize).wrapping_sub(self.ptr as usize) < need {
+            self.grow_cold(out, need);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow_cold(&mut self, out: &mut Vec<u8>, need: usize) {
+        self.sync(out);
+        out.reserve(need.max(1024));
+        self.base = out.as_ptr();
+        self.ptr = unsafe { out.as_mut_ptr().add(out.len()) };
+        self.end = unsafe { out.as_mut_ptr().add(out.capacity()) };
+    }
+
+    #[inline(always)]
+    pub(crate) fn sync(&self, out: &mut Vec<u8>) {
+        unsafe {
+            out.set_len(self.ptr.offset_from(self.base) as usize);
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn len(&self) -> usize {
+        unsafe { self.ptr.offset_from(self.base) as usize }
+    }
+
+    #[inline(always)]
+    pub(crate) fn push(&mut self, b: u8) {
+        unsafe {
+            self.ptr.write(b);
+            self.ptr = self.ptr.add(1);
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn extend_from_slice(&mut self, s: &[u8]) {
+        let n = s.len();
+        unsafe {
+            std::ptr::copy_nonoverlapping(s.as_ptr(), self.ptr, n);
+            self.ptr = self.ptr.add(n);
+        }
+    }
+
+    #[inline(always)]
+    fn as_fast_mut(&mut self) -> &mut FastBuf {
+        unsafe { &mut *(self as *mut DebugBuf as *mut FastBuf) }
+    }
+}
+
+#[repr(C)]
 struct FastBuf {
     ptr: *mut u8,
+    end: *mut u8,
     base: *const u8,
 }
 
@@ -1671,6 +1744,7 @@ impl FastBuf {
         let base = out.as_ptr();
         let mut buf = FastBuf {
             ptr: unsafe { out.as_mut_ptr().add(out.len()) },
+            end: std::ptr::null_mut(),
             base,
         };
         let r = f(&mut buf);
@@ -1950,6 +2024,13 @@ fn emit_store_imm_base(code: &mut FastBuf, base: u8, width: usize, disp: i32, im
 #[inline(always)]
 fn emit_store64_mem(code: &mut FastBuf, use_rsp: bool, rsp_bias: i32, src: u8, disp: i32) {
     push_rex(code, true, src, 0);
+    code.push(0x89);
+    push_base_disp(code, use_rsp, rsp_bias, src, disp);
+}
+
+#[inline(always)]
+fn emit_store32_mem(code: &mut FastBuf, use_rsp: bool, rsp_bias: i32, src: u8, disp: i32) {
+    push_rex(code, false, src, 0);
     code.push(0x89);
     push_base_disp(code, use_rsp, rsp_bias, src, disp);
 }
@@ -2885,60 +2966,68 @@ pub(crate) fn emit_select_cond_rax(
     })
 }
 
+fn emit_memcpy_direct_fast(code: &mut FastBuf, use_rsp: bool, rsp_bias: i32, dst: CopyAddr, src: CopyAddr, len: usize) {
+    if len == 0 {
+        return;
+    }
+    if let (CopyAddr::Stack(dd), CopyAddr::Stack(sd)) = (dst, src) {
+        match len {
+            1 => {
+                emit_load_plain_mem(code, use_rsp, rsp_bias, RAX, 0, sd);
+                emit_store_mem(code, use_rsp, rsp_bias, 0, RAX, dd);
+                return;
+            }
+            2 => {
+                emit_load_plain_mem(code, use_rsp, rsp_bias, RAX, 1, sd);
+                emit_store_mem(code, use_rsp, rsp_bias, 1, RAX, dd);
+                return;
+            }
+            4 => {
+                emit_load_plain_mem(code, use_rsp, rsp_bias, RAX, 2, sd);
+                emit_store_mem(code, use_rsp, rsp_bias, 2, RAX, dd);
+                return;
+            }
+            8 => {
+                emit_load_plain_mem(code, use_rsp, rsp_bias, RAX, 3, sd);
+                emit_store_mem(code, use_rsp, rsp_bias, 3, RAX, dd);
+                return;
+            }
+            16 => {
+                code.extend_from_slice(&[0x0f, 0x10]);
+                push_base_disp(code, use_rsp, rsp_bias, 0, sd);
+                code.extend_from_slice(&[0x0f, 0x11]);
+                push_base_disp(code, use_rsp, rsp_bias, 0, dd);
+                return;
+            }
+            _ => {}
+        }
+    }
+    emit_load_copy_addr(code, use_rsp, rsp_bias, RDI, dst);
+    emit_load_copy_addr(code, use_rsp, rsp_bias, RSI, src);
+    match len {
+        1 => code.extend_from_slice(&[0x0f, 0xb6, 0x06, 0x88, 0x07]),
+        2 => code.extend_from_slice(&[0x0f, 0xb7, 0x06, 0x66, 0x89, 0x07]),
+        4 => code.extend_from_slice(&[0x8b, 0x06, 0x89, 0x07]),
+        8 => code.extend_from_slice(&[0x48, 0x8b, 0x06, 0x48, 0x89, 0x07]),
+        16 => code.extend_from_slice(&[0x0f, 0x10, 0x06, 0x0f, 0x11, 0x07]),
+        _ => {
+            code.push(0xb9);
+            code.extend_from_slice(&(len as u32).to_le_bytes());
+            code.extend_from_slice(&[0xf3, 0xa4]);
+        }
+    }
+}
+
 pub(crate) fn emit_memcpy_direct(out: &mut Vec<u8>, use_rsp: bool, rsp_bias: i32, dst: CopyAddr, src: CopyAddr, len: usize) {
     FastBuf::with(out, 64, |code| {
-        if len == 0 {
-            return;
-        }
-        if let (CopyAddr::Stack(dd), CopyAddr::Stack(sd)) = (dst, src) {
-            match len {
-                1 => {
-                    emit_load_plain_mem(code, use_rsp, rsp_bias, RAX, 0, sd);
-                    emit_store_mem(code, use_rsp, rsp_bias, 0, RAX, dd);
-                    return;
-                }
-                2 => {
-                    emit_load_plain_mem(code, use_rsp, rsp_bias, RAX, 1, sd);
-                    emit_store_mem(code, use_rsp, rsp_bias, 1, RAX, dd);
-                    return;
-                }
-                4 => {
-                    emit_load_plain_mem(code, use_rsp, rsp_bias, RAX, 2, sd);
-                    emit_store_mem(code, use_rsp, rsp_bias, 2, RAX, dd);
-                    return;
-                }
-                8 => {
-                    emit_load_plain_mem(code, use_rsp, rsp_bias, RAX, 3, sd);
-                    emit_store_mem(code, use_rsp, rsp_bias, 3, RAX, dd);
-                    return;
-                }
-                16 => {
-                    code.extend_from_slice(&[0x0f, 0x10]);
-                    push_base_disp(code, use_rsp, rsp_bias, 0, sd);
-                    code.extend_from_slice(&[0x0f, 0x11]);
-                    push_base_disp(code, use_rsp, rsp_bias, 0, dd);
-                    return;
-                }
-                _ => {}
-            }
-        }
-        emit_load_copy_addr(code, use_rsp, rsp_bias, RDI, dst);
-        emit_load_copy_addr(code, use_rsp, rsp_bias, RSI, src);
-        match len {
-            1 => code.extend_from_slice(&[0x0f, 0xb6, 0x06, 0x88, 0x07]),
-            2 => code.extend_from_slice(&[0x0f, 0xb7, 0x06, 0x66, 0x89, 0x07]),
-            4 => code.extend_from_slice(&[0x8b, 0x06, 0x89, 0x07]),
-            8 => code.extend_from_slice(&[0x48, 0x8b, 0x06, 0x48, 0x89, 0x07]),
-            16 => code.extend_from_slice(&[0x0f, 0x10, 0x06, 0x0f, 0x11, 0x07]),
-            _ => {
-                code.push(0xb9);
-                code.extend_from_slice(&(len as u32).to_le_bytes());
-                code.extend_from_slice(&[0xf3, 0xa4]);
-            }
-        }
+        emit_memcpy_direct_fast(code, use_rsp, rsp_bias, dst, src, len);
     })
 }
 
+#[inline(never)]
+pub(crate) fn buf_memcpy_direct(buf: &mut DebugBuf, use_rsp: bool, rsp_bias: i32, dst: CopyAddr, src: CopyAddr, len: usize) {
+    emit_memcpy_direct_fast(buf.as_fast_mut(), use_rsp, rsp_bias, dst, src, len);
+}
 pub(crate) fn emit_memset_direct(
     out: &mut Vec<u8>,
     use_rsp: bool,
@@ -2991,6 +3080,66 @@ pub(crate) fn emit_memset_direct(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn emit_overflow_imm_fast(
+    code: &mut FastBuf,
+    use_rsp: bool,
+    rsp_bias: i32,
+    op: usize,
+    width: usize,
+    in_rax: bool,
+    only_flags: bool,
+    src_disp: i32,
+    dst_disp: i32,
+    flag_disp: i32,
+    imm: i64,
+) {
+    if !in_rax {
+        emit_load_plain_mem(code, use_rsp, rsp_bias, RAX, 3, src_disp);
+    }
+    let is_sub = op >= 2;
+    match width {
+        0 => {
+            code.extend_from_slice(&[if is_sub { 0x2c } else { 0x04 }, imm as u8]);
+        }
+        1 => {
+            let v = imm as i16;
+            if let Ok(b) = i8::try_from(v) {
+                code.extend_from_slice(&[0x66, 0x83, if is_sub { 0xe8 } else { 0xc0 }, b as u8]);
+            } else {
+                let bytes = v.to_le_bytes();
+                code.extend_from_slice(&[0x66, if is_sub { 0x2d } else { 0x05 }, bytes[0], bytes[1]]);
+            }
+        }
+        2 => {
+            let v = imm as i32;
+            if let Ok(b) = i8::try_from(v) {
+                code.extend_from_slice(&[0x83, if is_sub { 0xe8 } else { 0xc0 }, b as u8]);
+            } else {
+                code.push(if is_sub { 0x2d } else { 0x05 });
+                code.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        _ => {
+            let v = imm as i32;
+            if let Ok(b) = i8::try_from(v) {
+                code.extend_from_slice(&[0x48, 0x83, if is_sub { 0xe8 } else { 0xc0 }, b as u8]);
+            } else {
+                code.extend_from_slice(&[0x48, if is_sub { 0x2d } else { 0x05 }]);
+                code.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+    }
+    if !only_flags {
+        let cond = if op == 0 || op == 2 { 0x02u8 } else { 0x00u8 };
+        code.extend_from_slice(&[0x0f, 0x90 | cond, 0xc1]);
+    }
+    emit_store64_mem(code, use_rsp, rsp_bias, RAX, dst_disp);
+    if !only_flags {
+        emit_store64_mem(code, use_rsp, rsp_bias, RCX, flag_disp);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_overflow_imm(
     out: &mut Vec<u8>,
     use_rsp: bool,
@@ -3005,49 +3154,1158 @@ pub(crate) fn emit_overflow_imm(
     imm: i64,
 ) {
     FastBuf::with(out, 48, |code| {
+        emit_overflow_imm_fast(
+            code, use_rsp, rsp_bias, op, width, in_rax, only_flags, src_disp, dst_disp, flag_disp, imm,
+        );
+    })
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn buf_overflow_imm(
+    buf: &mut DebugBuf,
+    use_rsp: bool,
+    rsp_bias: i32,
+    op: usize,
+    width: usize,
+    in_rax: bool,
+    only_flags: bool,
+    src_disp: i32,
+    dst_disp: i32,
+    flag_disp: i32,
+    imm: i64,
+) {
+    emit_overflow_imm_fast(
+        buf.as_fast_mut(),
+        use_rsp,
+        rsp_bias,
+        op,
+        width,
+        in_rax,
+        only_flags,
+        src_disp,
+        dst_disp,
+        flag_disp,
+        imm,
+    );
+}
+
+#[inline(always)]
+pub(crate) fn emit_debug_spill_rax(out: &mut Vec<u8>, use_rsp: bool, rsp_bias: i32, disp: i32) {
+    FastBuf::with(out, 16, |code| {
+        emit_store64_mem(code, use_rsp, rsp_bias, RAX, disp);
+    })
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_debug_copy(out: &mut Vec<u8>, use_rsp: bool, rsp_bias: i32, from_disp: i32, to_disp: i32, in_rax: bool, keep: bool) {
+    FastBuf::with(out, 24, |code| {
         if !in_rax {
-            emit_load_plain_mem(code, use_rsp, rsp_bias, RAX, 3, src_disp);
+            emit_load_plain_mem(code, use_rsp, rsp_bias, RAX, 3, from_disp);
         }
-        let is_sub = op >= 2;
-        match width {
-            0 => {
-                code.extend_from_slice(&[if is_sub { 0x2c } else { 0x04 }, imm as u8]);
-            }
-            1 => {
-                let v = imm as i16;
-                if let Ok(b) = i8::try_from(v) {
-                    code.extend_from_slice(&[0x66, 0x83, if is_sub { 0xe8 } else { 0xc0 }, b as u8]);
-                } else {
-                    let bytes = v.to_le_bytes();
-                    code.extend_from_slice(&[0x66, if is_sub { 0x2d } else { 0x05 }, bytes[0], bytes[1]]);
-                }
-            }
-            2 => {
-                let v = imm as i32;
-                if let Ok(b) = i8::try_from(v) {
-                    code.extend_from_slice(&[0x83, if is_sub { 0xe8 } else { 0xc0 }, b as u8]);
-                } else {
-                    code.push(if is_sub { 0x2d } else { 0x05 });
-                    code.extend_from_slice(&v.to_le_bytes());
-                }
-            }
-            _ => {
-                let v = imm as i32;
-                if let Ok(b) = i8::try_from(v) {
-                    code.extend_from_slice(&[0x48, 0x83, if is_sub { 0xe8 } else { 0xc0 }, b as u8]);
-                } else {
-                    code.extend_from_slice(&[0x48, if is_sub { 0x2d } else { 0x05 }]);
-                    code.extend_from_slice(&v.to_le_bytes());
-                }
-            }
-        }
-        if !only_flags {
-            let cond = if op == 0 || op == 2 { 0x02u8 } else { 0x00u8 };
-            code.extend_from_slice(&[0x0f, 0x90 | cond, 0xc1]);
-        }
-        emit_store64_mem(code, use_rsp, rsp_bias, RAX, dst_disp);
-        if !only_flags {
-            emit_store64_mem(code, use_rsp, rsp_bias, RCX, flag_disp);
+        if !keep {
+            emit_store64_mem(code, use_rsp, rsp_bias, RAX, to_disp);
         }
     })
+}
+
+#[inline]
+pub(crate) fn emit_debug_arg_imm(out: &mut Vec<u8>, reg: usize, imm: i64) {
+    let dst = if reg < ARG_REGS.len() { ARG_REGS[reg] } else { RAX };
+    let kind = if imm == 0 {
+        0
+    } else if (0..=i64::from(u32::MAX)).contains(&imm) {
+        1
+    } else if i32::try_from(imm).is_ok() {
+        2
+    } else {
+        3
+    };
+    FastBuf::with(out, 16, |code| {
+        emit_mov_imm_kind(code, dst, kind, imm);
+    })
+}
+
+#[inline]
+pub(crate) fn emit_debug_arg_stack_addr(out: &mut Vec<u8>, use_rsp: bool, rsp_bias: i32, reg: usize, disp: i32) {
+    let dst = if reg < ARG_REGS.len() { ARG_REGS[reg] } else { RAX };
+    FastBuf::with(out, 16, |code| {
+        push_rex(code, true, dst, 0);
+        code.push(0x8d);
+        push_base_disp(code, use_rsp, rsp_bias, dst, disp);
+    })
+}
+
+#[inline]
+pub(crate) fn emit_debug_arg_load(out: &mut Vec<u8>, use_rsp: bool, rsp_bias: i32, reg: usize, kind: usize, disp: i32) {
+    let dst = if reg < ARG_REGS.len() { ARG_REGS[reg] } else { RAX };
+    FastBuf::with(out, 16, |code| {
+        if kind <= 3 {
+            emit_load_plain_mem(code, use_rsp, rsp_bias, dst, kind, disp);
+        } else {
+            emit_load_signed_mem(code, use_rsp, rsp_bias, dst, kind - 4, disp);
+        }
+    })
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn buf_unary_int(
+    buf: &mut DebugBuf,
+    use_rsp: bool,
+    rsp_bias: i32,
+    is_not: bool,
+    src_disp: i32,
+    dst_disp: i32,
+    in_rax: bool,
+    keep: bool,
+) {
+    let code = buf.as_fast_mut();
+    if !in_rax {
+        emit_load_plain_mem(code, use_rsp, rsp_bias, RAX, 3, src_disp);
+    }
+    code.extend_from_slice(&[0x48, 0xf7, if is_not { 0xd0 } else { 0xd8 }]);
+    if !keep {
+        emit_store64_mem(code, use_rsp, rsp_bias, RAX, dst_disp);
+    }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn buf_ret_pair(buf: &mut DebugBuf, use_rsp: bool, rsp_bias: i32, frameless: bool, k0: usize, d0: i32, k1: usize, d1: i32) {
+    let code = buf.as_fast_mut();
+    if k1 <= 3 {
+        emit_load_plain_mem(code, use_rsp, rsp_bias, RDX, k1, d1);
+    } else {
+        emit_load_signed_mem(code, use_rsp, rsp_bias, RDX, k1 - 4, d1);
+    }
+    if k0 <= 3 {
+        emit_load_plain_mem(code, use_rsp, rsp_bias, RAX, k0, d0);
+    } else {
+        emit_load_signed_mem(code, use_rsp, rsp_bias, RAX, k0 - 4, d0);
+    }
+    if frameless {
+        code.push(0xc3);
+    } else {
+        code.extend_from_slice(&[0xc9, 0xc3]);
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_debug_call_direct_pair(
+    out: &mut Vec<u8>,
+    relocs: &mut Vec<nanorust_x86_64::CodeReloc>,
+    use_rsp: bool,
+    rsp_bias: i32,
+    target: nanorust_x86_64::RelocTarget,
+    store0: Option<i32>,
+    store1: Option<i32>,
+) -> u32 {
+    let start = out.len() as u32;
+    FastBuf::with(out, 32, |code| {
+        let offset = (code.len() + 1) as u32;
+        code.extend_from_slice(&[0xe8, 0, 0, 0, 0]);
+        relocs.push(nanorust_x86_64::CodeReloc {
+            offset,
+            kind: nanorust_x86_64::RelocKind::Plt32,
+            target,
+            addend: -4,
+        });
+        if let Some(d0) = store0 {
+            emit_store64_mem(code, use_rsp, rsp_bias, RAX, d0);
+        }
+        if let Some(d1) = store1 {
+            emit_store64_mem(code, use_rsp, rsp_bias, RDX, d1);
+        }
+    });
+    start
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_debug_call_indirect_pair(
+    out: &mut Vec<u8>,
+    use_rsp: bool,
+    rsp_bias: i32,
+    fn_disp: i32,
+    fn_in_rax: bool,
+    store0: Option<i32>,
+    store1: Option<i32>,
+) -> (u32, u32) {
+    let mut call_start = 0u32;
+    let mut call_end = 0u32;
+    FastBuf::with(out, 40, |code| {
+        if fn_in_rax {
+            emit_mov64_rr(code, R11, RAX);
+        } else {
+            emit_load_plain_mem(code, use_rsp, rsp_bias, R11, 3, fn_disp);
+        }
+        call_start = code.len() as u32;
+        code.extend_from_slice(&[0x41, 0xff, 0xd3]);
+        call_end = code.len() as u32;
+        if let Some(d0) = store0 {
+            emit_store64_mem(code, use_rsp, rsp_bias, RAX, d0);
+        }
+        if let Some(d1) = store1 {
+            emit_store64_mem(code, use_rsp, rsp_bias, RDX, d1);
+        }
+    });
+    (call_start, call_end)
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn buf_overflow_mem(
+    buf: &mut DebugBuf,
+    use_rsp: bool,
+    rsp_bias: i32,
+    op: usize,
+    width: usize,
+    in_rax: bool,
+    only_flags: bool,
+    store_val: bool,
+    a_disp: i32,
+    b_disp: i32,
+    dst_disp: i32,
+    flag_disp: i32,
+) {
+    let code = buf.as_fast_mut();
+    if !in_rax {
+        emit_load_plain_mem(code, use_rsp, rsp_bias, RAX, 3, a_disp);
+    }
+    match op {
+        0 | 1 => {
+            match width {
+                0 => code.push(0x02),
+                1 => code.extend_from_slice(&[0x66, 0x03]),
+                2 => code.push(0x03),
+                _ => code.extend_from_slice(&[0x48, 0x03]),
+            }
+            push_base_disp(code, use_rsp, rsp_bias, RAX, b_disp);
+        }
+        2 | 3 => {
+            match width {
+                0 => code.push(0x2a),
+                1 => code.extend_from_slice(&[0x66, 0x2b]),
+                2 => code.push(0x2b),
+                _ => code.extend_from_slice(&[0x48, 0x2b]),
+            }
+            push_base_disp(code, use_rsp, rsp_bias, RAX, b_disp);
+        }
+        _ => {
+            emit_load_plain_mem(code, use_rsp, rsp_bias, RCX, 3, b_disp);
+            let modrm = if op == 4 { 0xe1 } else { 0xe9 };
+            match width {
+                0 => code.extend_from_slice(&[0xf6, modrm]),
+                1 => code.extend_from_slice(&[0x66, 0xf7, modrm]),
+                2 => code.extend_from_slice(&[0xf7, modrm]),
+                _ => code.extend_from_slice(&[0x48, 0xf7, modrm]),
+            }
+        }
+    }
+    if !only_flags {
+        let cond = if op == 0 || op == 2 { 0x02u8 } else { 0x00u8 };
+        code.extend_from_slice(&[0x0f, 0x90 | cond, 0xc1]);
+    }
+    if store_val {
+        emit_store64_mem(code, use_rsp, rsp_bias, RAX, dst_disp);
+    }
+    if !only_flags {
+        emit_store64_mem(code, use_rsp, rsp_bias, RCX, flag_disp);
+    }
+}
+
+#[inline]
+pub(crate) fn emit_debug_copy128(out: &mut Vec<u8>, use_rsp: bool, rsp_bias: i32, src_disp: i32, dst_disp: i32) {
+    FastBuf::with(out, 24, |code| {
+        code.extend_from_slice(&[0x0f, 0x10]);
+        push_base_disp(code, use_rsp, rsp_bias, 0, src_disp);
+        code.extend_from_slice(&[0x0f, 0x11]);
+        push_base_disp(code, use_rsp, rsp_bias, 0, dst_disp);
+    })
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_debug_select(
+    out: &mut Vec<u8>,
+    use_rsp: bool,
+    rsp_bias: i32,
+    cond_width: usize,
+    cond_disp: i32,
+    true_disp: i32,
+    false_disp: i32,
+    dst_disp: i32,
+    cond_in_rax: bool,
+    keep: bool,
+) {
+    FastBuf::with(out, 48, |code| {
+        if cond_in_rax {
+            match cond_width {
+                0 => code.extend_from_slice(&[0x84, 0xc0]),
+                1 => code.extend_from_slice(&[0x66, 0x85, 0xc0]),
+                2 => code.extend_from_slice(&[0x85, 0xc0]),
+                _ => code.extend_from_slice(&[0x48, 0x85, 0xc0]),
+            }
+        } else {
+            emit_load_plain_mem(code, use_rsp, rsp_bias, RCX, 3, cond_disp);
+            match cond_width {
+                0 => code.extend_from_slice(&[0x84, 0xc9]),
+                1 => code.extend_from_slice(&[0x66, 0x85, 0xc9]),
+                2 => code.extend_from_slice(&[0x85, 0xc9]),
+                _ => code.extend_from_slice(&[0x48, 0x85, 0xc9]),
+            }
+        }
+        emit_load_plain_mem(code, use_rsp, rsp_bias, RAX, 3, true_disp);
+        code.extend_from_slice(&[0x48, 0x0f, 0x44]);
+        push_base_disp(code, use_rsp, rsp_bias, RAX, false_disp);
+        if !keep {
+            emit_store64_mem(code, use_rsp, rsp_bias, RAX, dst_disp);
+        }
+    })
+}
+
+#[inline]
+pub(crate) fn emit_debug_stack_addr_store(out: &mut Vec<u8>, use_rsp: bool, rsp_bias: i32, stack_disp: i32, dst_disp: i32) {
+    FastBuf::with(out, 24, |code| {
+        code.extend_from_slice(&[0x48, 0x8d]);
+        push_base_disp(code, use_rsp, rsp_bias, RAX, stack_disp);
+        emit_store64_mem(code, use_rsp, rsp_bias, RAX, dst_disp);
+    })
+}
+
+#[inline]
+pub(crate) fn emit_debug_const_store64(out: &mut Vec<u8>, use_rsp: bool, rsp_bias: i32, imm: i64, dst_disp: i32) {
+    FastBuf::with(out, 24, |code| {
+        if let Ok(v32) = i32::try_from(imm) {
+            emit_store_imm_mem(code, use_rsp, rsp_bias, 3, dst_disp, i64::from(v32));
+        } else {
+            emit_mov_imm_kind(code, RAX, 3, imm);
+            emit_store64_mem(code, use_rsp, rsp_bias, RAX, dst_disp);
+        }
+    })
+}
+
+#[inline]
+pub(crate) fn emit_debug_load_rax(out: &mut Vec<u8>, use_rsp: bool, rsp_bias: i32, width: usize, disp: i32) {
+    FastBuf::with(out, 16, |code| {
+        emit_load_plain_mem(code, use_rsp, rsp_bias, RAX, width, disp);
+    })
+}
+
+#[inline]
+pub(crate) fn emit_debug_switch_cmp(out: &mut Vec<u8>, key: i64) -> u32 {
+    let mut rel_at = 0u32;
+    FastBuf::with(out, 24, |code| {
+        if let Ok(v8) = i8::try_from(key) {
+            code.extend_from_slice(&[0x48, 0x83, 0xf8, v8 as u8]);
+        } else if let Ok(v32) = i32::try_from(key) {
+            code.extend_from_slice(&[0x48, 0x3d]);
+            code.extend_from_slice(&v32.to_le_bytes());
+        } else {
+            code.extend_from_slice(&[0x48, 0xb9]);
+            code.extend_from_slice(&key.to_le_bytes());
+            code.extend_from_slice(&[0x48, 0x39, 0xc8]);
+        }
+        code.extend_from_slice(&[0x0f, 0x84, 0, 0, 0, 0]);
+        rel_at = code.len() as u32 - 4;
+    });
+    rel_at
+}
+
+#[inline(always)]
+pub(crate) fn buf_spill_rax(buf: &mut DebugBuf, use_rsp: bool, rsp_bias: i32, disp: i32) {
+    emit_store64_mem(buf.as_fast_mut(), use_rsp, rsp_bias, RAX, disp);
+}
+
+#[inline(always)]
+pub(crate) fn buf_load_slot(buf: &mut DebugBuf, use_rsp: bool, rsp_bias: i32, width: usize, src_disp: i32, dst_disp: i32, keep: bool) {
+    let code = buf.as_fast_mut();
+    emit_load_plain_mem(code, use_rsp, rsp_bias, RAX, width, src_disp);
+    if !keep {
+        if width <= 2 {
+            emit_store32_mem(code, use_rsp, rsp_bias, RAX, dst_disp);
+        } else {
+            emit_store64_mem(code, use_rsp, rsp_bias, RAX, dst_disp);
+        }
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn buf_load_base(
+    buf: &mut DebugBuf,
+    use_rsp: bool,
+    rsp_bias: i32,
+    width: usize,
+    base_slot: i32,
+    offset: i32,
+    dst_disp: i32,
+    in_rax: bool,
+    keep: bool,
+) {
+    let code = buf.as_fast_mut();
+    if !in_rax {
+        emit_load_plain_mem(code, use_rsp, rsp_bias, RAX, 3, base_slot);
+    }
+    emit_load_plain_base(code, RAX, RAX, width, offset);
+    if !keep {
+        if width <= 2 {
+            emit_store32_mem(code, use_rsp, rsp_bias, RAX, dst_disp);
+        } else {
+            emit_store64_mem(code, use_rsp, rsp_bias, RAX, dst_disp);
+        }
+    }
+}
+
+#[inline(never)]
+pub(crate) fn buf_copy128(buf: &mut DebugBuf, use_rsp: bool, rsp_bias: i32, src_disp: i32, dst_disp: i32) {
+    let code = buf.as_fast_mut();
+    code.extend_from_slice(&[0x0f, 0x10]);
+    push_base_disp(code, use_rsp, rsp_bias, 0, src_disp);
+    code.extend_from_slice(&[0x0f, 0x11]);
+    push_base_disp(code, use_rsp, rsp_bias, 0, dst_disp);
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn buf_load128_base(buf: &mut DebugBuf, use_rsp: bool, rsp_bias: i32, base_slot: i32, offset: i32, dst_disp: i32, in_rax: bool) {
+    let code = buf.as_fast_mut();
+    let base_reg = if in_rax {
+        RAX
+    } else {
+        emit_load_plain_mem(code, use_rsp, rsp_bias, RCX, 3, base_slot);
+        RCX
+    };
+    code.extend_from_slice(&[0x0f, 0x10]);
+    push_reg_disp(code, base_reg, 0, offset);
+    code.extend_from_slice(&[0x0f, 0x11]);
+    push_base_disp(code, use_rsp, rsp_bias, 0, dst_disp);
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn buf_store128_base(
+    buf: &mut DebugBuf,
+    use_rsp: bool,
+    rsp_bias: i32,
+    base_slot: i32,
+    offset: i32,
+    val_slot: i32,
+    in_rax: bool,
+) {
+    let code = buf.as_fast_mut();
+    let base_reg = if in_rax {
+        RAX
+    } else {
+        emit_load_plain_mem(code, use_rsp, rsp_bias, RCX, 3, base_slot);
+        RCX
+    };
+    code.extend_from_slice(&[0x0f, 0x10]);
+    push_base_disp(code, use_rsp, rsp_bias, 0, val_slot);
+    code.extend_from_slice(&[0x0f, 0x11]);
+    push_reg_disp(code, base_reg, 0, offset);
+}
+
+#[inline(always)]
+pub(crate) fn buf_zero_store(buf: &mut DebugBuf, use_rsp: bool, rsp_bias: i32, width: usize, disp: i32, rcx_is_zero: bool) {
+    emit_zero_store_buf(buf.as_fast_mut(), use_rsp, rsp_bias, width, disp, rcx_is_zero);
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn buf_zero_store_base(
+    buf: &mut DebugBuf,
+    use_rsp: bool,
+    rsp_bias: i32,
+    width: usize,
+    base_slot: i32,
+    offset: i32,
+    in_rax: bool,
+    rcx_is_zero: bool,
+) {
+    let code = buf.as_fast_mut();
+    if !in_rax {
+        emit_load_plain_mem(code, use_rsp, rsp_bias, RAX, 3, base_slot);
+    }
+    if !rcx_is_zero {
+        code.extend_from_slice(&[0x31, 0xc9]);
+    }
+    emit_store_base(code, RAX, width, RCX, offset);
+}
+
+#[inline(always)]
+pub(crate) fn buf_store_slot_imm(buf: &mut DebugBuf, use_rsp: bool, rsp_bias: i32, width: usize, disp: i32, imm: i64) {
+    emit_store_imm_mem(buf.as_fast_mut(), use_rsp, rsp_bias, width, disp, imm);
+}
+
+#[inline(always)]
+pub(crate) fn buf_store_slot(buf: &mut DebugBuf, use_rsp: bool, rsp_bias: i32, width: usize, disp: i32, val_slot: i32, in_rax: bool) {
+    let code = buf.as_fast_mut();
+    if !in_rax {
+        emit_load_plain_mem(code, use_rsp, rsp_bias, RAX, if width <= 2 { 2 } else { 3 }, val_slot);
+    }
+    emit_store_mem(code, use_rsp, rsp_bias, width, RAX, disp);
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn buf_store_base_imm(
+    buf: &mut DebugBuf,
+    use_rsp: bool,
+    rsp_bias: i32,
+    width: usize,
+    base_slot: i32,
+    offset: i32,
+    imm: i64,
+    in_rax: bool,
+) {
+    let code = buf.as_fast_mut();
+    if !in_rax {
+        emit_load_plain_mem(code, use_rsp, rsp_bias, RAX, 3, base_slot);
+    }
+    emit_store_imm_base(code, RAX, width, offset, imm);
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn buf_store_base_rax(buf: &mut DebugBuf, use_rsp: bool, rsp_bias: i32, width: usize, val_slot: i32, offset: i32) {
+    let code = buf.as_fast_mut();
+    emit_load_plain_mem(code, use_rsp, rsp_bias, RCX, if width <= 2 { 2 } else { 3 }, val_slot);
+    emit_store_base(code, RAX, width, RCX, offset);
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn buf_store_base(
+    buf: &mut DebugBuf,
+    use_rsp: bool,
+    rsp_bias: i32,
+    width: usize,
+    base_slot: i32,
+    offset: i32,
+    val_slot: i32,
+    in_rax: bool,
+) {
+    let code = buf.as_fast_mut();
+    if !in_rax {
+        emit_load_plain_mem(code, use_rsp, rsp_bias, RAX, if width <= 2 { 2 } else { 3 }, val_slot);
+    }
+    emit_load_plain_mem(code, use_rsp, rsp_bias, RCX, 3, base_slot);
+    emit_store_base(code, RCX, width, RAX, offset);
+}
+
+#[inline(always)]
+pub(crate) fn buf_copy(buf: &mut DebugBuf, use_rsp: bool, rsp_bias: i32, from_disp: i32, to_disp: i32, in_rax: bool, keep: bool) {
+    let code = buf.as_fast_mut();
+    if !in_rax {
+        emit_load_plain_mem(code, use_rsp, rsp_bias, RAX, 3, from_disp);
+    }
+    if !keep {
+        emit_store64_mem(code, use_rsp, rsp_bias, RAX, to_disp);
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn buf_bin_imm(
+    buf: &mut DebugBuf,
+    use_rsp: bool,
+    rsp_bias: i32,
+    op_idx: usize,
+    is64: bool,
+    src_disp: i32,
+    dst_disp: i32,
+    imm: i64,
+    in_rax: bool,
+    keep: bool,
+) {
+    let code = buf.as_fast_mut();
+    if !in_rax {
+        emit_load_plain_mem(code, use_rsp, rsp_bias, RAX, if is64 { 3 } else { 2 }, src_disp);
+    }
+    if let Ok(imm8) = i8::try_from(imm) {
+        if (op_idx == 0 && imm8 == 1) || (op_idx == 1 && imm8 == -1) {
+            if is64 {
+                code.extend_from_slice(&[0x48, 0xff, 0xc0]);
+            } else {
+                code.extend_from_slice(&[0xff, 0xc0]);
+            }
+        } else if (op_idx == 1 && imm8 == 1) || (op_idx == 0 && imm8 == -1) {
+            if is64 {
+                code.extend_from_slice(&[0x48, 0xff, 0xc8]);
+            } else {
+                code.extend_from_slice(&[0xff, 0xc8]);
+            }
+        } else if op_idx == 5 {
+            if is64 {
+                code.extend_from_slice(&[0x48, 0x6b, 0xc0, imm8 as u8]);
+            } else {
+                code.extend_from_slice(&[0x6b, 0xc0, imm8 as u8]);
+            }
+        } else {
+            let ext: u8 = match op_idx {
+                0 => 0,
+                1 => 5,
+                2 => 4,
+                3 => 1,
+                _ => 6,
+            };
+            let modrm = 0xc0 | (ext << 3);
+            if is64 {
+                code.extend_from_slice(&[0x48, 0x83, modrm, imm8 as u8]);
+            } else {
+                code.extend_from_slice(&[0x83, modrm, imm8 as u8]);
+            }
+        }
+    } else if op_idx == 5 {
+        if is64 {
+            code.push(0x48);
+        }
+        code.extend_from_slice(&[0x69, 0xc0]);
+        code.extend_from_slice(&(imm as i32).to_le_bytes());
+    } else {
+        if is64 {
+            code.push(0x48);
+        }
+        code.push(ALU_RAX_IMM32_OPS[op_idx]);
+        code.extend_from_slice(&(imm as i32).to_le_bytes());
+    }
+    if !keep {
+        if is64 {
+            emit_store64_mem(code, use_rsp, rsp_bias, RAX, dst_disp);
+        } else {
+            emit_store32_mem(code, use_rsp, rsp_bias, RAX, dst_disp);
+        }
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn buf_bin_mem(
+    buf: &mut DebugBuf,
+    use_rsp: bool,
+    rsp_bias: i32,
+    op_idx: usize,
+    is64: bool,
+    a_disp: i32,
+    b_disp: i32,
+    dst_disp: i32,
+    in_rax: bool,
+    keep: bool,
+) {
+    let code = buf.as_fast_mut();
+    if !in_rax {
+        emit_load_plain_mem(code, use_rsp, rsp_bias, RAX, if is64 { 3 } else { 2 }, a_disp);
+    }
+    if op_idx == 5 {
+        if is64 {
+            code.push(0x48);
+        }
+        code.extend_from_slice(&[0x0f, 0xaf]);
+        push_base_disp(code, use_rsp, rsp_bias, RAX, b_disp);
+    } else {
+        if is64 {
+            code.push(0x48);
+        }
+        code.push(ALU_RM_OPS[op_idx]);
+        push_base_disp(code, use_rsp, rsp_bias, RAX, b_disp);
+    }
+    if !keep {
+        if is64 {
+            emit_store64_mem(code, use_rsp, rsp_bias, RAX, dst_disp);
+        } else {
+            emit_store32_mem(code, use_rsp, rsp_bias, RAX, dst_disp);
+        }
+    }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn buf_shift_imm(
+    buf: &mut DebugBuf,
+    use_rsp: bool,
+    rsp_bias: i32,
+    op_idx: usize,
+    width: usize,
+    src_disp: i32,
+    dst_disp: i32,
+    amt: u8,
+    in_rax: bool,
+    keep: bool,
+) {
+    let code = buf.as_fast_mut();
+    if !(op_idx == 0 || op_idx >= 3 || width >= 2) || !in_rax {
+        if op_idx == 2 && width < 2 {
+            emit_load_signed_mem(code, use_rsp, rsp_bias, RAX, width, src_disp);
+        } else {
+            emit_load_plain_mem(code, use_rsp, rsp_bias, RAX, width, src_disp);
+        }
+    }
+    let ext = if op_idx < 3 { SHIFT_EXTS[op_idx] } else { (op_idx - 3) as u8 };
+    let modrm = 0xc0 | (ext << 3);
+    if op_idx >= 3 && width == 0 {
+        if amt == 1 {
+            code.extend_from_slice(&[0xd0, modrm]);
+        } else {
+            code.extend_from_slice(&[0xc0, modrm, amt]);
+        }
+    } else {
+        if op_idx >= 3 && width == 1 {
+            code.push(0x66);
+        } else if width == 3 {
+            code.push(0x48);
+        }
+        if amt == 1 {
+            code.extend_from_slice(&[0xd1, modrm]);
+        } else {
+            code.extend_from_slice(&[0xc1, modrm, amt]);
+        }
+    }
+    if !keep {
+        if width <= 2 {
+            emit_store32_mem(code, use_rsp, rsp_bias, RAX, dst_disp);
+        } else {
+            emit_store64_mem(code, use_rsp, rsp_bias, RAX, dst_disp);
+        }
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn buf_icmp_mem(
+    buf: &mut DebugBuf,
+    use_rsp: bool,
+    rsp_bias: i32,
+    cond_idx: usize,
+    width: usize,
+    a_disp: i32,
+    b_disp: i32,
+    dst_disp: i32,
+    in_rax: bool,
+    keep: bool,
+    flags_only: bool,
+) {
+    let code = buf.as_fast_mut();
+    if !in_rax {
+        emit_load_plain_mem(code, use_rsp, rsp_bias, RAX, if width <= 2 { 2 } else { 3 }, a_disp);
+    }
+    match width {
+        0 => code.push(0x3a),
+        1 => code.extend_from_slice(&[0x66, 0x3b]),
+        2 => code.push(0x3b),
+        _ => code.extend_from_slice(&[0x48, 0x3b]),
+    }
+    push_base_disp(code, use_rsp, rsp_bias, RAX, b_disp);
+    if !flags_only {
+        code.extend_from_slice(&[0x0f, 0x90 | COND_CODES[cond_idx], 0xc0]);
+        if !keep {
+            emit_store64_mem(code, use_rsp, rsp_bias, RAX, dst_disp);
+        }
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn buf_icmp_imm(
+    buf: &mut DebugBuf,
+    use_rsp: bool,
+    rsp_bias: i32,
+    cond_idx: usize,
+    width: usize,
+    a_disp: i32,
+    dst_disp: i32,
+    imm: i64,
+    in_rax: bool,
+    keep: bool,
+    flags_only: bool,
+) {
+    let code = buf.as_fast_mut();
+    let signed = (2..6).contains(&cond_idx);
+    if let Ok(imm8) = i8::try_from(imm) {
+        if in_rax && width < 2 {
+            if width == 0 {
+                if imm8 == 0 {
+                    code.extend_from_slice(&[0x84, 0xc0]);
+                } else {
+                    code.extend_from_slice(&[0x3c, imm8 as u8]);
+                }
+            } else if imm8 == 0 {
+                code.extend_from_slice(&[0x66, 0x85, 0xc0]);
+            } else {
+                code.extend_from_slice(&[0x66, 0x83, 0xf8, imm8 as u8]);
+            }
+        } else {
+            if !in_rax {
+                if width < 2 && signed {
+                    emit_load_signed_mem(code, use_rsp, rsp_bias, RAX, width, a_disp);
+                } else {
+                    emit_load_plain_mem(code, use_rsp, rsp_bias, RAX, width, a_disp);
+                }
+            }
+            if imm8 == 0 {
+                if width == 3 {
+                    code.extend_from_slice(&[0x48, 0x85, 0xc0]);
+                } else {
+                    code.extend_from_slice(&[0x85, 0xc0]);
+                }
+            } else if width == 3 {
+                code.extend_from_slice(&[0x48, 0x83, 0xf8, imm8 as u8]);
+            } else {
+                code.extend_from_slice(&[0x83, 0xf8, imm8 as u8]);
+            }
+        }
+    } else if in_rax && width < 2 {
+        if width == 0 {
+            code.extend_from_slice(&[0x3c, imm as u8]);
+        } else {
+            let bytes = (imm as u16).to_le_bytes();
+            code.extend_from_slice(&[0x66, 0x3d, bytes[0], bytes[1]]);
+        }
+    } else {
+        if !in_rax {
+            if width < 2 && signed {
+                emit_load_signed_mem(code, use_rsp, rsp_bias, RAX, width, a_disp);
+            } else {
+                emit_load_plain_mem(code, use_rsp, rsp_bias, RAX, width, a_disp);
+            }
+        }
+        if width == 3 {
+            code.extend_from_slice(&[0x48, 0x3d]);
+        } else {
+            code.push(0x3d);
+        }
+        code.extend_from_slice(&(imm as i32).to_le_bytes());
+    }
+    if !flags_only {
+        code.extend_from_slice(&[0x0f, 0x90 | COND_CODES[cond_idx], 0xc0]);
+        if !keep {
+            emit_store64_mem(code, use_rsp, rsp_bias, RAX, dst_disp);
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn buf_test_cond(buf: &mut DebugBuf, use_rsp: bool, rsp_bias: i32, width: usize, cond_disp: i32, in_rax: bool) {
+    let code = buf.as_fast_mut();
+    if in_rax {
+        match width {
+            0 => code.extend_from_slice(&[0x84, 0xc0]),
+            1 => code.extend_from_slice(&[0x66, 0x85, 0xc0]),
+            2 => code.extend_from_slice(&[0x85, 0xc0]),
+            _ => code.extend_from_slice(&[0x48, 0x85, 0xc0]),
+        }
+    } else {
+        match width {
+            0 => {
+                code.push(0x80);
+                push_base_disp(code, use_rsp, rsp_bias, 7, cond_disp);
+                code.push(0);
+            }
+            1 => {
+                code.extend_from_slice(&[0x66, 0x83]);
+                push_base_disp(code, use_rsp, rsp_bias, 7, cond_disp);
+                code.push(0);
+            }
+            2 => {
+                code.push(0x83);
+                push_base_disp(code, use_rsp, rsp_bias, 7, cond_disp);
+                code.push(0);
+            }
+            _ => {
+                code.extend_from_slice(&[0x48, 0x83]);
+                push_base_disp(code, use_rsp, rsp_bias, 7, cond_disp);
+                code.push(0);
+            }
+        }
+    }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn buf_cast_int(
+    buf: &mut DebugBuf,
+    use_rsp: bool,
+    rsp_bias: i32,
+    is_sext: bool,
+    width: usize,
+    src_disp: i32,
+    dst_disp: i32,
+    in_rax: bool,
+    keep: bool,
+) {
+    let code = buf.as_fast_mut();
+    if in_rax && width < 3 {
+        if is_sext {
+            match width {
+                0 => code.extend_from_slice(&[0x48, 0x0f, 0xbe, 0xc0]),
+                1 => code.extend_from_slice(&[0x48, 0x0f, 0xbf, 0xc0]),
+                _ => code.extend_from_slice(&[0x48, 0x63, 0xc0]),
+            }
+        } else {
+            match width {
+                0 => code.extend_from_slice(&[0x0f, 0xb6, 0xc0]),
+                1 => code.extend_from_slice(&[0x0f, 0xb7, 0xc0]),
+                _ => code.extend_from_slice(&[0x89, 0xc0]),
+            }
+        }
+    } else if is_sext {
+        emit_load_signed_mem(code, use_rsp, rsp_bias, RAX, width, src_disp);
+    } else {
+        emit_load_plain_mem(code, use_rsp, rsp_bias, RAX, width, src_disp);
+    }
+    if !keep {
+        emit_store64_mem(code, use_rsp, rsp_bias, RAX, dst_disp);
+    }
+}
+
+#[inline(always)]
+pub(crate) fn buf_stack_addr_store(buf: &mut DebugBuf, use_rsp: bool, rsp_bias: i32, stack_disp: i32, dst_disp: i32) {
+    let code = buf.as_fast_mut();
+    code.extend_from_slice(&[0x48, 0x8d]);
+    push_base_disp(code, use_rsp, rsp_bias, RAX, stack_disp);
+    emit_store64_mem(code, use_rsp, rsp_bias, RAX, dst_disp);
+}
+
+#[inline(always)]
+pub(crate) fn buf_const_store64(buf: &mut DebugBuf, use_rsp: bool, rsp_bias: i32, imm: i64, dst_disp: i32) {
+    let code = buf.as_fast_mut();
+    if let Ok(v32) = i32::try_from(imm) {
+        emit_store_imm_mem(code, use_rsp, rsp_bias, 3, dst_disp, i64::from(v32));
+    } else {
+        emit_mov_imm_kind(code, RAX, 3, imm);
+        emit_store64_mem(code, use_rsp, rsp_bias, RAX, dst_disp);
+    }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn buf_symbol_addr(
+    buf: &mut DebugBuf,
+    relocs: &mut Vec<nanorust_x86_64::CodeReloc>,
+    use_rsp: bool,
+    rsp_bias: i32,
+    local: bool,
+    target: nanorust_x86_64::RelocTarget,
+    offset: i64,
+    dst_disp: i32,
+    keep: bool,
+) {
+    let at = buf.len() + 3;
+    let code = buf.as_fast_mut();
+    if local {
+        code.extend_from_slice(&[0x48, 0x8d, 0x05, 0, 0, 0, 0]);
+        relocs.push(nanorust_x86_64::CodeReloc {
+            offset: at as u32,
+            kind: nanorust_x86_64::RelocKind::Pc32,
+            target,
+            addend: offset - 4,
+        });
+    } else {
+        code.extend_from_slice(&[0x48, 0x8b, 0x05, 0, 0, 0, 0]);
+        relocs.push(nanorust_x86_64::CodeReloc {
+            offset: at as u32,
+            kind: nanorust_x86_64::RelocKind::GotPcRel,
+            target,
+            addend: -4,
+        });
+        if offset != 0 {
+            if let Ok(imm32) = i32::try_from(offset) {
+                code.extend_from_slice(&[0x48, 0x05]);
+                code.extend_from_slice(&imm32.to_le_bytes());
+            } else {
+                code.extend_from_slice(&[0x48, 0xb9]);
+                code.extend_from_slice(&offset.to_le_bytes());
+                code.extend_from_slice(&[0x48, 0x01, 0xc8]);
+            }
+        }
+    }
+    if !keep {
+        emit_store64_mem(code, use_rsp, rsp_bias, RAX, dst_disp);
+    }
+}
+
+#[inline(never)]
+pub(crate) fn buf_ret_imm(buf: &mut DebugBuf, frameless: bool, imm: i64) {
+    let kind = if imm == 0 {
+        0
+    } else if (0..=i64::from(u32::MAX)).contains(&imm) {
+        1
+    } else if i32::try_from(imm).is_ok() {
+        2
+    } else {
+        3
+    };
+    let code = buf.as_fast_mut();
+    emit_mov_imm_kind(code, RAX, kind, imm);
+    if frameless {
+        code.push(0xc3);
+    } else {
+        code.extend_from_slice(&[0xc9, 0xc3]);
+    }
+}
+
+#[inline(never)]
+pub(crate) fn buf_ret_slot(buf: &mut DebugBuf, use_rsp: bool, rsp_bias: i32, frameless: bool, kind: usize, disp: i32) {
+    let code = buf.as_fast_mut();
+    if kind <= 3 {
+        emit_load_plain_mem(code, use_rsp, rsp_bias, RAX, kind, disp);
+    } else {
+        emit_load_signed_mem(code, use_rsp, rsp_bias, RAX, kind - 4, disp);
+    }
+    if frameless {
+        code.push(0xc3);
+    } else {
+        code.extend_from_slice(&[0xc9, 0xc3]);
+    }
+}
+
+#[inline(never)]
+pub(crate) fn buf_ret_stack_addr(buf: &mut DebugBuf, use_rsp: bool, rsp_bias: i32, frameless: bool, disp: i32) {
+    let code = buf.as_fast_mut();
+    code.extend_from_slice(&[0x48, 0x8d]);
+    push_base_disp(code, use_rsp, rsp_bias, RAX, disp);
+    if frameless {
+        code.push(0xc3);
+    } else {
+        code.extend_from_slice(&[0xc9, 0xc3]);
+    }
+}
+
+#[inline(always)]
+pub(crate) fn buf_arg_imm(buf: &mut DebugBuf, reg: usize, imm: i64) {
+    let dst = ARG_REGS[reg];
+    let code = buf.as_fast_mut();
+    if imm == 0 {
+        if dst >= 8 {
+            code.push(0x45);
+        }
+        code.extend_from_slice(&[0x31, 0xc0 | ((dst & 7) << 3) | (dst & 7)]);
+    } else if imm >= 0 && imm <= i64::from(u32::MAX) {
+        emit_mov_imm_kind(code, dst, 1, imm);
+    } else if let Ok(v32) = i32::try_from(imm) {
+        push_rex(code, true, 0, dst);
+        code.extend_from_slice(&[0xc7, 0xc0 | (dst & 7)]);
+        code.extend_from_slice(&v32.to_le_bytes());
+    } else {
+        emit_mov_imm_kind(code, dst, 3, imm);
+    }
+}
+
+#[inline(always)]
+pub(crate) fn buf_arg_stack_addr(buf: &mut DebugBuf, use_rsp: bool, rsp_bias: i32, reg: usize, disp: i32) {
+    let dst = ARG_REGS[reg];
+    let code = buf.as_fast_mut();
+    push_rex(code, true, dst, 0);
+    code.push(0x8d);
+    push_base_disp(code, use_rsp, rsp_bias, dst, disp);
+}
+
+#[inline(always)]
+pub(crate) fn buf_arg_load(buf: &mut DebugBuf, use_rsp: bool, rsp_bias: i32, reg: usize, kind: usize, disp: i32) {
+    let dst = ARG_REGS[reg];
+    let code = buf.as_fast_mut();
+    if kind < 4 {
+        emit_load_plain_mem(code, use_rsp, rsp_bias, dst, kind, disp);
+    } else {
+        emit_load_signed_mem(code, use_rsp, rsp_bias, dst, kind - 4, disp);
+    }
+}
+
+#[inline(always)]
+pub(crate) fn buf_arg_from_rax_kind(buf: &mut DebugBuf, reg: usize, kind: usize) {
+    let dst = if reg < 6 { ARG_REGS[reg] } else { RAX };
+    let code = buf.as_fast_mut();
+    match kind {
+        0 => {
+            push_rex(code, false, dst, 0);
+            code.extend_from_slice(&[0x0f, 0xb6, 0xc0 | ((dst & 7) << 3)]);
+        }
+        1 => {
+            push_rex(code, false, dst, 0);
+            code.extend_from_slice(&[0x0f, 0xb7, 0xc0 | ((dst & 7) << 3)]);
+        }
+        2 => {
+            push_rex(code, false, 0, dst);
+            code.extend_from_slice(&[0x89, 0xc0 | (dst & 7)]);
+        }
+        3 => {
+            push_rex(code, true, 0, dst);
+            code.extend_from_slice(&[0x89, 0xc0 | (dst & 7)]);
+        }
+        4 => {
+            push_rex(code, true, dst, 0);
+            code.extend_from_slice(&[0x0f, 0xbe, 0xc0 | ((dst & 7) << 3)]);
+        }
+        5 => {
+            push_rex(code, true, dst, 0);
+            code.extend_from_slice(&[0x0f, 0xbf, 0xc0 | ((dst & 7) << 3)]);
+        }
+        _ => {
+            push_rex(code, true, dst, 0);
+            code.extend_from_slice(&[0x63, 0xc0 | ((dst & 7) << 3)]);
+        }
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn buf_call_direct_pair(
+    buf: &mut DebugBuf,
+    relocs: &mut Vec<nanorust_x86_64::CodeReloc>,
+    use_rsp: bool,
+    rsp_bias: i32,
+    target: nanorust_x86_64::RelocTarget,
+    store0: Option<i32>,
+    store1: Option<i32>,
+) -> u32 {
+    let start = buf.len() as u32;
+    let code = buf.as_fast_mut();
+    code.extend_from_slice(&[0xe8, 0, 0, 0, 0]);
+    relocs.push(nanorust_x86_64::CodeReloc {
+        offset: start + 1,
+        kind: nanorust_x86_64::RelocKind::Plt32,
+        target,
+        addend: -4,
+    });
+    if let Some(d0) = store0 {
+        emit_store64_mem(code, use_rsp, rsp_bias, RAX, d0);
+    }
+    if let Some(d1) = store1 {
+        emit_store64_mem(code, use_rsp, rsp_bias, RDX, d1);
+    }
+    start
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn buf_call_indirect_pair(
+    buf: &mut DebugBuf,
+    use_rsp: bool,
+    rsp_bias: i32,
+    fn_disp: i32,
+    in_rax: bool,
+    store0: Option<i32>,
+    store1: Option<i32>,
+) -> (u32, u32) {
+    let base_len = buf.len();
+    if in_rax {
+        buf.as_fast_mut().extend_from_slice(&[0x49, 0x89, 0xc3]);
+    } else {
+        emit_load_plain_mem(buf.as_fast_mut(), use_rsp, rsp_bias, 11, 3, fn_disp);
+    }
+    let start = buf.len() as u32;
+    let code = buf.as_fast_mut();
+    code.extend_from_slice(&[0x41, 0xff, 0xd3]);
+    let end = start + 3;
+    let _ = base_len;
+    if let Some(d0) = store0 {
+        emit_store64_mem(code, use_rsp, rsp_bias, RAX, d0);
+    }
+    if let Some(d1) = store1 {
+        emit_store64_mem(code, use_rsp, rsp_bias, RDX, d1);
+    }
+    (start, end)
 }

@@ -197,14 +197,17 @@ impl Module {
         id
     }
 
+    #[inline(always)]
     pub fn func(&self, id: FuncId) -> &Function {
         &self.funcs[id.index()]
     }
 
+    #[inline(always)]
     pub fn data(&self, id: DataId) -> &Data {
         &self.datas[id.index()]
     }
 
+    #[inline(always)]
     pub fn sig(&self, id: SigId) -> &Signature {
         &self.sigs[id.index()]
     }

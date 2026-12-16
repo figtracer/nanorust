@@ -448,6 +448,35 @@ pub struct CheckScratch {
     scratch_tys: Option<Box<ScratchTys>>,
 }
 
+impl CheckScratch {
+    pub fn shrink_if_oversized(&mut self) {
+        if self.var_parent.capacity() > 4096 {
+            self.var_parent.clear();
+            self.var_parent.shrink_to(512);
+        }
+        if self.var_value.capacity() > 4096 {
+            self.var_value.clear();
+            self.var_value.shrink_to(512);
+        }
+        if self.var_kind.capacity() > 4096 {
+            self.var_kind.clear();
+            self.var_kind.shrink_to(512);
+        }
+        if self.var_trail.capacity() > 4096 {
+            self.var_trail.clear();
+            self.var_trail.shrink_to(512);
+        }
+        if self.scopes.capacity() > 2048 {
+            self.scopes.clear();
+            self.scopes.shrink_to(256);
+        }
+        if self.local_uses.capacity() > 2048 {
+            self.local_uses.clear();
+            self.local_uses.shrink_to(256);
+        }
+    }
+}
+
 impl Drop for Cx<'_> {
     fn drop(&mut self) {
         if self.world.tys.has_scratch() {
@@ -1232,7 +1261,7 @@ impl<'a> Cx<'a> {
             if !self.has_unresolved(concrete) {
                 assert!(!concrete.is_scratch());
                 self.t.ret = concrete;
-                self.world.opaque_concrete.insert(opaque_def, concrete);
+                std::sync::Arc::make_mut(&mut self.world.opaque_concrete).insert(opaque_def, concrete);
             }
         }
 
@@ -1459,21 +1488,38 @@ impl<'a> Cx<'a> {
             self.world.closures[ci].ret = ret;
             self.world.closures[ci].captures = zcaps;
         }
+        let mut last_drop_ok = Ty::NONE;
         for index in 0..self.t.ty.len() {
-            let ty = self.t.ty[index];
-            if !ty.is_none() {
-                let ty = self.zonk(ty);
-                if self.has_unresolved(ty) {
-                    return unsupported("type annotations needed", self.t.base + index as u32);
-                }
-                self.t.ty[index] = ty;
-                if !self.world.tys.has_param(ty) && self.world.needs_drop(ty).is_none() {
-                    return unsupported("type whose drop glue is unknown", self.t.base + index as u32);
+            let raw_ty = self.t.ty[index];
+            if !raw_ty.is_none() {
+                let ty = if self.world.tys.has_infer(raw_ty) {
+                    let z = self.zonk(raw_ty);
+                    if self.has_unresolved(z) {
+                        return unsupported("type annotations needed", self.t.base + index as u32);
+                    }
+                    self.t.ty[index] = z;
+                    z
+                } else {
+                    raw_ty
+                };
+                if ty != last_drop_ok && !self.world.tys.has_param(ty) {
+                    let k = self.world.tys.kind(ty);
+                    if !k.is_scalar_prim()
+                        && !matches!(
+                            k,
+                            K::Ref | K::RefMut | K::Ptr | K::PtrMut | K::FnDef | K::FnPtr | K::Str | K::Slice | K::Never
+                        )
+                    {
+                        if self.world.needs_drop(ty).is_none() {
+                            return unsupported("type whose drop glue is unknown", self.t.base + index as u32);
+                        }
+                        last_drop_ok = ty;
+                    }
                 }
             }
-            let args = self.t.args[index];
-            if !args.is_none() {
-                let args = self.zonk(args);
+            let raw_args = self.t.args[index];
+            if !raw_args.is_none() && self.world.tys.has_infer(raw_args) {
+                let args = self.zonk(raw_args);
                 if self.has_unresolved(args) {
                     return unsupported("generic arguments not inferred", self.t.base + index as u32);
                 }
@@ -1481,12 +1527,14 @@ impl<'a> Cx<'a> {
             }
         }
         for index in 0..self.t.locals.len() {
-            let ty = self.t.locals[index].ty;
-            let ty = self.zonk(ty);
-            if self.has_unresolved(ty) {
-                return unsupported("local type annotations needed", self.t.locals[index].node);
+            let raw_ty = self.t.locals[index].ty;
+            if self.world.tys.has_infer(raw_ty) {
+                let ty = self.zonk(raw_ty);
+                if self.has_unresolved(ty) {
+                    return unsupported("local type annotations needed", self.t.locals[index].node);
+                }
+                self.t.locals[index].ty = ty;
             }
-            self.t.locals[index].ty = ty;
         }
         if !self.t.ret.is_none() {
             let ret = self.zonk(self.t.ret);
@@ -4741,7 +4789,7 @@ impl<'a> Cx<'a> {
             .find(|&c| src.kind(c).category() == Category::Expr)?;
         let mut env = Vec::new();
         let val = self.eval_const_expr_ext(file, module, self_ty, expr_node, &mut env, depth + 1, budget)?;
-        self.world.const_values.insert(def, val.clone());
+        std::sync::Arc::make_mut(&mut self.world.const_values).insert(def, val.clone());
         Some(val)
     }
 
@@ -5986,8 +6034,11 @@ impl<'a> Cx<'a> {
                         }
                     }
                 } else if args.len() > inputs.len()
-                    && (self.world.path_small(def).starts_with("core::arch::")
-                        || self.world.path_small(def).starts_with("core::core_arch::"))
+                    && self.is_ext(def)
+                    && {
+                        let p = self.world.path_small(def);
+                        p.starts_with("core::arch::") || p.starts_with("core::core_arch::")
+                    }
                     && let Some(pkinds) = self.world.param_kinds(def)
                     && pkinds.iter().filter(|&&k| k == 2).count() == args.len() - inputs.len()
                 {
@@ -6926,19 +6977,23 @@ impl<'a> Cx<'a> {
         (self.var_trail.len(), self.var_parent.len())
     }
 
-    #[inline]
+    #[inline(always)]
     fn rollback(&mut self, snapshot: (usize, usize)) {
-        while self.var_trail.len() > snapshot.0 {
-            let (var, parent, value, kind) = self.var_trail.pop().expect("undo");
-            if (var as usize) < snapshot.1 {
-                self.var_parent[var as usize] = parent;
-                self.var_value[var as usize] = value;
-                self.var_kind[var as usize] = kind;
+        if self.var_trail.len() > snapshot.0 {
+            for &(var, parent, value, kind) in self.var_trail[snapshot.0..].iter().rev() {
+                if (var as usize) < snapshot.1 {
+                    self.var_parent[var as usize] = parent;
+                    self.var_value[var as usize] = value;
+                    self.var_kind[var as usize] = kind;
+                }
             }
+            self.var_trail.truncate(snapshot.0);
         }
-        self.var_parent.truncate(snapshot.1);
-        self.var_value.truncate(snapshot.1);
-        self.var_kind.truncate(snapshot.1);
+        if self.var_parent.len() > snapshot.1 {
+            self.var_parent.truncate(snapshot.1);
+            self.var_value.truncate(snapshot.1);
+            self.var_kind.truncate(snapshot.1);
+        }
     }
 
     fn unify_range_intvar(&mut self, ty: Ty) {
@@ -9484,10 +9539,25 @@ impl<'a> Cx<'a> {
             }
             return Ok(false);
         }
+        let self_adt_def = if kind == K::Adt { self.world.tys.a(self_ty) } else { NONE };
+        let self_concrete_kind = !kind.is_infer()
+            && !matches!(kind, K::Alias | K::Param | K::Array | K::ArrayConst | K::FnDef | K::FnPtr)
+            && !(kind == K::Adt && self.world.kind(self_adt_def) == DefKind::Opaque);
         for &imp in &*self.world.trait_impls_for_owned(trait_def, self_ty) {
             let Some(impl_self) = self.world.impl_self.get(&imp).copied() else {
                 continue;
             };
+            if self_concrete_kind {
+                let ik = self.world.tys.kind(impl_self);
+                if !matches!(ik, K::Param | K::Alias | K::Array | K::ArrayConst | K::FnDef | K::FnPtr)
+                    && (ik != kind
+                        || (ik == K::Adt
+                            && self.world.tys.a(impl_self) != self_adt_def
+                            && self.world.kind(self.world.tys.a(impl_self)) != DefKind::Opaque))
+                {
+                    continue;
+                }
+            }
             let snapshot = self.snapshot();
             let generic = self.fresh_args(imp)?;
             let pattern = self.world.tys.subst(impl_self, &generic);
@@ -9534,6 +9604,16 @@ impl<'a> Cx<'a> {
                 continue;
             };
             let (impl_def, impl_self, ref impl_args) = *self_args;
+            let ik = self.world.tys.kind(impl_self);
+            if self_concrete_kind
+                && !matches!(ik, K::Param | K::Alias | K::Array | K::ArrayConst | K::FnDef | K::FnPtr)
+                && (ik != kind
+                    || (ik == K::Adt
+                        && self.world.tys.a(impl_self) != self_adt_def
+                        && self.world.kind(self.world.tys.a(impl_self)) != DefKind::Opaque))
+            {
+                continue;
+            }
             let snapshot = self.snapshot();
             let generic = self.fresh_args(impl_def)?;
             let pattern = self.world.tys.subst(impl_self, &generic);
@@ -9547,17 +9627,19 @@ impl<'a> Cx<'a> {
                     }
                 }
             }
-            let ref_blanket = self.world.tys.kind(impl_self).is_ref() && self.world.tys.kind(self.world.tys.inner(impl_self)) == K::Param;
-            let box_blanket = self.world.tys.kind(impl_self) == K::Adt
-                && self.world.lang_def("owned_box") == Some(self.world.tys.a(impl_self))
-                && self
-                    .world
-                    .tys
-                    .args_of(impl_self)
-                    .first()
-                    .copied()
-                    .is_some_and(|t| self.world.tys.kind(t) == K::Param);
-            if fits && (blanket || ref_blanket || box_blanket) {
+            if fits
+                && (blanket
+                    || (ik.is_ref() && self.world.tys.kind(self.world.tys.inner(impl_self)) == K::Param)
+                    || (ik == K::Adt
+                        && self.world.lang_def("owned_box") == Some(self.world.tys.a(impl_self))
+                        && self
+                            .world
+                            .tys
+                            .args_of(impl_self)
+                            .first()
+                            .copied()
+                            .is_some_and(|t| self.world.tys.kind(t) == K::Param)))
+            {
                 let Some(preds) = self.world.impl_trait_preds(rec_id, row) else {
                     self.rollback(snapshot);
                     continue;

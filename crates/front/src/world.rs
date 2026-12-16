@@ -82,23 +82,56 @@ pub enum DefKind {
     Opaque,
 }
 
-#[derive(Default)]
+#[inline]
+fn sym_hash(bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64 ^ (bytes.len() as u64);
+    let mut i = 0usize;
+    while i + 8 <= bytes.len() {
+        let w = u64::from_le_bytes([
+            bytes[i],
+            bytes[i + 1],
+            bytes[i + 2],
+            bytes[i + 3],
+            bytes[i + 4],
+            bytes[i + 5],
+            bytes[i + 6],
+            bytes[i + 7],
+        ]);
+        h = (h ^ w).wrapping_mul(0x517c_c1b7_2722_0a95);
+        i += 8;
+    }
+    if i + 4 <= bytes.len() {
+        let w = u32::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]) as u64;
+        h = (h ^ w).wrapping_mul(0x517c_c1b7_2722_0a95);
+        i += 4;
+    }
+    while i < bytes.len() {
+        h = (h ^ (bytes[i] as u64)).wrapping_mul(0x0100_0000_01b3);
+        i += 1;
+    }
+    h ^ (h >> 32)
+}
+
+#[derive(Clone, Default)]
 struct SymsBase {
     text: Vec<Box<str>>,
-    map: FastMap<Box<str>, u32>,
+    hashes: Vec<u64>,
+    buckets: Vec<u32>,
 }
 
 #[derive(Clone, Default)]
 pub struct Syms {
     base: Option<std::sync::Arc<SymsBase>>,
+    base_len: usize,
     extra_text: Vec<Box<str>>,
-    extra_map: FastMap<Box<str>, u32>,
+    extra_hashes: Vec<u64>,
+    extra_buckets: Vec<u32>,
 }
 
 impl Syms {
     #[inline]
     pub fn len(&self) -> usize {
-        self.base.as_ref().map_or(0, |b| b.text.len()) + self.extra_text.len()
+        self.base_len + self.extra_text.len()
     }
 
     #[inline]
@@ -106,41 +139,76 @@ impl Syms {
         self.len() == 0
     }
 
+    fn grow_extra_buckets(&mut self) {
+        let new_len = (self.extra_buckets.len() * 2).max(256);
+        let mask = new_len - 1;
+        let mut new_buckets = vec![u32::MAX; new_len];
+        for (id, &h) in self.extra_hashes.iter().enumerate() {
+            let mut slot = (h as usize) & mask;
+            while new_buckets[slot] != u32::MAX {
+                slot = (slot + 1) & mask;
+            }
+            new_buckets[slot] = id as u32;
+        }
+        self.extra_buckets = new_buckets;
+    }
+
     pub fn freeze(&mut self) {
         if self.extra_text.is_empty() {
             return;
         }
-        let mut text = match self.base.as_ref() {
-            Some(b) => {
-                let mut v = Vec::with_capacity(b.text.len() + self.extra_text.len());
-                v.extend(b.text.iter().cloned());
-                v
+        match self.base.as_mut() {
+            None => {
+                let text = std::mem::take(&mut self.extra_text);
+                let hashes = std::mem::take(&mut self.extra_hashes);
+                let buckets = std::mem::take(&mut self.extra_buckets);
+                self.base_len = text.len();
+                self.base = Some(std::sync::Arc::new(SymsBase { text, hashes, buckets }));
             }
-            None => Vec::with_capacity(self.extra_text.len()),
-        };
-        let mut map = match self.base.as_ref() {
-            Some(b) => {
-                let mut m = FastMap::with_capacity_and_hasher(b.map.len() + self.extra_map.len(), Default::default());
-                for (k, &v) in &b.map {
-                    m.insert(k.clone(), v);
+            Some(arc) => {
+                let b = std::sync::Arc::make_mut(arc);
+                let old_len = b.text.len();
+                b.text.append(&mut self.extra_text);
+                let new_hashes = std::mem::take(&mut self.extra_hashes);
+                self.extra_buckets.clear();
+                self.extra_buckets.shrink_to_fit();
+                b.hashes.extend_from_slice(&new_hashes);
+                let total = b.text.len();
+                if total * 8 >= b.buckets.len() * 5 {
+                    let mut new_cap = b.buckets.len().max(256);
+                    while total * 8 >= new_cap * 5 {
+                        new_cap *= 2;
+                    }
+                    let mask = new_cap - 1;
+                    let mut new_buckets = vec![u32::MAX; new_cap];
+                    for (id, &h) in b.hashes.iter().enumerate() {
+                        let mut slot = (h as usize) & mask;
+                        while new_buckets[slot] != u32::MAX {
+                            slot = (slot + 1) & mask;
+                        }
+                        new_buckets[slot] = id as u32;
+                    }
+                    b.buckets = new_buckets;
+                } else {
+                    let mask = b.buckets.len() - 1;
+                    for (i, &h) in new_hashes.iter().enumerate() {
+                        let mut slot = (h as usize) & mask;
+                        while b.buckets[slot] != u32::MAX {
+                            slot = (slot + 1) & mask;
+                        }
+                        b.buckets[slot] = (old_len + i) as u32;
+                    }
                 }
-                m
+                self.base_len = b.text.len();
             }
-            None => FastMap::with_capacity_and_hasher(self.extra_map.len(), Default::default()),
-        };
-        text.append(&mut self.extra_text);
-        for (k, v) in self.extra_map.drain() {
-            map.insert(k, v);
         }
-        self.base = Some(std::sync::Arc::new(SymsBase { text, map }));
     }
 
     pub fn slice_from(&self, base_syms: u32) -> Vec<Box<str>> {
         let total = self.len();
         let bs = (base_syms as usize).min(total);
-        let base_len = self.base.as_ref().map_or(0, |b| b.text.len());
-        if bs >= base_len {
-            self.extra_text[bs - base_len..].to_vec()
+        if bs >= self.base_len {
+            self.extra_text[bs - self.base_len..].to_vec()
         } else {
             let mut out = Vec::with_capacity(total - bs);
             if let Some(b) = &self.base {
@@ -151,42 +219,98 @@ impl Syms {
         }
     }
 
+    #[inline]
     pub fn intern(&mut self, text: &str) -> u32 {
-        if let Some(b) = &self.base
-            && let Some(&id) = b.map.get(text)
-        {
-            return id;
+        let hash = sym_hash(text.as_bytes());
+        if let Some(ref b) = self.base {
+            let mask = b.buckets.len() - 1;
+            let mut slot = (hash as usize) & mask;
+            loop {
+                let entry = b.buckets[slot];
+                if entry == u32::MAX {
+                    break;
+                }
+                let idx = entry as usize;
+                if b.hashes[idx] == hash && b.text[idx].as_ref() == text {
+                    return entry;
+                }
+                slot = (slot + 1) & mask;
+            }
         }
-        if !self.extra_map.is_empty()
-            && let Some(&id) = self.extra_map.get(text)
-        {
-            return id;
+        let mut slot = 0usize;
+        if !self.extra_buckets.is_empty() {
+            let mask = self.extra_buckets.len() - 1;
+            slot = (hash as usize) & mask;
+            loop {
+                let entry = self.extra_buckets[slot];
+                if entry == u32::MAX {
+                    break;
+                }
+                let idx = entry as usize;
+                if self.extra_hashes[idx] == hash && self.extra_text[idx].as_ref() == text {
+                    return (self.base_len + idx) as u32;
+                }
+                slot = (slot + 1) & mask;
+            }
         }
-        let id = self.len() as u32;
+        let rel = self.extra_text.len();
+        let id = (self.base_len + rel) as u32;
         self.extra_text.push(text.into());
-        self.extra_map.insert(text.into(), id);
+        self.extra_hashes.push(hash);
+        if self.extra_buckets.is_empty() {
+            self.extra_buckets = vec![u32::MAX; 256];
+            self.extra_buckets[(hash as usize) & 255] = rel as u32;
+        } else if (rel + 1) * 8 >= self.extra_buckets.len() * 5 {
+            self.grow_extra_buckets();
+        } else {
+            self.extra_buckets[slot] = rel as u32;
+        }
         id
     }
 
+    #[inline]
     pub fn get(&self, text: &str) -> Option<u32> {
-        if let Some(b) = &self.base
-            && let Some(&id) = b.map.get(text)
-        {
-            return Some(id);
+        let hash = sym_hash(text.as_bytes());
+        if let Some(ref b) = self.base {
+            let mask = b.buckets.len() - 1;
+            let mut slot = (hash as usize) & mask;
+            loop {
+                let entry = b.buckets[slot];
+                if entry == u32::MAX {
+                    break;
+                }
+                let idx = entry as usize;
+                if b.hashes[idx] == hash && b.text[idx].as_ref() == text {
+                    return Some(entry);
+                }
+                slot = (slot + 1) & mask;
+            }
         }
-        if self.extra_map.is_empty() {
-            return None;
+        if !self.extra_buckets.is_empty() {
+            let mask = self.extra_buckets.len() - 1;
+            let mut slot = (hash as usize) & mask;
+            loop {
+                let entry = self.extra_buckets[slot];
+                if entry == u32::MAX {
+                    break;
+                }
+                let idx = entry as usize;
+                if self.extra_hashes[idx] == hash && self.extra_text[idx].as_ref() == text {
+                    return Some((self.base_len + idx) as u32);
+                }
+                slot = (slot + 1) & mask;
+            }
         }
-        self.extra_map.get(text).copied()
+        None
     }
 
+    #[inline]
     pub fn str(&self, sym: u32) -> &str {
         let idx = sym as usize;
-        let base_len = self.base.as_ref().map_or(0, |b| b.text.len());
-        if idx < base_len {
+        if idx < self.base_len {
             self.base.as_ref().map(|b| b.text[idx].as_ref()).unwrap_or("")
         } else {
-            self.extra_text.get(idx - base_len).map(Box::as_ref).unwrap_or("")
+            self.extra_text.get(idx - self.base_len).map(Box::as_ref).unwrap_or("")
         }
     }
 }
@@ -403,6 +527,9 @@ pub struct AdtRepr {
 pub type BoundsMap = std::sync::Arc<FastMap<u32, Vec<(Ty, u32, Vec<Ty>)>>>;
 pub type ProjBoundsMap = std::sync::Arc<FastMap<u32, Vec<(Ty, u32, u32, Ty)>>>;
 
+pub type OpaqueBoundsMap = std::sync::Arc<FastMap<u32, Vec<(u32, Vec<Ty>)>>>;
+pub type OpaqueProjMap = std::sync::Arc<FastMap<u32, Vec<(u32, u32, Ty)>>>;
+
 #[derive(Default)]
 pub struct World {
     pub tys: Tys,
@@ -418,8 +545,8 @@ pub struct World {
     pub def_variant_idx: FastMap<u32, u32>,
     pub def_fields: Vec<Vec<Field>>,
     pub def_discr: Vec<u128>,
-    pub def_repr: FastMap<u32, (Prim, bool)>,
-    pub def_adt_repr: FastMap<u32, AdtRepr>,
+    pub def_repr: std::sync::Arc<FastMap<u32, (Prim, bool)>>,
+    pub def_adt_repr: std::sync::Arc<FastMap<u32, AdtRepr>>,
     pub def_ctor_fn: Vec<bool>,
     pub types_ns: std::sync::Arc<FastMap<(u32, u32), u32>>,
     pub values_ns: std::sync::Arc<FastMap<(u32, u32), u32>>,
@@ -432,14 +559,14 @@ pub struct World {
     pub trait_impls_by_adt: std::sync::Arc<FastMap<(u32, u32), Vec<u32>>>,
     pub trait_impls_non_adt: std::sync::Arc<FastMap<u32, Vec<u32>>>,
     pub trait_impls_by_method: std::sync::Arc<FastMap<u32, Vec<u32>>>,
-    pub trait_items: FastMap<(u32, u32), u32>,
-    pub tls_statics: FastMap<u32, u32>,
-    pub lang: FastMap<u32, u32>,
+    pub trait_items: std::sync::Arc<FastMap<(u32, u32), u32>>,
+    pub tls_statics: std::sync::Arc<FastMap<u32, u32>>,
+    pub lang: std::sync::Arc<FastMap<u32, u32>>,
     pub layouts: Vec<std::sync::Arc<Layout>>,
     pub layout_of: Vec<u32>,
     pub monos: FastMap<(u32, Ty), u32>,
-    pub mono: Vec<Mono>,
-    pub prelude: Vec<u32>,
+    pub mono: Vec<std::sync::Arc<Mono>>,
+    pub prelude: std::sync::Arc<Vec<u32>>,
     pub overflow_checks: bool,
     pub unwind: bool,
     pub exported: bool,
@@ -448,19 +575,19 @@ pub struct World {
     pub ext: crate::deps::Ext,
     pub bounds: BoundsMap,
     pub proj_bounds: ProjBoundsMap,
-    pub const_values: FastMap<u32, ConstVal>,
+    pub const_values: std::sync::Arc<FastMap<u32, ConstVal>>,
     pub closures: Vec<ClosureInfo>,
     pub closures_by_parent: FastMap<u32, Vec<u32>>,
-    pub extern_closure_symbols: FastMap<u32, String>,
-    pub extern_symbols: FastMap<u32, String>,
-    pub foreign_defs: FastSet<u32>,
-    pub workspace_crates: FastMap<u32, u32>,
-    pub opaque_owner: FastMap<u32, u32>,
-    pub opaque_concrete: FastMap<u32, Ty>,
-    pub opaque_bounds: FastMap<u32, Vec<(u32, Vec<Ty>)>>,
-    pub opaque_proj: FastMap<u32, Vec<(u32, u32, Ty)>>,
-    pub async_fns: FastSet<u32>,
-    pub def_param_kinds: FastMap<u32, Vec<u8>>,
+    pub extern_closure_symbols: std::sync::Arc<FastMap<u32, String>>,
+    pub extern_symbols: std::sync::Arc<FastMap<u32, String>>,
+    pub foreign_defs: std::sync::Arc<FastSet<u32>>,
+    pub workspace_crates: std::sync::Arc<FastMap<u32, u32>>,
+    pub opaque_owner: std::sync::Arc<FastMap<u32, u32>>,
+    pub opaque_concrete: std::sync::Arc<FastMap<u32, Ty>>,
+    pub opaque_bounds: OpaqueBoundsMap,
+    pub opaque_proj: OpaqueProjMap,
+    pub async_fns: std::sync::Arc<FastSet<u32>>,
+    pub def_param_kinds: std::sync::Arc<FastMap<u32, Vec<u8>>>,
     pub nrx_meta_consts_len: usize,
     pub nrx_meta_opaques_len: usize,
     pub nrx_meta_defs_len: usize,
@@ -701,7 +828,7 @@ impl World {
 
     pub fn add_mono(&mut self, def: u32, args: Ty, mono: Mono) -> u32 {
         let id = self.mono.len() as u32;
-        self.mono.push(mono);
+        self.mono.push(std::sync::Arc::new(mono));
         self.monos.insert((def, args), id);
         id
     }
@@ -950,7 +1077,7 @@ impl World {
         }
         for (def, key_ty, symbol) in updates {
             if let Some(&mono_id) = self.monos.get(&(def, key_ty)) {
-                self.mono[mono_id as usize].symbol = symbol;
+                std::sync::Arc::make_mut(&mut self.mono[mono_id as usize]).symbol = symbol;
             } else {
                 self.add_mono(
                     def,
@@ -1797,8 +1924,8 @@ pub struct WorldSnapshot {
     def_variant_idx: FastMap<u32, u32>,
     def_fields: Vec<Vec<Field>>,
     def_discr: Vec<u128>,
-    def_repr: FastMap<u32, (Prim, bool)>,
-    def_adt_repr: FastMap<u32, AdtRepr>,
+    def_repr: std::sync::Arc<FastMap<u32, (Prim, bool)>>,
+    def_adt_repr: std::sync::Arc<FastMap<u32, AdtRepr>>,
     def_ctor_fn: Vec<bool>,
     types_ns: std::sync::Arc<FastMap<(u32, u32), u32>>,
     values_ns: std::sync::Arc<FastMap<(u32, u32), u32>>,
@@ -1811,14 +1938,14 @@ pub struct WorldSnapshot {
     trait_impls_by_adt: std::sync::Arc<FastMap<(u32, u32), Vec<u32>>>,
     trait_impls_non_adt: std::sync::Arc<FastMap<u32, Vec<u32>>>,
     trait_impls_by_method: std::sync::Arc<FastMap<u32, Vec<u32>>>,
-    trait_items: FastMap<(u32, u32), u32>,
-    tls_statics: FastMap<u32, u32>,
-    lang: FastMap<u32, u32>,
+    trait_items: std::sync::Arc<FastMap<(u32, u32), u32>>,
+    tls_statics: std::sync::Arc<FastMap<u32, u32>>,
+    lang: std::sync::Arc<FastMap<u32, u32>>,
     layouts: Vec<std::sync::Arc<Layout>>,
     layout_of: Vec<u32>,
     monos: FastMap<(u32, Ty), u32>,
-    mono: Vec<Mono>,
-    prelude: Vec<u32>,
+    mono: Vec<std::sync::Arc<Mono>>,
+    prelude: std::sync::Arc<Vec<u32>>,
     overflow_checks: bool,
     unwind: bool,
     exported: bool,
@@ -1826,22 +1953,22 @@ pub struct WorldSnapshot {
     panic_symbols: std::sync::Arc<std::collections::BTreeMap<String, (String, Signature)>>,
     bounds: BoundsMap,
     proj_bounds: ProjBoundsMap,
-    const_values: FastMap<u32, ConstVal>,
+    const_values: std::sync::Arc<FastMap<u32, ConstVal>>,
     closures: Vec<ClosureInfo>,
     closures_by_parent: FastMap<u32, Vec<u32>>,
-    extern_closure_symbols: FastMap<u32, String>,
-    extern_symbols: FastMap<u32, String>,
-    foreign_defs: FastSet<u32>,
-    workspace_crates: FastMap<u32, u32>,
-    opaque_owner: FastMap<u32, u32>,
-    opaque_concrete: FastMap<u32, Ty>,
-    opaque_bounds: FastMap<u32, Vec<(u32, Vec<Ty>)>>,
-    opaque_proj: FastMap<u32, Vec<(u32, u32, Ty)>>,
-    async_fns: FastSet<u32>,
-    def_param_kinds: FastMap<u32, Vec<u8>>,
+    extern_closure_symbols: std::sync::Arc<FastMap<u32, String>>,
+    extern_symbols: std::sync::Arc<FastMap<u32, String>>,
+    foreign_defs: std::sync::Arc<FastSet<u32>>,
+    workspace_crates: std::sync::Arc<FastMap<u32, u32>>,
+    opaque_owner: std::sync::Arc<FastMap<u32, u32>>,
+    opaque_concrete: std::sync::Arc<FastMap<u32, Ty>>,
+    opaque_bounds: OpaqueBoundsMap,
+    opaque_proj: OpaqueProjMap,
+    async_fns: std::sync::Arc<FastSet<u32>>,
+    def_param_kinds: std::sync::Arc<FastMap<u32, Vec<u8>>>,
     ext_recs: Vec<nanorust_export::Record<'static>>,
     ext_universe: Option<std::sync::Arc<nanorust_export::Universe<'static>>>,
-    ext_lang: FastMap<String, u128>,
+    ext_lang: std::sync::Arc<FastMap<String, u128>>,
     ext_marker_hashes: [u128; 7],
     ext_marker_hashes_len: usize,
     impls_index: Option<ImplsBySelfIndex>,
@@ -1850,21 +1977,20 @@ pub struct WorldSnapshot {
     ext_ty_memo: FastMap<(u16, u32), Ty>,
     ext_adt_loaded: FastMap<u32, bool>,
     ext_drop_memo: Vec<u8>,
-    ext_prelude: FastMap<(u32, bool), u32>,
+    ext_prelude: std::sync::Arc<FastMap<(u32, bool), u32>>,
     ext_local_rec: Option<u16>,
-    ext_local_shards: FastSet<u16>,
+    ext_local_shards: std::sync::Arc<FastSet<u16>>,
     ext_dyn_hashes: Vec<u128>,
     ext_dyn_preds: Vec<Vec<crate::deps::DynPred>>,
     ext_dyn_index: FastMap<u128, u32>,
-    ext_krates: FastSet<String>,
+    ext_krates: std::sync::Arc<FastSet<String>>,
     ext_mono_index: FastMap<u128, FastMap<Ty, (u16, u32)>>,
-    ext_mono_recs: Vec<u16>,
-    ext_layout_recs: Vec<u16>,
+    ext_mono_recs: std::sync::Arc<Vec<u16>>,
+    ext_layout_recs: std::sync::Arc<Vec<u16>>,
     ext_local_root_def: Option<u32>,
-    ext_local_mod_children: Option<FastMap<(u32, String), u32>>,
-    ext_upstream_shard_dirs: Vec<std::path::PathBuf>,
+    ext_local_mod_children: Option<std::sync::Arc<FastMap<(u32, String), u32>>>,
+    ext_upstream_shard_dirs: std::sync::Arc<Vec<std::path::PathBuf>>,
     ext_upstream_next_dir: usize,
-    ext_implemented_cache: FastMap<(u32, Ty), bool>,
     ext_mono_index_recs_len: usize,
     ext_mono_by_def_sorted: std::sync::Arc<[(u64, u16, u32)]>,
     ext_layout_index_recs_len: usize,
@@ -1968,7 +2094,6 @@ impl WorldSnapshot {
             ext_local_mod_children: world.ext.local_mod_children.clone(),
             ext_upstream_shard_dirs: world.ext.upstream_shard_dirs.clone(),
             ext_upstream_next_dir: world.ext.upstream_next_dir,
-            ext_implemented_cache: world.ext.implemented_cache.clone(),
             ext_mono_index_recs_len: world.ext.mono_index_recs_len,
             ext_mono_by_def_sorted: std::sync::Arc::clone(&world.ext.mono_by_def_sorted),
             ext_layout_index_recs_len: world.ext.layout_index_recs_len,
@@ -2073,7 +2198,6 @@ impl WorldSnapshot {
         world.ext.local_mod_children = self.ext_local_mod_children.clone();
         world.ext.upstream_shard_dirs = self.ext_upstream_shard_dirs.clone();
         world.ext.upstream_next_dir = self.ext_upstream_next_dir;
-        world.ext.implemented_cache = self.ext_implemented_cache.clone();
         world.ext.nrx_meta_indexed_recs = self.ext_nrx_meta_indexed_recs;
         world.ext.nrx_meta_by_def = std::sync::Arc::clone(&self.ext_nrx_meta_by_def);
         world.ext.ext_opaque_loaded = self.ext_opaque_loaded.clone();
@@ -2086,6 +2210,135 @@ impl WorldSnapshot {
             world.install_layout_index_arc(
                 std::sync::Arc::clone(&self.ext_layout_by_key_sorted),
                 self.ext_layout_index_recs_len,
+            );
+        }
+        world
+    }
+}
+
+pub struct WorkerWorldRef<'a>(&'a World);
+
+unsafe impl Sync for WorkerWorldRef<'_> {}
+
+impl<'a> WorkerWorldRef<'a> {
+    pub fn new(world: &'a World) -> Self {
+        assert!(!world.tys.has_scratch(), "cannot share world while scratch overlay is active");
+        Self(world)
+    }
+
+    pub fn clone_for_worker(&self, impls_index: Option<&ImplsBySelfIndex>) -> World {
+        self.0.clone_for_worker(impls_index)
+    }
+
+    pub fn const_values(&self) -> &std::sync::Arc<FastMap<u32, ConstVal>> {
+        &self.0.const_values
+    }
+}
+
+impl World {
+    pub fn clone_for_worker(&self, impls_index: Option<&ImplsBySelfIndex>) -> World {
+        assert!(!self.tys.has_scratch(), "cannot clone world while scratch overlay is active");
+        let mut world = World {
+            tys: self.tys.clone(),
+            syms: self.syms.clone(),
+            def_kind: self.def_kind.clone(),
+            def_name: self.def_name.clone(),
+            def_parent: self.def_parent.clone(),
+            def_params: self.def_params.clone(),
+            def_ty: self.def_ty.clone(),
+            def_node: self.def_node.clone(),
+            def_has_self: self.def_has_self.clone(),
+            def_variants: self.def_variants.clone(),
+            def_variant_idx: self.def_variant_idx.clone(),
+            def_fields: self.def_fields.clone(),
+            def_discr: self.def_discr.clone(),
+            def_repr: std::sync::Arc::clone(&self.def_repr),
+            def_adt_repr: std::sync::Arc::clone(&self.def_adt_repr),
+            def_ctor_fn: self.def_ctor_fn.clone(),
+            types_ns: std::sync::Arc::clone(&self.types_ns),
+            values_ns: std::sync::Arc::clone(&self.values_ns),
+            impl_trait: std::sync::Arc::clone(&self.impl_trait),
+            impl_self: std::sync::Arc::clone(&self.impl_self),
+            impl_items: std::sync::Arc::clone(&self.impl_items),
+            inherent: std::sync::Arc::clone(&self.inherent),
+            prim_inherent: std::sync::Arc::clone(&self.prim_inherent),
+            trait_impls: std::sync::Arc::clone(&self.trait_impls),
+            trait_impls_by_adt: std::sync::Arc::clone(&self.trait_impls_by_adt),
+            trait_impls_non_adt: std::sync::Arc::clone(&self.trait_impls_non_adt),
+            trait_impls_by_method: std::sync::Arc::clone(&self.trait_impls_by_method),
+            trait_items: std::sync::Arc::clone(&self.trait_items),
+            tls_statics: std::sync::Arc::clone(&self.tls_statics),
+            lang: std::sync::Arc::clone(&self.lang),
+            layouts: self.layouts.clone(),
+            layout_of: self.layout_of.clone(),
+            monos: self.monos.clone(),
+            mono: self.mono.clone(),
+            prelude: std::sync::Arc::clone(&self.prelude),
+            overflow_checks: self.overflow_checks,
+            unwind: self.unwind,
+            exported: self.exported,
+            def_hash: self.def_hash.clone(),
+            panic_symbols: std::sync::Arc::clone(&self.panic_symbols),
+            ext: crate::deps::Ext::default(),
+            bounds: std::sync::Arc::clone(&self.bounds),
+            proj_bounds: std::sync::Arc::clone(&self.proj_bounds),
+            const_values: std::sync::Arc::clone(&self.const_values),
+            closures: self.closures.clone(),
+            closures_by_parent: self.closures_by_parent.clone(),
+            extern_closure_symbols: std::sync::Arc::clone(&self.extern_closure_symbols),
+            extern_symbols: std::sync::Arc::clone(&self.extern_symbols),
+            foreign_defs: std::sync::Arc::clone(&self.foreign_defs),
+            workspace_crates: std::sync::Arc::clone(&self.workspace_crates),
+            opaque_owner: std::sync::Arc::clone(&self.opaque_owner),
+            opaque_concrete: std::sync::Arc::clone(&self.opaque_concrete),
+            opaque_bounds: std::sync::Arc::clone(&self.opaque_bounds),
+            opaque_proj: std::sync::Arc::clone(&self.opaque_proj),
+            async_fns: std::sync::Arc::clone(&self.async_fns),
+            def_param_kinds: std::sync::Arc::clone(&self.def_param_kinds),
+            nrx_meta_consts_len: self.nrx_meta_consts_len,
+            nrx_meta_opaques_len: self.nrx_meta_opaques_len,
+            nrx_meta_defs_len: self.nrx_meta_defs_len,
+        };
+        world.ext.recs = self.ext.recs.clone();
+        world.ext.universe = self.ext.universe.as_ref().map(std::sync::Arc::clone);
+        world.ext.lang = std::sync::Arc::clone(&self.ext.lang);
+        world.ext.marker_hashes = self.ext.marker_hashes;
+        world.ext.marker_hashes_len = self.ext.marker_hashes_len;
+        if let Some((pool, ranges)) = impls_index {
+            world.install_impls_by_self_index_arc(std::sync::Arc::clone(pool), std::sync::Arc::clone(ranges));
+        }
+        world.ext.def_of_hash = self.ext.def_of_hash.clone();
+        world.ext.def_src = self.ext.def_src.clone();
+        world.ext.ty_memo = self.ext.ty_memo.clone();
+        world.ext.adt_loaded = self.ext.adt_loaded.clone();
+        world.ext.drop_memo = self.ext.drop_memo.clone();
+        world.ext.prelude = std::sync::Arc::clone(&self.ext.prelude);
+        world.ext.local_rec = self.ext.local_rec;
+        world.ext.local_shards = std::sync::Arc::clone(&self.ext.local_shards);
+        world.ext.dyn_hashes = self.ext.dyn_hashes.clone();
+        world.ext.dyn_preds = self.ext.dyn_preds.clone();
+        world.ext.dyn_index = self.ext.dyn_index.clone();
+        world.ext.krates = std::sync::Arc::clone(&self.ext.krates);
+        world.ext.mono_index = self.ext.mono_index.clone();
+        world.ext.mono_recs = std::sync::Arc::clone(&self.ext.mono_recs);
+        world.ext.layout_recs = std::sync::Arc::clone(&self.ext.layout_recs);
+        world.ext.local_root_def = self.ext.local_root_def;
+        world.ext.local_mod_children = self.ext.local_mod_children.as_ref().map(std::sync::Arc::clone);
+        world.ext.upstream_shard_dirs = std::sync::Arc::clone(&self.ext.upstream_shard_dirs);
+        world.ext.upstream_next_dir = self.ext.upstream_next_dir;
+        world.ext.implemented_cache = self.ext.implemented_cache.clone();
+        world.ext.nrx_meta_indexed_recs = self.ext.nrx_meta_indexed_recs;
+        world.ext.nrx_meta_by_def = std::sync::Arc::clone(&self.ext.nrx_meta_by_def);
+        world.ext.ext_opaque_loaded = self.ext.ext_opaque_loaded.clone();
+        world.ext.ext_bounds_loaded = self.ext.ext_bounds_loaded.clone();
+        world.ext.ext_closure_by_sym = self.ext.ext_closure_by_sym.clone();
+        if self.ext.mono_index_recs_len > 0 {
+            world.install_mono_index_arc(std::sync::Arc::clone(&self.ext.mono_by_def_sorted), self.ext.mono_index_recs_len);
+        }
+        if self.ext.layout_index_recs_len > 0 {
+            world.install_layout_index_arc(
+                std::sync::Arc::clone(&self.ext.layout_by_key_sorted),
+                self.ext.layout_index_recs_len,
             );
         }
         world

@@ -179,10 +179,10 @@ impl ElfScratch {
     }
 
     fn trim_large(&mut self) {
-        if self.strings.bytes.capacity() > 512 * 1024 {
+        if self.strings.bytes.capacity() > 4 * 1024 * 1024 {
             self.strings = StringTable::new();
         }
-        if self.headers.capacity() > 1024 {
+        if self.headers.capacity() > 16384 {
             self.headers = Vec::new();
             self.bodies = Vec::new();
             self.heavy_bodies = Vec::new();
@@ -430,7 +430,7 @@ fn write_with_scratch(
     let strtab_index = next;
     let section_count = next + 1;
 
-    let est_entries = sec_len.saturating_mul(2).saturating_add(sym_len).saturating_add(8);
+    let est_entries = sym_len.saturating_add(32).min(sec_len.saturating_add(sym_len).saturating_add(8));
     s.strings.reset(name_bytes, est_entries);
     s.section_names.clear();
     s.section_names.resize(sec_len, 0);
@@ -499,10 +499,25 @@ fn write_with_scratch(
         {
             flags |= SHF_EXCLUDE;
         }
+        let name_bytes = section.name.as_bytes();
+        let unique_sec = match section.kind {
+            SectionKind::Text => name_bytes.starts_with(b".text."),
+            SectionKind::ReadOnly => name_bytes.starts_with(b".rodata."),
+            SectionKind::ReadOnlyRelocated => name_bytes.starts_with(b".data.rel.ro."),
+            SectionKind::Data => name_bytes.starts_with(b".data."),
+            SectionKind::ZeroFill => name_bytes.starts_with(b".bss."),
+            _ => false,
+        };
         let name = if section.relocations.is_empty() {
-            s.strings.add(section.name.as_bytes())
+            if unique_sec {
+                s.strings.append_raw_prefixed(b"", name_bytes)
+            } else {
+                s.strings.add(name_bytes)
+            }
+        } else if unique_sec {
+            s.strings.append_raw_prefixed(b".rela", name_bytes) + 5
         } else {
-            s.strings.add_prefixed_with_suffix(b".rela", section.name.as_bytes()) + 5
+            s.strings.add_prefixed_with_suffix(b".rela", name_bytes) + 5
         };
         s.section_names[index] = name;
         let body = if section.kind.is_zero_fill() {
@@ -570,20 +585,25 @@ fn write_with_scratch(
     if s.symbol_names.capacity() < s.symbol_order.len() {
         s.symbol_names.reserve(s.symbol_order.len());
     }
+    let mut eh_alias_name_off: Option<u32> = None;
     for pos in 0..s.symbol_order.len() {
         let index = s.symbol_order[pos];
         let symbol = sym_at(index);
         let sym_name = mangle(&symbol.name).as_bytes();
-        let name = match symbol.definition {
-            Definition::Defined { section, .. } => {
-                let own = sec_at(section.index()).name.as_bytes();
-                if own.len() > sym_name.len() && own.ends_with(sym_name) && own[own.len() - sym_name.len() - 1] == b'.' {
-                    s.section_names[section.index()] + (own.len() - sym_name.len()) as u32
-                } else {
-                    s.strings.add(sym_name)
+        let name = if sym_name == b".L__eh_alias" {
+            *eh_alias_name_off.get_or_insert_with(|| s.strings.add(sym_name))
+        } else {
+            match symbol.definition {
+                Definition::Defined { section, .. } => {
+                    let own = sec_at(section.index()).name.as_bytes();
+                    if own.len() > sym_name.len() && own.ends_with(sym_name) && own[own.len() - sym_name.len() - 1] == b'.' {
+                        s.section_names[section.index()] + (own.len() - sym_name.len()) as u32
+                    } else {
+                        s.strings.add(sym_name)
+                    }
                 }
+                _ => s.strings.add(sym_name),
             }
-            _ => s.strings.add(sym_name),
         };
         s.symbol_names.push(name);
     }
@@ -753,15 +773,28 @@ fn write_with_scratch(
             }
             BodyKind::Rela(idx) => {
                 let relocs = &sec_at(idx).relocations;
-                for (slot, relocation) in dst.as_chunks_mut::<24>().0.iter_mut().zip(relocs) {
-                    let Some(kind) = reloc_type(relocation.kind) else {
-                        bad_reloc.store(true, Ordering::Relaxed);
-                        return;
-                    };
-                    let info = (u64::from(sym_index_slice[relocation.symbol.index()]) << 32) | u64::from(kind);
-                    slot[0..8].copy_from_slice(&relocation.offset_bytes.to_le_bytes());
-                    slot[8..16].copy_from_slice(&info.to_le_bytes());
-                    slot[16..24].copy_from_slice(&relocation.addend.to_le_bytes());
+                if machine == EM_X86_64 {
+                    for (slot, relocation) in dst.as_chunks_mut::<24>().0.iter_mut().zip(relocs) {
+                        let Some(kind) = x86_64_type(relocation.kind) else {
+                            bad_reloc.store(true, Ordering::Relaxed);
+                            return;
+                        };
+                        let info = (u64::from(sym_index_slice[relocation.symbol.index()]) << 32) | u64::from(kind);
+                        slot[0..8].copy_from_slice(&relocation.offset_bytes.to_le_bytes());
+                        slot[8..16].copy_from_slice(&info.to_le_bytes());
+                        slot[16..24].copy_from_slice(&relocation.addend.to_le_bytes());
+                    }
+                } else {
+                    for (slot, relocation) in dst.as_chunks_mut::<24>().0.iter_mut().zip(relocs) {
+                        let Some(kind) = reloc_type(relocation.kind) else {
+                            bad_reloc.store(true, Ordering::Relaxed);
+                            return;
+                        };
+                        let info = (u64::from(sym_index_slice[relocation.symbol.index()]) << 32) | u64::from(kind);
+                        slot[0..8].copy_from_slice(&relocation.offset_bytes.to_le_bytes());
+                        slot[8..16].copy_from_slice(&info.to_le_bytes());
+                        slot[16..24].copy_from_slice(&relocation.addend.to_le_bytes());
+                    }
                 }
             }
             BodyKind::Symtab => {

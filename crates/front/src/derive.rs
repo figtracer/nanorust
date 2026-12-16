@@ -21,7 +21,7 @@ struct VariantSpec {
 }
 
 pub fn synthesize(source: &str, file: &File, cfg: Option<&[(String, Option<String>)]>) -> Option<String> {
-    if !source.contains("derive") {
+    if !source.contains("#[derive") && !source.contains("derive(") {
         return None;
     }
     let ast = &file.ast;

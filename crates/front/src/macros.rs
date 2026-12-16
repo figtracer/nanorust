@@ -45,6 +45,54 @@ pub fn expand_only(
     expand_inner(source, path, edition, overflow_checks, cfg, &MacroEnv::default(), Some(only_fns))
 }
 
+pub fn expand_parsed(
+    mut current: String,
+    mut file: File,
+    path: &str,
+    edition: Edition,
+    overflow_checks: bool,
+    cfg: Option<&[(String, Option<String>)]>,
+) -> (String, File) {
+    let menv = MacroEnv::default();
+    for _pass in 0..6 {
+        let edits = collect_edits(&current, &file, path, overflow_checks, cfg, &menv, None);
+        if edits.is_empty() {
+            break;
+        }
+        let (next, need_more) = apply_edits(&current, edits);
+        let mut next_file = File::default();
+        if next_file.parse(&next, edition).is_some() {
+            break;
+        }
+        current = next;
+        file = next_file;
+        if !need_more {
+            break;
+        }
+    }
+    if is_standalone_mode(&current, cfg) {
+        for _rw in 0..3 {
+            let Some(rewritten) = rewrite_standalone_deref_index(&current, &file) else {
+                break;
+            };
+            let mut next_file = File::default();
+            if next_file.parse(&rewritten, edition).is_some() {
+                break;
+            }
+            current = rewritten;
+            file = next_file;
+        }
+        if let Some(injected) = inject_standalone_prelude(&current, &file, path) {
+            let mut next_file = File::default();
+            if next_file.parse(&injected, edition).is_none() {
+                current = injected;
+                file = next_file;
+            }
+        }
+    }
+    (current, file)
+}
+
 pub fn expand_only_parsed(
     mut current: String,
     mut file: File,
@@ -60,13 +108,16 @@ pub fn expand_only_parsed(
         if edits.is_empty() {
             break;
         }
-        let next = apply_edits(&current, edits);
+        let (next, need_more) = apply_edits(&current, edits);
         let mut next_file = File::default();
         if next_file.parse(&next, edition).is_some() {
             break;
         }
         current = next;
         file = next_file;
+        if !need_more {
+            break;
+        }
     }
     (current, file)
 }
@@ -90,13 +141,16 @@ fn expand_inner(
         if edits.is_empty() {
             break;
         }
-        let next = apply_edits(&current, edits);
+        let (next, need_more) = apply_edits(&current, edits);
         let mut next_file = File::default();
         if next_file.parse(&next, edition).is_some() {
             break;
         }
         current = next;
         file = next_file;
+        if !need_more {
+            break;
+        }
     }
     if only_fns.is_none() && is_standalone_mode(&current, cfg) {
         for _rw in 0..3 {
@@ -121,13 +175,18 @@ fn expand_inner(
     (current, file)
 }
 
-fn apply_edits(source: &str, mut edits: Vec<(usize, usize, String)>) -> String {
+fn apply_edits(source: &str, mut edits: Vec<(usize, usize, String)>) -> (String, bool) {
     edits.sort_by_key(|(start, end, _)| (*start, std::cmp::Reverse(*end)));
     let mut filtered: Vec<(usize, usize, String)> = Vec::with_capacity(edits.len());
     let mut last_end = 0usize;
+    let mut need_more = false;
     for (start, end, text) in edits {
         if start < last_end {
+            need_more = true;
             continue;
+        }
+        if !need_more && text.as_bytes().iter().any(|&b| b == b'!' || b == b'#') {
+            need_more = true;
         }
         last_end = end;
         filtered.push((start, end, text));
@@ -161,7 +220,7 @@ fn apply_edits(source: &str, mut edits: Vec<(usize, usize, String)>) -> String {
         cursor = end;
     }
     out.push_str(&source[cursor..]);
-    out
+    (out, need_more)
 }
 
 fn selected_fn_ranges(source: &str, file: &File, only_fns: &BTreeSet<&str>) -> Vec<(u32, u32)> {
@@ -206,13 +265,19 @@ fn collect_edits(
     let ranges = only_fns.map(|set| selected_fn_ranges(source, file, set));
     let count = file.ast.kind.len();
     let tok_len = file.tokens.kind.len();
-    let pound_toks: Vec<u32> = if cfg.is_some() {
-        file.tokens
-            .kind
-            .iter()
-            .enumerate()
-            .filter_map(|(i, &k)| (k == T::Pound).then_some(i as u32))
-            .collect()
+    let has_attr = source.contains("#[");
+    let pound_toks: Vec<u32> = if cfg.is_some() && has_attr && source.contains("cfg(") {
+        let mut out = Vec::new();
+        for i in 0..tok_len.saturating_sub(3) {
+            if file.tokens.kind[i] == T::Pound
+                && file.tokens.kind[i + 1] == T::OpenBracket
+                && file.tokens.kind[i + 3] == T::OpenParen
+                && slice_text(source, file, i + 2, i + 3) == "cfg"
+            {
+                out.push(i as u32);
+            }
+        }
+        out
     } else {
         Vec::new()
     };
@@ -223,8 +288,11 @@ fn collect_edits(
         let kind = file.ast.kind[node];
         if !matches!(
             kind,
-            N::StmtLet | N::Param | N::ClosureParam | N::ExprCall | N::ExprMethod | N::Attr | N::ExprMac | N::StmtMac | N::ItemMacCall
+            N::ExprMac | N::StmtMac | N::ItemMacCall | N::StmtLet | N::Param | N::ClosureParam | N::ExprCall | N::ExprMethod | N::Attr
         ) {
+            continue;
+        }
+        if !has_attr && !matches!(kind, N::ExprMac | N::StmtMac | N::ItemMacCall) {
             continue;
         }
         if kind == N::StmtLet {
@@ -1835,7 +1903,7 @@ fn rewrite_standalone_deref_index(source: &str, file: &File) -> Option<String> {
     if edits.is_empty() {
         return None;
     }
-    Some(apply_edits(source, edits))
+    Some(apply_edits(source, edits).0)
 }
 
 fn inject_standalone_prelude(source: &str, file: &File, path: &str) -> Option<String> {

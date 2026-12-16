@@ -172,7 +172,9 @@ impl<'a> Src<'a> {
     #[inline(always)]
     pub fn text(&self, token: u32) -> &'a str {
         let index = token as usize;
-        &self.source[self.tokens.start[index] as usize..self.tokens.end[index] as usize]
+        let s = self.tokens.start[index] as usize;
+        let e = self.tokens.end[index] as usize;
+        unsafe { std::str::from_utf8_unchecked(&self.source.as_bytes()[s..e]) }
     }
 
     #[inline(always)]
@@ -223,6 +225,30 @@ impl<'a> Src<'a> {
         result
     }
 
+    #[cold]
+    fn children_of_kind_overflow(&self, inline: [u32; 8], mut child: u32, first: u32, want: N) -> SmallChildren {
+        let mut vec = Vec::with_capacity(16);
+        for i in (0..8).rev() {
+            vec.push(inline[i]);
+        }
+        vec.push(child);
+        child = self.ast.first_descendant(child);
+        while child > first {
+            child -= 1;
+            if self.ast.kind[child as usize] == want {
+                vec.push(child);
+            }
+            child = self.ast.first_descendant(child);
+        }
+        vec.reverse();
+        SmallChildren {
+            inline,
+            start: 0,
+            end: 0,
+            overflow: Some(vec),
+        }
+    }
+
     #[inline]
     pub fn children_of_kind(&self, node: u32, want: N) -> SmallChildren {
         let first = self.ast.first_descendant(node);
@@ -232,41 +258,23 @@ impl<'a> Src<'a> {
         let mut inline = [0u32; 8];
         let mut pos = 8usize;
         let mut child = node;
-        let mut overflow: Option<Vec<u32>> = None;
         while child > first {
             child -= 1;
             if self.ast.kind[child as usize] == want {
-                if let Some(ref mut vec) = overflow {
-                    vec.push(child);
-                } else if pos > 0 {
+                if pos > 0 {
                     pos -= 1;
                     inline[pos] = child;
                 } else {
-                    let mut vec = Vec::with_capacity(16);
-                    for i in (0..8).rev() {
-                        vec.push(inline[i]);
-                    }
-                    vec.push(child);
-                    overflow = Some(vec);
+                    return self.children_of_kind_overflow(inline, child, first, want);
                 }
             }
             child = self.ast.first_descendant(child);
         }
-        if let Some(ref mut vec) = overflow {
-            vec.reverse();
-            SmallChildren {
-                inline,
-                start: 0,
-                end: 0,
-                overflow,
-            }
-        } else {
-            SmallChildren {
-                inline,
-                start: pos as u8,
-                end: 8,
-                overflow: None,
-            }
+        SmallChildren {
+            inline,
+            start: pos as u8,
+            end: 8,
+            overflow: None,
         }
     }
 
@@ -285,6 +293,28 @@ impl<'a> Src<'a> {
         (c0, c1)
     }
 
+    #[cold]
+    fn children_overflow(&self, inline: [u32; 8], mut child: u32, first: u32) -> SmallChildren {
+        let mut vec = Vec::with_capacity(16);
+        for i in (0..8).rev() {
+            vec.push(inline[i]);
+        }
+        vec.push(child);
+        child = self.ast.first_descendant(child);
+        while child > first {
+            child -= 1;
+            vec.push(child);
+            child = self.ast.first_descendant(child);
+        }
+        vec.reverse();
+        SmallChildren {
+            inline,
+            start: 0,
+            end: 0,
+            overflow: Some(vec),
+        }
+    }
+
     #[inline]
     pub fn children(&self, node: u32) -> SmallChildren {
         let first = self.ast.first_descendant(node);
@@ -294,39 +324,21 @@ impl<'a> Src<'a> {
         let mut inline = [0u32; 8];
         let mut pos = 8usize;
         let mut child = node;
-        let mut overflow: Option<Vec<u32>> = None;
         while child > first {
             child -= 1;
-            if let Some(ref mut vec) = overflow {
-                vec.push(child);
-            } else if pos > 0 {
+            if pos > 0 {
                 pos -= 1;
                 inline[pos] = child;
             } else {
-                let mut vec = Vec::with_capacity(16);
-                for i in (0..8).rev() {
-                    vec.push(inline[i]);
-                }
-                vec.push(child);
-                overflow = Some(vec);
+                return self.children_overflow(inline, child, first);
             }
             child = self.ast.first_descendant(child);
         }
-        if let Some(ref mut vec) = overflow {
-            vec.reverse();
-            SmallChildren {
-                inline,
-                start: 0,
-                end: 0,
-                overflow,
-            }
-        } else {
-            SmallChildren {
-                inline,
-                start: pos as u8,
-                end: 8,
-                overflow: None,
-            }
+        SmallChildren {
+            inline,
+            start: pos as u8,
+            end: 8,
+            overflow: None,
         }
     }
 

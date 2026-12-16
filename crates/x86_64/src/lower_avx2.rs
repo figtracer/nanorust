@@ -318,6 +318,9 @@ pub enum ZmmKind {
         c: ZmmOperand,
         folded_load: Option<(Value, i32)>,
     },
+    BlockParam {
+        vreg: VReg,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -351,6 +354,7 @@ pub enum I64EdgeSource {
     HiLanePair(u32),
     HiLaneConst(Value),
     YmmOperand(PairOperand),
+    ZmmOperand(ZmmOperand),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1641,8 +1645,14 @@ impl Lower<'_> {
                             let a1 = body.resolve(args_hi[0]);
                             let b0 = body.resolve(args_lo[1]);
                             let b1 = body.resolve(args_hi[1]);
-                            let lhs_pair = plan.lookup_pair(a0, a1).is_some();
-                            let rhs_pair = plan.lookup_pair(b0, b1).is_some();
+                            let adj_params = |x: Value, y: Value| -> bool {
+                                matches!(
+                                    (body.values[x.index()].def, body.values[y.index()].def),
+                                    (ValueDef::Param(bx, ix), ValueDef::Param(by, iy)) if bx == by && iy == ix + 1
+                                )
+                            };
+                            let lhs_pair = plan.lookup_pair(a0, a1).is_some() || adj_params(a0, a1);
+                            let rhs_pair = plan.lookup_pair(b0, b1).is_some() || adj_params(b0, b1);
                             let lhs_rel = lhs_pair || a0 == a1;
                             let rhs_rel = rhs_pair || b0 == b1;
                             let spurious_dep = !lhs_pair
@@ -1720,7 +1730,11 @@ impl Lower<'_> {
                                     cnt_lo == cnt_hi || (const_cnt.is_some() && const_cnt == self.const_shift_count_of(cnt_hi, 0));
                                 let a0 = body.resolve(args_lo[0]);
                                 let a1 = body.resolve(args_hi[0]);
-                                if same_cnt && (plan.lookup_pair(a0, a1).is_some() || a0 == a1) {
+                                let adj_param = matches!(
+                                    (body.values[a0.index()].def, body.values[a1.index()].def),
+                                    (ValueDef::Param(bx, ix), ValueDef::Param(by, iy)) if bx == by && iy == ix + 1
+                                );
+                                if same_cnt && (plan.lookup_pair(a0, a1).is_some() || a0 == a1 || adj_param) {
                                     matched = Some((i_hi, a1));
                                     break;
                                 }
@@ -2509,7 +2523,8 @@ impl Lower<'_> {
                             record_op(lhs);
                             record_op(rhs);
                         }
-                        PairKind::ShiftImm { src, .. }
+                        PairKind::BinaryConst { src, .. }
+                        | PairKind::ShiftImm { src, .. }
                         | PairKind::ShiftReg { src, .. }
                         | PairKind::ShuffleImm { src, .. }
                         | PairKind::ShuffleBytes { src, .. } => {
@@ -2528,11 +2543,16 @@ impl Lower<'_> {
                         _ => {}
                     }
                 }
+                for act in &plan.inst_action {
+                    if let InstAction::EmitStore32 { src, .. } = *act {
+                        record_op(src);
+                    }
+                }
                 if !assembled_v128_pairs.is_empty() {
                     for &block in &body.layout {
                         let bi = block.index();
                         if block == body.entry()
-                            || self.s.incoming[bi] <= 1
+                            || self.s.incoming[bi] == 0
                             || body.blocks[bi].catch
                             || (self.has_invoke && self.s.cleanup_targets[bi])
                         {
@@ -2703,6 +2723,10 @@ impl Lower<'_> {
                             rewrite_op(&mut mask, &plan.pair_lookup);
                             plan.pairs[i].kind = PairKind::Pblendvb { a, b, mask };
                         }
+                        PairKind::BinaryConst { op, mut src, imm } => {
+                            rewrite_op(&mut src, &plan.pair_lookup);
+                            plan.pairs[i].kind = PairKind::BinaryConst { op, src, imm };
+                        }
                         PairKind::Fma {
                             precision,
                             mut a,
@@ -2722,6 +2746,16 @@ impl Lower<'_> {
                             };
                         }
                         _ => {}
+                    }
+                }
+                for act in &mut plan.inst_action {
+                    if let InstAction::EmitStore32 { src, .. } = act {
+                        rewrite_op(src, &plan.pair_lookup);
+                    }
+                }
+                for e in &mut plan.edge_entries {
+                    if let I64EdgeSource::YmmOperand(op) = &mut e.src {
+                        rewrite_op(op, &plan.pair_lookup);
                     }
                 }
             }
@@ -4309,11 +4343,21 @@ impl Lower<'_> {
             lo_pair: u32,
             hi_pair: u32,
             kind: ZmmKind,
+            block: u32,
+            is_param: bool,
             emit_inst: Inst,
             skip_inst: Inst,
             emit_pos: usize,
             deps: [Option<u32>; 3],
             alive: bool,
+        }
+
+        struct CandParam {
+            qid: u32,
+            block: u32,
+            p0_idx: u32,
+            p1_idx: u32,
+            edges: Vec<(u32, ZmmOperand, Option<u32>, Option<u32>)>,
         }
 
         struct CandStore64 {
@@ -4342,10 +4386,213 @@ impl Lower<'_> {
             alive: bool,
         }
 
+        let num_blocks = body.blocks.len();
+        let mut layout_pos: Vec<u32> = vec![u32::MAX; num_blocks];
+        for (pos, &blk) in body.layout.iter().enumerate() {
+            layout_pos[blk.index()] = pos as u32;
+        }
+        let mut preds_of: Vec<Vec<u32>> = vec![Vec::new(); num_blocks];
+        let mut call_block: Vec<u32> = vec![u32::MAX; body.block_calls.len()];
+        for &blk in &body.layout {
+            let bi = blk.index() as u32;
+            if let Some(term) = body.terminator(blk) {
+                match body.insts[term.index()] {
+                    InstData::Jump { dest } => call_block[dest.index()] = bi,
+                    InstData::Brif { then_dest, else_dest, .. } => {
+                        call_block[then_dest.index()] = bi;
+                        call_block[else_dest.index()] = bi;
+                    }
+                    InstData::Invoke { normal, cleanup, .. } => {
+                        call_block[normal.index()] = bi;
+                        call_block[cleanup.index()] = bi;
+                    }
+                    InstData::Switch { table, .. } => {
+                        let jt = &body.jump_tables[table.index()];
+                        for &(_, c) in &jt.cases {
+                            call_block[c.index()] = bi;
+                        }
+                        call_block[jt.default.index()] = bi;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for (cid, &pb) in call_block.iter().enumerate() {
+            if pb != u32::MAX {
+                let tb = body.block_calls[cid].block.index();
+                if !preds_of[tb].contains(&pb) {
+                    preds_of[tb].push(pb);
+                }
+            }
+        }
+        let entry_bi = body.entry().index() as u32;
+        let mut idom: Vec<u32> = vec![u32::MAX; num_blocks];
+        idom[entry_bi as usize] = entry_bi;
+        loop {
+            let mut changed = false;
+            for &blk in &body.layout {
+                let b = blk.index();
+                if b as u32 == entry_bi {
+                    continue;
+                }
+                let mut new_idom = u32::MAX;
+                for &p in &preds_of[b] {
+                    if idom[p as usize] == u32::MAX {
+                        continue;
+                    }
+                    if new_idom == u32::MAX {
+                        new_idom = p;
+                    } else {
+                        let mut f1 = p;
+                        let mut f2 = new_idom;
+                        while f1 != f2 {
+                            while layout_pos[f1 as usize] > layout_pos[f2 as usize] {
+                                f1 = idom[f1 as usize];
+                            }
+                            while layout_pos[f2 as usize] > layout_pos[f1 as usize] {
+                                f2 = idom[f2 as usize];
+                            }
+                        }
+                        new_idom = f1;
+                    }
+                }
+                if new_idom != u32::MAX && idom[b] != new_idom {
+                    idom[b] = new_idom;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        let dom_before = |a: u32, b: u32| -> bool {
+            if a == b || layout_pos[a as usize] >= layout_pos[b as usize] {
+                return false;
+            }
+            let mut cur = b;
+            while cur != u32::MAX && cur != entry_bi {
+                if cur == a {
+                    return true;
+                }
+                let next = idom[cur as usize];
+                if next == cur {
+                    break;
+                }
+                cur = next;
+            }
+            cur == a
+        };
+
+        let resolve_bcast = |plan_ref: &Avx2Plan, op: PairOperand| -> Option<ZmmOperand> {
+            match op {
+                PairOperand::Broadcast(v) => {
+                    let rv = body.resolve(v);
+                    if let Some(imm) = self.const_v128_of(rv, 0) {
+                        Some(ZmmOperand::BroadcastConst(imm))
+                    } else {
+                        Some(ZmmOperand::BroadcastVal(rv))
+                    }
+                }
+                PairOperand::Pair(pi) => {
+                    if let PairKind::Broadcast { v } = plan_ref.pairs[pi as usize].kind {
+                        let rv = body.resolve(v);
+                        if let Some(imm) = self.const_v128_of(rv, 0) {
+                            Some(ZmmOperand::BroadcastConst(imm))
+                        } else {
+                            Some(ZmmOperand::BroadcastVal(rv))
+                        }
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        };
+
+        let resolve_zop = |plan_ref: &Avx2Plan, p2q: &[(u32, u8)], lo: PairOperand, hi: PairOperand| -> Option<ZmmOperand> {
+            if let (PairOperand::Pair(a), PairOperand::Pair(b)) = (lo, hi)
+                && a != b
+            {
+                let (qa, ha) = p2q[a as usize];
+                let (qb, hb) = p2q[b as usize];
+                if qa != PAIR_NONE && qa == qb && ha == 0 && hb == 1 {
+                    return Some(ZmmOperand::Quad(qa));
+                }
+            }
+            if let (Some(ba), Some(bb)) = (resolve_bcast(plan_ref, lo), resolve_bcast(plan_ref, hi))
+                && ba == bb
+            {
+                return Some(ba);
+            }
+            None
+        };
+
+        let mut cands: Vec<CandQuad> = Vec::new();
+        let mut param_cands: Vec<CandParam> = Vec::new();
+        let mut stores64: Vec<CandStore64> = Vec::new();
+        let mut bcounts: Vec<CandByteCount> = Vec::new();
+
+        for &block in &body.layout {
+            let bi = block.index();
+            let (v_start, v_len) = plan.v128_pair_ranges[bi];
+            if v_len < 2 {
+                continue;
+            }
+            let mut vi = v_start;
+            while vi + 1 < v_start + v_len {
+                let vp0 = plan.v128_pair_params[vi as usize];
+                let vp1 = plan.v128_pair_params[(vi + 1) as usize];
+                let p0i = vp0.pair_idx as usize;
+                let p1i = vp1.pair_idx as usize;
+                let ok_pair = vp1.p0_idx == vp0.p0_idx + 2
+                    && p0i < num_pairs
+                    && p1i < num_pairs
+                    && !pair_deferred[p0i]
+                    && !pair_deferred[p1i]
+                    && pair_to_quad[p0i].0 == PAIR_NONE
+                    && pair_to_quad[p1i].0 == PAIR_NONE
+                    && !plan.pairs[p0i].folded_away
+                    && !plan.pairs[p1i].folded_away
+                    && !plan.pairs[p0i].hi_needs_extract
+                    && !plan.pairs[p1i].hi_needs_extract
+                    && plan.scalar_uses[plan.pairs[p0i].lo.index()] == 0
+                    && plan.scalar_uses[plan.pairs[p0i].hi.index()] == 0
+                    && plan.scalar_uses[plan.pairs[p1i].lo.index()] == 0
+                    && plan.scalar_uses[plan.pairs[p1i].hi.index()] == 0;
+                if ok_pair {
+                    let qid = cands.len() as u32;
+                    pair_to_quad[p0i] = (qid, 0);
+                    pair_to_quad[p1i] = (qid, 1);
+                    cands.push(CandQuad {
+                        lo_pair: vp0.pair_idx,
+                        hi_pair: vp1.pair_idx,
+                        kind: ZmmKind::BlockParam { vreg: vp0.vreg },
+                        block: bi as u32,
+                        is_param: true,
+                        emit_inst: Inst(0),
+                        skip_inst: Inst(0),
+                        emit_pos: 0,
+                        deps: [None, None, None],
+                        alive: true,
+                    });
+                    param_cands.push(CandParam {
+                        qid,
+                        block: bi as u32,
+                        p0_idx: vp0.p0_idx,
+                        p1_idx: vp1.p0_idx,
+                        edges: Vec::new(),
+                    });
+                    vi += 2;
+                } else {
+                    vi += 1;
+                }
+            }
+        }
+
         for &block in &body.layout {
             let bi = block.index() as u32;
             let blk_insts = &body.blocks[block.index()].insts;
-            if blk_insts.len() < 4 {
+            if blk_insts.len() < 2 {
                 continue;
             }
 
@@ -4357,57 +4604,6 @@ impl Lower<'_> {
                     block_pairs.push((pi, inst, pos));
                 }
             }
-            if block_pairs.len() < 2 {
-                continue;
-            }
-
-            let mut cands: Vec<CandQuad> = Vec::new();
-            let mut stores64: Vec<CandStore64> = Vec::new();
-            let mut bcounts: Vec<CandByteCount> = Vec::new();
-
-            let resolve_bcast = |plan_ref: &Avx2Plan, op: PairOperand| -> Option<ZmmOperand> {
-                match op {
-                    PairOperand::Broadcast(v) => {
-                        let rv = body.resolve(v);
-                        if let Some(imm) = self.const_v128_of(rv, 0) {
-                            Some(ZmmOperand::BroadcastConst(imm))
-                        } else {
-                            Some(ZmmOperand::BroadcastVal(rv))
-                        }
-                    }
-                    PairOperand::Pair(pi) => {
-                        if let PairKind::Broadcast { v } = plan_ref.pairs[pi as usize].kind {
-                            let rv = body.resolve(v);
-                            if let Some(imm) = self.const_v128_of(rv, 0) {
-                                Some(ZmmOperand::BroadcastConst(imm))
-                            } else {
-                                Some(ZmmOperand::BroadcastVal(rv))
-                            }
-                        } else {
-                            None
-                        }
-                    }
-                    _ => None,
-                }
-            };
-
-            let resolve_zop = |plan_ref: &Avx2Plan, p2q: &[(u32, u8)], lo: PairOperand, hi: PairOperand| -> Option<ZmmOperand> {
-                if let (PairOperand::Pair(a), PairOperand::Pair(b)) = (lo, hi)
-                    && a != b
-                {
-                    let (qa, ha) = p2q[a as usize];
-                    let (qb, hb) = p2q[b as usize];
-                    if qa != PAIR_NONE && qa == qb && ha == 0 && hb == 1 {
-                        return Some(ZmmOperand::Quad(qa));
-                    }
-                }
-                if let (Some(ba), Some(bb)) = (resolve_bcast(plan_ref, lo), resolve_bcast(plan_ref, hi))
-                    && ba == bb
-                {
-                    return Some(ba);
-                }
-                None
-            };
 
             let no_barrier = |p0: usize, p1: usize| -> bool {
                 let (lo, hi) = if p0 < p1 { (p0, p1) } else { (p1, p0) };
@@ -4449,6 +4645,8 @@ impl Lower<'_> {
                                 offset: o0,
                                 fp: false,
                             },
+                            block: bi,
+                            is_param: false,
                             emit_inst,
                             skip_inst,
                             emit_pos,
@@ -4722,7 +4920,10 @@ impl Lower<'_> {
                         if let Some((zkind, deps)) = matched {
                             let (emit_inst, skip_inst, emit_pos) = if pos0 >= pos1 { (inst0, inst1, pos0) } else { (inst1, inst0, pos1) };
                             let deps_ok = deps.iter().all(|d| match d {
-                                Some(dq) => cands[*dq as usize].emit_pos < emit_pos,
+                                Some(dq) => {
+                                    let dc = &cands[*dq as usize];
+                                    (dc.block == bi && (dc.is_param || dc.emit_pos < emit_pos)) || dom_before(dc.block, bi)
+                                }
                                 None => true,
                             });
                             if deps_ok {
@@ -4733,6 +4934,8 @@ impl Lower<'_> {
                                     lo_pair: p0,
                                     hi_pair: p1,
                                     kind: zkind,
+                                    block: bi,
+                                    is_param: false,
                                     emit_inst,
                                     skip_inst,
                                     emit_pos,
@@ -4781,10 +4984,12 @@ impl Lower<'_> {
                     };
                     let emit_pos = sp0.max(sp1);
                     let emit_inst = if sp0 >= sp1 { si0 } else { si1 };
-                    if let ZmmOperand::Quad(dq) = zsrc
-                        && cands[dq as usize].emit_pos >= emit_pos
-                    {
-                        continue;
+                    if let ZmmOperand::Quad(dq) = zsrc {
+                        let dc = &cands[dq as usize];
+                        let ok_def = (dc.block == bi && (dc.is_param || dc.emit_pos < emit_pos)) || dom_before(dc.block, bi);
+                        if !ok_def {
+                            continue;
+                        }
                     }
                     let mut clean = true;
                     for k in (sp0.min(sp1) + 1)..emit_pos {
@@ -5127,7 +5332,10 @@ impl Lower<'_> {
                     let d0 = if let ZmmOperand::Quad(q) = zu { Some(q) } else { None };
                     let d1 = if let ZmmOperand::Quad(q) = zv { Some(q) } else { None };
                     let deps_ok = [d0, d1].iter().all(|d| match d {
-                        Some(dq) => cands[*dq as usize].emit_pos < c1.add_pos,
+                        Some(dq) => {
+                            let dc = &cands[*dq as usize];
+                            dc.block == bi && (dc.is_param || dc.emit_pos < c1.add_pos)
+                        }
                         None => true,
                     });
                     if !deps_ok {
@@ -5155,211 +5363,313 @@ impl Lower<'_> {
                     break;
                 }
             }
+        }
 
-            let mut consumed: Vec<u32> = vec![0; num_pairs];
-            loop {
-                consumed.fill(0);
-                for cq in &cands {
-                    if !cq.alive {
-                        continue;
-                    }
-                    for d in cq.deps.into_iter().flatten() {
-                        let dep_q = &cands[d as usize];
-                        consumed[dep_q.lo_pair as usize] += 1;
-                        consumed[dep_q.hi_pair as usize] += 1;
-                    }
-                    if let ZmmKind::Binary { lhs, rhs, .. } = cq.kind {
-                        let _ = (lhs, rhs);
-                    }
-                }
-                for st in &stores64 {
-                    if !st.alive {
-                        continue;
-                    }
-                    if let Some(p) = st.lo_src_pair {
-                        consumed[p as usize] += 1;
-                    }
-                    if let Some(p) = st.hi_src_pair {
-                        consumed[p as usize] += 1;
-                    }
-                }
-                for bc in &bcounts {
-                    if !bc.alive {
-                        continue;
-                    }
-                    for &p in &bc.consumed_pairs {
-                        consumed[p as usize] += 1;
-                    }
-                }
-                let mut changed = false;
-                for i in 0..cands.len() {
-                    if !cands[i].alive {
-                        continue;
-                    }
-                    let dep_dead = cands[i].deps.iter().flatten().any(|&d| !cands[d as usize].alive);
-                    let lp = cands[i].lo_pair as usize;
-                    let hp = cands[i].hi_pair as usize;
-                    let uncovered = consumed[lp] < plan.pair_uses[lp] || consumed[hp] < plan.pair_uses[hp];
-                    if dep_dead || uncovered {
-                        cands[i].alive = false;
-                        changed = true;
-                    }
-                }
-                for st in &mut stores64 {
-                    if !st.alive {
-                        continue;
-                    }
-                    if let ZmmOperand::Quad(dq) = st.src
-                        && !cands[dq as usize].alive
-                    {
-                        st.alive = false;
-                        changed = true;
-                    }
-                }
-                for bc in &mut bcounts {
-                    if !bc.alive {
-                        continue;
-                    }
-                    if bc.dep_quads.iter().flatten().any(|&dq| !cands[dq as usize].alive) {
-                        bc.alive = false;
-                        changed = true;
-                    }
-                }
-                if !changed {
+        if cands.is_empty() {
+            return;
+        }
+
+        for cp in &mut param_cands {
+            if !cands[cp.qid as usize].alive {
+                continue;
+            }
+            let bi = cp.block as usize;
+            let call_start = plan.incoming_starts[bi] as usize;
+            let call_end = plan.incoming_starts[bi + 1] as usize;
+            if call_start == call_end {
+                cands[cp.qid as usize].alive = false;
+                continue;
+            }
+            let mut ok = true;
+            for ci in call_start..call_end {
+                let call = plan.incoming_calls[ci];
+                let pred_bi = call_block[call.index()];
+                let (Some(I64EdgeSource::YmmOperand(op0)), Some(I64EdgeSource::YmmOperand(op1))) =
+                    (plan.find_edge_entry(call.0, cp.p0_idx), plan.find_edge_entry(call.0, cp.p1_idx))
+                else {
+                    ok = false;
                     break;
+                };
+                let Some(zop) = resolve_zop(plan, &pair_to_quad, op0, op1) else {
+                    ok = false;
+                    break;
+                };
+                if let ZmmOperand::Quad(dq) = zop {
+                    let db = cands[dq as usize].block;
+                    if db != pred_bi && !dom_before(db, pred_bi) {
+                        ok = false;
+                        break;
+                    }
+                }
+                let lp = if let PairOperand::Pair(p) = op0 { Some(p) } else { None };
+                let hp = if let PairOperand::Pair(p) = op1 { Some(p) } else { None };
+                cp.edges.push((call.0, zop, lp, hp));
+            }
+            if !ok {
+                cands[cp.qid as usize].alive = false;
+            }
+        }
+
+        let mut consumed: Vec<u32> = vec![0; num_pairs];
+        loop {
+            consumed.fill(0);
+            for cq in &cands {
+                if !cq.alive {
+                    continue;
+                }
+                for d in cq.deps.into_iter().flatten() {
+                    let dep_q = &cands[d as usize];
+                    consumed[dep_q.lo_pair as usize] += 1;
+                    consumed[dep_q.hi_pair as usize] += 1;
                 }
             }
-
-            let mut remap: Vec<u32> = vec![PAIR_NONE; cands.len()];
+            for cp in &param_cands {
+                if !cands[cp.qid as usize].alive {
+                    continue;
+                }
+                for &(_, _, lp, hp) in &cp.edges {
+                    if let Some(p) = lp {
+                        consumed[p as usize] += 1;
+                    }
+                    if let Some(p) = hp {
+                        consumed[p as usize] += 1;
+                    }
+                }
+            }
+            for st in &stores64 {
+                if !st.alive {
+                    continue;
+                }
+                if let Some(p) = st.lo_src_pair {
+                    consumed[p as usize] += 1;
+                }
+                if let Some(p) = st.hi_src_pair {
+                    consumed[p as usize] += 1;
+                }
+            }
+            for bc in &bcounts {
+                if !bc.alive {
+                    continue;
+                }
+                for &p in &bc.consumed_pairs {
+                    consumed[p as usize] += 1;
+                }
+            }
+            let mut changed = false;
+            for cp in &param_cands {
+                if !cands[cp.qid as usize].alive {
+                    continue;
+                }
+                let edge_dead = cp.edges.iter().any(|&(_, zop, _, _)| match zop {
+                    ZmmOperand::Quad(dq) => !cands[dq as usize].alive,
+                    _ => false,
+                });
+                if edge_dead {
+                    cands[cp.qid as usize].alive = false;
+                    changed = true;
+                }
+            }
             for i in 0..cands.len() {
                 if !cands[i].alive {
                     continue;
                 }
-                let mut fp = false;
-                if matches!(cands[i].kind, ZmmKind::Load64 { .. }) {
-                    let mut any_fp = false;
-                    let mut any_int = false;
-                    for other in &cands {
-                        if other.alive && other.deps.contains(&Some(i as u32)) {
-                            if let ZmmKind::Binary { op, .. } = other.kind {
-                                if matches!(
-                                    op,
-                                    EvexPackedOp::Vaddps
-                                        | EvexPackedOp::Vsubps
-                                        | EvexPackedOp::Vmulps
-                                        | EvexPackedOp::Vdivps
-                                        | EvexPackedOp::Vminps
-                                        | EvexPackedOp::Vmaxps
-                                        | EvexPackedOp::Vaddpd
-                                        | EvexPackedOp::Vsubpd
-                                        | EvexPackedOp::Vmulpd
-                                        | EvexPackedOp::Vdivpd
-                                        | EvexPackedOp::Vminpd
-                                        | EvexPackedOp::Vmaxpd
-                                ) {
-                                    any_fp = true;
-                                } else {
-                                    any_int = true;
-                                }
+                let dep_dead = cands[i].deps.iter().flatten().any(|&d| !cands[d as usize].alive);
+                let lp = cands[i].lo_pair as usize;
+                let hp = cands[i].hi_pair as usize;
+                let uncovered = consumed[lp] < plan.pair_uses[lp] || consumed[hp] < plan.pair_uses[hp];
+                if dep_dead || uncovered {
+                    cands[i].alive = false;
+                    changed = true;
+                }
+            }
+            for st in &mut stores64 {
+                if !st.alive {
+                    continue;
+                }
+                if let ZmmOperand::Quad(dq) = st.src
+                    && !cands[dq as usize].alive
+                {
+                    st.alive = false;
+                    changed = true;
+                }
+            }
+            for bc in &mut bcounts {
+                if !bc.alive {
+                    continue;
+                }
+                if bc.dep_quads.iter().flatten().any(|&dq| !cands[dq as usize].alive) {
+                    bc.alive = false;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        let mut remap: Vec<u32> = vec![PAIR_NONE; cands.len()];
+        for i in 0..cands.len() {
+            if !cands[i].alive {
+                continue;
+            }
+            let mut fp = false;
+            if matches!(cands[i].kind, ZmmKind::Load64 { .. }) {
+                let mut any_fp = false;
+                let mut any_int = false;
+                for other in &cands {
+                    if other.alive && other.deps.contains(&Some(i as u32)) {
+                        if let ZmmKind::Binary { op, .. } = other.kind {
+                            if matches!(
+                                op,
+                                EvexPackedOp::Vaddps
+                                    | EvexPackedOp::Vsubps
+                                    | EvexPackedOp::Vmulps
+                                    | EvexPackedOp::Vdivps
+                                    | EvexPackedOp::Vminps
+                                    | EvexPackedOp::Vmaxps
+                                    | EvexPackedOp::Vaddpd
+                                    | EvexPackedOp::Vsubpd
+                                    | EvexPackedOp::Vmulpd
+                                    | EvexPackedOp::Vdivpd
+                                    | EvexPackedOp::Vminpd
+                                    | EvexPackedOp::Vmaxpd
+                            ) {
+                                any_fp = true;
                             } else {
                                 any_int = true;
                             }
+                        } else {
+                            any_int = true;
                         }
                     }
-                    fp = any_fp && !any_int;
                 }
-                let final_id = plan.quads.len() as u32;
-                remap[i] = final_id;
-                let remap_op = |op: ZmmOperand| -> ZmmOperand {
-                    match op {
-                        ZmmOperand::Quad(q) => ZmmOperand::Quad(remap[q as usize]),
-                        other => other,
-                    }
-                };
-                let kind = match cands[i].kind {
-                    ZmmKind::Load64 { addr, offset, .. } => ZmmKind::Load64 { addr, offset, fp },
-                    ZmmKind::Binary { op, lhs, rhs, folded_load } => ZmmKind::Binary {
-                        op,
-                        lhs: remap_op(lhs),
-                        rhs: remap_op(rhs),
-                        folded_load,
-                    },
-                    ZmmKind::ShiftImm { op, src, imm } => ZmmKind::ShiftImm {
-                        op,
-                        src: remap_op(src),
-                        imm,
-                    },
-                    ZmmKind::RotateImm { right, qword, src, imm } => ZmmKind::RotateImm {
-                        right,
-                        qword,
-                        src: remap_op(src),
-                        imm,
-                    },
-                    ZmmKind::ShuffleImm { op, src, imm } => ZmmKind::ShuffleImm {
-                        op,
-                        src: remap_op(src),
-                        imm,
-                    },
-                    ZmmKind::Fma {
-                        precision,
-                        a,
-                        b,
-                        c,
-                        folded_load,
-                    } => ZmmKind::Fma {
-                        precision,
-                        a: remap_op(a),
-                        b: remap_op(b),
-                        c: remap_op(c),
-                        folded_load,
-                    },
-                };
-                plan.quads.push(ZmmQuad {
-                    lo_pair: cands[i].lo_pair,
-                    hi_pair: cands[i].hi_pair,
-                    kind,
-                    reg: None,
-                });
-                plan.pairs[cands[i].lo_pair as usize].folded_away = true;
-                plan.pairs[cands[i].hi_pair as usize].folded_away = true;
-                plan.inst_action[cands[i].skip_inst.index()] = InstAction::Skip;
-                plan.inst_action[cands[i].emit_inst.index()] = InstAction::EmitZmmQuad(final_id);
+                fp = any_fp && !any_int;
             }
-
+            let final_id = plan.quads.len() as u32;
+            remap[i] = final_id;
             let remap_op = |op: ZmmOperand| -> ZmmOperand {
                 match op {
                     ZmmOperand::Quad(q) => ZmmOperand::Quad(remap[q as usize]),
                     other => other,
                 }
             };
-            for st in &stores64 {
-                if !st.alive {
-                    continue;
-                }
-                let skip_inst = if st.emit_inst == st.lo_inst { st.hi_inst } else { st.lo_inst };
-                plan.inst_action[skip_inst.index()] = InstAction::Skip;
-                plan.inst_action[st.emit_inst.index()] = InstAction::EmitStore64 {
-                    addr: st.addr,
-                    offset: st.offset,
-                    src: remap_op(st.src),
-                    fp: st.fp,
-                };
+            let (kind, init_reg) = match cands[i].kind {
+                ZmmKind::Load64 { addr, offset, .. } => (ZmmKind::Load64 { addr, offset, fp }, None),
+                ZmmKind::Binary { op, lhs, rhs, folded_load } => (
+                    ZmmKind::Binary {
+                        op,
+                        lhs: remap_op(lhs),
+                        rhs: remap_op(rhs),
+                        folded_load,
+                    },
+                    None,
+                ),
+                ZmmKind::ShiftImm { op, src, imm } => (
+                    ZmmKind::ShiftImm {
+                        op,
+                        src: remap_op(src),
+                        imm,
+                    },
+                    None,
+                ),
+                ZmmKind::RotateImm { right, qword, src, imm } => (
+                    ZmmKind::RotateImm {
+                        right,
+                        qword,
+                        src: remap_op(src),
+                        imm,
+                    },
+                    None,
+                ),
+                ZmmKind::ShuffleImm { op, src, imm } => (
+                    ZmmKind::ShuffleImm {
+                        op,
+                        src: remap_op(src),
+                        imm,
+                    },
+                    None,
+                ),
+                ZmmKind::Fma {
+                    precision,
+                    a,
+                    b,
+                    c,
+                    folded_load,
+                } => (
+                    ZmmKind::Fma {
+                        precision,
+                        a: remap_op(a),
+                        b: remap_op(b),
+                        c: remap_op(c),
+                        folded_load,
+                    },
+                    None,
+                ),
+                ZmmKind::BlockParam { vreg } => (ZmmKind::BlockParam { vreg }, Some(vreg)),
+            };
+            plan.quads.push(ZmmQuad {
+                lo_pair: cands[i].lo_pair,
+                hi_pair: cands[i].hi_pair,
+                kind,
+                reg: init_reg,
+            });
+            plan.pairs[cands[i].lo_pair as usize].folded_away = true;
+            plan.pairs[cands[i].hi_pair as usize].folded_away = true;
+            if !cands[i].is_param {
+                plan.inst_action[cands[i].skip_inst.index()] = InstAction::Skip;
+                plan.inst_action[cands[i].emit_inst.index()] = InstAction::EmitZmmQuad(final_id);
             }
-            for bc in &bcounts {
-                if !bc.alive {
-                    continue;
-                }
-                for &si in &bc.skip_insts {
-                    plan.inst_action[si.index()] = InstAction::Skip;
-                }
-                plan.inst_action[bc.emit_inst.index()] = InstAction::EmitEvexByteCount {
-                    op: bc.op,
-                    lhs: remap_op(bc.lhs),
-                    rhs: remap_op(bc.rhs),
-                    acc: bc.acc,
-                    acc_ty: bc.acc_ty,
-                };
+        }
+
+        let remap_op = |op: ZmmOperand| -> ZmmOperand {
+            match op {
+                ZmmOperand::Quad(q) => ZmmOperand::Quad(remap[q as usize]),
+                other => other,
             }
+        };
+        for cp in &param_cands {
+            if !cands[cp.qid as usize].alive {
+                continue;
+            }
+            let s_start = plan.param_skip_ranges[cp.block as usize].0 as usize;
+            plan.param_skip[s_start + cp.p1_idx as usize] = true;
+            for &(call_id, zop, _, _) in &cp.edges {
+                let rz = remap_op(zop);
+                for e in &mut plan.edge_entries {
+                    if e.call_id == call_id && e.param_idx == cp.p0_idx {
+                        e.src = I64EdgeSource::ZmmOperand(rz);
+                        break;
+                    }
+                }
+            }
+        }
+        for st in &stores64 {
+            if !st.alive {
+                continue;
+            }
+            let skip_inst = if st.emit_inst == st.lo_inst { st.hi_inst } else { st.lo_inst };
+            plan.inst_action[skip_inst.index()] = InstAction::Skip;
+            plan.inst_action[st.emit_inst.index()] = InstAction::EmitStore64 {
+                addr: st.addr,
+                offset: st.offset,
+                src: remap_op(st.src),
+                fp: st.fp,
+            };
+        }
+        for bc in &bcounts {
+            if !bc.alive {
+                continue;
+            }
+            for &si in &bc.skip_insts {
+                plan.inst_action[si.index()] = InstAction::Skip;
+            }
+            plan.inst_action[bc.emit_inst.index()] = InstAction::EmitEvexByteCount {
+                op: bc.op,
+                lhs: remap_op(bc.lhs),
+                rhs: remap_op(bc.rhs),
+                acc: bc.acc,
+                acc_ty: bc.acc_ty,
+            };
         }
     }
 
@@ -5459,6 +5769,10 @@ impl Lower<'_> {
                     }
                     I64EdgeSource::YmmOperand(op) => {
                         let r = self.get_ymm_operand(op)?;
+                        out.push(r);
+                    }
+                    I64EdgeSource::ZmmOperand(zop) => {
+                        let r = self.get_zmm_operand(zop)?;
                         out.push(r);
                     }
                 }
@@ -6378,6 +6692,10 @@ impl Lower<'_> {
                         src2: virt(rb),
                     });
                 }
+            }
+            ZmmKind::BlockParam { vreg } => {
+                self.s.avx2.quads[quad_idx as usize].reg = Some(vreg);
+                return Ok(());
             }
         }
         self.s.avx2.quads[quad_idx as usize].reg = Some(dst);

@@ -603,8 +603,8 @@ fn collect_body_items(world: &mut World, items: &mut Items, file: u32, fn_node: 
                     let def = world.add_def(dk, sym, module, child);
                     items.def_file.insert(def, file);
                     items.body_item_defs.insert(child, def);
-                    world.foreign_defs.insert(def);
-                    world.extern_symbols.insert(def, link_name.unwrap_or(cname));
+                    std::sync::Arc::make_mut(&mut world.foreign_defs).insert(def);
+                    std::sync::Arc::make_mut(&mut world.extern_symbols).insert(def, link_name.unwrap_or(cname));
                     scope.push((sym, def, false));
                     collected_defs.push(def);
                     items.pending.push((def, file));
@@ -778,7 +778,7 @@ fn ensure_local_mods(world: &mut World) {
         }
     }
     world.ext.local_root_def = root_def;
-    world.ext.local_mod_children = Some(map);
+    world.ext.local_mod_children = Some(std::sync::Arc::new(map));
 }
 
 fn link_exported_mod(world: &mut World, module: u32, def: u32, name: &str) -> bool {
@@ -867,7 +867,7 @@ pub fn collect(
                 add_child(world, module, name, def, false);
                 let src = items.files[file as usize].src();
                 if let Some(sym) = exported_symbol_name(&src, node, world.syms.str(name)) {
-                    world.extern_symbols.insert(def, sym);
+                    std::sync::Arc::make_mut(&mut world.extern_symbols).insert(def, sym);
                 }
                 items.pending.push((def, file));
                 items.bodies.push(def);
@@ -898,8 +898,8 @@ pub fn collect(
                     let def = world.add_def(dk, sym, module, child);
                     items.def_file.insert(def, file);
                     add_child(world, module, sym, def, false);
-                    world.foreign_defs.insert(def);
-                    world.extern_symbols.insert(def, link_name.unwrap_or(cname));
+                    std::sync::Arc::make_mut(&mut world.foreign_defs).insert(def);
+                    std::sync::Arc::make_mut(&mut world.extern_symbols).insert(def, link_name.unwrap_or(cname));
                     items.pending.push((def, file));
                 }
             }
@@ -956,7 +956,7 @@ pub fn collect(
                         let member_def = world.add_def(mk, sym, def, child);
                         items.def_file.insert(member_def, file);
                         std::sync::Arc::make_mut(&mut world.impl_items).insert((def, sym), member_def);
-                        world.trait_items.insert((def, sym), member_def);
+                        std::sync::Arc::make_mut(&mut world.trait_items).insert((def, sym), member_def);
                         items.pending.push((member_def, file));
                     }
                 }
@@ -1099,7 +1099,9 @@ pub fn collect(
 }
 
 fn ensure_loaded_expanded(mut loaded: SourceFile, items: &Items, overflow_checks: bool) -> SourceFile {
-    if items.lazy_only.is_some() {
+    if items.lazy_only.is_some()
+        || crate::program::take_source_expanded(&loaded.source, overflow_checks, items.cfg.as_ref().map_or(0, Vec::len))
+    {
         return loaded;
     }
     let has_cfg = loaded.source.contains("#[cfg(");
@@ -1118,19 +1120,19 @@ fn ensure_loaded_expanded(mut loaded: SourceFile, items: &Items, overflow_checks
         _ => false,
     });
     if needs_macro {
-        let (next_src, next_file) = crate::macros::expand(
-            &loaded.source,
-            &loaded.path,
+        let path = loaded.path.clone();
+        let (next_src, next_file) = crate::macros::expand_parsed(
+            loaded.source,
+            loaded.file,
+            &path,
             nanorust_syntax::Edition::E2024,
             overflow_checks,
             items.cfg.as_deref(),
         );
-        if next_src != loaded.source {
-            loaded.source = next_src;
-            loaded.file = next_file;
-        }
+        loaded.source = next_src;
+        loaded.file = next_file;
     }
-    if loaded.source.contains("derive")
+    if (loaded.source.contains("#[derive") || loaded.source.contains("derive("))
         && let Some(derived) = crate::derive::synthesize(&loaded.source, &loaded.file, items.cfg.as_deref())
     {
         let mut reparsed = nanorust_syntax::File::default();
@@ -2118,7 +2120,7 @@ pub fn lower_signatures(world: &mut World, items: &mut Items) -> R<()> {
         }
         world.def_params[*def as usize] = params.len() as u32;
         if kinds.iter().any(|&k| k != nanorust_export::schema::PARAM_TYPE) {
-            world.def_param_kinds.insert(*def, kinds);
+            std::sync::Arc::make_mut(&mut world.def_param_kinds).insert(*def, kinds);
         }
         items.params.insert(*def, params);
     }
@@ -2366,9 +2368,9 @@ fn lower_signature(world: &mut World, items: &Items, def: u32, file: u32) -> R<(
                                     oproj.push((td, asym, eq_ty));
                                 }
                             }
-                            world.opaque_owner.insert(opaque_def, def);
-                            world.opaque_bounds.insert(opaque_def, obounds);
-                            world.opaque_proj.insert(opaque_def, oproj);
+                            std::sync::Arc::make_mut(&mut world.opaque_owner).insert(opaque_def, def);
+                            std::sync::Arc::make_mut(&mut world.opaque_bounds).insert(opaque_def, obounds);
+                            std::sync::Arc::make_mut(&mut world.opaque_proj).insert(opaque_def, oproj);
                             output = opaque_ty;
                         } else {
                             output = cx.lower_ty(world, ret_node)?;
@@ -2378,7 +2380,7 @@ fn lower_signature(world: &mut World, items: &Items, def: u32, file: u32) -> R<(
                 }
             }
             if src.has_token(node, T::KwAsync, 8) {
-                world.async_fns.insert(def);
+                std::sync::Arc::make_mut(&mut world.async_fns).insert(def);
                 let name = world.syms.intern(&format!("__async_{def}"));
                 let opaque_def = world.add_def(DefKind::Opaque, name, def, node);
                 world.tys.opaque_defs.insert(opaque_def);
@@ -2392,10 +2394,10 @@ fn lower_signature(world: &mut World, items: &Items, def: u32, file: u32) -> R<(
                     .or_else(|| world.path_def("core::future::Future"))
                 {
                     let out_sym = world.syms.intern("Output");
-                    world.opaque_bounds.insert(opaque_def, vec![(future_def, Vec::new())]);
-                    world.opaque_proj.insert(opaque_def, vec![(future_def, out_sym, output)]);
+                    std::sync::Arc::make_mut(&mut world.opaque_bounds).insert(opaque_def, vec![(future_def, Vec::new())]);
+                    std::sync::Arc::make_mut(&mut world.opaque_proj).insert(opaque_def, vec![(future_def, out_sym, output)]);
                 }
-                world.opaque_owner.insert(opaque_def, def);
+                std::sync::Arc::make_mut(&mut world.opaque_owner).insert(opaque_def, def);
                 output = opaque_ty;
             }
             inputs.push(output);
@@ -2419,7 +2421,7 @@ fn lower_signature(world: &mut World, items: &Items, def: u32, file: u32) -> R<(
         }
         DefKind::Enum => {
             if let Some(repr) = enum_repr_attr(&src, node) {
-                world.def_repr.insert(def, repr);
+                std::sync::Arc::make_mut(&mut world.def_repr).insert(def, repr);
             }
             let mut next_discr: u128 = 0;
             for variant in world.def_variants[def as usize].clone() {
@@ -2467,7 +2469,7 @@ fn lower_signature(world: &mut World, items: &Items, def: u32, file: u32) -> R<(
                     if let Some(sym) = world.syms.get(init_name)
                         && let Some(&init_fn) = world.values_ns.get(&(cx.module, sym))
                     {
-                        world.tls_statics.insert(def, init_fn);
+                        std::sync::Arc::make_mut(&mut world.tls_statics).insert(def, init_fn);
                     }
                 }
             }
@@ -2622,7 +2624,7 @@ fn try_eval_const_def(world: &mut World, items: &Items, def: u32, file: u32) -> 
     let Some(val) = eval_const_with_self(world, items, file, module, self_ty, expr, 0) else {
         return false;
     };
-    world.const_values.insert(def, val);
+    std::sync::Arc::make_mut(&mut world.const_values).insert(def, val);
     true
 }
 
@@ -3303,7 +3305,7 @@ pub fn eval_const_with_self(
                 Ty::NONE
             };
             let val = eval_const_with_self(world, items, def_file, def_mod, def_self, expr, depth + 1)?;
-            world.const_values.insert(def, val.clone());
+            std::sync::Arc::make_mut(&mut world.const_values).insert(def, val.clone());
             Some(val)
         }
         _ => None,
@@ -4896,7 +4898,7 @@ pub fn bridge_ext_crate(
                 && let Some(sym) = world.syms.get(&init_name)
                 && let Some(&init_fn) = world.values_ns.get(&(module, sym))
             {
-                world.tls_statics.insert(def, init_fn);
+                std::sync::Arc::make_mut(&mut world.tls_statics).insert(def, init_fn);
             }
         }
     }
