@@ -2,7 +2,7 @@ use crate::ty::{K, Ty, Tys};
 use nanorust_ir::{FastMap, FastSet, Signature};
 
 pub const NONE: u32 = u32::MAX;
-const SMALL_PATH_CAP: usize = 192;
+const SMALL_PATH_CAP: usize = 96;
 
 pub struct SmallPath {
     buf: [std::mem::MaybeUninit<u8>; SMALL_PATH_CAP],
@@ -435,7 +435,7 @@ pub struct World {
     pub trait_items: FastMap<(u32, u32), u32>,
     pub tls_statics: FastMap<u32, u32>,
     pub lang: FastMap<u32, u32>,
-    pub layouts: Vec<std::rc::Rc<Layout>>,
+    pub layouts: Vec<std::sync::Arc<Layout>>,
     pub layout_of: Vec<u32>,
     pub monos: FastMap<(u32, Ty), u32>,
     pub mono: Vec<Mono>,
@@ -549,25 +549,34 @@ impl World {
 
     #[inline]
     pub fn path_small(&self, def: u32) -> SmallPath {
-        let mut stack = [""; 16];
+        let mut stack = [std::mem::MaybeUninit::<&str>::uninit(); 16];
         let mut depth = 0usize;
-        let mut overflow = Vec::new();
+        let mut overflow: Vec<&str> = Vec::new();
+        let mut total_bytes = 0usize;
         let mut cursor = def;
         while cursor != NONE {
             let seg = self.name(cursor);
-            if depth < stack.len() {
-                stack[depth] = seg;
+            total_bytes += seg.len();
+            if depth < 16 && overflow.is_empty() {
+                stack[depth].write(seg);
                 depth += 1;
             } else {
                 if overflow.is_empty() {
-                    overflow.extend_from_slice(&stack);
+                    overflow.reserve(24);
+                    for slot in &stack {
+                        overflow.push(unsafe { slot.assume_init() });
+                    }
                 }
                 overflow.push(seg);
             }
             cursor = self.def_parent[cursor as usize];
         }
-        let segs: &[&str] = if overflow.is_empty() { &stack[..depth] } else { &overflow };
-        let total_bytes: usize = segs.iter().map(|s| s.len()).sum::<usize>() + segs.len().saturating_sub(1) * 2;
+        let segs: &[&str] = if overflow.is_empty() {
+            unsafe { std::slice::from_raw_parts(stack.as_ptr() as *const &str, depth) }
+        } else {
+            &overflow
+        };
+        total_bytes += segs.len().saturating_sub(1) * 2;
         if total_bytes <= SMALL_PATH_CAP {
             let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); SMALL_PATH_CAP];
             let mut pos = 0usize;
@@ -1768,7 +1777,7 @@ pub struct WorkerWorldDelta {
     pub loaded_adts: Vec<u128>,
 }
 
-pub type ImplsBySelfIndex = (std::sync::Arc<[(u16, u32)]>, std::sync::Arc<FastMap<u128, (u32, u32)>>);
+pub type ImplsBySelfIndex = (std::sync::Arc<[(u64, u16, u32)]>, std::sync::Arc<FastMap<u128, (u32, u32)>>);
 
 pub struct WorldSnapshot {
     pub base_tys: u32,
@@ -1805,7 +1814,7 @@ pub struct WorldSnapshot {
     trait_items: FastMap<(u32, u32), u32>,
     tls_statics: FastMap<u32, u32>,
     lang: FastMap<u32, u32>,
-    layouts: Vec<Layout>,
+    layouts: Vec<std::sync::Arc<Layout>>,
     layout_of: Vec<u32>,
     monos: FastMap<(u32, Ty), u32>,
     mono: Vec<Mono>,
@@ -1909,7 +1918,7 @@ impl WorldSnapshot {
             trait_items: world.trait_items.clone(),
             tls_statics: world.tls_statics.clone(),
             lang: world.lang.clone(),
-            layouts: world.layouts.iter().map(|l| (**l).clone()).collect(),
+            layouts: world.layouts.clone(),
             layout_of: world.layout_of.clone(),
             monos: world.monos.clone(),
             mono: world.mono.clone(),
@@ -2007,7 +2016,7 @@ impl WorldSnapshot {
             trait_items: self.trait_items.clone(),
             tls_statics: self.tls_statics.clone(),
             lang: self.lang.clone(),
-            layouts: self.layouts.iter().map(|l| std::rc::Rc::new(l.clone())).collect(),
+            layouts: self.layouts.clone(),
             layout_of: self.layout_of.clone(),
             monos: self.monos.clone(),
             mono: self.mono.clone(),

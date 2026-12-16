@@ -110,6 +110,9 @@ pub struct Builder {
     preds: FastMap<(u8, u32, u32, u32, u32), u32>,
     pred_hashes: Vec<u128>,
     scalars: FastMap<(u8, u8, u128, u128), u32>,
+    scratch_def_order: Vec<(u128, u32)>,
+    scratch_impl_order: Vec<(u128, u128, u32)>,
+    scratch_u32: Vec<u32>,
 }
 
 impl Default for Builder {
@@ -122,9 +125,9 @@ impl Builder {
     pub fn new() -> Builder {
         let mut builder = Builder {
             cols: (0..SECTION_COUNT).map(|_| Vec::new()).collect(),
-            str_slots: vec![EMPTY_SLOT; 64],
+            str_slots: vec![EMPTY_SLOT; 1024],
             str_count: 0,
-            list_slots: vec![EMPTY_SLOT; 64],
+            list_slots: vec![EMPTY_SLOT; 512],
             list_count: 0,
             defs: FastMap::default(),
             def_hashes: Vec::new(),
@@ -137,6 +140,9 @@ impl Builder {
             preds: FastMap::default(),
             pred_hashes: Vec::new(),
             scalars: FastMap::default(),
+            scratch_def_order: Vec::new(),
+            scratch_impl_order: Vec::new(),
+            scratch_u32: Vec::new(),
         };
         builder.str("");
         builder.list(&[]);
@@ -174,9 +180,17 @@ impl Builder {
     pub fn push_u32_slice(&mut self, section: S, values: &[u32]) {
         debug_assert_eq!(WIDTH_BYTES[section as usize], 4);
         let col = &mut self.cols[section as usize];
-        col.reserve(values.len() * 4);
-        for &value in values {
-            col.extend_from_slice(&value.to_le_bytes());
+        #[cfg(target_endian = "little")]
+        {
+            let raw = unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), values.len() * 4) };
+            col.extend_from_slice(raw);
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            col.reserve(values.len() * 4);
+            for &value in values {
+                col.extend_from_slice(&value.to_le_bytes());
+            }
         }
     }
 
@@ -198,6 +212,14 @@ impl Builder {
         let at = row as usize * 4;
         let bytes = &self.cols[section as usize][at..at + 4];
         u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+    }
+
+    #[inline]
+    fn get_u128(&self, section: S, row: u32) -> u128 {
+        debug_assert_eq!(WIDTH_BYTES[section as usize], 16);
+        let at = row as usize * 16;
+        let bytes = &self.cols[section as usize][at..at + 16];
+        u128::from_le_bytes(bytes.try_into().expect("16 bytes"))
     }
 
     pub fn set(&mut self, section: S, row: u32, value: u128) {
@@ -601,27 +623,53 @@ impl Builder {
 
     pub fn finish_reusable(&mut self, krate: &str, stable_crate_id: u64, out: &mut Vec<u8>) {
         let krate = self.str(krate);
-        let mut by_hash: Vec<u32> = (0..self.def_hashes.len() as u32).collect();
-        by_hash.sort_unstable_by_key(|&def| self.def_hashes[def as usize]);
-        self.push_u32_slice(S::DefByHash, &by_hash);
-        let mut impls: Vec<u32> = (0..self.rows(S::ImplDef)).collect();
-        impls.sort_unstable_by_key(|&row| {
+        self.scratch_def_order.clear();
+        self.scratch_def_order.reserve(self.def_hashes.len());
+        for (def, &hash) in self.def_hashes.iter().enumerate() {
+            self.scratch_def_order.push((hash, def as u32));
+        }
+        self.scratch_def_order.sort_unstable_by_key(|&(hash, _)| hash);
+        self.scratch_u32.clear();
+        self.scratch_u32.reserve(self.scratch_def_order.len());
+        for &(_, def) in &self.scratch_def_order {
+            self.scratch_u32.push(def);
+        }
+        let mut def_by_hash = std::mem::take(&mut self.scratch_u32);
+        self.push_u32_slice(S::DefByHash, &def_by_hash);
+        let impl_count = self.rows(S::ImplDef);
+        self.scratch_impl_order.clear();
+        self.scratch_impl_order.reserve(impl_count as usize);
+        for row in 0..impl_count {
             let trait_def = self.get_u32(S::ImplTrait, row);
             let trait_hash = if trait_def == NONE {
                 0
             } else {
                 self.def_hashes[trait_def as usize]
             };
-            (trait_hash, self.get(S::ImplSimple, row), row)
-        });
-        self.push_u32_slice(S::ImplOrder, &impls);
+            self.scratch_impl_order.push((trait_hash, self.get_u128(S::ImplSimple, row), row));
+        }
+        self.scratch_impl_order.sort_unstable();
+        def_by_hash.clear();
+        def_by_hash.reserve(self.scratch_impl_order.len());
+        for &(_, _, row) in &self.scratch_impl_order {
+            def_by_hash.push(row);
+        }
+        self.push_u32_slice(S::ImplOrder, &def_by_hash);
+        self.scratch_u32 = def_by_hash;
         for (start, target) in CSR.iter().chain(std::iter::once(&CAST_CSR)) {
             let rows = self.rows(*target);
             self.push_u32(*start, rows);
         }
-        let payload: usize = self.cols.iter().map(|col| col.len() + SECTION_ALIGN_BYTES).sum();
+        let mut total_size = HEADER_BYTES + SECTION_ENTRY_BYTES * SECTION_COUNT;
+        for col in self.cols.iter().take(SECTION_COUNT) {
+            let rem = total_size & (SECTION_ALIGN_BYTES - 1);
+            if rem != 0 {
+                total_size += SECTION_ALIGN_BYTES - rem;
+            }
+            total_size += col.len();
+        }
         out.clear();
-        out.reserve(HEADER_BYTES + SECTION_ENTRY_BYTES * SECTION_COUNT + payload);
+        out.reserve(total_size);
         out.extend_from_slice(&MAGIC);
         out.extend_from_slice(&VERSION.to_le_bytes());
         out.extend_from_slice(&(SECTION_COUNT as u32).to_le_bytes());
@@ -631,16 +679,19 @@ impl Builder {
         assert!(out.len() == HEADER_BYTES);
         let table = out.len();
         out.resize(table + SECTION_ENTRY_BYTES * SECTION_COUNT, 0);
+        const ZEROS: [u8; SECTION_ALIGN_BYTES] = [0u8; SECTION_ALIGN_BYTES];
         for section in 0..SECTION_COUNT {
-            while !out.len().is_multiple_of(SECTION_ALIGN_BYTES) {
-                out.push(0);
+            let rem = out.len() & (SECTION_ALIGN_BYTES - 1);
+            if rem != 0 {
+                out.extend_from_slice(&ZEROS[..SECTION_ALIGN_BYTES - rem]);
             }
             let offset = out.len() as u64;
-            let rows = (self.cols[section].len() / WIDTH_BYTES[section] as usize) as u64;
+            let col = &self.cols[section];
+            let rows = (col.len() / WIDTH_BYTES[section] as usize) as u64;
             let entry = table + section * SECTION_ENTRY_BYTES;
             out[entry..entry + 8].copy_from_slice(&offset.to_le_bytes());
             out[entry + 8..entry + 16].copy_from_slice(&rows.to_le_bytes());
-            out.extend_from_slice(&self.cols[section]);
+            out.extend_from_slice(col);
         }
     }
 }

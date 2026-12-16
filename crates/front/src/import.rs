@@ -254,7 +254,7 @@ fn layout(world: &mut World, rec: &Record, memo: &mut FastMap<u32, u32>, id: u32
     } else {
         None
     };
-    world.layouts.push(std::rc::Rc::new(Layout {
+    world.layouts.push(std::sync::Arc::new(Layout {
         size,
         align,
         repr,
@@ -558,33 +558,39 @@ fn search_layout_in_recs(world: &mut World, ty: Ty, rec_ids: &[u16]) -> Option<u
 }
 
 fn search_foreign_nrx_layouts(world: &mut World, ty: Ty) -> Option<u32> {
-    if !world.ty_all_hashed(ty) {
-        return None;
-    }
     let mut def_rec: Option<u16> = None;
     if world.tys.kind(ty) == K::Adt {
         let def = world.tys.a(ty);
         if let Some(&(rec_id, _)) = world.ext.def_src.get(&def)
             && world.ext.recs[rec_id as usize].rows(S::LayTy) > 0
+            && !world.ext.layout_recs.contains(&rec_id)
         {
+            if !world.ty_all_hashed(ty) {
+                return None;
+            }
             def_rec = Some(rec_id);
             if let Some(id) = search_layout_in_recs(world, ty, &[rec_id]) {
                 return Some(id);
             }
         }
     }
+    let mut has_unindexed = false;
+    for (idx, rec) in world.ext.recs.iter().enumerate() {
+        let id = idx as u16;
+        if Some(id) != def_rec && rec.rows(S::LayTy) > 0 && !world.ext.layout_recs.contains(&id) {
+            has_unindexed = true;
+            break;
+        }
+    }
+    if !has_unindexed || !world.ty_all_hashed(ty) {
+        return None;
+    }
     let mut extra: Vec<u16> = Vec::new();
     for (idx, rec) in world.ext.recs.iter().enumerate() {
         let id = idx as u16;
-        if Some(id) == def_rec || rec.rows(S::LayTy) == 0 {
-            continue;
-        }
-        if !world.ext.layout_recs.contains(&id) {
+        if Some(id) != def_rec && rec.rows(S::LayTy) > 0 && !world.ext.layout_recs.contains(&id) {
             extra.push(id);
         }
-    }
-    if extra.is_empty() {
-        return None;
     }
     search_layout_in_recs(world, ty, &extra)
 }

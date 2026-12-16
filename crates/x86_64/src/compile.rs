@@ -394,6 +394,10 @@ fn peephole_minst(func: &mut MachFunction<MInst>, ps: &mut PeepholeScratch) {
                 | MInst::VexBroadcastI128 {
                     dst: Reg::Virtual(v),
                     src: crate::minst::Amode::Label { .. },
+                }
+                | MInst::EvexBroadcastI32x4 {
+                    dst: Reg::Virtual(v),
+                    src: crate::minst::Amode::Label { .. },
                 } if ps.uses(v.index()) == 0 => {
                     ps.mark_dead(i);
                     any_dead = true;
@@ -685,6 +689,21 @@ fn classify_mem_write(
         | MInst::VexMovmsk { .. }
         | MInst::VexPtest { .. }
         | MInst::VexOnesYmm { .. }
+        | MInst::EvexLoadZmm { .. }
+        | MInst::EvexMovZmm { .. }
+        | MInst::EvexBroadcastI32x4 { .. }
+        | MInst::EvexExtractI64x4 { .. }
+        | MInst::EvexInsertI64x4 { .. }
+        | MInst::EvexPackedRR { .. }
+        | MInst::EvexPackedRM { .. }
+        | MInst::EvexRotateImm { .. }
+        | MInst::EvexShiftImm { .. }
+        | MInst::EvexShuffleImm { .. }
+        | MInst::EvexAlignD { .. }
+        | MInst::EvexFma { .. }
+        | MInst::EvexFmaMem { .. }
+        | MInst::EvexCmpMaskToGpr { .. }
+        | MInst::EvexTestMask { .. }
         | MInst::Logic { .. }
         | MInst::CmpScalar { .. }
         | MInst::FloatZero { .. }
@@ -706,7 +725,8 @@ fn classify_mem_write(
         | MInst::StoreImm { dst, .. }
         | MInst::FloatStore { dst, .. }
         | MInst::VectorStore { dst, .. }
-        | MInst::VexStoreDquYmm { dst, .. } => classify_amode(dst),
+        | MInst::VexStoreDquYmm { dst, .. }
+        | MInst::EvexStoreZmm { dst, .. } => classify_amode(dst),
         MInst::AluMemImm { .. }
         | MInst::AluMemReg { .. }
         | MInst::Xchg { .. }
@@ -1308,6 +1328,10 @@ fn hoist_loop_invariants(
                     MInst::VexBroadcastI128 {
                         dst: Reg::Virtual(d),
                         src: crate::minst::Amode::Label { .. },
+                    }
+                    | MInst::EvexBroadcastI32x4 {
+                        dst: Reg::Virtual(d),
+                        src: crate::minst::Amode::Label { .. },
                     } if ymm_budget > 0 => (d, true),
                     MInst::VexLoadDquYmm {
                         dst: Reg::Virtual(d),
@@ -1637,6 +1661,11 @@ fn schedule_ymm_pressure(func: &mut MachFunction<MInst>, ps: &mut PeepholeScratc
                         | MInst::VexShiftImm { dst: Reg::Virtual(d), .. }
                         | MInst::VexShuffleImm { dst: Reg::Virtual(d), .. }
                         | MInst::VexPblendvb { dst: Reg::Virtual(d), .. }
+                        | MInst::EvexPackedRR { dst: Reg::Virtual(d), .. }
+                        | MInst::EvexRotateImm { dst: Reg::Virtual(d), .. }
+                        | MInst::EvexShiftImm { dst: Reg::Virtual(d), .. }
+                        | MInst::EvexShuffleImm { dst: Reg::Virtual(d), .. }
+                        | MInst::EvexAlignD { dst: Reg::Virtual(d), .. }
                             if func.vreg_classes[d.index()] == RegClass::Float && ps.defs(d.index()) == 1 =>
                         {
                             d
@@ -1763,6 +1792,7 @@ fn is_pure_flag_setter(inst: &MInst) -> bool {
             | MInst::TestImm { .. }
             | MInst::TestMemImm { .. }
             | MInst::VexPtest { .. }
+            | MInst::EvexTestMask { .. }
             | MInst::Ucomi { .. }
             | MInst::UcomiMem { .. }
     )
@@ -1780,6 +1810,10 @@ fn inst_reads_memory(inst: &MInst) -> bool {
             | MInst::VexPackedImmRM { .. }
             | MInst::VexShuffleImmRM { .. }
             | MInst::VexFmaMem { .. }
+            | MInst::EvexLoadZmm { .. }
+            | MInst::EvexBroadcastI32x4 { .. }
+            | MInst::EvexPackedRM { .. }
+            | MInst::EvexFmaMem { .. }
             | MInst::Vex256FmaMem { .. }
             | MInst::Vex256VarShiftMem { .. }
             | MInst::AluMem { .. }
@@ -1845,6 +1879,10 @@ fn inst_latency(inst: &MInst) -> u16 {
         | MInst::VexPackedRM { .. }
         | MInst::VexPackedImmRM { .. }
         | MInst::VexShuffleImmRM { .. }
+        | MInst::EvexLoadZmm { .. }
+        | MInst::EvexBroadcastI32x4 { .. }
+        | MInst::EvexPackedRM { .. }
+        | MInst::EvexFmaMem { .. }
         | MInst::AluMem { .. }
         | MInst::SseMem { .. }
         | MInst::ImulMem { .. }
@@ -1868,6 +1906,11 @@ fn inst_latency(inst: &MInst) -> u16 {
         | MInst::VexMovToXmm { .. }
         | MInst::VexMovFromXmm { .. }
         | MInst::VexFma { .. }
+        | MInst::EvexFma { .. }
+        | MInst::EvexExtractI64x4 { .. }
+        | MInst::EvexInsertI64x4 { .. }
+        | MInst::EvexCmpMaskToGpr { .. }
+        | MInst::EvexTestMask { .. }
         | MInst::Imul { .. }
         | MInst::ImulImm { .. }
         | MInst::BitScan { .. }

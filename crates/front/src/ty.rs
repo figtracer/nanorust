@@ -567,25 +567,34 @@ impl Tys {
     fn intern_with_flags(&mut self, kind: K, a: u32, b: u32, args: &[Ty], extra_flags: u8) -> Ty {
         let mut precomputed_flag = None;
         if self.scratch.is_some() {
-            let flag = self.compute_flag(kind, a, b, args, extra_flags);
-            if (flag & FLAG_INFER) != 0
-                && let Some(scratch) = self.scratch.as_mut()
-            {
-                return scratch.intern(kind, a, b, args, flag, extra_flags);
+            let quick_concrete = extra_flags == 0
+                && args.is_empty()
+                && matches!(kind, K::Ref | K::RefMut | K::Ptr | K::PtrMut | K::Array | K::Slice)
+                && (a & SCRATCH_BIT) == 0
+                && (self.flags[a as usize] & FLAG_INFER) == 0;
+            if quick_concrete {
+                precomputed_flag = Some(self.flags[a as usize]);
+            } else {
+                let flag = self.compute_flag(kind, a, b, args, extra_flags);
+                if (flag & FLAG_INFER) != 0
+                    && let Some(scratch) = self.scratch.as_mut()
+                {
+                    return scratch.intern(kind, a, b, args, flag, extra_flags);
+                }
+                if matches!(kind, K::Ref | K::RefMut | K::Ptr | K::PtrMut | K::Array | K::Slice | K::ArrayConst) {
+                    assert!(!Ty(a).is_scratch(), "concrete type references scratch inner");
+                }
+                if kind == K::ArrayConst {
+                    assert!(!Ty(b).is_scratch(), "concrete array const references scratch len");
+                }
+                if kind == K::Dyn {
+                    assert!((a & SCRATCH_BIT) == 0, "concrete dyn references scratch dyn_id");
+                }
+                for &arg in args {
+                    assert!(!arg.is_scratch(), "concrete type references scratch arg");
+                }
+                precomputed_flag = Some(flag);
             }
-            if matches!(kind, K::Ref | K::RefMut | K::Ptr | K::PtrMut | K::Array | K::Slice | K::ArrayConst) {
-                assert!(!Ty(a).is_scratch(), "concrete type references scratch inner");
-            }
-            if kind == K::ArrayConst {
-                assert!(!Ty(b).is_scratch(), "concrete array const references scratch len");
-            }
-            if kind == K::Dyn {
-                assert!((a & SCRATCH_BIT) == 0, "concrete dyn references scratch dyn_id");
-            }
-            for &arg in args {
-                assert!(!arg.is_scratch(), "concrete type references scratch arg");
-            }
-            precomputed_flag = Some(flag);
         }
         let mut hash = mix(0xcbf2_9ce4_8422_2325, kind as u64);
         hash = mix(hash, a as u64);
@@ -595,6 +604,7 @@ impl Tys {
         }
         let mask = self.buckets.len() - 1;
         let mut slot = (hash as usize) & mask;
+        let empty_args = args.is_empty();
         loop {
             let entry = self.buckets[slot];
             if entry == u32::MAX {
@@ -605,7 +615,13 @@ impl Tys {
                 && self.kind[index] == kind
                 && self.a[index] == a
                 && self.b[index] == b
-                && self.args_of(Ty(entry)) == args
+                && if empty_args {
+                    self.args_start[index] == self.args_start[index + 1]
+                } else {
+                    let s = self.args_start[index] as usize;
+                    let e = self.args_start[index + 1] as usize;
+                    &self.args[s..e] == args
+                }
             {
                 if extra_flags != 0 {
                     self.flags[index] |= extra_flags;
@@ -637,7 +653,7 @@ impl Tys {
         self.intern_with_flags(kind, a, b, args, 0)
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn kind(&self, ty: Ty) -> K {
         if (ty.0 & SCRATCH_BIT) != 0 {
             self.scratch.as_ref().expect("scratch overlay missing").kind[ty.scratch_index()]
@@ -646,7 +662,7 @@ impl Tys {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn a(&self, ty: Ty) -> u32 {
         if (ty.0 & SCRATCH_BIT) != 0 {
             self.scratch.as_ref().expect("scratch overlay missing").a[ty.scratch_index()]
@@ -655,7 +671,7 @@ impl Tys {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn b(&self, ty: Ty) -> u32 {
         if (ty.0 & SCRATCH_BIT) != 0 {
             self.scratch.as_ref().expect("scratch overlay missing").b[ty.scratch_index()]
@@ -664,12 +680,12 @@ impl Tys {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn inner(&self, ty: Ty) -> Ty {
         Ty(self.a(ty))
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn args_of(&self, ty: Ty) -> &[Ty] {
         if (ty.0 & SCRATCH_BIT) != 0 {
             let s = self.scratch.as_ref().expect("scratch overlay missing");

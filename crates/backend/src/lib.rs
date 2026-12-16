@@ -3336,6 +3336,7 @@ struct ObjectScratch {
     data_order: Vec<usize>,
     icf_data_order: Vec<usize>,
     data_symbols: Vec<Option<SymbolId>>,
+    data_sym_addends: Vec<i64>,
     data_sections: Vec<Option<(SectionId, u64)>>,
     matched: Vec<Option<SymbolId>>,
     extern_symbols: Vec<SymbolId>,
@@ -3355,6 +3356,7 @@ impl ObjectScratch {
             data_order: Vec::new(),
             icf_data_order: Vec::new(),
             data_symbols: Vec::new(),
+            data_sym_addends: Vec::new(),
             data_sections: Vec::new(),
             matched: Vec::new(),
             extern_symbols: Vec::new(),
@@ -3485,7 +3487,7 @@ fn write_object_with_scratch(
     let section_cap = if merged {
         8 + extra.len() + OBJECT_RESERVE_SLACK
     } else {
-        defined + extra.len() + OBJECT_RESERVE_SLACK
+        module.funcs.len() + 64 + extra.len() + OBJECT_RESERVE_SLACK
     };
     object.reserve(section_cap, defined + OBJECT_RESERVE_SLACK);
     object.reserve_frames(module.funcs.len());
@@ -3914,8 +3916,12 @@ fn write_object_with_scratch(
 
     scratch.data_symbols.clear();
     scratch.data_symbols.resize(module.datas.len(), None);
+    scratch.data_sym_addends.clear();
+    scratch.data_sym_addends.resize(module.datas.len(), 0);
     scratch.data_sections.clear();
     scratch.data_sections.resize(module.datas.len(), None);
+    let mut merged_rodata_sym: Option<SymbolId> = None;
+    let mut merged_relro_sym: Option<SymbolId> = None;
     let mut has_data_aliases = false;
     for &index in data_order.iter() {
         let data = &module.datas[index];
@@ -3970,14 +3976,32 @@ fn write_object_with_scratch(
             }
             Some(_) => section_kind,
         };
+        let merge_local_data = !merged
+            && is_elf
+            && custom.is_none()
+            && data.linkage == Linkage::Local
+            && align <= 64
+            && match (section_kind, init) {
+                (SectionKind::ReadOnly, _) => true,
+                (SectionKind::ReadOnlyRelocated, DataInit::Bytes { relocs, .. }) => relocs.iter().all(|r| {
+                    matches!(
+                        r.target,
+                        SymbolRef::Data(d)
+                            if module.datas[d.index()].linkage == Linkage::Local
+                                && module.datas[d.index()].init.is_some()
+                    )
+                }),
+                _ => false,
+            };
         let section = match custom {
+            None if merge_local_data => sections.get_merged(&mut object, prefix, section_kind, align),
             None => sections.get_prefixed(&mut object, prefix, prefix, &data.name, section_kind, align),
             Some(name) => sections.get_named(&mut object, name, section_kind, align),
         };
         let offset = match init {
             DataInit::Zeros(size) if section_kind.is_zero_fill() => object.reserve_zero_fill(section, *size, align),
             DataInit::Zeros(size) => object.append_zeros(section, *size, align),
-            DataInit::Bytes { .. } if borrow_elf => {
+            DataInit::Bytes { .. } if borrow_elf && !merge_local_data => {
                 let sidx = section.index();
                 if borrowed_src.len() <= sidx {
                     borrowed_src.resize(sidx + 1, BorrowedSrc::None);
@@ -3988,9 +4012,30 @@ fn write_object_with_scratch(
             DataInit::Bytes { bytes, .. } => object.append(section, bytes, align),
             DataInit::Alias(_) => unreachable!(),
         };
-        let symbol = object.define(&data.name, binding(data.linkage), kind, section, offset, init.size());
-        object.symbol_mut(symbol).visibility = visibility(data.visibility);
-        scratch.data_symbols[index] = Some(symbol);
+        let anon_merged = merge_local_data
+            && (data.name.starts_with("__front_d_") || data.name.starts_with(ICF_ALLOC_PREFIX))
+            && matches!(section_kind, SectionKind::ReadOnly | SectionKind::ReadOnlyRelocated);
+        if anon_merged {
+            let slot = if section_kind == SectionKind::ReadOnly {
+                &mut merged_rodata_sym
+            } else {
+                &mut merged_relro_sym
+            };
+            let base_sym = *slot.get_or_insert_with(|| {
+                let nm = if section_kind == SectionKind::ReadOnly {
+                    ".L__rodata"
+                } else {
+                    ".L__data_rel_ro"
+                };
+                object.define(nm, Binding::Local, SymbolKind::Data, section, 0, 0)
+            });
+            scratch.data_symbols[index] = Some(base_sym);
+            scratch.data_sym_addends[index] = offset as i64;
+        } else {
+            let symbol = object.define(&data.name, binding(data.linkage), kind, section, offset, init.size());
+            object.symbol_mut(symbol).visibility = visibility(data.visibility);
+            scratch.data_symbols[index] = Some(symbol);
+        }
         scratch.data_sections[index] = Some((section, offset));
     }
     if has_data_aliases {
@@ -4265,17 +4310,24 @@ fn write_object_with_scratch(
                     object.section_mut(section).bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
                     continue;
                 }
-                let symbol = match reloc_target {
+                let (symbol, extra_addend) = match reloc_target {
                     TargetRef::Symbol(target) => {
                         let mapped = remap_symbol(target, &scratch.icf.func_alias, &scratch.icf.data_alias);
-                        resolve(&mut object, module, &mut scratch.func_symbols, &mut scratch.data_symbols, mapped)
+                        let add = match mapped {
+                            SymbolRef::Data(d) => scratch.data_sym_addends[d.index()],
+                            SymbolRef::Func(_) => 0,
+                        };
+                        (
+                            resolve(&mut object, module, &mut scratch.func_symbols, &mut scratch.data_symbols, mapped),
+                            add,
+                        )
                     }
-                    TargetRef::Extern(name) => scratch.extern_symbols[scratch.externs.get(name).expect("code extern")],
+                    TargetRef::Extern(name) => (scratch.extern_symbols[scratch.externs.get(name).expect("code extern")], 0),
                 };
                 let relocation = Relocation {
                     offset_bytes: base + reloc_offset,
                     symbol,
-                    addend: reloc_addend,
+                    addend: reloc_addend + extra_addend,
                     kind: reloc_kind,
                 };
                 object.add_relocation(section, relocation);
@@ -4323,15 +4375,19 @@ fn write_object_with_scratch(
             let lsda = if !has_call_sites {
                 None
             } else {
-                let name = &module.funcs[index].name;
-                let section = sections.get_prefixed(
-                    &mut object,
-                    ".gcc_except_table",
-                    ".gcc_except_table",
-                    name,
-                    SectionKind::ReadOnly,
-                    4,
-                );
+                let section = if is_elf {
+                    sections.get_merged(&mut object, ".gcc_except_table", SectionKind::ReadOnly, 4)
+                } else {
+                    let name = &module.funcs[index].name;
+                    sections.get_prefixed(
+                        &mut object,
+                        ".gcc_except_table",
+                        ".gcc_except_table",
+                        name,
+                        SectionKind::ReadOnly,
+                        4,
+                    )
+                };
                 let offset = object.append(section, &[], 4);
                 let bytes = &mut object.section_mut(section).bytes;
                 nanorust_object::unwind::lsda_into(compiled.get(index).expect("compiled").call_sites(), bytes);
@@ -4366,10 +4422,14 @@ fn write_object_with_scratch(
         object.section_mut(section).relocations.reserve(relocs.len());
         for reloc in relocs {
             let mapped = remap_symbol(reloc.target, &scratch.icf.func_alias, &scratch.icf.data_alias);
+            let extra_addend = match mapped {
+                SymbolRef::Data(d) => scratch.data_sym_addends[d.index()],
+                SymbolRef::Func(_) => 0,
+            };
             let relocation = Relocation {
                 offset_bytes: base + u64::from(reloc.offset),
                 symbol: resolve(&mut object, module, &mut scratch.func_symbols, &mut scratch.data_symbols, mapped),
-                addend: reloc.addend,
+                addend: reloc.addend + extra_addend,
                 kind: RelocKind::Abs64,
             };
             object.add_relocation(section, relocation);

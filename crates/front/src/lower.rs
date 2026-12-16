@@ -81,10 +81,30 @@ pub fn build_line_starts(source: &str) -> Vec<u32> {
     let bytes = source.as_bytes();
     let mut starts = Vec::with_capacity(bytes.len() / 40 + 2);
     starts.push(0);
-    for (idx, &b) in bytes.iter().enumerate() {
-        if b == b'\n' {
-            starts.push((idx + 1) as u32);
+    let mut i = 0usize;
+    let len = bytes.len();
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::{_mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_set1_epi8};
+        unsafe {
+            let nl = _mm_set1_epi8(b'\n' as i8);
+            while i + 16 <= len {
+                let chunk = _mm_loadu_si128(bytes.as_ptr().add(i) as *const _);
+                let mut mask = _mm_movemask_epi8(_mm_cmpeq_epi8(chunk, nl)) as u32;
+                while mask != 0 {
+                    let bit = mask.trailing_zeros() as usize;
+                    starts.push((i + bit + 1) as u32);
+                    mask &= mask - 1;
+                }
+                i += 16;
+            }
         }
+    }
+    while i < len {
+        if bytes[i] == b'\n' {
+            starts.push((i + 1) as u32);
+        }
+        i += 1;
     }
     starts
 }
@@ -304,6 +324,13 @@ impl ScopeArena {
         } else {
             self.items.split_off(start)
         }
+    }
+
+    #[inline]
+    fn contains_addr(&self, target: Value) -> bool {
+        self.items.iter().any(|o| match *o {
+            Owned::Local { addr, .. } | Owned::Temp { addr, .. } => addr == target,
+        })
     }
 }
 
@@ -529,14 +556,14 @@ fn float_cc(op: &str) -> FloatCC {
 }
 
 fn invalidate_stale_layout(world: &mut World, ty: Ty, depth: u8) -> bool {
-    if depth >= 8 {
+    if depth >= 8 || world.tys.kind(ty) != K::Adt {
         return false;
     }
     let Some(id) = world.layout_id(ty) else {
         return false;
     };
-    let lay = std::rc::Rc::clone(&world.layouts[id as usize]);
-    if lay.size != 0 || world.tys.kind(ty) != K::Adt {
+    let lay = &world.layouts[id as usize];
+    if lay.size != 0 {
         return false;
     }
     let def = world.tys.a(ty);
@@ -549,12 +576,15 @@ fn invalidate_stale_layout(world: &mut World, ty: Ty, depth: u8) -> bool {
         _ => false,
     };
     if !stale && world.kind(def) == DefKind::Struct {
-        let args = world.tys.args_small(ty);
-        let fields = world.def_fields[def as usize].clone();
-        for f in fields {
-            let fty = world.subst_ty(f.ty, &args);
-            if fty != ty && invalidate_stale_layout(world, fty, depth + 1) {
-                stale = true;
+        let n_fields = world.def_fields[def as usize].len();
+        if n_fields > 0 {
+            let args = world.tys.args_small(ty);
+            for i in 0..n_fields {
+                let raw_fty = world.def_fields[def as usize][i].ty;
+                let fty = if args.is_empty() { raw_fty } else { world.subst_ty(raw_fty, &args) };
+                if fty != ty && invalidate_stale_layout(world, fty, depth + 1) {
+                    stale = true;
+                }
             }
         }
     }
@@ -564,8 +594,16 @@ fn invalidate_stale_layout(world: &mut World, ty: Ty, depth: u8) -> bool {
     stale
 }
 
+#[inline(always)]
 fn layout_fresh(world: &mut World, ty: Ty) -> R<u32> {
-    invalidate_stale_layout(world, ty, 0);
+    if let Some(id) = world.layout_id(ty) {
+        if world.layouts[id as usize].size != 0 || world.tys.kind(ty) != K::Adt {
+            return Ok(id);
+        }
+        if !invalidate_stale_layout(world, ty, 0) {
+            return Ok(id);
+        }
+    }
     layout(world, ty)
 }
 
@@ -667,7 +705,9 @@ impl<'a> Lower<'a> {
     ) -> Lower<'a> {
         let mut scratch = std::mem::take(scratch_slot);
         let ret_ty = if subst.is_empty() { t.ret } else { world.subst_ty(t.ret, &subst) };
-        let b = FunctionBuilder::new_with_scratch(&abi.sig, scratch.builder);
+        let mut b = FunctionBuilder::new_with_scratch(&abi.sig, scratch.builder);
+        b.set_compact(true);
+        b.reserve_blocks((t.ty.len() / 16).clamp(4, 256));
         let n_locals = t.locals.len();
         scratch.locals.clear();
         scratch.locals.resize(n_locals, Place::Zst);
@@ -1827,9 +1867,16 @@ impl<'a> Lower<'a> {
     }
 
     #[inline]
-    fn lay(&mut self, ty: Ty) -> R<std::rc::Rc<Layout>> {
+    fn lay(&mut self, ty: Ty) -> R<std::sync::Arc<Layout>> {
         let id = layout_fresh(self.world, ty)?;
-        Ok(std::rc::Rc::clone(&self.world.layouts[id as usize]))
+        Ok(std::sync::Arc::clone(&self.world.layouts[id as usize]))
+    }
+
+    #[inline(always)]
+    fn lay_basic(&mut self, ty: Ty) -> R<(u64, u32, Repr)> {
+        let id = layout_fresh(self.world, ty)?;
+        let lay = &self.world.layouts[id as usize];
+        Ok((lay.size, lay.align, lay.repr))
     }
 
     fn dead(&self) -> bool {
@@ -1856,85 +1903,120 @@ impl<'a> Lower<'a> {
         let count = self.t.ty.len() as u32;
         for node in base..base + count {
             let kind = self.src.kind(node);
-            if matches!(kind, N::PatIdent | N::SelfParam)
-                && let Res::Local(local) = self.t.res(node)
-            {
-                let slot = &mut self.local_binds[local as usize];
-                *slot = slot.saturating_add(1);
-            } else if matches!(kind, N::ExprAssign | N::ExprAssignOp) {
-                let lhs = self.src.children(node)[0];
-                let first = self.src.first(lhs);
-                for n in first..=lhs {
-                    if self.src.kind(n) == N::ExprPath
-                        && let Res::Local(local) = self.t.res(n)
-                    {
-                        self.local_mutated[local as usize] = true;
+            let mut taken_operand = None;
+            match kind {
+                N::PatIdent | N::SelfParam => {
+                    if let Res::Local(local) = self.t.res(node) {
+                        let slot = &mut self.local_binds[local as usize];
+                        *slot = slot.saturating_add(1);
                     }
                 }
-            } else if kind == N::StmtLet
-                && !self
-                    .src
-                    .children(node)
-                    .iter()
-                    .any(|c| self.src.kind(*c).category() == nanorust_syntax::Category::Expr)
-            {
-                let first = self.src.first(node);
-                for n in first..=node {
-                    if self.src.kind(n) == N::PatIdent
-                        && let Res::Local(local) = self.t.res(n)
-                    {
-                        self.local_mutated[local as usize] = true;
+                N::ExprAssign | N::ExprAssignOp => {
+                    let lhs = self.src.first_child(node).expect("assign lhs");
+                    let first = self.src.first(lhs);
+                    for n in first..=lhs {
+                        if self.src.kind(n) == N::ExprPath
+                            && let Res::Local(local) = self.t.res(n)
+                        {
+                            self.local_mutated[local as usize] = true;
+                        }
                     }
                 }
-            }
-            if kind == N::ExprField
-                && let Some((local, path)) = self.local_field_path(node)
-            {
-                self.partial_locals.insert(local);
-                for depth in 0..path.len {
-                    self.partial_prefixes.insert((local, path.prefix(depth)));
+                N::StmtLet => {
+                    let first_d = self.src.first(node);
+                    let mut cur = node;
+                    let mut found = None;
+                    while cur > first_d {
+                        cur -= 1;
+                        if self.src.kind(cur).category() == nanorust_syntax::Category::Expr {
+                            found = Some(cur);
+                        }
+                        cur = self.src.first(cur);
+                    }
+                    if found.is_none() {
+                        for n in first_d..=node {
+                            if self.src.kind(n) == N::PatIdent
+                                && let Res::Local(local) = self.t.res(n)
+                            {
+                                self.local_mutated[local as usize] = true;
+                            }
+                        }
+                    } else {
+                        taken_operand = found;
+                    }
                 }
-            }
-            if kind == N::ExprBinary && matches!(self.t.res(node), Res::Def(_) | Res::SliceEq(_)) {
-                for operand in self.src.children(node) {
-                    self.mark_taken(operand);
+                N::ExprField => {
+                    if let Some((local, path)) = self.local_field_path(node) {
+                        self.partial_locals.insert(local);
+                        for depth in 0..path.len {
+                            self.partial_prefixes.insert((local, path.prefix(depth)));
+                        }
+                    }
                 }
-                continue;
-            }
-            if matches!(kind, N::ExprCall | N::ExprMethod) && matches!(self.t.res(node), Res::Closure(_) | Res::FnTraitCall) {
-                let target = self.src.children(node)[0];
-                self.mark_taken(target);
-            }
-            if kind == N::ExprMethod && matches!(self.t.res(node), Res::Combinator(_)) {
-                for &arg in &self.src.children(node)[1..] {
-                    self.mark_taken(arg);
+                N::ExprBinary => {
+                    if matches!(self.t.res(node), Res::Def(_) | Res::SliceEq(_)) {
+                        let (c0, c1) = self.src.first_two_children(node);
+                        if let Some(op) = c0 {
+                            self.mark_taken(op);
+                        }
+                        if let Some(op) = c1 {
+                            self.mark_taken(op);
+                        }
+                        continue;
+                    }
                 }
+                N::ExprCall => {
+                    if matches!(self.t.res(node), Res::Closure(_) | Res::FnTraitCall)
+                        && let Some(target) = self.src.first_child(node)
+                    {
+                        self.mark_taken(target);
+                    }
+                }
+                N::ExprMethod => {
+                    let res = self.t.res(node);
+                    let receiver = self.src.first_child(node).expect("method recv");
+                    if matches!(res, Res::Closure(_) | Res::FnTraitCall) {
+                        self.mark_taken(receiver);
+                    } else if matches!(res, Res::Combinator(_)) {
+                        let first_d = self.src.first(node);
+                        let mut cur = node;
+                        while cur > first_d {
+                            cur -= 1;
+                            if cur != receiver {
+                                self.mark_taken(cur);
+                            }
+                            cur = self.src.first(cur);
+                        }
+                    }
+                    if self.t.adj(receiver).autoref != 0 {
+                        taken_operand = Some(receiver);
+                    }
+                }
+                N::ExprRef => {
+                    taken_operand = self.src.first_child(node);
+                }
+                N::ExprMatch => {
+                    taken_operand = self.src.first_child(node);
+                }
+                N::ExprLet => {
+                    taken_operand = self.src.first_two_children(node).1;
+                }
+                _ => {}
             }
             if (self.t.adj(node).overloaded & 1) != 0 {
                 self.mark_taken(node);
             }
-            let taken_operand = match kind {
-                N::ExprRef => Some(self.src.children(node)[0]),
-                N::ExprMethod => {
-                    let receiver = self.src.children(node)[0];
-                    if self.t.adj(receiver).autoref != 0 { Some(receiver) } else { None }
-                }
-                N::ExprMatch => Some(self.src.children(node)[0]),
-                N::ExprLet => Some(self.src.children(node)[1]),
-                N::StmtLet => self
-                    .src
-                    .children(node)
-                    .iter()
-                    .copied()
-                    .find(|child| self.src.kind(*child).category() == nanorust_syntax::Category::Expr),
-                _ => None,
-            };
             if let Some(mut operand) = taken_operand {
                 loop {
                     match self.src.kind(operand) {
-                        N::ExprParen => operand = self.src.children(operand)[0],
-                        N::ExprField | N::ExprIndex if self.t.adj(self.src.children(operand)[0]).derefs == 0 => {
-                            operand = self.src.children(operand)[0]
+                        N::ExprParen => operand = self.src.first_child(operand).expect("paren inner"),
+                        N::ExprField | N::ExprIndex => {
+                            let inner = self.src.first_child(operand).expect("field base");
+                            if self.t.adj(inner).derefs == 0 {
+                                operand = inner;
+                            } else {
+                                break;
+                            }
                         }
                         _ => break,
                     }
@@ -1954,9 +2036,14 @@ impl<'a> Lower<'a> {
     fn mark_taken(&mut self, mut operand: u32) {
         loop {
             match self.src.kind(operand) {
-                N::ExprParen => operand = self.src.children(operand)[0],
-                N::ExprField | N::ExprIndex if self.t.adj(self.src.children(operand)[0]).derefs == 0 => {
-                    operand = self.src.children(operand)[0]
+                N::ExprParen => operand = self.src.first_child(operand).expect("paren inner"),
+                N::ExprField | N::ExprIndex => {
+                    let inner = self.src.first_child(operand).expect("field base");
+                    if self.t.adj(inner).derefs == 0 {
+                        operand = inner;
+                    } else {
+                        break;
+                    }
                 }
                 _ => break,
             }
@@ -2085,6 +2172,15 @@ impl<'a> Lower<'a> {
 
     fn emit_return(&mut self, value: V) -> R<()> {
         let ret_ty = self.ret_ty;
+        if self.ret_pass == Pass::Indirect && !(self.temps.is_empty() && self.scopes.is_empty_items()) {
+            let sret = self.sret.expect("sret");
+            self.store(Place::Mem(sret, None), value, ret_ty)?;
+            self.drop_to(0)?;
+            if !self.dead() {
+                self.b.ret(&[]);
+            }
+            return Ok(());
+        }
         let value = if self.temps.is_empty() && self.scopes.is_empty_items() {
             value
         } else {
@@ -2134,15 +2230,53 @@ impl<'a> Lower<'a> {
         Ok(self.b.stack_addr(slot, 0))
     }
 
+    fn store_at(&mut self, addr: Value, offset: u64, value: V, ty: Ty) -> R<()> {
+        if offset == 0 {
+            return self.store(Place::Mem(addr, None), value, ty);
+        }
+        if let Ok(off_i32) = i32::try_from(offset) {
+            let (size, align, repr) = self.lay_basic(ty)?;
+            if size == 0 {
+                return Ok(());
+            }
+            match value {
+                V::Zst => return Ok(()),
+                V::Scalar(v) => {
+                    self.b.store(MemFlags::aligned(align), v, addr, off_i32);
+                    return Ok(());
+                }
+                V::Pair(a, b) => {
+                    if let Repr::Pair(sa, sb) = repr
+                        && let Some(off2) = off_i32.checked_add(second_offset(sa, sb) as i32)
+                    {
+                        self.b.store(MemFlags::aligned(sa.prim.bytes().min(align)), a, addr, off_i32);
+                        self.b.store(MemFlags::aligned(sb.prim.bytes().min(align)), b, addr, off2);
+                        return Ok(());
+                    } else if size == 16
+                        && align >= 8
+                        && let Some(off2) = off_i32.checked_add(8)
+                    {
+                        self.b.store(MemFlags::aligned(8), a, addr, off_i32);
+                        self.b.store(MemFlags::aligned(8), b, addr, off2);
+                        return Ok(());
+                    }
+                }
+                V::Mem(_) => {}
+            }
+        }
+        let at = self.ptr_add(addr, offset);
+        self.store(Place::Mem(at, None), value, ty)
+    }
+
     fn scalar(&mut self, value: V, ty: Ty) -> R<Value> {
         match value {
             V::Scalar(value) => Ok(value),
             V::Mem(addr) => {
-                let lay = self.lay(ty)?;
-                let Repr::Scalar(scalar) = lay.repr else {
+                let (_, align, repr) = self.lay_basic(ty)?;
+                let Repr::Scalar(scalar) = repr else {
                     return unsupported("scalar of a non-scalar layout", NONE);
                 };
-                Ok(self.b.load(ir_scalar(scalar), MemFlags::aligned(lay.align), addr, 0))
+                Ok(self.b.load(ir_scalar(scalar), MemFlags::aligned(align), addr, 0))
             }
             _ => unsupported("scalar value expected", NONE),
         }
@@ -2152,15 +2286,15 @@ impl<'a> Lower<'a> {
         match value {
             V::Pair(a, b) => Ok((a, b)),
             V::Mem(addr) => {
-                let lay = self.lay(ty)?;
-                let Repr::Pair(a, b) = lay.repr else {
+                let (_, align, repr) = self.lay_basic(ty)?;
+                let Repr::Pair(a, b) = repr else {
                     return unsupported("pair of a non-pair layout", NONE);
                 };
                 let offset = second_offset(a, b);
-                let first = self.b.load(ir_scalar(a), MemFlags::aligned(a.prim.bytes().min(lay.align)), addr, 0);
+                let first = self.b.load(ir_scalar(a), MemFlags::aligned(a.prim.bytes().min(align)), addr, 0);
                 let second = self
                     .b
-                    .load(ir_scalar(b), MemFlags::aligned(b.prim.bytes().min(lay.align)), addr, offset as i32);
+                    .load(ir_scalar(b), MemFlags::aligned(b.prim.bytes().min(align)), addr, offset as i32);
                 Ok((first, second))
             }
             _ => unsupported("pair value expected", NONE),
@@ -2168,17 +2302,21 @@ impl<'a> Lower<'a> {
     }
 
     fn canonical(&mut self, addr: Value, ty: Ty) -> R<V> {
-        let lay = self.lay(ty)?;
-        Ok(match lay.repr {
-            _ if lay.size == 0 => V::Zst,
-            Repr::Scalar(scalar) => V::Scalar(self.b.load(ir_scalar(scalar), MemFlags::aligned(lay.align), addr, 0)),
-            Repr::Pair(..) => {
-                let (a, b) = self.pair(V::Mem(addr), ty)?;
-                V::Pair(a, b)
+        let (size, align, repr) = self.lay_basic(ty)?;
+        Ok(match repr {
+            _ if size == 0 => V::Zst,
+            Repr::Scalar(scalar) => V::Scalar(self.b.load(ir_scalar(scalar), MemFlags::aligned(align), addr, 0)),
+            Repr::Pair(a, b) => {
+                let offset = second_offset(a, b);
+                let first = self.b.load(ir_scalar(a), MemFlags::aligned(a.prim.bytes().min(align)), addr, 0);
+                let second = self
+                    .b
+                    .load(ir_scalar(b), MemFlags::aligned(b.prim.bytes().min(align)), addr, offset as i32);
+                V::Pair(first, second)
             }
             _ => {
-                let temp = self.slot(lay.size, lay.align)?;
-                let len = self.b.iconst(Type::I64, lay.size as u128);
+                let temp = self.slot(size, align)?;
+                let len = self.b.iconst(Type::I64, size as u128);
                 self.b.memcpy(temp, addr, len);
                 V::Mem(temp)
             }
@@ -2205,24 +2343,23 @@ impl<'a> Lower<'a> {
                 Ok(())
             }
             Place::Mem(addr, _) => {
-                let lay = self.lay(ty)?;
-                if lay.size == 0 {
+                let (size, align, repr) = self.lay_basic(ty)?;
+                if size == 0 {
                     return Ok(());
                 }
                 match value {
                     V::Zst => Ok(()),
                     V::Scalar(value) => {
-                        self.b.store(MemFlags::aligned(lay.align), value, addr, 0);
+                        self.b.store(MemFlags::aligned(align), value, addr, 0);
                         Ok(())
                     }
                     V::Pair(a, b) => {
-                        if let Repr::Pair(sa, sb) = lay.repr {
+                        if let Repr::Pair(sa, sb) = repr {
                             let offset = second_offset(sa, sb);
-                            self.b.store(MemFlags::aligned(sa.prim.bytes().min(lay.align)), a, addr, 0);
-                            self.b
-                                .store(MemFlags::aligned(sb.prim.bytes().min(lay.align)), b, addr, offset as i32);
+                            self.b.store(MemFlags::aligned(sa.prim.bytes().min(align)), a, addr, 0);
+                            self.b.store(MemFlags::aligned(sb.prim.bytes().min(align)), b, addr, offset as i32);
                             Ok(())
-                        } else if lay.size == 16 && lay.align >= 8 {
+                        } else if size == 16 && align >= 8 {
                             self.b.store(MemFlags::aligned(8), a, addr, 0);
                             self.b.store(MemFlags::aligned(8), b, addr, 8);
                             Ok(())
@@ -2231,7 +2368,7 @@ impl<'a> Lower<'a> {
                         }
                     }
                     V::Mem(source) => {
-                        let len = self.b.iconst(Type::I64, lay.size as u128);
+                        let len = self.b.iconst(Type::I64, size as u128);
                         self.b.memcpy(addr, source, len);
                         Ok(())
                     }
@@ -2241,20 +2378,20 @@ impl<'a> Lower<'a> {
     }
 
     fn new_local_place(&mut self, local: u32, ty: Ty) -> R<Place> {
-        let lay = self.lay(ty)?;
-        if lay.size == 0 {
+        let (size, align, repr) = self.lay_basic(ty)?;
+        if size == 0 {
             if self.needs_drop(ty)? {
-                let addr = self.slot(lay.size.max(1), lay.align.max(1))?;
+                let addr = self.slot(size.max(1), align.max(1))?;
                 return Ok(Place::Mem(addr, None));
             }
             return Ok(Place::Zst);
         }
-        if let Repr::Scalar(scalar) = lay.repr
+        if let Repr::Scalar(scalar) = repr
             && !self.addr_taken[local as usize]
         {
             return Ok(Place::Var(self.b.declare_var(ir_scalar(scalar))));
         }
-        let addr = self.slot(lay.size, lay.align)?;
+        let addr = self.slot(size, align)?;
         Ok(Place::Mem(addr, None))
     }
 
@@ -2293,13 +2430,13 @@ impl<'a> Lower<'a> {
             && !self.local_mutated[local as usize]
             && self.local_binds[local as usize] == 1
         {
-            let lay = self.lay(ty)?;
-            if lay.size == 0 {
+            let (size, _, repr) = self.lay_basic(ty)?;
+            if size == 0 {
                 Place::Zst
-            } else if matches!(lay.repr, Repr::Scalar(_)) {
+            } else if matches!(repr, Repr::Scalar(_)) {
                 let val = self.scalar(value, ty)?;
                 Place::Imm(val)
-            } else if matches!(lay.repr, Repr::Pair(_, _)) {
+            } else if matches!(repr, Repr::Pair(_, _)) {
                 let (a, b) = self.pair(value, ty)?;
                 Place::ImmPair(a, b)
             } else {
@@ -2448,14 +2585,50 @@ impl<'a> Lower<'a> {
         }
     }
 
+    fn is_fresh_owned_slot(&mut self, value: V, slots_before: usize, ty: Ty) -> bool {
+        let V::Mem(addr) = value else {
+            return false;
+        };
+        let nanorust_ir::ValueDef::Result(inst, 0) = self.b.body.values[addr.index()].def else {
+            return false;
+        };
+        let nanorust_ir::InstData::StackAddr { slot, offset: 0 } = self.b.body.insts[inst.index()] else {
+            return false;
+        };
+        if slot.index() < slots_before {
+            return false;
+        }
+        let Ok(lay) = self.lay(ty) else {
+            return false;
+        };
+        let slot_data = self.b.body.slots[slot.index()];
+        if slot_data.size as u64 != lay.size || slot_data.align < lay.align {
+            return false;
+        }
+        if self.temps.iter().any(|o| matches!(*o, Owned::Temp { addr: a, .. } if a == addr)) {
+            return false;
+        }
+        if self.scopes.contains_addr(addr) {
+            return false;
+        }
+        if self.locals.iter().any(|p| matches!(*p, Place::Mem(a, _) if a == addr)) {
+            return false;
+        }
+        true
+    }
+
     fn bind_irrefutable(&mut self, pat: u32, value: V, ty: Ty) -> R<()> {
+        self.bind_irrefutable_with_owned(pat, value, ty, false)
+    }
+
+    fn bind_irrefutable_with_owned(&mut self, pat: u32, value: V, ty: Ty, owned: bool) -> R<()> {
         if self.src.kind(pat) == N::PatIdent
             && self.src.children(pat).is_empty()
             && let Res::Local(local) = self.t.res(pat)
             && self.t.locals[local as usize].by_ref == 0
             && self.t.adj(pat).derefs == 0
         {
-            return self.bind_local(local, value, ty, false);
+            return self.bind_local(local, value, ty, owned);
         }
         if self.src.kind(pat) == N::PatWild {
             return Ok(());
@@ -2618,9 +2791,13 @@ impl<'a> Lower<'a> {
                                     Err(error) => Err(error),
                                 }
                             } else {
+                                let slots_before = self.b.body.slots.len();
                                 let value = self.operand(init);
                                 match value {
-                                    Ok(value) if !self.dead() => self.bind_irrefutable(pat, value, ty),
+                                    Ok(value) if !self.dead() => {
+                                        let owned = self.is_fresh_owned_slot(value, slots_before, ty);
+                                        self.bind_irrefutable_with_owned(pat, value, ty, owned)
+                                    }
                                     Ok(_) => Ok(()),
                                     Err(error) => Err(error),
                                 }
@@ -3399,7 +3576,7 @@ impl<'a> Lower<'a> {
         ty
     }
 
-    fn field_layout(&mut self, ty: Ty, variant: u32) -> R<(std::rc::Rc<Layout>, crate::ty::SmallTys)> {
+    fn field_layout(&mut self, ty: Ty, variant: u32) -> R<(std::sync::Arc<Layout>, crate::ty::SmallTys)> {
         let lay = self.lay(ty)?;
         let kind = self.world.tys.kind(ty);
         match kind {
@@ -3418,7 +3595,7 @@ impl<'a> Lower<'a> {
                         .or_else(|| self.world.def_variants[def as usize].iter().position(|v| *v == variant))
                         .ok_or(Error::Unsupported("variant", NONE))?;
                     let variant_lay = match lay.variants.get(index) {
-                        Some(id) => std::rc::Rc::clone(&self.world.layouts[*id as usize]),
+                        Some(id) => std::sync::Arc::clone(&self.world.layouts[*id as usize]),
                         None if lay.variant == index as u32 => lay,
                         None => return unsupported("variant of a single-variant enum layout", NONE),
                     };
@@ -3517,11 +3694,7 @@ impl<'a> Lower<'a> {
         match place {
             Place::Mem(addr, meta) => {
                 let out_meta = if field_unsized { meta } else { None };
-                if offset == 0 {
-                    return Ok(Place::Mem(addr, out_meta));
-                }
-                let amount = self.b.iconst(Type::Ptr, offset as u128);
-                Ok(Place::Mem(self.b.binary(BinaryOp::Iadd, addr, amount), out_meta))
+                Ok(Place::Mem(self.ptr_add(addr, offset), out_meta))
             }
             Place::Var(var) if offset == 0 && field_size == parent_size => Ok(Place::Var(var)),
             Place::Imm(val) if offset == 0 && field_size == parent_size => Ok(Place::Imm(val)),
@@ -3542,12 +3715,7 @@ impl<'a> Lower<'a> {
                 let Place::Mem(addr, _) = spilled else {
                     return unsupported("field of a register local", node);
                 };
-                if offset == 0 {
-                    Ok(Place::Mem(addr, None))
-                } else {
-                    let amount = self.b.iconst(Type::Ptr, offset as u128);
-                    Ok(Place::Mem(self.b.binary(BinaryOp::Iadd, addr, amount), None))
-                }
+                Ok(Place::Mem(self.ptr_add(addr, offset), None))
             }
             Place::Var(_) | Place::Imm(_) => unsupported("field of a register local", node),
             Place::Zst => Ok(Place::Zst),
@@ -4560,13 +4728,7 @@ impl<'a> Lower<'a> {
                 }
             };
             let field_ty = fields[index];
-            let at = if offset == 0 {
-                addr
-            } else {
-                let amount = self.b.iconst(Type::Ptr, offset as u128);
-                self.b.binary(BinaryOp::Iadd, addr, amount)
-            };
-            self.store(Place::Mem(at, None), *value, field_ty)?;
+            self.store_at(addr, offset, *value, field_ty)?;
         }
         if variant != NONE {
             self.set_discriminant(addr, &lay, variant)?;
@@ -17887,12 +18049,14 @@ impl<'a> Lower<'a> {
                         }
                         let value = self.read(place, ty)?;
                         let local_ty = self.sub(info.ty);
-                        return self.bind_local(local, value, local_ty, false);
+                        let owned = matches!(place, Place::Mem(_, _)) && local_ty == ty;
+                        return self.bind_local(local, value, local_ty, owned);
                     }
                     let value = self.read(place, ty)?;
                     {
                         let local_ty = self.sub(info.ty);
-                        self.bind_local(local, value, local_ty, false)
+                        let owned = matches!(place, Place::Mem(_, _)) && local_ty == ty;
+                        self.bind_local(local, value, local_ty, owned)
                     }
                 }
             }

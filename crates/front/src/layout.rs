@@ -35,7 +35,7 @@ pub fn layout(world: &mut World, orig_ty: Ty) -> R<u32> {
     }
     let computed = compute(world, ty)?;
     let id = world.layouts.len() as u32;
-    world.layouts.push(std::rc::Rc::new(computed));
+    world.layouts.push(std::sync::Arc::new(computed));
     world.set_layout_id(ty, id);
     Ok(id)
 }
@@ -943,7 +943,7 @@ fn enum_layout(world: &mut World, def: u32, args: &[Ty]) -> R<Layout> {
         size = size.max(variant_layout.size);
         align = align.max(variant_layout.align);
         let id = world.layouts.len() as u32;
-        world.layouts.push(std::rc::Rc::new(variant_layout));
+        world.layouts.push(std::sync::Arc::new(variant_layout));
         ids.push(id);
     }
     if let Some(ea) = explicit_align {
@@ -951,7 +951,7 @@ fn enum_layout(world: &mut World, def: u32, args: &[Ty]) -> R<Layout> {
     }
     let size = align_to(size, align);
     for id in &ids {
-        let vl = std::rc::Rc::make_mut(&mut world.layouts[*id as usize]);
+        let vl = std::sync::Arc::make_mut(&mut world.layouts[*id as usize]);
         vl.size = size;
         vl.align = align;
     }

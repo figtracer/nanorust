@@ -375,6 +375,7 @@ pub enum InstData {
 const _: () = assert!(std::mem::size_of::<InstData>() <= 32);
 
 impl InstData {
+    #[inline(always)]
     pub fn is_terminator(&self) -> bool {
         matches!(
             self,
@@ -389,6 +390,7 @@ impl InstData {
         )
     }
 
+    #[inline(always)]
     pub fn has_side_effects(&self) -> bool {
         match self {
             InstData::Load { flags, .. } => flags.volatile,

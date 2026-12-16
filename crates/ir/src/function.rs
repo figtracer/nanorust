@@ -166,6 +166,43 @@ impl Body {
         inst
     }
 
+    #[inline]
+    pub fn make_inst0(&mut self, data: InstData) -> Inst {
+        let inst = Inst::new(self.insts.len());
+        self.insts.push(data);
+        self.results.push(ValueList::EMPTY);
+        inst
+    }
+
+    #[inline]
+    pub fn make_inst1(&mut self, data: InstData, ty: Type) -> (Inst, Value) {
+        let inst = Inst::new(self.insts.len());
+        self.insts.push(data);
+        let start = self.pool.len();
+        assert!(start < u32::MAX as usize, "value pool overflow");
+        let value = self.make_value(ty, ValueDef::Result(inst, 0));
+        self.pool.push(value);
+        self.results.push(ValueList {
+            start: start as u32,
+            len: 1,
+        });
+        (inst, value)
+    }
+
+    #[inline]
+    pub fn append_inst0(&mut self, block: Block, data: InstData) -> Inst {
+        let inst = self.make_inst0(data);
+        self.blocks[block.index()].insts.push(inst);
+        inst
+    }
+
+    #[inline]
+    pub fn append_inst1(&mut self, block: Block, data: InstData, ty: Type) -> Value {
+        let (inst, value) = self.make_inst1(data, ty);
+        self.blocks[block.index()].insts.push(inst);
+        value
+    }
+
     pub fn append_inst(&mut self, block: Block, data: InstData, result_types: &[Type]) -> Inst {
         let inst = self.make_inst(data, result_types);
         self.blocks[block.index()].insts.push(inst);
@@ -418,4 +455,221 @@ impl Body {
             _ => None,
         }
     }
+
+    pub fn compact_cfg(&mut self) {
+        let mut scratch = CompactCfgScratch::default();
+        self.compact_cfg_with_scratch(&mut scratch);
+    }
+
+    pub fn compact_cfg_with_scratch(&mut self, scratch: &mut CompactCfgScratch) {
+        if self.layout.len() <= 1 {
+            return;
+        }
+        let n = self.blocks.len();
+        let entry = self.entry();
+        scratch.invoke_target.clear();
+        scratch.invoke_target.resize(n, false);
+        scratch.has_pred.clear();
+        scratch.has_pred.resize(n, false);
+        scratch.has_pred[entry.index()] = true;
+        scratch.tramp.clear();
+        scratch.tramp.resize(n, u32::MAX);
+        let mut any_tramp = false;
+        for &b in &self.layout {
+            let bi = b.index();
+            let insts = &self.blocks[bi].insts;
+            let Some(&term) = insts.last() else {
+                continue;
+            };
+            match self.insts[term.index()] {
+                InstData::Jump { dest } => {
+                    let t = self.block_calls[dest.index()].block;
+                    scratch.has_pred[t.index()] = true;
+                    if b != entry
+                        && !self.blocks[bi].catch
+                        && self.blocks[bi].params.is_empty()
+                        && insts.len() == 1
+                        && t != b
+                        && t != entry
+                        && !self.blocks[t.index()].catch
+                    {
+                        scratch.tramp[bi] = dest.0;
+                        any_tramp = true;
+                    }
+                }
+                InstData::Brif { then_dest, else_dest, .. } => {
+                    scratch.has_pred[self.block_calls[then_dest.index()].block.index()] = true;
+                    scratch.has_pred[self.block_calls[else_dest.index()].block.index()] = true;
+                }
+                InstData::Invoke { normal, cleanup, .. } => {
+                    let tn = self.block_calls[normal.index()].block.index();
+                    let tc = self.block_calls[cleanup.index()].block.index();
+                    scratch.invoke_target[tn] = true;
+                    scratch.invoke_target[tc] = true;
+                    scratch.has_pred[tn] = true;
+                    scratch.has_pred[tc] = true;
+                }
+                InstData::Switch { table, .. } => {
+                    let jt = &self.jump_tables[table.index()];
+                    scratch.has_pred[self.block_calls[jt.default.index()].block.index()] = true;
+                    for &(_, call) in &jt.cases {
+                        scratch.has_pred[self.block_calls[call.index()].block.index()] = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if any_tramp {
+            any_tramp = false;
+            for i in 0..n {
+                let d = scratch.tramp[i];
+                if d != u32::MAX {
+                    let ti = self.block_calls[d as usize].block.index();
+                    if scratch.invoke_target[i] || scratch.invoke_target[ti] {
+                        scratch.tramp[i] = u32::MAX;
+                    } else {
+                        any_tramp = true;
+                    }
+                }
+            }
+        }
+        if !any_tramp && self.layout.iter().all(|b| scratch.has_pred[b.index()]) {
+            return;
+        }
+        if any_tramp {
+            for i in 0..n {
+                let mut cur_call = scratch.tramp[i];
+                if cur_call == u32::MAX {
+                    continue;
+                }
+                for _ in 0..16 {
+                    let data = self.block_calls[cur_call as usize];
+                    if !data.args.is_empty() {
+                        break;
+                    }
+                    let next_call = scratch.tramp[data.block.index()];
+                    if next_call == u32::MAX || self.block_calls[next_call as usize].block.0 == i as u32 {
+                        break;
+                    }
+                    cur_call = next_call;
+                }
+                scratch.tramp[i] = cur_call;
+            }
+            let rewrite = |block_calls: &mut [BlockCallData], call_id: BlockCall| {
+                let old_data = block_calls[call_id.index()];
+                if old_data.args.is_empty() {
+                    let mapped = scratch.tramp[old_data.block.index()];
+                    if mapped != u32::MAX {
+                        block_calls[call_id.index()] = block_calls[mapped as usize];
+                    }
+                }
+            };
+            for &b in &self.layout {
+                let Some(&term) = self.blocks[b.index()].insts.last() else {
+                    continue;
+                };
+                match self.insts[term.index()] {
+                    InstData::Jump { dest } => rewrite(&mut self.block_calls, dest),
+                    InstData::Brif { then_dest, else_dest, .. } => {
+                        rewrite(&mut self.block_calls, then_dest);
+                        rewrite(&mut self.block_calls, else_dest);
+                    }
+                    InstData::Switch { table, .. } => {
+                        let def_call = self.jump_tables[table.index()].default;
+                        rewrite(&mut self.block_calls, def_call);
+                        let cases_len = self.jump_tables[table.index()].cases.len();
+                        for ci in 0..cases_len {
+                            let call = self.jump_tables[table.index()].cases[ci].1;
+                            rewrite(&mut self.block_calls, call);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        scratch.visited.clear();
+        scratch.visited.resize(n, false);
+        scratch.stack.clear();
+        scratch.visited[entry.index()] = true;
+        scratch.stack.push(entry);
+        while let Some(b) = scratch.stack.pop() {
+            let Some(&term) = self.blocks[b.index()].insts.last() else {
+                continue;
+            };
+            match self.insts[term.index()] {
+                InstData::Jump { dest } => {
+                    let t = self.block_calls[dest.index()].block;
+                    if !scratch.visited[t.index()] {
+                        scratch.visited[t.index()] = true;
+                        scratch.stack.push(t);
+                    }
+                }
+                InstData::Brif { then_dest, else_dest, .. } => {
+                    let t1 = self.block_calls[then_dest.index()].block;
+                    if !scratch.visited[t1.index()] {
+                        scratch.visited[t1.index()] = true;
+                        scratch.stack.push(t1);
+                    }
+                    let t2 = self.block_calls[else_dest.index()].block;
+                    if !scratch.visited[t2.index()] {
+                        scratch.visited[t2.index()] = true;
+                        scratch.stack.push(t2);
+                    }
+                }
+                InstData::Invoke { normal, cleanup, .. } => {
+                    let t1 = self.block_calls[normal.index()].block;
+                    if !scratch.visited[t1.index()] {
+                        scratch.visited[t1.index()] = true;
+                        scratch.stack.push(t1);
+                    }
+                    let t2 = self.block_calls[cleanup.index()].block;
+                    if !scratch.visited[t2.index()] {
+                        scratch.visited[t2.index()] = true;
+                        scratch.stack.push(t2);
+                    }
+                }
+                InstData::Switch { table, .. } => {
+                    let jt = &self.jump_tables[table.index()];
+                    let td = self.block_calls[jt.default.index()].block;
+                    if !scratch.visited[td.index()] {
+                        scratch.visited[td.index()] = true;
+                        scratch.stack.push(td);
+                    }
+                    for &(_, call) in &jt.cases {
+                        let tc = self.block_calls[call.index()].block;
+                        if !scratch.visited[tc.index()] {
+                            scratch.visited[tc.index()] = true;
+                            scratch.stack.push(tc);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut any_dead = false;
+        for &b in &self.layout {
+            if !scratch.visited[b.index()] {
+                any_dead = true;
+                break;
+            }
+        }
+        if any_dead {
+            self.layout.retain(|b| scratch.visited[b.index()]);
+            for i in 0..n {
+                if !scratch.visited[i] {
+                    self.blocks[i].insts.clear();
+                    self.blocks[i].params.clear();
+                }
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct CompactCfgScratch {
+    invoke_target: Vec<bool>,
+    has_pred: Vec<bool>,
+    tramp: Vec<u32>,
+    visited: Vec<bool>,
+    stack: Vec<Block>,
 }

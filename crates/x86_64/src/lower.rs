@@ -101,6 +101,29 @@ pub const CALLER_SAVED_GPRS: [Gpr; 9] = [
     Gpr::R11,
 ];
 pub const XMM_COUNT: u8 = 16;
+
+pub fn has_avx512(features: u64) -> bool {
+    const REQ: u64 = nanorust_ir::features::AVX2
+        | nanorust_ir::features::FMA
+        | nanorust_ir::features::BMI1
+        | nanorust_ir::features::BMI2
+        | nanorust_ir::features::LZCNT
+        | nanorust_ir::features::POPCNT;
+    if (features & REQ) != REQ {
+        return false;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx512dq")
+            && std::arch::is_x86_feature_detected!("avx512bw")
+            && std::arch::is_x86_feature_detected!("avx512vl")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
 pub const BLOCK_NONE: u32 = u32::MAX;
 const INST_ABSORBED: u8 = 1 << 0;
 const INST_FOLDED_LOAD: u8 = 1 << 1;
@@ -4259,6 +4282,9 @@ impl<'a> Lower<'a> {
     }
 
     fn sinks_to_terminator(&self, inst: Inst, terminator: Inst) -> bool {
+        if self.s.avx2.active && self.s.avx2.inst_action[inst.index()] != crate::lower_avx2::InstAction::Normal {
+            return false;
+        }
         let InstData::Binary {
             op: nanorust_ir::BinaryOp::Iadd,
             args,

@@ -173,13 +173,7 @@ pub struct Scope {
 }
 
 pub fn segments(src: &Src, path: u32) -> crate::syn::SmallChildren {
-    let mut out = crate::syn::SmallChildren::new();
-    for child in src.children(path) {
-        if src.kind(child) == N::PathSeg {
-            out.push(child);
-        }
-    }
-    out
+    src.children_of_kind(path, N::PathSeg)
 }
 
 pub fn seg_name<'a>(src: &Src<'a>, seg: u32) -> &'a str {
@@ -187,7 +181,7 @@ pub fn seg_name<'a>(src: &Src<'a>, seg: u32) -> &'a str {
 }
 
 pub fn seg_generic_args(src: &Src, seg: u32) -> Option<u32> {
-    src.children(seg).into_iter().find(|child| src.kind(*child) == N::GenericArgs)
+    src.first_child_of_kind(seg, N::GenericArgs)
 }
 
 pub fn module_of(world: &World, mut def: u32) -> u32 {
@@ -363,9 +357,38 @@ pub fn resolve_module_path(world: &mut World, items: &Items, module: u32, src: &
 fn collect_body_items(world: &mut World, items: &mut Items, file: u32, fn_node: u32, module: u32, enclosing_def: u32) {
     let found: Vec<(u32, N, Option<String>)> = {
         let src = items.files[file as usize].src();
-        let Some(body) = src.children(fn_node).into_iter().find(|&c| src.kind(c) == N::Block) else {
+        let first_fn = src.ast.first_descendant(fn_node);
+        let mut scan = fn_node;
+        let mut body = None;
+        while scan > first_fn {
+            scan -= 1;
+            if src.kind(scan) == N::Block {
+                body = Some(scan);
+                break;
+            }
+            scan = src.ast.first_descendant(scan);
+        }
+        let Some(body) = body else {
             return;
         };
+        let body_first = src.ast.first_descendant(body) as usize;
+        if !src.ast.kind[body_first..body as usize].iter().any(|&k| {
+            matches!(
+                k,
+                N::ItemStruct
+                    | N::ItemEnum
+                    | N::ItemUnion
+                    | N::ItemImpl
+                    | N::ItemFn
+                    | N::ItemStatic
+                    | N::ItemConst
+                    | N::ItemType
+                    | N::ItemExternBlock
+                    | N::ItemUse
+            )
+        }) {
+            return;
+        }
         let mut stack = Vec::with_capacity(64);
         stack.push(body);
         let mut out = Vec::new();

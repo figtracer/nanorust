@@ -57,7 +57,7 @@ pub struct Ext {
     cache_recs_len: usize,
     cache_local_impls: usize,
     impls_by_self_built: bool,
-    pub(crate) impls_by_self_pool: Arc<[(u16, u32)]>,
+    pub(crate) impls_by_self_pool: Arc<[(u64, u16, u32)]>,
     pub(crate) impls_by_self_ranges: Arc<FastMap<u128, (u32, u32)>>,
     trait_item_cache: FastMap<(u32, u32), Option<(u32, bool)>>,
     trait_cand_cache: FastMap<TraitCandKey, Rc<[TraitCandidate]>>,
@@ -729,7 +729,7 @@ impl World {
     }
 
     #[allow(clippy::type_complexity)]
-    pub(crate) fn build_impls_by_self_data(recs: &[Record<'static>]) -> (Vec<(u16, u32)>, FastMap<u128, (u32, u32)>) {
+    pub(crate) fn build_impls_by_self_data(recs: &[Record<'static>]) -> (Vec<(u64, u16, u32)>, FastMap<u128, (u32, u32)>) {
         let mut ranges: FastMap<u128, (u32, u32)> = FastMap::default();
         let mut total = 0usize;
         for rec in recs {
@@ -749,7 +749,7 @@ impl World {
                 total += 1;
             }
         }
-        let mut pool = vec![(0u16, 0u32); total];
+        let mut pool = vec![(0u64, 0u16, 0u32); total];
         let mut cursor = 0u32;
         for range in ranges.values_mut() {
             let count = range.1;
@@ -759,7 +759,8 @@ impl World {
         for (id, rec) in recs.iter().enumerate() {
             let n = rec.rows(S::ImplDef);
             for row in 0..n {
-                if rec.u32(S::ImplTrait, row) == NONE {
+                let trait_row = rec.u32(S::ImplTrait, row);
+                if trait_row == NONE {
                     continue;
                 }
                 if rec.def_flags(rec.u32(S::ImplDef, row)) & schema::DEF_FOREIGN != 0 {
@@ -770,7 +771,8 @@ impl World {
                     continue;
                 }
                 if let Some(range) = ranges.get_mut(&simple) {
-                    pool[range.1 as usize] = (id as u16, row as u32);
+                    let trait_lo = rec.def_hash(trait_row) as u64;
+                    pool[range.1 as usize] = (trait_lo, id as u16, row as u32);
                     range.1 += 1;
                 }
             }
@@ -778,7 +780,7 @@ impl World {
         (pool, ranges)
     }
 
-    pub(crate) fn install_impls_by_self_index_arc(&mut self, pool: Arc<[(u16, u32)]>, ranges: Arc<FastMap<u128, (u32, u32)>>) {
+    pub(crate) fn install_impls_by_self_index_arc(&mut self, pool: Arc<[(u64, u16, u32)]>, ranges: Arc<FastMap<u128, (u32, u32)>>) {
         self.sync_ext_caches();
         self.ext.impls_by_self_pool = pool;
         self.ext.impls_by_self_ranges = ranges;
@@ -796,7 +798,8 @@ impl World {
         self.ext.impls_by_self_built = true;
     }
 
-    pub fn trait_impl_rows_by_self_slice(&mut self, simple: u128) -> (Arc<[(u16, u32)]>, usize, usize) {
+    #[allow(clippy::type_complexity)]
+    pub fn trait_impl_rows_by_self_slice(&mut self, simple: u128) -> (Arc<[(u64, u16, u32)]>, usize, usize) {
         self.ensure_impls_by_self_index();
         if let Some(&(start, end)) = self.ext.impls_by_self_ranges.get(&simple) {
             (Arc::clone(&self.ext.impls_by_self_pool), start as usize, end as usize)
@@ -808,7 +811,11 @@ impl World {
     pub fn has_trait_impl(&self, trait_hash: u128, simple: u128) -> bool {
         if simple != 0 && self.ext.impls_by_self_built {
             if let Some(&(start, end)) = self.ext.impls_by_self_ranges.get(&simple) {
-                for &(rec_id, row) in &self.ext.impls_by_self_pool[start as usize..end as usize] {
+                let trait_lo = trait_hash as u64;
+                for &(th, rec_id, row) in &self.ext.impls_by_self_pool[start as usize..end as usize] {
+                    if th != trait_lo {
+                        continue;
+                    }
                     let rec = self.ext.recs[rec_id as usize];
                     let trait_row = rec.u32(S::ImplTrait, row as usize);
                     if trait_row != NONE && rec.def_hash(trait_row) == trait_hash {
@@ -3090,17 +3097,24 @@ impl World {
             return Rc::clone(cached);
         }
         let mut out = Vec::new();
-        let blanket_rc;
-        let self_pool;
-        let impls: &[(u16, u32)] = if blanket {
-            blanket_rc = self.blanket_rows(trait_filter.unwrap());
-            &blanket_rc
+        let trait_filter_lo = trait_filter.map(|f| f as u64);
+        let (blanket_rc, self_pool, s, e) = if blanket {
+            (Some(self.blanket_rows(trait_filter.unwrap())), None, 0, 0)
         } else {
             let (pool, s, e) = self.trait_impl_rows_by_self_slice(simple_key);
-            self_pool = pool;
-            &self_pool[s..e]
+            (None, Some(pool), s, e)
         };
-        for &(rec_id, row) in impls {
+        let count = if let Some(ref b) = blanket_rc { b.len() } else { e - s };
+        for idx in 0..count {
+            let (rec_id, row) = if let Some(ref b) = blanket_rc {
+                b[idx]
+            } else {
+                let (th, r_id, r) = self_pool.as_ref().unwrap()[s + idx];
+                if trait_filter_lo.is_some_and(|f| f != th) {
+                    continue;
+                }
+                (r_id, r)
+            };
             let rec = self.ext.recs[rec_id as usize];
             let row = row as usize;
             if rec.u32(S::ImplFlags, row) & schema::IMPL_NEGATIVE != 0 {
@@ -3653,19 +3667,26 @@ impl World {
             let mut specific_ambig = false;
             let mut found_param: Option<Ty> = None;
             let mut param_ambig = false;
-            let blanket_rc;
-            let self_pool;
-            let rows: &[(u16, u32)] = if blanket {
-                blanket_rc = self.blanket_rows(trait_hash);
-                &blanket_rc
+            let trait_lo = trait_hash as u64;
+            let (blanket_rc, self_pool, s, e) = if blanket {
+                (Some(self.blanket_rows(trait_hash)), None, 0, 0)
             } else if let Some(key) = self.simple_key(ty) {
                 let (pool, s, e) = self.trait_impl_rows_by_self_slice(key);
-                self_pool = pool;
-                &self_pool[s..e]
+                (None, Some(pool), s, e)
             } else {
-                &[]
+                (None, None, 0, 0)
             };
-            for &(rec_id, row) in rows {
+            let count = if let Some(ref b) = blanket_rc { b.len() } else { e - s };
+            for idx in 0..count {
+                let (rec_id, row) = if let Some(ref b) = blanket_rc {
+                    b[idx]
+                } else {
+                    let (th, r_id, r) = self_pool.as_ref().unwrap()[s + idx];
+                    if th != trait_lo {
+                        continue;
+                    }
+                    (r_id, r)
+                };
                 let rec = self.ext.recs[rec_id as usize];
                 let trait_row = rec.u32(S::ImplTrait, row as usize);
                 if trait_row == NONE || rec.def_hash(trait_row) != trait_hash {
@@ -3855,8 +3876,12 @@ impl World {
         if simple_key != 0 {
             self.ensure_impls_by_self_index();
             if let Some(&(start, end)) = self.ext.impls_by_self_ranges.get(&simple_key) {
+                let trait_lo = trait_hash as u64;
                 for i in start as usize..end as usize {
-                    let (rec_id, row) = self.ext.impls_by_self_pool[i];
+                    let (th, rec_id, row) = self.ext.impls_by_self_pool[i];
+                    if th != trait_lo {
+                        continue;
+                    }
                     let rec = self.ext.recs[rec_id as usize];
                     let trait_row = rec.u32(S::ImplTrait, row as usize);
                     if trait_row != NONE

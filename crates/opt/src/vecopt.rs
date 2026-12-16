@@ -6,6 +6,29 @@ use std::collections::BTreeMap;
 
 const SLOT_TRACK_BYTES_MAX: usize = 256;
 
+fn has_avx512(target_features: u64) -> bool {
+    const REQ: u64 = nanorust_ir::features::AVX2
+        | nanorust_ir::features::FMA
+        | nanorust_ir::features::BMI1
+        | nanorust_ir::features::BMI2
+        | nanorust_ir::features::LZCNT
+        | nanorust_ir::features::POPCNT;
+    if (target_features & REQ) != REQ {
+        return false;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx512dq")
+            && std::arch::is_x86_feature_detected!("avx512bw")
+            && std::arch::is_x86_feature_detected!("avx512vl")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
 struct VecOptScratch {
     defined_in: Vec<u32>,
     touched: Vec<bool>,
@@ -1850,7 +1873,7 @@ fn vectorize_loops_inner(
     if vectorize_byte_class_count_loops(body, target_features) {
         return (true, true);
     }
-    if vectorize_elementwise_loops(body, noalias) {
+    if vectorize_elementwise_loops(body, noalias, target_features) {
         return (true, true);
     }
     if vectorize_multi_acc_loops(module, target_features, body) {
@@ -4443,6 +4466,10 @@ enum SlpNode {
         arg: Box<SlpNode>,
         shift: u8,
     },
+    RotateImm {
+        arg: Box<SlpNode>,
+        left: u8,
+    },
     IntUnary {
         op: UnaryOp,
         arg: Box<SlpNode>,
@@ -5099,6 +5126,28 @@ fn match_slp_binop(ctx: &SlpBlockCtx<'_>, rvals: &[Value], lanes: Lanes, depth: 
             shift: first_s as u8,
         });
     }
+    if matches!(lanes, Lanes::I32x4 | Lanes::I64x2) && matches!(bin, BinaryOp::Rotl | BinaryOp::Rotr) {
+        let bits = u128::from(lanes.lane_bits());
+        let first_s = iconst_of(ctx.body, rhs[0])? & (bits - 1);
+        for &rv in &rhs[1..count] {
+            if (iconst_of(ctx.body, rv)? & (bits - 1)) != first_s {
+                return None;
+            }
+        }
+        let lhs_node = match_slp_node(ctx, &lhs[..count], lanes, depth + 1)?;
+        let left = if bin == BinaryOp::Rotl {
+            first_s
+        } else {
+            (bits - first_s) & (bits - 1)
+        };
+        if left == 0 {
+            return Some(lhs_node);
+        }
+        return Some(SlpNode::RotateImm {
+            arg: Box::new(lhs_node),
+            left: left as u8,
+        });
+    }
     let vop = if lanes.is_float() {
         match bin {
             BinaryOp::Fadd => VectorOp::Add,
@@ -5254,6 +5303,7 @@ fn slp_tree_is_profitable(node: &SlpNode) -> bool {
             | SlpNode::FcmpSelect { .. }
             | SlpNode::MulSmallConst { .. }
             | SlpNode::ShiftImm { .. }
+            | SlpNode::RotateImm { .. }
             | SlpNode::IntUnary { .. }
     )
 }
@@ -5272,6 +5322,7 @@ fn collect_slp_loads(node: &SlpNode, out: &mut BTreeMap<u32, (Value, i32, u32)>)
         SlpNode::SignOp { arg, .. }
         | SlpNode::MulSmallConst { arg, .. }
         | SlpNode::ShiftImm { arg, .. }
+        | SlpNode::RotateImm { arg, .. }
         | SlpNode::IntUnary { arg, .. } => collect_slp_loads(arg, out),
         SlpNode::BinOp { lhs, rhs, .. } | SlpNode::FMinMax { lhs, rhs, .. } => {
             collect_slp_loads(lhs, out);
@@ -5373,6 +5424,58 @@ fn emit_slp_node(body: &mut Body, out: &mut Vec<Inst>, lanes: Lanes, loaded: &BT
                     op: *op,
                     lanes,
                     args: [v, amt],
+                },
+            )
+        }
+        SlpNode::RotateImm { arg, left } => {
+            let v = emit_slp_node(body, out, lanes, loaded, arg);
+            let bits = lanes.lane_bits() as u8;
+            let amt_l = emit_inst(
+                body,
+                out,
+                Type::I32,
+                InstData::Iconst {
+                    ty: Type::I32,
+                    imm: u128::from(*left),
+                },
+            );
+            let amt_r = emit_inst(
+                body,
+                out,
+                Type::I32,
+                InstData::Iconst {
+                    ty: Type::I32,
+                    imm: u128::from(bits - *left),
+                },
+            );
+            let shl = emit_inst(
+                body,
+                out,
+                Type::V128,
+                InstData::VectorShift {
+                    op: VectorShiftOp::Shl,
+                    lanes,
+                    args: [v, amt_l],
+                },
+            );
+            let shr = emit_inst(
+                body,
+                out,
+                Type::V128,
+                InstData::VectorShift {
+                    op: VectorShiftOp::ShrU,
+                    lanes,
+                    args: [v, amt_r],
+                },
+            );
+            emit_inst(
+                body,
+                out,
+                Type::V128,
+                InstData::Vector {
+                    op: VectorOp::Or,
+                    lanes,
+                    args: [shl, shr],
                 },
             )
         }
@@ -6171,6 +6274,7 @@ enum EwNode {
     BinOp { op: VectorOp, lhs: Box<EwNode>, rhs: Box<EwNode> },
     MulSmallConst { arg: Box<EwNode>, k: u64 },
     ShiftImm { op: VectorShiftOp, arg: Box<EwNode>, shift: u8 },
+    RotateImm { arg: Box<EwNode>, left: u8 },
     Unary { kind: EwUnary, arg: Box<EwNode> },
 }
 
@@ -6195,7 +6299,7 @@ fn ew_node_stats(node: &EwNode) -> (usize, usize) {
     match node {
         EwNode::Load { .. } => (1, 0),
         EwNode::Const(_) | EwNode::Splat(_) => (0, 0),
-        EwNode::Unary { arg, .. } | EwNode::MulSmallConst { arg, .. } | EwNode::ShiftImm { arg, .. } => {
+        EwNode::Unary { arg, .. } | EwNode::MulSmallConst { arg, .. } | EwNode::ShiftImm { arg, .. } | EwNode::RotateImm { arg, .. } => {
             let (l, a) = ew_node_stats(arg);
             (l, a + 1)
         }
@@ -6215,7 +6319,7 @@ fn collect_ew_loads(node: &EwNode, out: &mut Vec<(Value, i32, u32)>) {
             }
         }
         EwNode::Const(_) | EwNode::Splat(_) => {}
-        EwNode::Unary { arg, .. } | EwNode::MulSmallConst { arg, .. } | EwNode::ShiftImm { arg, .. } => {
+        EwNode::Unary { arg, .. } | EwNode::MulSmallConst { arg, .. } | EwNode::ShiftImm { arg, .. } | EwNode::RotateImm { arg, .. } => {
             collect_ew_loads(arg, out);
         }
         EwNode::BinOp { lhs, rhs, .. } => {
@@ -6238,7 +6342,7 @@ fn collect_ew_hoists(node: &EwNode, splats: &mut Vec<Value>, consts: &mut Vec<u1
                 consts.push(*bits);
             }
         }
-        EwNode::Unary { arg, .. } | EwNode::MulSmallConst { arg, .. } | EwNode::ShiftImm { arg, .. } => {
+        EwNode::Unary { arg, .. } | EwNode::MulSmallConst { arg, .. } | EwNode::ShiftImm { arg, .. } | EwNode::RotateImm { arg, .. } => {
             collect_ew_hoists(arg, splats, consts);
         }
         EwNode::BinOp { lhs, rhs, .. } => {
@@ -6346,6 +6450,19 @@ fn match_ew_node(
                     op: shift_op,
                     arg: Box::new(inner),
                     shift: k as u8,
+                });
+            }
+            if matches!(lanes, Lanes::I32x4 | Lanes::I64x2) && matches!(op, BinaryOp::Rotl | BinaryOp::Rotr) {
+                let bits = u128::from(lanes.lane_bits());
+                let k = iconst_of(body, b)? & (bits - 1);
+                let inner = match_ew_node(body, cfg, defined_in, header, latch, iv, iv_ty, lanes, a, depth + 1, nodes_left)?;
+                let left = if op == BinaryOp::Rotl { k } else { (bits - k) & (bits - 1) };
+                if left == 0 {
+                    return Some(inner);
+                }
+                return Some(EwNode::RotateImm {
+                    arg: Box::new(inner),
+                    left: left as u8,
                 });
             }
             if !lanes.is_float() && op == BinaryOp::Imul {
@@ -6548,6 +6665,58 @@ fn emit_ew_node(
             );
             body.inst_results(res)[0]
         }
+        EwNode::RotateImm { arg, left } => {
+            let v = emit_ew_node(body, blk, lanes, loaded, splats, consts, arg);
+            let bits = lanes.lane_bits() as u8;
+            let amt_l = body.append_inst(
+                blk,
+                InstData::Iconst {
+                    ty: Type::I32,
+                    imm: u128::from(*left),
+                },
+                &[Type::I32],
+            );
+            let amt_l = body.inst_results(amt_l)[0];
+            let amt_r = body.append_inst(
+                blk,
+                InstData::Iconst {
+                    ty: Type::I32,
+                    imm: u128::from(bits - *left),
+                },
+                &[Type::I32],
+            );
+            let amt_r = body.inst_results(amt_r)[0];
+            let shl = body.append_inst(
+                blk,
+                InstData::VectorShift {
+                    op: VectorShiftOp::Shl,
+                    lanes,
+                    args: [v, amt_l],
+                },
+                &[Type::V128],
+            );
+            let shl = body.inst_results(shl)[0];
+            let shr = body.append_inst(
+                blk,
+                InstData::VectorShift {
+                    op: VectorShiftOp::ShrU,
+                    lanes,
+                    args: [v, amt_r],
+                },
+                &[Type::V128],
+            );
+            let shr = body.inst_results(shr)[0];
+            let res = body.append_inst(
+                blk,
+                InstData::Vector {
+                    op: VectorOp::Or,
+                    lanes,
+                    args: [shl, shr],
+                },
+                &[Type::V128],
+            );
+            body.inst_results(res)[0]
+        }
         EwNode::Unary { kind, arg } => {
             let v = emit_ew_node(body, blk, lanes, loaded, splats, consts, arg);
             let (vop, imm) = match kind {
@@ -6609,6 +6778,251 @@ fn emit_ew_node(
                 &[Type::V128],
             );
             body.inst_results(res)[0]
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_ew_node_pair(
+    body: &mut Body,
+    blk: Block,
+    lanes: Lanes,
+    loaded0: &[(Value, i32, Value)],
+    loaded1: &[(Value, i32, Value)],
+    splats: &[(Value, Value)],
+    consts: &[(u128, Value)],
+    node: &EwNode,
+) -> (Value, Value) {
+    match node {
+        EwNode::Load { base, offset, .. } => {
+            let v0 = loaded0
+                .iter()
+                .find(|&&(b, o, _)| b == *base && o == *offset)
+                .expect("emitted ew load")
+                .2;
+            let v1 = loaded1
+                .iter()
+                .find(|&&(b, o, _)| b == *base && o == *offset)
+                .expect("emitted ew load")
+                .2;
+            (v0, v1)
+        }
+        EwNode::Splat(v) => {
+            let s = splats.iter().find(|&&(sv, _)| sv == *v).expect("emitted ew splat").1;
+            (s, s)
+        }
+        EwNode::Const(bits) => {
+            let c = consts.iter().find(|&&(cb, _)| cb == *bits).expect("emitted ew const").1;
+            (c, c)
+        }
+        EwNode::MulSmallConst { arg, k } => {
+            let (v0, v1) = emit_ew_node_pair(body, blk, lanes, loaded0, loaded1, splats, consts, arg);
+            (
+                emit_vec_mul_small_const_blk(body, blk, lanes, v0, *k),
+                emit_vec_mul_small_const_blk(body, blk, lanes, v1, *k),
+            )
+        }
+        EwNode::ShiftImm { op, arg, shift } => {
+            let (v0, v1) = emit_ew_node_pair(body, blk, lanes, loaded0, loaded1, splats, consts, arg);
+            let amt = body.append_inst(
+                blk,
+                InstData::Iconst {
+                    ty: Type::I32,
+                    imm: u128::from(*shift),
+                },
+                &[Type::I32],
+            );
+            let amt = body.inst_results(amt)[0];
+            let r0 = body.append_inst(
+                blk,
+                InstData::VectorShift {
+                    op: *op,
+                    lanes,
+                    args: [v0, amt],
+                },
+                &[Type::V128],
+            );
+            let r1 = body.append_inst(
+                blk,
+                InstData::VectorShift {
+                    op: *op,
+                    lanes,
+                    args: [v1, amt],
+                },
+                &[Type::V128],
+            );
+            (body.inst_results(r0)[0], body.inst_results(r1)[0])
+        }
+        EwNode::RotateImm { arg, left } => {
+            let (v0, v1) = emit_ew_node_pair(body, blk, lanes, loaded0, loaded1, splats, consts, arg);
+            let bits = lanes.lane_bits() as u8;
+            let amt_l = body.append_inst(
+                blk,
+                InstData::Iconst {
+                    ty: Type::I32,
+                    imm: u128::from(*left),
+                },
+                &[Type::I32],
+            );
+            let amt_l = body.inst_results(amt_l)[0];
+            let amt_r = body.append_inst(
+                blk,
+                InstData::Iconst {
+                    ty: Type::I32,
+                    imm: u128::from(bits - *left),
+                },
+                &[Type::I32],
+            );
+            let amt_r = body.inst_results(amt_r)[0];
+            let shl0 = body.append_inst(
+                blk,
+                InstData::VectorShift {
+                    op: VectorShiftOp::Shl,
+                    lanes,
+                    args: [v0, amt_l],
+                },
+                &[Type::V128],
+            );
+            let shl0 = body.inst_results(shl0)[0];
+            let shl1 = body.append_inst(
+                blk,
+                InstData::VectorShift {
+                    op: VectorShiftOp::Shl,
+                    lanes,
+                    args: [v1, amt_l],
+                },
+                &[Type::V128],
+            );
+            let shl1 = body.inst_results(shl1)[0];
+            let shr0 = body.append_inst(
+                blk,
+                InstData::VectorShift {
+                    op: VectorShiftOp::ShrU,
+                    lanes,
+                    args: [v0, amt_r],
+                },
+                &[Type::V128],
+            );
+            let shr0 = body.inst_results(shr0)[0];
+            let shr1 = body.append_inst(
+                blk,
+                InstData::VectorShift {
+                    op: VectorShiftOp::ShrU,
+                    lanes,
+                    args: [v1, amt_r],
+                },
+                &[Type::V128],
+            );
+            let shr1 = body.inst_results(shr1)[0];
+            let r0 = body.append_inst(
+                blk,
+                InstData::Vector {
+                    op: VectorOp::Or,
+                    lanes,
+                    args: [shl0, shr0],
+                },
+                &[Type::V128],
+            );
+            let r1 = body.append_inst(
+                blk,
+                InstData::Vector {
+                    op: VectorOp::Or,
+                    lanes,
+                    args: [shl1, shr1],
+                },
+                &[Type::V128],
+            );
+            (body.inst_results(r0)[0], body.inst_results(r1)[0])
+        }
+        EwNode::Unary { kind, arg } => {
+            let (v0, v1) = emit_ew_node_pair(body, blk, lanes, loaded0, loaded1, splats, consts, arg);
+            if matches!(kind, EwUnary::Ineg) {
+                let zero = body.append_inst(blk, InstData::Iconst { ty: Type::V128, imm: 0 }, &[Type::V128]);
+                let zero = body.inst_results(zero)[0];
+                let r0 = body.append_inst(
+                    blk,
+                    InstData::Vector {
+                        op: VectorOp::Sub,
+                        lanes,
+                        args: [zero, v0],
+                    },
+                    &[Type::V128],
+                );
+                let r1 = body.append_inst(
+                    blk,
+                    InstData::Vector {
+                        op: VectorOp::Sub,
+                        lanes,
+                        args: [zero, v1],
+                    },
+                    &[Type::V128],
+                );
+                return (body.inst_results(r0)[0], body.inst_results(r1)[0]);
+            }
+            let (vop, imm) = match kind {
+                EwUnary::Bnot => (VectorOp::Xor, u128::MAX),
+                EwUnary::Fneg => {
+                    let sign = if lanes == Lanes::F32x4 {
+                        0x8000_0000u128
+                    } else {
+                        0x8000_0000_0000_0000u128
+                    };
+                    (VectorOp::Xor, slp_lane_pattern(lanes, sign))
+                }
+                EwUnary::Fabs => {
+                    let abs = if lanes == Lanes::F32x4 {
+                        0x7fff_ffffu128
+                    } else {
+                        0x7fff_ffff_ffff_ffffu128
+                    };
+                    (VectorOp::And, slp_lane_pattern(lanes, abs))
+                }
+                EwUnary::Ineg => unreachable!(),
+            };
+            let mask = body.append_inst(blk, InstData::Iconst { ty: Type::V128, imm }, &[Type::V128]);
+            let mask = body.inst_results(mask)[0];
+            let r0 = body.append_inst(
+                blk,
+                InstData::Vector {
+                    op: vop,
+                    lanes,
+                    args: [v0, mask],
+                },
+                &[Type::V128],
+            );
+            let r1 = body.append_inst(
+                blk,
+                InstData::Vector {
+                    op: vop,
+                    lanes,
+                    args: [v1, mask],
+                },
+                &[Type::V128],
+            );
+            (body.inst_results(r0)[0], body.inst_results(r1)[0])
+        }
+        EwNode::BinOp { op, lhs, rhs } => {
+            let (a0, a1) = emit_ew_node_pair(body, blk, lanes, loaded0, loaded1, splats, consts, lhs);
+            let (b0, b1) = emit_ew_node_pair(body, blk, lanes, loaded0, loaded1, splats, consts, rhs);
+            let r0 = body.append_inst(
+                blk,
+                InstData::Vector {
+                    op: *op,
+                    lanes,
+                    args: [a0, b0],
+                },
+                &[Type::V128],
+            );
+            let r1 = body.append_inst(
+                blk,
+                InstData::Vector {
+                    op: *op,
+                    lanes,
+                    args: [a1, b1],
+                },
+                &[Type::V128],
+            );
+            (body.inst_results(r0)[0], body.inst_results(r1)[0])
         }
     }
 }
@@ -6999,8 +7413,7 @@ fn apply_ew_vec_loop(body: &mut Body, plan: &EwLoopPlan) {
     let mut pair_results: Vec<(i32, Value, Value)> = Vec::with_capacity(pairs as usize);
     for (pair, (loaded0, loaded1)) in pair_loads.iter().enumerate() {
         let base_disp = (pair as i32) * 32;
-        let res0 = emit_ew_node(body, vloop, plan.lanes, loaded0, &splats, &consts, &plan.tree);
-        let res1 = emit_ew_node(body, vloop, plan.lanes, loaded1, &splats, &consts, &plan.tree);
+        let (res0, res1) = emit_ew_node_pair(body, vloop, plan.lanes, loaded0, loaded1, &splats, &consts, &plan.tree);
         pair_results.push((base_disp, res0, res1));
     }
     for (base_disp, res0, res1) in pair_results {
@@ -7315,7 +7728,7 @@ fn apply_ew_vec_loop(body: &mut Body, plan: &EwLoopPlan) {
     body.block_calls[plan.entry_call.index()].block = guard;
 }
 
-fn vectorize_elementwise_loops(body: &mut Body, noalias: &[Option<u32>]) -> bool {
+fn vectorize_elementwise_loops(body: &mut Body, noalias: &[Option<u32>], target_features: u64) -> bool {
     use nanorust_ir::IntCC;
     let cfg = crate::cfg::borrow_cfg(body);
     let mut defined_in = VECOPT_SCRATCH.with(|c| std::mem::take(&mut c.borrow_mut().defined_in));
@@ -7595,15 +8008,21 @@ fn vectorize_elementwise_loops(body: &mut Body, noalias: &[Option<u32>]) -> bool
 
         touched[header.index()] = true;
         touched[latch.index()] = true;
-        let can_uf8 = n_loads <= 2
-            && n_alu <= 2
+        let can_uf16 = has_avx512(target_features)
+            && n_loads <= 2
+            && n_alu <= 4
+            && dst_offset.checked_add(240).is_some()
+            && loads.iter().all(|&(_, off, _)| off.checked_add(240).is_some());
+        let can_uf8 = (n_loads <= 2 && n_alu <= 2 || has_avx512(target_features) && n_loads <= 3 && n_alu <= 4)
             && dst_offset.checked_add(112).is_some()
             && loads.iter().all(|&(_, off, _)| off.checked_add(112).is_some());
         let can_uf4 = n_loads <= 3
             && n_alu <= 4
             && dst_offset.checked_add(48).is_some()
             && loads.iter().all(|&(_, off, _)| off.checked_add(48).is_some());
-        let unroll_factor = if can_uf8 {
+        let unroll_factor = if can_uf16 {
+            16
+        } else if can_uf8 {
             8
         } else if can_uf4 {
             4
@@ -9748,19 +10167,21 @@ fn vectorize_byte_class_count_loops(body: &mut Body, target_features: u64) -> bo
             &[],
         );
 
-        let mask64 = body.append_inst(
+        let use_128 = has_avx512(target_features) && plan.load_offset.checked_add(112).is_some();
+        let main_step: u128 = if use_128 { 128 } else { 64 };
+        let mask_main = body.append_inst(
             vpre,
             InstData::Iconst {
                 ty: plan.iv_ty,
-                imm: (!63u128) & plan.iv_ty.mask(),
+                imm: (!(main_step - 1)) & plan.iv_ty.mask(),
             },
             &[plan.iv_ty],
         );
-        let rem64 = body.append_inst(
+        let rem_main = body.append_inst(
             vpre,
             InstData::Binary {
                 op: BinaryOp::Band,
-                args: [rem, body.inst_results(mask64)[0]],
+                args: [rem, body.inst_results(mask_main)[0]],
             },
             &[plan.iv_ty],
         );
@@ -9768,7 +10189,7 @@ fn vectorize_byte_class_count_loops(body: &mut Body, target_features: u64) -> bo
             vpre,
             InstData::Binary {
                 op: BinaryOp::Iadd,
-                args: [g_iv, body.inst_results(rem64)[0]],
+                args: [g_iv, body.inst_results(rem_main)[0]],
             },
             &[plan.iv_ty],
         );
@@ -9822,10 +10243,43 @@ fn vectorize_byte_class_count_loops(body: &mut Body, target_features: u64) -> bo
                 consts.push(body.inst_results(c_k4)[0]);
             }
         }
-        let step64 = body.append_inst(vpre, InstData::Iconst { ty: plan.iv_ty, imm: 64 }, &[plan.iv_ty]);
-        let step64 = body.inst_results(step64)[0];
-        let to_vloop = body.make_block_call(vloop, &[g_iv, g_acc]);
-        body.append_inst(vpre, InstData::Jump { dest: to_vloop }, &[]);
+        let step_main = body.append_inst(
+            vpre,
+            InstData::Iconst {
+                ty: plan.iv_ty,
+                imm: main_step,
+            },
+            &[plan.iv_ty],
+        );
+        let step_main = body.inst_results(step_main)[0];
+        let vepi64_blocks = if use_128 {
+            let chk64 = body.make_block();
+            let blk64 = body.make_block();
+            let c_ge128 = body.append_inst(
+                vpre,
+                InstData::Icmp {
+                    cond: IntCC::Uge,
+                    args: [rem, step_main],
+                },
+                &[Type::I8],
+            );
+            let to_vloop = body.make_block_call(vloop, &[g_iv, g_acc]);
+            let to_chk64 = body.make_block_call(chk64, &[g_iv, g_acc]);
+            body.append_inst(
+                vpre,
+                InstData::Brif {
+                    cond: body.inst_results(c_ge128)[0],
+                    then_dest: to_vloop,
+                    else_dest: to_chk64,
+                },
+                &[],
+            );
+            Some((chk64, blk64))
+        } else {
+            let to_vloop = body.make_block_call(vloop, &[g_iv, g_acc]);
+            body.append_inst(vpre, InstData::Jump { dest: to_vloop }, &[]);
+            None
+        };
 
         let vl_iv = body.append_block_param(vloop, plan.iv_ty);
         let vl_acc = body.append_block_param(vloop, plan.acc_ty);
@@ -9854,11 +10308,35 @@ fn vectorize_byte_class_count_loops(body: &mut Body, target_features: u64) -> bo
             acc1,
             plan.acc_ty,
         );
+        let acc_done = if use_128 {
+            let acc3 = emit_byte_class_chunk32(
+                body,
+                vloop,
+                vl_ptr,
+                plan.load_offset + 64,
+                &plan.strategy,
+                &consts,
+                acc2,
+                plan.acc_ty,
+            );
+            emit_byte_class_chunk32(
+                body,
+                vloop,
+                vl_ptr,
+                plan.load_offset + 96,
+                &plan.strategy,
+                &consts,
+                acc3,
+                plan.acc_ty,
+            )
+        } else {
+            acc2
+        };
         let vl_iv_next = body.append_inst(
             vloop,
             InstData::Binary {
                 op: BinaryOp::Iadd,
-                args: [vl_iv, step64],
+                args: [vl_iv, step_main],
             },
             &[plan.iv_ty],
         );
@@ -9871,8 +10349,9 @@ fn vectorize_byte_class_count_loops(body: &mut Body, target_features: u64) -> bo
             },
             &[Type::I8],
         );
-        let back = body.make_block_call(vloop, &[vl_iv_next, acc2]);
-        let to_epi_chk = body.make_block_call(vepi_chk, &[vl_iv_next, acc2]);
+        let back = body.make_block_call(vloop, &[vl_iv_next, acc_done]);
+        let post_loop_target = if let Some((chk64, _)) = vepi64_blocks { chk64 } else { vepi_chk };
+        let to_epi_chk = body.make_block_call(post_loop_target, &[vl_iv_next, acc_done]);
         body.append_inst(
             vloop,
             InstData::Brif {
@@ -9882,6 +10361,87 @@ fn vectorize_byte_class_count_loops(body: &mut Body, target_features: u64) -> bo
             },
             &[],
         );
+
+        if let Some((chk64, blk64)) = vepi64_blocks {
+            let c64_iv = body.append_block_param(chk64, plan.iv_ty);
+            let c64_acc = body.append_block_param(chk64, plan.acc_ty);
+            let rem64_e = body.append_inst(
+                chk64,
+                InstData::Binary {
+                    op: BinaryOp::Isub,
+                    args: [plan.limit, c64_iv],
+                },
+                &[plan.iv_ty],
+            );
+            let k64_e = body.append_inst(chk64, InstData::Iconst { ty: plan.iv_ty, imm: 64 }, &[plan.iv_ty]);
+            let c_ge64_e = body.append_inst(
+                chk64,
+                InstData::Icmp {
+                    cond: IntCC::Uge,
+                    args: [body.inst_results(rem64_e)[0], body.inst_results(k64_e)[0]],
+                },
+                &[Type::I8],
+            );
+            let to_blk64 = body.make_block_call(blk64, &[c64_iv, c64_acc]);
+            let skip_blk64 = body.make_block_call(vepi_chk, &[c64_iv, c64_acc]);
+            body.append_inst(
+                chk64,
+                InstData::Brif {
+                    cond: body.inst_results(c_ge64_e)[0],
+                    then_dest: to_blk64,
+                    else_dest: skip_blk64,
+                },
+                &[],
+            );
+
+            let b64_iv = body.append_block_param(blk64, plan.iv_ty);
+            let b64_acc = body.append_block_param(blk64, plan.acc_ty);
+            let b64_ptr = if let Some(base) = plan.base_ptr {
+                let off_p = ew_val_to_ptr_bytes(body, blk64, b64_iv, plan.iv_ty, 0);
+                let p = body.append_inst(
+                    blk64,
+                    InstData::Binary {
+                        op: BinaryOp::Iadd,
+                        args: [base, off_p],
+                    },
+                    &[Type::Ptr],
+                );
+                body.inst_results(p)[0]
+            } else {
+                b64_iv
+            };
+            let b64_a1 = emit_byte_class_chunk32(
+                body,
+                blk64,
+                b64_ptr,
+                plan.load_offset,
+                &plan.strategy,
+                &consts,
+                b64_acc,
+                plan.acc_ty,
+            );
+            let b64_a2 = emit_byte_class_chunk32(
+                body,
+                blk64,
+                b64_ptr,
+                plan.load_offset + 32,
+                &plan.strategy,
+                &consts,
+                b64_a1,
+                plan.acc_ty,
+            );
+            let k64_2 = body.append_inst(blk64, InstData::Iconst { ty: plan.iv_ty, imm: 64 }, &[plan.iv_ty]);
+            let b64_iv_next = body.append_inst(
+                blk64,
+                InstData::Binary {
+                    op: BinaryOp::Iadd,
+                    args: [b64_iv, body.inst_results(k64_2)[0]],
+                },
+                &[plan.iv_ty],
+            );
+            let to_epi32 = body.make_block_call(vepi_chk, &[body.inst_results(b64_iv_next)[0], b64_a2]);
+            body.append_inst(blk64, InstData::Jump { dest: to_epi32 }, &[]);
+        }
 
         let ec_iv = body.append_block_param(vepi_chk, plan.iv_ty);
         let ec_acc = body.append_block_param(vepi_chk, plan.acc_ty);
@@ -10010,7 +10570,13 @@ fn vectorize_byte_class_count_loops(body: &mut Body, target_features: u64) -> bo
 
         crate::util::set_call(body, plan.entry_call, guard, &init_args);
         let at = body.layout.iter().position(|&b| b == plan.header).expect("header in layout");
-        let mut inserted = vec![guard, vpre, vloop, vepi_chk, vepi];
+        let mut inserted = vec![guard, vpre, vloop];
+        if let Some((chk64, blk64)) = vepi64_blocks {
+            inserted.push(chk64);
+            inserted.push(blk64);
+        }
+        inserted.push(vepi_chk);
+        inserted.push(vepi);
         inserted.extend(extra_tail_blocks);
         body.layout.splice(at..at, inserted);
     }

@@ -31,7 +31,7 @@ const MAX_FEATURE_ROUNDS: usize = 64;
 const MAX_GRAPH_NODES: usize = 2048;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum NativeAction {
+pub(crate) enum NativeAction {
     Build,
     Check,
     Run,
@@ -45,28 +45,47 @@ enum TargetKind {
 }
 
 #[derive(Clone, Debug)]
-struct NativeOpts {
-    action: NativeAction,
-    manifest_path: Option<PathBuf>,
-    target_dir: Option<PathBuf>,
-    sysroot: Option<PathBuf>,
-    sysroot_nrx: Option<PathBuf>,
-    packages: Vec<String>,
-    bins: Vec<String>,
-    lib_only: bool,
-    release: bool,
-    no_default_features: bool,
-    all_features: bool,
-    features: Vec<String>,
-    jobs: usize,
-    verbose: bool,
-    quiet: bool,
-    standalone: bool,
-    jit: bool,
-    test_list: bool,
-    test_ignored: bool,
-    test_filters: Vec<String>,
-    run_args: Vec<String>,
+pub(crate) struct NativeOpts {
+    pub(crate) action: NativeAction,
+    pub(crate) manifest_path: Option<PathBuf>,
+    pub(crate) target_dir: Option<PathBuf>,
+    pub(crate) sysroot: Option<PathBuf>,
+    pub(crate) sysroot_nrx: Option<PathBuf>,
+    pub(crate) packages: Vec<String>,
+    pub(crate) bins: Vec<String>,
+    pub(crate) lib_only: bool,
+    pub(crate) release: bool,
+    pub(crate) no_default_features: bool,
+    pub(crate) all_features: bool,
+    pub(crate) features: Vec<String>,
+    pub(crate) jobs: usize,
+    pub(crate) verbose: bool,
+    pub(crate) quiet: bool,
+    pub(crate) standalone: bool,
+    pub(crate) jit: bool,
+    pub(crate) daemon: bool,
+    pub(crate) socket: Option<PathBuf>,
+    pub(crate) test_list: bool,
+    pub(crate) test_ignored: bool,
+    pub(crate) test_filters: Vec<String>,
+    pub(crate) run_args: Vec<String>,
+}
+
+pub(crate) struct DaemonFastSingleMeta {
+    pub(crate) root_file: PathBuf,
+    pub(crate) suite_name: String,
+    pub(crate) edition: Edition,
+    pub(crate) is_bin: bool,
+    pub(crate) dep_objs: Vec<Vec<u8>>,
+}
+
+pub(crate) struct DaemonCompilePlan {
+    pub(crate) suites: Vec<Vec<Vec<u8>>>,
+    pub(crate) watched: Vec<(PathBuf, bool)>,
+    pub(crate) suites_count: u32,
+    pub(crate) tests_count: u32,
+    pub(crate) list_stdout: Option<String>,
+    pub(crate) fast_single: Option<DaemonFastSingleMeta>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -225,6 +244,17 @@ impl SysrootPaths {
 }
 
 pub fn run(subcommand: &str, args: &[String], cwd: &Path, force_standalone: bool, force_jit: bool) -> i32 {
+    run_ext(
+        subcommand,
+        args,
+        cwd,
+        force_standalone,
+        force_jit,
+        crate::config::env_flag("NANORUST_JIT_DAEMON"),
+    )
+}
+
+pub fn run_ext(subcommand: &str, args: &[String], cwd: &Path, force_standalone: bool, force_jit: bool, force_daemon: bool) -> i32 {
     let started = Instant::now();
     let action = match subcommand {
         "build" | "b" => NativeAction::Build,
@@ -236,7 +266,7 @@ pub fn run(subcommand: &str, args: &[String], cwd: &Path, force_standalone: bool
             return 2;
         }
     };
-    let opts = match parse_opts(action, args, force_standalone, force_jit) {
+    let opts = match parse_opts(action, args, force_standalone, force_jit, force_daemon) {
         Ok(o) => o,
         Err(err) => {
             eprintln!("nanorust --native: {err}");
@@ -252,7 +282,13 @@ pub fn run(subcommand: &str, args: &[String], cwd: &Path, force_standalone: bool
     }
 }
 
-fn parse_opts(action: NativeAction, args: &[String], force_standalone: bool, force_jit: bool) -> Result<NativeOpts, String> {
+fn parse_opts(
+    action: NativeAction,
+    args: &[String],
+    force_standalone: bool,
+    force_jit: bool,
+    force_daemon: bool,
+) -> Result<NativeOpts, String> {
     let mut opts = NativeOpts {
         action,
         manifest_path: None,
@@ -271,6 +307,8 @@ fn parse_opts(action: NativeAction, args: &[String], force_standalone: bool, for
         quiet: false,
         standalone: force_standalone,
         jit: force_jit,
+        daemon: force_daemon,
+        socket: None,
         test_list: false,
         test_ignored: false,
         test_filters: Vec::new(),
@@ -365,6 +403,11 @@ fn parse_opts(action: NativeAction, args: &[String], force_standalone: bool, for
             "-q" | "--quiet" => opts.quiet = true,
             "--standalone" => opts.standalone = true,
             "--jit" => opts.jit = true,
+            "--daemon" => opts.daemon = true,
+            "--socket" => {
+                i += 1;
+                opts.socket = Some(PathBuf::from(args.get(i).ok_or("--socket requires a value")?));
+            }
             "--list" if action == NativeAction::Test => opts.test_list = true,
             "--ignored" if action == NativeAction::Test => opts.test_ignored = true,
             "--nocapture" | "--no-fail-fast" if action == NativeAction::Test => {}
@@ -380,6 +423,9 @@ fn parse_opts(action: NativeAction, args: &[String], force_standalone: bool, for
             }
             _ if arg.starts_with("--sysroot-nrx=") => {
                 opts.sysroot_nrx = Some(PathBuf::from(&arg["--sysroot-nrx=".len()..]));
+            }
+            _ if arg.starts_with("--socket=") => {
+                opts.socket = Some(PathBuf::from(&arg["--socket=".len()..]));
             }
             _ if arg.starts_with("--package=") => {
                 opts.packages.push(arg["--package=".len()..].to_string());
@@ -419,6 +465,9 @@ fn parse_opts(action: NativeAction, args: &[String], force_standalone: bool, for
 }
 
 fn execute(opts: &NativeOpts, cwd: &Path, started: Instant) -> Result<i32, String> {
+    if opts.daemon && opts.standalone && opts.jit && matches!(opts.action, NativeAction::Test | NativeAction::Run) {
+        return crate::jit_daemon::run_via_daemon(opts, cwd);
+    }
     let manifest_file = locate_manifest(opts.manifest_path.as_deref(), cwd)?;
     if let Some(code) = try_fast_warm_path(opts, &manifest_file, started)? {
         return Ok(code);
@@ -426,8 +475,8 @@ fn execute(opts: &NativeOpts, cwd: &Path, started: Instant) -> Result<i32, Strin
     let config_owned = Config::from_env();
     let config = &config_owned;
     let (ws_root, ws_manifest, member_dirs) = load_workspace(&manifest_file)?;
-    let lock_pkgs = load_cargo_lock(&ws_root);
-    let registry_roots = discover_registry_roots();
+    let mut lock_pkgs: Option<Vec<LockPackage>> = None;
+    let mut registry_roots: Option<Vec<PathBuf>> = None;
     let sysroot = discover_sysroot(opts, config)?;
 
     let mut packages: Vec<ResolvedPackage> = Vec::new();
@@ -527,13 +576,15 @@ fn execute(opts: &NativeOpts, cwd: &Path, started: Instant) -> Result<i32, Strin
             if dep.optional && !is_optional_dep_enabled(dep, &active_feats) {
                 continue;
             }
+            let lp = lock_pkgs.get_or_insert_with(|| load_cargo_lock(&ws_root));
+            let rr = registry_roots.get_or_insert_with(discover_registry_roots);
             let dep_idx = resolve_dep_package(
                 dep,
                 &pkg_dir,
                 &ws_root,
                 &ws_manifest,
-                &lock_pkgs,
-                &registry_roots,
+                lp,
+                rr,
                 &mut packages,
                 &mut pkg_by_dir,
                 &member_by_name,
@@ -555,13 +606,15 @@ fn execute(opts: &NativeOpts, cwd: &Path, started: Instant) -> Result<i32, Strin
             if bdep.optional {
                 continue;
             }
+            let lp = lock_pkgs.get_or_insert_with(|| load_cargo_lock(&ws_root));
+            let rr = registry_roots.get_or_insert_with(discover_registry_roots);
             let dep_idx = resolve_dep_package(
                 bdep,
                 &pkg_dir,
                 &ws_root,
                 &ws_manifest,
-                &lock_pkgs,
-                &registry_roots,
+                lp,
+                rr,
                 &mut packages,
                 &mut pkg_by_dir,
                 &member_by_name,
@@ -618,9 +671,12 @@ fn execute(opts: &NativeOpts, cwd: &Path, started: Instant) -> Result<i32, Strin
     let profile_dir = target_dir.join(profile_name);
     let cache_dir = target_dir.join("native").join(profile_name).join("cache");
     let build_dir = target_dir.join("native").join(profile_name).join("build");
-    fs::create_dir_all(&profile_dir).map_err(|e| format!("create {}: {e}", profile_dir.display()))?;
+    let skip_extra_dirs = opts.jit && sysroot.standalone && matches!(opts.action, NativeAction::Test | NativeAction::Run);
     fs::create_dir_all(&cache_dir).map_err(|e| format!("create {}: {e}", cache_dir.display()))?;
-    fs::create_dir_all(&build_dir).map_err(|e| format!("create {}: {e}", build_dir.display()))?;
+    if !skip_extra_dirs {
+        fs::create_dir_all(&profile_dir).map_err(|e| format!("create {}: {e}", profile_dir.display()))?;
+        fs::create_dir_all(&build_dir).map_err(|e| format!("create {}: {e}", build_dir.display()))?;
+    }
 
     let mut nodes: Vec<DagNode> = Vec::new();
     let mut lib_node_for_pkg: HashMap<usize, usize> = HashMap::new();
@@ -705,7 +761,9 @@ fn execute(opts: &NativeOpts, cwd: &Path, started: Instant) -> Result<i32, Strin
         return Err(format!("crate graph exceeds bound ({MAX_GRAPH_NODES})"));
     }
 
-    let levels = topo_sort_levels(&nodes)?;
+    if nodes.iter().any(|n| !n.deps.is_empty()) {
+        let _ = topo_sort_levels(&nodes)?;
+    }
     let transitive_deps = compute_transitive_deps(&nodes);
 
     let mut build_scripts_run = 0usize;
@@ -820,14 +878,42 @@ fn execute(opts: &NativeOpts, cwd: &Path, started: Instant) -> Result<i32, Strin
         }
     }
 
-    let _ = &levels;
     let heights = compute_node_heights(&nodes);
     let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
     let mut remaining_deps: Vec<usize> = vec![0; nodes.len()];
+    let needed_nodes: Option<Vec<bool>> = if opts.action == NativeAction::Test {
+        let mut need = vec![false; nodes.len()];
+        for &pkg_idx in &selected_roots {
+            let pkg = &packages[pkg_idx];
+            let has_integ = pkg.dir.join("tests").is_dir()
+                && fs::read_dir(pkg.dir.join("tests"))
+                    .ok()
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .any(|e| e.path().extension().and_then(|x| x.to_str()) == Some("rs"));
+            if let Some(&own_lib) = lib_node_for_pkg.get(&pkg_idx) {
+                for &d in &transitive_deps[own_lib] {
+                    need[d] = true;
+                }
+                if has_integ {
+                    need[own_lib] = true;
+                }
+            }
+        }
+        Some(need)
+    } else {
+        None
+    };
     let mut initial_ready: Vec<usize> = Vec::new();
     let mut total_pending = 0usize;
     for (nid, node) in nodes.iter().enumerate() {
         if compiled[nid].is_some() {
+            continue;
+        }
+        if let Some(ref need) = needed_nodes
+            && !need[nid]
+        {
             continue;
         }
         total_pending += 1;
@@ -1000,6 +1086,33 @@ fn execute(opts: &NativeOpts, cwd: &Path, started: Instant) -> Result<i32, Strin
             cwd,
             started,
         );
+    }
+
+    if opts.action == NativeAction::Run && opts.jit && sysroot.standalone && opts.run_args.is_empty() {
+        let (_, nid) = match bin_node_ids.as_slice() {
+            [] => return Err("no binary target selected to run".to_string()),
+            [only] => only,
+            many => {
+                let names: Vec<&str> = many.iter().map(|(n, _)| n.as_str()).collect();
+                return Err(format!("multiple binary targets ({}); pass --bin <name>", names.join(", ")));
+            }
+        };
+        let unit = compiled[*nid].as_ref().ok_or_else(|| "missing compiled binary".to_string())?;
+        let mut run_objs: Vec<PathBuf> = Vec::new();
+        for &dep_id in &transitive_deps[*nid] {
+            if let Some(du) = compiled[dep_id].as_ref() {
+                run_objs.push(du.obj_path.clone());
+            }
+        }
+        run_objs.push(unit.obj_path.clone());
+        let watched = collect_fast_inputs(&manifest_file, &ws_root, &packages, &visited_list, &nodes, false);
+        write_fast_run_stamp(opts, &manifest_file, &target_dir, &watched, &run_objs);
+        let rc = crate::jit_daemon::run_standalone_elf_inproc_paths(&run_objs)?;
+        if !opts.quiet && rc == 0 {
+            let wall_ms = started.elapsed().as_secs_f64() * 1000.0;
+            eprintln!("nanorust-native run (jit): wall {wall_ms:.1}ms");
+        }
+        return Ok(rc);
     }
 
     let mut linked_bins: Vec<(String, PathBuf)> = Vec::new();
@@ -5190,7 +5303,7 @@ fn run_native_tests(
     let mut total_suites = 0usize;
     let mut total_tests = 0usize;
     let mut jit_suites_objs: Vec<Vec<PathBuf>> = Vec::new();
-    type SuiteEntry = (String, PathBuf, Vec<PathBuf>, Vec<PathBuf>, usize);
+    type SuiteEntry = (String, PathBuf, Vec<PathBuf>, Vec<PathBuf>, Option<Vec<u8>>, usize);
     let mut suite_entries: Vec<SuiteEntry> = Vec::new();
     for &pkg_idx in selected_roots {
         let pkg = &packages[pkg_idx];
@@ -5318,12 +5431,14 @@ fn run_native_tests(
             }
             let suite_hex = kh.finish().hex();
             let obj_path = cache_dir.join(format!("test_{suite_name}_{}.o", &suite_hex[..16]));
+            let mut in_mem_obj: Option<Vec<u8>> = None;
             if !obj_path.is_file() {
-                let harness_path = cache_dir.join(format!("test_{suite_name}.rs"));
-                write_atomic(&harness_path, harness.as_bytes(), 0o644)?;
-                let hs = harness_path.to_string_lossy().into_owned();
+                let hs = root_file.to_string_lossy().into_owned();
                 let root_sf = expand_file_with_library(&hs, &harness, pkg.edition, true, Some(&cfg), &menv, None);
-                let mut load = |_: &str, _: &str, _: &str| -> Option<SourceFile> { None };
+                let cfg_mod = cfg.clone();
+                let mod_edition = pkg.edition;
+                let mut load =
+                    |parent: &str, name: &str, _: &str| -> Option<SourceFile> { load_submodule_file(parent, name, mod_edition, &cfg_mod) };
                 let sys_nrx = sysroot.nrx_records()?;
                 let mut deps: Vec<&'static [u8]> = Vec::with_capacity(sys_nrx.len() + dep_ids.len());
                 deps.extend_from_slice(sys_nrx);
@@ -5348,11 +5463,12 @@ fn run_native_tests(
                 let obj = nanorust_front::patch::compile_object_with_opt(&built.module, opts.release)
                     .map_err(|e| format!("test suite '{suite_name}' codegen: {e}"))?;
                 write_atomic(&obj_path, &obj, 0o644)?;
+                in_mem_obj = Some(obj);
             }
             let mut suite_objs = dep_objs;
             suite_objs.push(obj_path.clone());
             jit_suites_objs.push(suite_objs.clone());
-            suite_entries.push((suite_name, obj_path, dep_rlibs, suite_objs, selected.len()));
+            suite_entries.push((suite_name, obj_path, dep_rlibs, suite_objs, in_mem_obj, selected.len()));
             total_suites += 1;
             total_tests += selected.len();
         }
@@ -5369,9 +5485,31 @@ fn run_native_tests(
             &jit_suites_objs,
         );
     }
-    for (suite_name, obj_path, dep_rlibs, suite_objs, _) in &suite_entries {
+    for (suite_name, obj_path, dep_rlibs, suite_objs, in_mem_obj, _) in &suite_entries {
         let exit_code = if opts.jit && sysroot.standalone {
-            if let Ok(rc) = run_standalone_elf_inproc(suite_objs) {
+            let inproc_res = if let Some(root_bytes) = in_mem_obj {
+                let mut dep_bufs: Vec<Vec<u8>> = Vec::with_capacity(suite_objs.len().saturating_sub(1));
+                let mut read_ok = true;
+                for p in &suite_objs[..suite_objs.len().saturating_sub(1)] {
+                    match fs::read(p) {
+                        Ok(b) => dep_bufs.push(b),
+                        Err(_) => {
+                            read_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if read_ok {
+                    let mut slices: Vec<&[u8]> = dep_bufs.iter().map(Vec::as_slice).collect();
+                    slices.push(root_bytes.as_slice());
+                    crate::jit_daemon::run_standalone_elf_inproc_slices(&slices)
+                } else {
+                    crate::jit_daemon::run_standalone_elf_inproc_paths(suite_objs)
+                }
+            } else {
+                crate::jit_daemon::run_standalone_elf_inproc_paths(suite_objs)
+            };
+            if let Ok(rc) = inproc_res {
                 rc
             } else if let Some(jit_bin) = find_sibling_tool("nanorust-jit") {
                 let crt_path = ensure_standalone_crt_file(cache_dir)?;
@@ -5911,16 +6049,39 @@ fn write_fast_test_stamp(
     let _ = write_atomic(&path, &buf, 0o644);
 }
 
+fn write_fast_run_stamp(opts: &NativeOpts, manifest_file: &Path, target_dir: &Path, watched: &[(PathBuf, bool)], objs: &[PathBuf]) {
+    let mut buf = Vec::with_capacity(2048);
+    buf.extend_from_slice(FAST_STAMP_MAGIC);
+    buf.push(3);
+    if !encode_watched(&mut buf, watched) {
+        return;
+    }
+    let pairs: Vec<(PathBuf, bool)> = objs.iter().map(|p| (p.clone(), false)).collect();
+    if !encode_watched(&mut buf, &pairs) {
+        return;
+    }
+    let path = fast_stamp_path(opts, manifest_file, target_dir);
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = write_atomic(&path, &buf, 0o644);
+}
+
 fn try_fast_warm_path(opts: &NativeOpts, manifest_file: &Path, started: Instant) -> Result<Option<i32>, String> {
     if opts.verbose {
         return Ok(None);
     }
     let eligible = matches!(opts.action, NativeAction::Build | NativeAction::Check)
-        || (opts.action == NativeAction::Test && opts.jit && opts.standalone && !opts.test_list);
+        || (opts.action == NativeAction::Test && opts.jit && opts.standalone && !opts.test_list)
+        || (opts.action == NativeAction::Run && opts.jit && opts.standalone && opts.run_args.is_empty());
     if !eligible {
         return Ok(None);
     }
     let target_dir = fast_target_dir(opts, manifest_file);
+    let profile_name = if opts.release { "release" } else { "debug" };
+    if !target_dir.join("native").join(profile_name).join("fast").is_dir() {
+        return Ok(None);
+    }
     let stamp = fast_stamp_path(opts, manifest_file, &target_dir);
     let Ok(data) = fs::read(&stamp) else {
         return Ok(None);
@@ -5984,7 +6145,7 @@ fn try_fast_warm_path(opts: &NativeOpts, manifest_file: &Path, started: Instant)
             suites.push(objs);
         }
         for suite_objs in &suites {
-            match run_standalone_elf_inproc(suite_objs) {
+            match crate::jit_daemon::run_standalone_elf_inproc_paths(suite_objs) {
                 Ok(0) => {}
                 Ok(rc) => return Ok(Some(rc)),
                 Err(_) => return Ok(None),
@@ -5996,539 +6157,721 @@ fn try_fast_warm_path(opts: &NativeOpts, manifest_file: &Path, started: Instant)
         }
         return Ok(Some(0));
     }
+    if kind == 3 && opts.action == NativeAction::Run && opts.jit && opts.standalone && opts.run_args.is_empty() {
+        if !verify_watched(&data, &mut pos) {
+            return Ok(None);
+        }
+        let Some(n_objs) = read_u32(&data, &mut pos) else {
+            return Ok(None);
+        };
+        let mut objs = Vec::with_capacity(n_objs as usize);
+        for _ in 0..n_objs {
+            let Some(&is_dir) = data.get(pos) else {
+                return Ok(None);
+            };
+            pos += 1;
+            let Some(p) = read_path(&data, &mut pos) else {
+                return Ok(None);
+            };
+            let (Some(len), Some(mt), Some(mtn)) = (read_u64(&data, &mut pos), read_i64(&data, &mut pos), read_i64(&data, &mut pos)) else {
+                return Ok(None);
+            };
+            let Some((clen, cmt, cmtn)) = stat_tuple(&p) else {
+                return Ok(None);
+            };
+            if cmt != mt || cmtn != mtn || (is_dir == 0 && clen != len) {
+                return Ok(None);
+            }
+            objs.push(p);
+        }
+        let Ok(rc) = crate::jit_daemon::run_standalone_elf_inproc_paths(&objs) else {
+            return Ok(None);
+        };
+        if !opts.quiet && rc == 0 {
+            let wall_ms = started.elapsed().as_secs_f64() * 1000.0;
+            eprintln!("nanorust-native run (jit): wall {wall_ms:.1}ms");
+        }
+        return Ok(Some(rc));
+    }
     Ok(None)
 }
-
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-unsafe extern "C" {
-    fn mmap(addr: *mut std::ffi::c_void, length: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut std::ffi::c_void;
-    fn munmap(addr: *mut std::ffi::c_void, len: usize) -> i32;
-    fn write(fd: i32, buf: *const std::ffi::c_void, count: usize) -> isize;
-}
-
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-extern "C" fn inproc_sa_alloc(size: usize, align: usize) -> *mut u8 {
-    let align = align.max(1).next_power_of_two();
-    if size == 0 {
-        return align as *mut u8;
-    }
-    let Ok(layout) = std::alloc::Layout::from_size_align(size, align) else {
-        return std::ptr::null_mut();
+fn load_submodule_file(parent: &str, name: &str, edition: Edition, cfg: &[(String, Option<String>)]) -> Option<SourceFile> {
+    let parent_path = Path::new(parent);
+    let dir = parent_path.parent()?;
+    let stem = parent_path.file_stem()?.to_str()?;
+    let candidates = if matches!(stem, "lib" | "main" | "mod") {
+        [dir.join(format!("{name}.rs")), dir.join(name).join("mod.rs")]
+    } else {
+        [dir.join(stem).join(format!("{name}.rs")), dir.join(stem).join(name).join("mod.rs")]
     };
-    unsafe { std::alloc::alloc(layout) }
-}
-
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-extern "C" fn inproc_sa_alloc_zeroed(size: usize, align: usize) -> *mut u8 {
-    let align = align.max(1).next_power_of_two();
-    if size == 0 {
-        return align as *mut u8;
-    }
-    let Ok(layout) = std::alloc::Layout::from_size_align(size, align) else {
-        return std::ptr::null_mut();
+    let env_vars: BTreeMap<String, String> = BTreeMap::new();
+    let disk_read = |p: &str| fs::read(p).ok();
+    let menv = MacroEnv {
+        env: Some(&env_vars),
+        read_file: Some(&disk_read),
     };
-    unsafe { std::alloc::alloc_zeroed(layout) }
+    for candidate in candidates {
+        if let Ok(text) = fs::read_to_string(&candidate) {
+            let ps = candidate.to_string_lossy().into_owned();
+            return Some(expand_file_with_library(&ps, &text, edition, true, Some(cfg), &menv, None));
+        }
+    }
+    None
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-extern "C" fn inproc_sa_dealloc(ptr: *mut u8, size: usize, align: usize) {
-    if size == 0 || (ptr as usize) < 4096 {
-        return;
-    }
-    let align = align.max(1).next_power_of_two();
-    if let Ok(layout) = std::alloc::Layout::from_size_align(size, align) {
-        unsafe { std::alloc::dealloc(ptr, layout) };
-    }
+pub(crate) fn locate_manifest_pub(explicit: Option<&Path>, cwd: &Path) -> Result<PathBuf, String> {
+    locate_manifest(explicit, cwd)
 }
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-extern "C" fn inproc_sa_realloc(ptr: *mut u8, old_size: usize, align: usize, new_size: usize) -> *mut u8 {
-    let align = align.max(1).next_power_of_two();
-    if old_size == 0 || (ptr as usize) < 4096 {
-        return inproc_sa_alloc(new_size, align);
+pub(crate) fn compile_single_standalone_test_obj(
+    suite_name: &str,
+    root_file: &Path,
+    src_text: &str,
+    edition: Edition,
+    release: bool,
+    test_ignored: bool,
+    test_filters: &[String],
+) -> Result<(Vec<u8>, usize), String> {
+    let mut tests = Vec::new();
+    scan_tests_in_source(src_text, "", &mut tests);
+    let mut selected: Vec<&DiscoveredTest> = Vec::new();
+    let mut ignored_count = 0usize;
+    for t in &tests {
+        if !test_filters.is_empty() && !test_filters.iter().any(|f| t.full_name.contains(f.as_str())) {
+            continue;
+        }
+        if t.ignored && !test_ignored {
+            ignored_count += 1;
+            continue;
+        }
+        if !t.ignored && test_ignored {
+            continue;
+        }
+        selected.push(t);
     }
-    if new_size == 0 {
-        inproc_sa_dealloc(ptr, old_size, align);
-        return align as *mut u8;
+    let mut harness = String::with_capacity(src_text.len() + 512);
+    harness.push_str(src_text);
+    harness.push('\n');
+    harness.push_str("unsafe extern \"C\" { fn __nanorust_write_stdout(ptr: *const u8, len: usize) -> isize; }\n");
+    harness.push_str("fn main() -> i32 {\n");
+    for (ti, t) in selected.iter().enumerate() {
+        harness.push_str(&format!("    {}();\n", t.call_path));
+        let msg = format!("test {} ... ok\n", t.full_name);
+        harness.push_str(&format!(
+            "    let m{ti} = b{msg:?};\n    unsafe {{ __nanorust_write_stdout(&m{ti}[0] as *const u8, {}); }}\n",
+            msg.len()
+        ));
     }
-    let Ok(layout) = std::alloc::Layout::from_size_align(old_size, align) else {
-        return std::ptr::null_mut();
+    let summary = format!("test result: ok. {} passed; 0 failed; {ignored_count} ignored\n", selected.len());
+    harness.push_str(&format!(
+        "    let ms = b{summary:?};\n    unsafe {{ __nanorust_write_stdout(&ms[0] as *const u8, {}); }}\n",
+        summary.len()
+    ));
+    harness.push_str("    0\n}\n");
+
+    let mut cfg = default_host_cfg();
+    cfg.push(("nanorust_standalone".to_string(), None));
+    cfg.push(("test".to_string(), None));
+    cfg.sort();
+    cfg.dedup();
+    let env_vars: BTreeMap<String, String> = BTreeMap::new();
+    let disk_read = |p: &str| fs::read(p).ok();
+    let menv = MacroEnv {
+        env: Some(&env_vars),
+        read_file: Some(&disk_read),
     };
-    unsafe { std::alloc::realloc(ptr, layout, new_size) }
-}
-
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-extern "C" fn inproc_sa_write_stdout(ptr: *const u8, len: usize) -> isize {
-    if len == 0 || ptr.is_null() {
-        return 0;
-    }
-    unsafe { write(1, ptr.cast::<std::ffi::c_void>(), len) }
-}
-
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-extern "C" fn inproc_sa_write_stderr(ptr: *const u8, len: usize) -> isize {
-    if len == 0 || ptr.is_null() {
-        return 0;
-    }
-    unsafe { write(2, ptr.cast::<std::ffi::c_void>(), len) }
-}
-
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-extern "C" fn inproc_sa_mmap(len: usize) -> *mut u8 {
-    unsafe { mmap(std::ptr::null_mut(), len, 3, 0x22, -1, 0).cast::<u8>() }
-}
-
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-extern "C" fn inproc_sa_munmap(ptr: *mut u8, len: usize) -> isize {
-    unsafe { munmap(ptr.cast::<std::ffi::c_void>(), len) as isize }
-}
-
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-extern "C" fn inproc_sa_panic_abort() -> ! {
-    std::process::exit(101);
-}
-
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-extern "C" fn inproc_sa_memcpy(dst: *mut u8, src: *const u8, len: usize) -> *mut u8 {
-    if len > 0 {
-        unsafe { std::ptr::copy_nonoverlapping(src, dst, len) };
-    }
-    dst
-}
-
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-extern "C" fn inproc_sa_memmove(dst: *mut u8, src: *const u8, len: usize) -> *mut u8 {
-    if len > 0 {
-        unsafe { std::ptr::copy(src, dst, len) };
-    }
-    dst
-}
-
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-extern "C" fn inproc_sa_memset(dst: *mut u8, val: i32, len: usize) -> *mut u8 {
-    if len > 0 {
-        unsafe { std::ptr::write_bytes(dst, val as u8, len) };
-    }
-    dst
-}
-
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-extern "C" fn inproc_sa_memcmp(a: *const u8, b: *const u8, len: usize) -> i32 {
-    if len == 0 {
-        return 0;
-    }
-    let sa = unsafe { std::slice::from_raw_parts(a, len) };
-    let sb = unsafe { std::slice::from_raw_parts(b, len) };
-    for i in 0..len {
-        if sa[i] != sb[i] {
-            return i32::from(sa[i]) - i32::from(sb[i]);
-        }
-    }
-    0
-}
-
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-extern "C" fn inproc_sa_strlen(s: *const u8) -> usize {
-    let mut n = 0usize;
-    unsafe {
-        while *s.add(n) != 0 {
-            n += 1;
-        }
-    }
-    n
-}
-
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-extern "C" fn inproc_sa_udivti3(a: u128, b: u128) -> u128 {
-    a / b
-}
-
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-extern "C" fn inproc_sa_divti3(a: i128, b: i128) -> i128 {
-    a / b
-}
-
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-extern "C" fn inproc_sa_umodti3(a: u128, b: u128) -> u128 {
-    a % b
-}
-
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-extern "C" fn inproc_sa_modti3(a: i128, b: i128) -> i128 {
-    a % b
-}
-
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn inproc_sa_builtin(name: &str) -> Option<u64> {
-    let addr = match name {
-        "__nanorust_alloc" => inproc_sa_alloc as *const () as usize,
-        "__nanorust_alloc_zeroed" => inproc_sa_alloc_zeroed as *const () as usize,
-        "__nanorust_dealloc" => inproc_sa_dealloc as *const () as usize,
-        "__nanorust_realloc" => inproc_sa_realloc as *const () as usize,
-        "__nanorust_write_stdout" => inproc_sa_write_stdout as *const () as usize,
-        "__nanorust_write_stderr" => inproc_sa_write_stderr as *const () as usize,
-        "__nanorust_mmap" => inproc_sa_mmap as *const () as usize,
-        "__nanorust_munmap" => inproc_sa_munmap as *const () as usize,
-        "__nanorust_panic"
-        | "__nanorust_panic_abort"
-        | "__nanorust_abort"
-        | "panic_bounds_check"
-        | "panic_const_add_overflow"
-        | "panic_const_sub_overflow"
-        | "panic_const_mul_overflow"
-        | "panic_const_div_overflow"
-        | "panic_const_rem_overflow"
-        | "panic_const_div_by_zero"
-        | "panic_const_rem_by_zero"
-        | "panic_const_shl_overflow"
-        | "panic_const_shr_overflow"
-        | "panic_const_neg_overflow"
-        | "panic_misaligned_pointer_dereference" => inproc_sa_panic_abort as *const () as usize,
-        "memcpy" => inproc_sa_memcpy as *const () as usize,
-        "memmove" => inproc_sa_memmove as *const () as usize,
-        "memset" => inproc_sa_memset as *const () as usize,
-        "memcmp" => inproc_sa_memcmp as *const () as usize,
-        "strlen" => inproc_sa_strlen as *const () as usize,
-        "__udivti3" => inproc_sa_udivti3 as *const () as usize,
-        "__divti3" => inproc_sa_divti3 as *const () as usize,
-        "__umodti3" => inproc_sa_umodti3 as *const () as usize,
-        "__modti3" => inproc_sa_modti3 as *const () as usize,
-        _ => return None,
+    let hs = root_file.to_string_lossy().into_owned();
+    let root_sf = expand_file_with_library(&hs, &harness, edition, true, Some(&cfg), &menv, None);
+    let cfg_mod = cfg.clone();
+    let mut load = |parent: &str, name: &str, _: &str| -> Option<SourceFile> { load_submodule_file(parent, name, edition, &cfg_mod) };
+    let sysroot = standalone_sysroot();
+    let cold_cfg = ColdConfig {
+        crate_name: suite_name.to_string(),
+        cfg: Some(cfg),
+        overflow_checks: !release,
+        panic_symbols: build_panic_symbols(&sysroot),
+        workspace_deps: Vec::new(),
     };
-    Some(addr as u64)
-}
-
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn elf_u16(b: &[u8], off: usize) -> Option<u16> {
-    let s = b.get(off..off + 2)?;
-    Some(u16::from_le_bytes([s[0], s[1]]))
-}
-
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn elf_u32(b: &[u8], off: usize) -> Option<u32> {
-    let s = b.get(off..off + 4)?;
-    Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
-}
-
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn elf_u64(b: &[u8], off: usize) -> Option<u64> {
-    let s = b.get(off..off + 8)?;
-    Some(u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]))
-}
-
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn elf_i64(b: &[u8], off: usize) -> Option<i64> {
-    Some(elf_u64(b, off)? as i64)
-}
-
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn elf_cstr(strtab: &[u8], off: usize) -> Option<&str> {
-    let tail = strtab.get(off..)?;
-    let end = tail.iter().position(|&c| c == 0)?;
-    std::str::from_utf8(&tail[..end]).ok()
-}
-
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn run_standalone_elf_inproc(obj_paths: &[PathBuf]) -> Result<i32, String> {
-    struct ParsedSec {
-        sh_type: u32,
-        sh_offset: usize,
-        sh_size: usize,
-        sh_info: usize,
-        sh_entsize: usize,
-        mapped_off: usize,
+    let (mut built, _) = build_crate_with_deps_timed(root_sf, &mut load, Vec::new(), cold_cfg)
+        .map_err(|e| format!("test suite '{suite_name}' front error: {e:?}"))?;
+    if built.signature_errors > 0 || !built.refused.is_empty() || built.unresolved_extern_calls > 0 {
+        return Err(format!("test suite '{suite_name}': {}", format_refusal_summary(&built)));
     }
-    struct ParsedObj {
-        bytes: Vec<u8>,
-        secs: Vec<ParsedSec>,
-        symtab_idx: usize,
-        strtab_idx: usize,
+    wrap_void_main_for_bin(&mut built.module);
+    let obj = nanorust_front::patch::compile_object_with_opt(&built.module, release)
+        .map_err(|e| format!("test suite '{suite_name}' codegen: {e}"))?;
+    Ok((obj, selected.len()))
+}
+
+pub(crate) fn compile_single_standalone_bin_obj(
+    crate_name: &str,
+    root_file: &Path,
+    src_text: &str,
+    edition: Edition,
+    release: bool,
+) -> Result<Vec<u8>, String> {
+    let mut cfg = default_host_cfg();
+    cfg.push(("nanorust_standalone".to_string(), None));
+    cfg.sort();
+    cfg.dedup();
+    let env_vars: BTreeMap<String, String> = BTreeMap::new();
+    let disk_read = |p: &str| fs::read(p).ok();
+    let menv = MacroEnv {
+        env: Some(&env_vars),
+        read_file: Some(&disk_read),
+    };
+    let hs = root_file.to_string_lossy().into_owned();
+    let root_sf = expand_file_with_library(&hs, src_text, edition, true, Some(&cfg), &menv, None);
+    let cfg_mod = cfg.clone();
+    let mut load = |parent: &str, name: &str, _: &str| -> Option<SourceFile> { load_submodule_file(parent, name, edition, &cfg_mod) };
+    let sysroot = standalone_sysroot();
+    let cold_cfg = ColdConfig {
+        crate_name: crate_name.to_string(),
+        cfg: Some(cfg),
+        overflow_checks: !release,
+        panic_symbols: build_panic_symbols(&sysroot),
+        workspace_deps: Vec::new(),
+    };
+    let (mut built, _) = build_crate_with_deps_timed(root_sf, &mut load, Vec::new(), cold_cfg)
+        .map_err(|e| format!("bin '{crate_name}' front error: {e:?}"))?;
+    if built.signature_errors > 0 || !built.refused.is_empty() || built.unresolved_extern_calls > 0 {
+        return Err(format!("bin '{crate_name}': {}", format_refusal_summary(&built)));
+    }
+    wrap_void_main_for_bin(&mut built.module);
+    nanorust_front::patch::compile_object_with_opt(&built.module, release).map_err(|e| format!("bin '{crate_name}' codegen: {e}"))
+}
+
+pub(crate) fn compile_standalone_for_daemon(opts: &NativeOpts, manifest_file: &Path, cwd: &Path) -> Result<DaemonCompilePlan, String> {
+    let (ws_root, ws_manifest, member_dirs) = load_workspace(manifest_file)?;
+    let mut lock_pkgs: Option<Vec<LockPackage>> = None;
+    let mut registry_roots: Option<Vec<PathBuf>> = None;
+    let sysroot = standalone_sysroot();
+
+    let mut packages: Vec<ResolvedPackage> = Vec::new();
+    let mut pkg_by_dir: HashMap<PathBuf, usize> = HashMap::new();
+    let mut member_by_name: BTreeMap<String, usize> = BTreeMap::new();
+
+    for dir in &member_dirs {
+        let canon = fs::canonicalize(dir).unwrap_or_else(|_| dir.clone());
+        if pkg_by_dir.contains_key(&canon) {
+            continue;
+        }
+        let mpath = canon.join("Cargo.toml");
+        let Ok(text) = fs::read_to_string(&mpath) else {
+            continue;
+        };
+        let pm = parse_package_manifest(&text);
+        if pm.name.is_empty() {
+            continue;
+        }
+        let resolved = resolve_package(&canon, &mpath, pm, &ws_manifest, true);
+        let idx = packages.len();
+        member_by_name.insert(resolved.name.clone(), idx);
+        pkg_by_dir.insert(canon, idx);
+        packages.push(resolved);
+    }
+    if packages.is_empty() {
+        return Err(format!("no packages found under {}", ws_root.display()));
     }
 
-    let mut objs: Vec<ParsedObj> = Vec::with_capacity(obj_paths.len());
-    let mut cursor = 0usize;
-    let mut total_relas = 0usize;
-    for path in obj_paths {
-        let bytes = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-        if bytes.len() < 64 || bytes[0..4] != [0x7f, b'E', b'L', b'F'] || bytes[4] != 2 || bytes[5] != 1 {
-            return Err("not elf64 le".to_string());
-        }
-        if elf_u16(&bytes, 16) != Some(1) || elf_u16(&bytes, 18) != Some(62) {
-            return Err("not x86_64 rel".to_string());
-        }
-        let shoff = elf_u64(&bytes, 40).ok_or("shoff")? as usize;
-        let shentsize = elf_u16(&bytes, 58).ok_or("shentsize")? as usize;
-        let shnum = elf_u16(&bytes, 60).ok_or("shnum")? as usize;
-        if shentsize < 64 {
-            return Err("bad shentsize".to_string());
-        }
-        let mut secs = Vec::with_capacity(shnum);
-        let mut symtab_idx = usize::MAX;
-        let mut strtab_idx = usize::MAX;
-        for si in 0..shnum {
-            let base = shoff + si * shentsize;
-            let sh_type = elf_u32(&bytes, base + 4).ok_or("sh_type")?;
-            let sh_flags = elf_u64(&bytes, base + 8).ok_or("sh_flags")?;
-            let sh_offset = elf_u64(&bytes, base + 24).ok_or("sh_offset")? as usize;
-            let sh_size = elf_u64(&bytes, base + 32).ok_or("sh_size")? as usize;
-            let sh_link = elf_u32(&bytes, base + 40).ok_or("sh_link")? as usize;
-            let sh_info = elf_u32(&bytes, base + 44).ok_or("sh_info")? as usize;
-            let sh_addralign = (elf_u64(&bytes, base + 48).ok_or("sh_align")? as usize).max(1);
-            let sh_entsize = elf_u64(&bytes, base + 56).ok_or("sh_entsize")? as usize;
-            let mut mapped_off = usize::MAX;
-            if sh_flags & 2 != 0 {
-                let align = sh_addralign.next_power_of_two();
-                cursor = (cursor + align - 1) & !(align - 1);
-                mapped_off = cursor;
-                cursor += sh_size;
+    let root_pkg_dir =
+        fs::canonicalize(manifest_file.parent().unwrap_or(cwd)).unwrap_or_else(|_| manifest_file.parent().unwrap_or(cwd).to_path_buf());
+    let selected_roots: Vec<usize> = if !opts.packages.is_empty() {
+        let mut out = Vec::new();
+        for name in &opts.packages {
+            let idx = member_by_name
+                .get(name)
+                .copied()
+                .ok_or_else(|| format!("package '{name}' not found in workspace {}", ws_root.display()))?;
+            if !out.contains(&idx) {
+                out.push(idx);
             }
-            if sh_type == 2 {
-                symtab_idx = si;
-                strtab_idx = sh_link;
-            } else if sh_type == 4 && sh_entsize > 0 {
-                total_relas += sh_size / sh_entsize;
+        }
+        out
+    } else if !opts.bins.is_empty() {
+        let mut out = Vec::new();
+        for bname in &opts.bins {
+            let found = packages
+                .iter()
+                .enumerate()
+                .find(|(_, p)| p.is_workspace_member && p.bin_targets.iter().any(|b| b.name == *bname))
+                .map(|(i, _)| i)
+                .ok_or_else(|| format!("binary target '{bname}' not found in workspace"))?;
+            if !out.contains(&found) {
+                out.push(found);
             }
-            secs.push(ParsedSec {
-                sh_type,
-                sh_offset,
-                sh_size,
-                sh_info,
-                sh_entsize,
-                mapped_off,
+        }
+        out
+    } else if let Some(&idx) = pkg_by_dir.get(&root_pkg_dir) {
+        vec![idx]
+    } else {
+        (0..packages.len()).filter(|&i| packages[i].is_workspace_member).collect()
+    };
+
+    let mut pkg_features: Vec<BTreeSet<String>> = vec![BTreeSet::new(); packages.len()];
+    for &root_idx in &selected_roots {
+        if opts.all_features {
+            for k in packages[root_idx].features_table.keys() {
+                pkg_features[root_idx].insert(k.clone());
+            }
+        } else {
+            if !opts.no_default_features && packages[root_idx].features_table.contains_key("default") {
+                pkg_features[root_idx].insert("default".to_string());
+            }
+            for feat in &opts.features {
+                pkg_features[root_idx].insert(feat.clone());
+            }
+        }
+    }
+
+    let mut resolved_edges: Vec<Vec<(String, usize)>> = vec![Vec::new(); packages.len()];
+    let mut visited_pkgs: HashSet<usize> = HashSet::new();
+    let mut queue: Vec<usize> = selected_roots.clone();
+    while let Some(pkg_idx) = queue.pop() {
+        if !visited_pkgs.insert(pkg_idx) {
+            continue;
+        }
+        expand_local_features(&packages[pkg_idx], &mut pkg_features[pkg_idx]);
+        let active_feats = pkg_features[pkg_idx].clone();
+        let pkg_dir = packages[pkg_idx].dir.clone();
+        let deps = packages[pkg_idx].deps.clone();
+        for dep in &deps {
+            if dep.optional && !is_optional_dep_enabled(dep, &active_feats) {
+                continue;
+            }
+            let lp = lock_pkgs.get_or_insert_with(|| load_cargo_lock(&ws_root));
+            let rr = registry_roots.get_or_insert_with(discover_registry_roots);
+            let dep_idx = resolve_dep_package(
+                dep,
+                &pkg_dir,
+                &ws_root,
+                &ws_manifest,
+                lp,
+                rr,
+                &mut packages,
+                &mut pkg_by_dir,
+                &member_by_name,
+            )?;
+            while pkg_features.len() < packages.len() {
+                pkg_features.push(BTreeSet::new());
+                resolved_edges.push(Vec::new());
+            }
+            apply_dep_features(dep, &active_feats, &packages[dep_idx], &mut pkg_features[dep_idx]);
+            if !resolved_edges[pkg_idx].iter().any(|(_, idx)| *idx == dep_idx) {
+                resolved_edges[pkg_idx].push((dep.dep_key.clone(), dep_idx));
+            }
+            if !visited_pkgs.contains(&dep_idx) {
+                queue.push(dep_idx);
+            }
+        }
+    }
+
+    let target_dir = opts
+        .target_dir
+        .clone()
+        .or_else(|| env::var_os("CARGO_TARGET_DIR").filter(|v| !v.is_empty()).map(PathBuf::from))
+        .unwrap_or_else(|| ws_root.join("target"));
+    let profile_name = if opts.release { "release" } else { "debug" };
+    let cache_dir = target_dir.join("native").join(profile_name).join("cache");
+    fs::create_dir_all(&cache_dir).map_err(|e| format!("create {}: {e}", cache_dir.display()))?;
+
+    let mut nodes: Vec<DagNode> = Vec::new();
+    let mut lib_node_for_pkg: HashMap<usize, usize> = HashMap::new();
+    let mut visited_list: Vec<usize> = visited_pkgs.iter().copied().collect();
+    visited_list.sort_unstable();
+    for &pkg_idx in &visited_list {
+        let pkg = &packages[pkg_idx];
+        if let Some((crate_name, root)) = &pkg.lib_target {
+            let nid = nodes.len();
+            lib_node_for_pkg.insert(pkg_idx, nid);
+            nodes.push(DagNode {
+                pkg_idx,
+                pkg_name: pkg.name.clone(),
+                crate_name: crate_name.clone(),
+                version: pkg.version.clone(),
+                edition: pkg.edition,
+                kind: TargetKind::Lib,
+                root: root.clone(),
+                manifest_dir: pkg.dir.clone(),
+                deps: Vec::new(),
+                active_features: pkg_features[pkg_idx].clone(),
+                extra_cfgs: Vec::new(),
+                extra_env: BTreeMap::new(),
+                link_libs: Vec::new(),
+                link_search: Vec::new(),
             });
         }
-        if symtab_idx == usize::MAX || strtab_idx >= secs.len() {
-            return Err("missing symtab".to_string());
+    }
+    for node in &mut nodes {
+        let mut dep_ids: Vec<usize> = resolved_edges[node.pkg_idx]
+            .iter()
+            .filter_map(|(_, dep_pkg)| lib_node_for_pkg.get(dep_pkg).copied())
+            .collect();
+        dep_ids.sort_unstable();
+        dep_ids.dedup();
+        node.deps = dep_ids;
+    }
+
+    let transitive_deps = compute_transitive_deps(&nodes);
+    let mut compiled: Vec<Option<CompiledUnit>> = (0..nodes.len()).map(|_| None).collect();
+
+    if opts.action == NativeAction::Run {
+        let mut selected_bins: Vec<(usize, BinTarget)> = Vec::new();
+        for &pkg_idx in &selected_roots {
+            let pkg = &packages[pkg_idx];
+            for bin in &pkg.bin_targets {
+                if !opts.bins.is_empty() && !opts.bins.iter().any(|b| b == &bin.name) {
+                    continue;
+                }
+                selected_bins.push((pkg_idx, bin.clone()));
+            }
         }
-        objs.push(ParsedObj {
-            bytes,
-            secs,
-            symtab_idx,
-            strtab_idx,
+        let (pkg_idx, bin) = match selected_bins.as_slice() {
+            [] => return Err("no binary target selected to run".to_string()),
+            [only] => only.clone(),
+            many => {
+                let names: Vec<&str> = many.iter().map(|(_, b)| b.name.as_str()).collect();
+                return Err(format!("multiple binary targets ({}); pass --bin <name>", names.join(", ")));
+            }
+        };
+        let pkg = &packages[pkg_idx];
+        let mut dep_ids: Vec<usize> = resolved_edges[pkg_idx]
+            .iter()
+            .filter_map(|(_, dep_pkg)| lib_node_for_pkg.get(dep_pkg).copied())
+            .collect();
+        if let Some(&own_lib) = lib_node_for_pkg.get(&pkg_idx) {
+            dep_ids.extend_from_slice(&transitive_deps[own_lib]);
+            dep_ids.push(own_lib);
+        }
+        dep_ids.sort_unstable();
+        dep_ids.dedup();
+        let levels = topo_sort_levels(&nodes)?;
+        for lvl in &levels {
+            for &nid in lvl {
+                if dep_ids.contains(&nid) && compiled[nid].is_none() {
+                    let unit = compile_unit(
+                        &nodes[nid],
+                        &nodes,
+                        &transitive_deps[nid],
+                        &compiled,
+                        &sysroot,
+                        &cache_dir,
+                        opts.release,
+                        1,
+                        None,
+                        None,
+                    )
+                    .map_err(|e| format!("{}: {}", e.crate_name, e.message))?;
+                    compiled[nid] = Some(unit);
+                }
+            }
+        }
+        let src_text = fs::read_to_string(&bin.path).map_err(|e| format!("read {}: {e}", bin.path.display()))?;
+        let crate_name = bin.name.replace('-', "_");
+        let (root_obj, dep_objs) = if dep_ids.is_empty() {
+            let obj = compile_single_standalone_bin_obj(&crate_name, &bin.path, &src_text, pkg.edition, opts.release)?;
+            (obj, Vec::new())
+        } else {
+            let bin_node = DagNode {
+                pkg_idx,
+                pkg_name: pkg.name.clone(),
+                crate_name: crate_name.clone(),
+                version: pkg.version.clone(),
+                edition: pkg.edition,
+                kind: TargetKind::Bin,
+                root: bin.path.clone(),
+                manifest_dir: pkg.dir.clone(),
+                deps: dep_ids.clone(),
+                active_features: pkg_features[pkg_idx].clone(),
+                extra_cfgs: Vec::new(),
+                extra_env: BTreeMap::new(),
+                link_libs: Vec::new(),
+                link_search: Vec::new(),
+            };
+            let unit = compile_unit(
+                &bin_node,
+                &nodes,
+                &dep_ids,
+                &compiled,
+                &sysroot,
+                &cache_dir,
+                opts.release,
+                1,
+                None,
+                None,
+            )
+            .map_err(|e| format!("{}: {}", e.crate_name, e.message))?;
+            let root_bytes = fs::read(&unit.obj_path).map_err(|e| format!("read {}: {e}", unit.obj_path.display()))?;
+            let mut dobjs = Vec::with_capacity(dep_ids.len());
+            for &did in &dep_ids {
+                if let Some(du) = compiled[did].as_ref() {
+                    dobjs.push(fs::read(&du.obj_path).map_err(|e| format!("read {}: {e}", du.obj_path.display()))?);
+                }
+            }
+            (root_bytes, dobjs)
+        };
+        let mut suite = dep_objs.clone();
+        suite.push(root_obj);
+        let watched = collect_fast_inputs(manifest_file, &ws_root, &packages, &visited_list, &nodes, false);
+        let fast_single = if dep_ids.is_empty() {
+            Some(DaemonFastSingleMeta {
+                root_file: bin.path,
+                suite_name: crate_name,
+                edition: pkg.edition,
+                is_bin: true,
+                dep_objs,
+            })
+        } else {
+            None
+        };
+        return Ok(DaemonCompilePlan {
+            suites: vec![suite],
+            watched,
+            suites_count: 1,
+            tests_count: 0,
+            list_stdout: None,
+            fast_single,
         });
     }
 
-    cursor = (cursor + 15) & !15;
-    let got_base_off = cursor;
-    cursor += total_relas * 8;
-    cursor = (cursor + 15) & !15;
-    let plt_base_off = cursor;
-    cursor += total_relas * 16;
-    let map_len = (cursor.max(4096) + 4095) & !4095;
-
-    struct MmapGuard(*mut std::ffi::c_void, usize);
-    impl Drop for MmapGuard {
-        fn drop(&mut self) {
-            unsafe {
-                munmap(self.0, self.1);
+    let mut need = vec![false; nodes.len()];
+    for &pkg_idx in &selected_roots {
+        let pkg = &packages[pkg_idx];
+        let has_integ = pkg.dir.join("tests").is_dir()
+            && fs::read_dir(pkg.dir.join("tests"))
+                .ok()
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|e| e.path().extension().and_then(|x| x.to_str()) == Some("rs"));
+        if let Some(&own_lib) = lib_node_for_pkg.get(&pkg_idx) {
+            for &d in &transitive_deps[own_lib] {
+                need[d] = true;
+            }
+            if has_integ {
+                need[own_lib] = true;
             }
         }
     }
-    let raw_mem = unsafe { mmap(std::ptr::null_mut(), map_len, 7, 0x22, -1, 0) };
-    if raw_mem.is_null() || raw_mem as isize == -1 {
-        return Err("mmap failed".to_string());
-    }
-    let _guard = MmapGuard(raw_mem, map_len);
-    let mem = raw_mem.cast::<u8>();
-    let base_addr = mem as u64;
-
-    let mut globals: HashMap<String, u64> = HashMap::new();
-    for obj in &objs {
-        for sec in &obj.secs {
-            if sec.mapped_off != usize::MAX && sec.sh_type != 8 && sec.sh_size > 0 {
-                let Some(src) = obj.bytes.get(sec.sh_offset..sec.sh_offset + sec.sh_size) else {
-                    return Err("section out of bounds".to_string());
-                };
-                unsafe {
-                    std::ptr::copy_nonoverlapping(src.as_ptr(), mem.add(sec.mapped_off), sec.sh_size);
-                }
-            }
-        }
-        let sym_sec = &obj.secs[obj.symtab_idx];
-        let str_sec = &obj.secs[obj.strtab_idx];
-        let Some(strtab) = obj.bytes.get(str_sec.sh_offset..str_sec.sh_offset + str_sec.sh_size) else {
-            return Err("strtab out of bounds".to_string());
-        };
-        let ent = sym_sec.sh_entsize.max(24);
-        let nsyms = sym_sec.sh_size / ent;
-        for si in 1..nsyms {
-            let off = sym_sec.sh_offset + si * ent;
-            let st_name = elf_u32(&obj.bytes, off).unwrap_or(0) as usize;
-            let st_info = *obj.bytes.get(off + 4).unwrap_or(&0);
-            let bind = st_info >> 4;
-            let st_shndx = elf_u16(&obj.bytes, off + 6).unwrap_or(0);
-            let st_value = elf_u64(&obj.bytes, off + 8).unwrap_or(0);
-            if bind == 0 || st_shndx == 0 {
-                continue;
-            }
-            let Some(name) = elf_cstr(strtab, st_name) else {
-                continue;
-            };
-            if name.is_empty() {
-                continue;
-            }
-            let addr = if st_shndx == 0xfff1 {
-                st_value
-            } else if (st_shndx as usize) < obj.secs.len() && obj.secs[st_shndx as usize].mapped_off != usize::MAX {
-                base_addr + obj.secs[st_shndx as usize].mapped_off as u64 + st_value
-            } else {
-                continue;
-            };
-            if bind == 1 {
-                globals.insert(name.to_string(), addr);
-            } else {
-                globals.entry(name.to_string()).or_insert(addr);
-            }
-        }
-    }
-
-    let mut got_cur = got_base_off;
-    let mut plt_cur = plt_base_off;
-    let mut got_slots: HashMap<u64, u64> = HashMap::new();
-    let mut plt_slots: HashMap<u64, u64> = HashMap::new();
-
-    for obj in &objs {
-        let sym_sec = &obj.secs[obj.symtab_idx];
-        let str_sec = &obj.secs[obj.strtab_idx];
-        let strtab = &obj.bytes[str_sec.sh_offset..str_sec.sh_offset + str_sec.sh_size];
-        let sym_ent = sym_sec.sh_entsize.max(24);
-        for sec in &obj.secs {
-            if sec.sh_type != 4 || sec.sh_info >= obj.secs.len() {
-                continue;
-            }
-            let target_sec = &obj.secs[sec.sh_info];
-            if target_sec.mapped_off == usize::MAX {
-                continue;
-            }
-            let rela_ent = sec.sh_entsize.max(24);
-            let nrel = sec.sh_size / rela_ent;
-            for ri in 0..nrel {
-                let roff = sec.sh_offset + ri * rela_ent;
-                let r_offset = elf_u64(&obj.bytes, roff).unwrap_or(0) as usize;
-                let r_info = elf_u64(&obj.bytes, roff + 8).unwrap_or(0);
-                let r_addend = elf_i64(&obj.bytes, roff + 16).unwrap_or(0);
-                let r_type = (r_info & 0xffff_ffff) as u32;
-                let sym_idx = (r_info >> 32) as usize;
-                let soff = sym_sec.sh_offset + sym_idx * sym_ent;
-                let st_name = elf_u32(&obj.bytes, soff).unwrap_or(0) as usize;
-                let st_info = *obj.bytes.get(soff + 4).unwrap_or(&0);
-                let bind = st_info >> 4;
-                let st_shndx = elf_u16(&obj.bytes, soff + 6).unwrap_or(0);
-                let st_value = elf_u64(&obj.bytes, soff + 8).unwrap_or(0);
-
-                let sym_addr = if st_shndx == 0 {
-                    let Some(name) = elf_cstr(strtab, st_name) else {
-                        return Err("bad sym name".to_string());
-                    };
-                    if let Some(&a) = globals.get(name) {
-                        a
-                    } else if let Some(a) = inproc_sa_builtin(name) {
-                        a
-                    } else if bind == 2 {
-                        0
-                    } else {
-                        return Err(format!("unresolved symbol {name}"));
-                    }
-                } else if st_shndx == 0xfff1 {
-                    st_value
-                } else if (st_shndx as usize) < obj.secs.len() && obj.secs[st_shndx as usize].mapped_off != usize::MAX {
-                    base_addr + obj.secs[st_shndx as usize].mapped_off as u64 + st_value
-                } else {
-                    return Err("bad sym section".to_string());
-                };
-
-                let patch_off = target_sec.mapped_off + r_offset;
-                let p_addr = base_addr + patch_off as u64;
-                match r_type {
-                    0 => {}
-                    1 => {
-                        let val = (sym_addr as i64).wrapping_add(r_addend) as u64;
-                        unsafe {
-                            std::ptr::copy_nonoverlapping(val.to_le_bytes().as_ptr(), mem.add(patch_off), 8);
-                        }
-                    }
-                    2 | 4 => {
-                        let disp = (sym_addr as i128) + (r_addend as i128) - (p_addr as i128);
-                        if let Ok(d32) = i32::try_from(disp) {
-                            unsafe {
-                                std::ptr::copy_nonoverlapping(d32.to_le_bytes().as_ptr(), mem.add(patch_off), 4);
-                            }
-                        } else if r_addend == -4 {
-                            let veneer = *plt_slots.entry(sym_addr).or_insert_with(|| {
-                                let v_off = plt_cur;
-                                plt_cur += 16;
-                                let mut stub = [0u8; 14];
-                                stub[0] = 0xff;
-                                stub[1] = 0x25;
-                                stub[6..14].copy_from_slice(&sym_addr.to_le_bytes());
-                                unsafe {
-                                    std::ptr::copy_nonoverlapping(stub.as_ptr(), mem.add(v_off), 14);
-                                }
-                                base_addr + v_off as u64
-                            });
-                            let vdisp = (veneer as i128) + (r_addend as i128) - (p_addr as i128);
-                            let Ok(d32) = i32::try_from(vdisp) else {
-                                return Err("veneer out of range".to_string());
-                            };
-                            unsafe {
-                                std::ptr::copy_nonoverlapping(d32.to_le_bytes().as_ptr(), mem.add(patch_off), 4);
-                            }
-                        } else {
-                            return Err("pc32 out of range".to_string());
-                        }
-                    }
-                    9 | 41 | 42 => {
-                        let gslot = *got_slots.entry(sym_addr).or_insert_with(|| {
-                            let g_off = got_cur;
-                            got_cur += 8;
-                            unsafe {
-                                std::ptr::copy_nonoverlapping(sym_addr.to_le_bytes().as_ptr(), mem.add(g_off), 8);
-                            }
-                            base_addr + g_off as u64
-                        });
-                        let gdisp = (gslot as i128) + (r_addend as i128) - (p_addr as i128);
-                        let Ok(d32) = i32::try_from(gdisp) else {
-                            return Err("gotpcrel out of range".to_string());
-                        };
-                        unsafe {
-                            std::ptr::copy_nonoverlapping(d32.to_le_bytes().as_ptr(), mem.add(patch_off), 4);
-                        }
-                    }
-                    10 => {
-                        let val = (sym_addr as i128) + (r_addend as i128);
-                        let Ok(v32) = u32::try_from(val) else {
-                            return Err("r32 out of range".to_string());
-                        };
-                        unsafe {
-                            std::ptr::copy_nonoverlapping(v32.to_le_bytes().as_ptr(), mem.add(patch_off), 4);
-                        }
-                    }
-                    11 => {
-                        let val = (sym_addr as i128) + (r_addend as i128);
-                        let Ok(v32) = i32::try_from(val) else {
-                            return Err("r32s out of range".to_string());
-                        };
-                        unsafe {
-                            std::ptr::copy_nonoverlapping(v32.to_le_bytes().as_ptr(), mem.add(patch_off), 4);
-                        }
-                    }
-                    _ => {
-                        return Err(format!("unsupported rela {r_type}"));
-                    }
+    if need.iter().any(|&b| b) {
+        let levels = topo_sort_levels(&nodes)?;
+        for lvl in &levels {
+            for &nid in lvl {
+                if need[nid] && compiled[nid].is_none() {
+                    let unit = compile_unit(
+                        &nodes[nid],
+                        &nodes,
+                        &transitive_deps[nid],
+                        &compiled,
+                        &sysroot,
+                        &cache_dir,
+                        opts.release,
+                        1,
+                        None,
+                        None,
+                    )
+                    .map_err(|e| format!("{}: {}", e.crate_name, e.message))?;
+                    compiled[nid] = Some(unit);
                 }
             }
         }
     }
 
-    let Some(&main_addr) = globals.get("main") else {
-        return Err("missing main symbol".to_string());
-    };
-    let entry: extern "C" fn() -> i32 = unsafe { std::mem::transmute::<usize, extern "C" fn() -> i32>(main_addr as usize) };
-    let rc = entry();
-    Ok(rc)
-}
+    let mut suites: Vec<Vec<Vec<u8>>> = Vec::new();
+    let mut total_suites = 0u32;
+    let mut total_tests = 0u32;
+    let mut list_out = String::new();
+    let mut fast_single: Option<DaemonFastSingleMeta> = None;
+    let mut total_test_sources = 0usize;
 
-#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-fn run_standalone_elf_inproc(_obj_paths: &[PathBuf]) -> Result<i32, String> {
-    Err("unsupported target".to_string())
+    for &pkg_idx in &selected_roots {
+        let pkg = &packages[pkg_idx];
+        let mut test_sources: Vec<(String, PathBuf, Option<usize>)> = Vec::new();
+        if let Some((_, lib_path)) = &pkg.lib_target {
+            test_sources.push((format!("{}_unit", pkg.name.replace('-', "_")), lib_path.clone(), None));
+        } else if let Some(first_bin) = pkg.bin_targets.first() {
+            test_sources.push((format!("{}_bin_unit", pkg.name.replace('-', "_")), first_bin.path.clone(), None));
+        }
+        let tests_dir = pkg.dir.join("tests");
+        if tests_dir.is_dir()
+            && let Ok(entries) = fs::read_dir(&tests_dir)
+        {
+            let mut files: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("rs"))
+                .collect();
+            files.sort();
+            let own_lib = lib_node_for_pkg.get(&pkg_idx).copied();
+            for f in files {
+                let stem = f.file_stem().and_then(|s| s.to_str()).unwrap_or("test").replace('-', "_");
+                test_sources.push((format!("{}_{stem}", pkg.name.replace('-', "_")), f, own_lib));
+            }
+        }
+        total_test_sources += test_sources.len();
+
+        for (suite_name, root_file, extra_lib_dep) in test_sources {
+            let src_text = fs::read_to_string(&root_file).map_err(|e| format!("read {}: {e}", root_file.display()))?;
+            if opts.test_list {
+                let mut tests = Vec::new();
+                scan_tests_in_source(&src_text, "", &mut tests);
+                for t in &tests {
+                    if !opts.test_filters.is_empty() && !opts.test_filters.iter().any(|f| t.full_name.contains(f.as_str())) {
+                        continue;
+                    }
+                    if t.ignored && !opts.test_ignored {
+                        continue;
+                    }
+                    if !t.ignored && opts.test_ignored {
+                        continue;
+                    }
+                    list_out.push_str(&format!("{}: test\n", t.full_name));
+                    total_tests += 1;
+                }
+                continue;
+            }
+            let mut dep_ids: Vec<usize> = Vec::new();
+            if let Some(&own_lib) = lib_node_for_pkg.get(&pkg_idx) {
+                dep_ids.extend_from_slice(&transitive_deps[own_lib]);
+                if extra_lib_dep.is_some() {
+                    dep_ids.push(own_lib);
+                }
+            }
+            dep_ids.sort_unstable();
+            dep_ids.dedup();
+
+            let (obj, count) = if dep_ids.is_empty() {
+                compile_single_standalone_test_obj(
+                    &suite_name,
+                    &root_file,
+                    &src_text,
+                    pkg.edition,
+                    opts.release,
+                    opts.test_ignored,
+                    &opts.test_filters,
+                )?
+            } else {
+                let mut tests = Vec::new();
+                scan_tests_in_source(&src_text, "", &mut tests);
+                if tests.is_empty() {
+                    continue;
+                }
+                let mut selected: Vec<&DiscoveredTest> = Vec::new();
+                let mut ignored_count = 0usize;
+                for t in &tests {
+                    if !opts.test_filters.is_empty() && !opts.test_filters.iter().any(|f| t.full_name.contains(f.as_str())) {
+                        continue;
+                    }
+                    if t.ignored && !opts.test_ignored {
+                        ignored_count += 1;
+                        continue;
+                    }
+                    if !t.ignored && opts.test_ignored {
+                        continue;
+                    }
+                    selected.push(t);
+                }
+                let mut harness = String::with_capacity(src_text.len() + 512);
+                harness.push_str(&src_text);
+                harness.push('\n');
+                harness.push_str("unsafe extern \"C\" { fn __nanorust_write_stdout(ptr: *const u8, len: usize) -> isize; }\n");
+                harness.push_str("fn main() -> i32 {\n");
+                for (ti, t) in selected.iter().enumerate() {
+                    harness.push_str(&format!("    {}();\n", t.call_path));
+                    let msg = format!("test {} ... ok\n", t.full_name);
+                    harness.push_str(&format!(
+                        "    let m{ti} = b{msg:?};\n    unsafe {{ __nanorust_write_stdout(&m{ti}[0] as *const u8, {}); }}\n",
+                        msg.len()
+                    ));
+                }
+                let summary = format!("test result: ok. {} passed; 0 failed; {ignored_count} ignored\n", selected.len());
+                harness.push_str(&format!(
+                    "    let ms = b{summary:?};\n    unsafe {{ __nanorust_write_stdout(&ms[0] as *const u8, {}); }}\n",
+                    summary.len()
+                ));
+                harness.push_str("    0\n}\n");
+                let mut cfg = default_host_cfg();
+                cfg.push(("nanorust_standalone".to_string(), None));
+                cfg.push(("test".to_string(), None));
+                cfg.sort();
+                cfg.dedup();
+                let env_vars: BTreeMap<String, String> = BTreeMap::new();
+                let disk_read = |p: &str| fs::read(p).ok();
+                let menv = MacroEnv {
+                    env: Some(&env_vars),
+                    read_file: Some(&disk_read),
+                };
+                let hs = root_file.to_string_lossy().into_owned();
+                let root_sf = expand_file_with_library(&hs, &harness, pkg.edition, true, Some(&cfg), &menv, None);
+                let cfg_mod = cfg.clone();
+                let mod_ed = pkg.edition;
+                let mut load =
+                    |parent: &str, name: &str, _: &str| -> Option<SourceFile> { load_submodule_file(parent, name, mod_ed, &cfg_mod) };
+                let mut deps: Vec<&'static [u8]> = Vec::with_capacity(dep_ids.len());
+                for &did in &dep_ids {
+                    if let Some(du) = compiled[did].as_ref() {
+                        deps.push(du.nrx);
+                    }
+                }
+                let cold_cfg = ColdConfig {
+                    crate_name: suite_name.clone(),
+                    cfg: Some(cfg),
+                    overflow_checks: !opts.release,
+                    panic_symbols: build_panic_symbols(&sysroot),
+                    workspace_deps: Vec::new(),
+                };
+                let (mut built, _) = build_crate_with_deps_timed(root_sf, &mut load, deps, cold_cfg)
+                    .map_err(|e| format!("test suite '{suite_name}' front error: {e:?}"))?;
+                if built.signature_errors > 0 || !built.refused.is_empty() || built.unresolved_extern_calls > 0 {
+                    return Err(format!("test suite '{suite_name}': {}", format_refusal_summary(&built)));
+                }
+                wrap_void_main_for_bin(&mut built.module);
+                let obj = nanorust_front::patch::compile_object_with_opt(&built.module, opts.release)
+                    .map_err(|e| format!("test suite '{suite_name}' codegen: {e}"))?;
+                (obj, selected.len())
+            };
+
+            let mut dep_objs: Vec<Vec<u8>> = Vec::with_capacity(dep_ids.len());
+            for &did in &dep_ids {
+                if let Some(du) = compiled[did].as_ref() {
+                    dep_objs.push(fs::read(&du.obj_path).map_err(|e| format!("read {}: {e}", du.obj_path.display()))?);
+                }
+            }
+            let mut suite_objs = dep_objs.clone();
+            suite_objs.push(obj);
+            suites.push(suite_objs);
+            total_suites += 1;
+            total_tests += count as u32;
+            if total_test_sources == 1 && dep_ids.is_empty() {
+                fast_single = Some(DaemonFastSingleMeta {
+                    root_file,
+                    suite_name,
+                    edition: pkg.edition,
+                    is_bin: false,
+                    dep_objs,
+                });
+            }
+        }
+    }
+
+    if opts.test_list {
+        return Ok(DaemonCompilePlan {
+            suites: Vec::new(),
+            watched: Vec::new(),
+            suites_count: 0,
+            tests_count: total_tests,
+            list_stdout: Some(list_out),
+            fast_single: None,
+        });
+    }
+
+    let watched = collect_fast_inputs(manifest_file, &ws_root, &packages, &selected_roots, &nodes, true);
+    Ok(DaemonCompilePlan {
+        suites,
+        watched,
+        suites_count: total_suites,
+        tests_count: total_tests,
+        list_stdout: None,
+        fast_single,
+    })
 }

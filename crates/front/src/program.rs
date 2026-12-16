@@ -748,7 +748,7 @@ pub struct SharedDepRecord {
     pub has_monos: bool,
     pub has_valid_layouts: bool,
     pub has_cross_crate_v0_mono: bool,
-    pub impls_by_self_rows: Vec<(u128, u32)>,
+    pub impls_by_self_rows: Vec<(u128, u64, u32)>,
     pub layout_entries: Vec<(u64, u32)>,
     pub mono_entries: Vec<(u64, u32)>,
 }
@@ -795,7 +795,8 @@ impl SharedDepRecord {
         let n_impls = record.rows(ExportSection::ImplDef);
         let mut impls_by_self_rows = Vec::new();
         for row in 0..n_impls {
-            if record.u32(ExportSection::ImplTrait, row) == NONE {
+            let trait_row = record.u32(ExportSection::ImplTrait, row);
+            if trait_row == NONE {
                 continue;
             }
             if record.def_flags(record.u32(ExportSection::ImplDef, row)) & schema::DEF_FOREIGN != 0 {
@@ -805,7 +806,8 @@ impl SharedDepRecord {
             if simple == 0 {
                 continue;
             }
-            impls_by_self_rows.push((simple, row as u32));
+            let trait_lo = record.def_hash(trait_row) as u64;
+            impls_by_self_rows.push((simple, trait_lo, row as u32));
         }
 
         let layout_entries = if has_valid_layouts {
@@ -863,7 +865,7 @@ pub struct SharedBaseDeps {
     pub lang: FastMap<String, u128>,
     pub mono_recs: Vec<u16>,
     pub layout_recs: Vec<u16>,
-    pub impls_pool: std::sync::Arc<[(u16, u32)]>,
+    pub impls_pool: std::sync::Arc<[(u64, u16, u32)]>,
     pub impls_ranges: std::sync::Arc<FastMap<u128, (u32, u32)>>,
     pub mono_sorted: std::sync::Arc<[(u64, u16, u32)]>,
     pub layout_sorted: std::sync::Arc<[(u64, u16, u32)]>,
@@ -939,7 +941,7 @@ impl SharedBaseDeps {
             let l = World::build_layout_index_data(&raw_recs, &layout_recs);
             (p, r, m, l)
         } else {
-            type ImplsIndexData = (Vec<(u16, u32)>, FastMap<u128, (u32, u32)>);
+            type ImplsIndexData = (Vec<(u64, u16, u32)>, FastMap<u128, (u32, u32)>);
             let impls_slot: std::sync::Mutex<Option<ImplsIndexData>> = std::sync::Mutex::new(None);
             let mono_slot: std::sync::Mutex<Option<Vec<(u64, u16, u32)>>> = std::sync::Mutex::new(None);
             let lay_slot: std::sync::Mutex<Option<Vec<(u64, u16, u32)>>> = std::sync::Mutex::new(None);
@@ -1056,12 +1058,12 @@ fn install_shared_deps(
     let (impls_pool, impls_ranges) = if !has_extra_impls {
         (std::sync::Arc::clone(&base.impls_pool), std::sync::Arc::clone(&base.impls_ranges))
     } else {
-        let mut by_simple: FastMap<u128, Vec<(u16, u32)>> = FastMap::default();
+        let mut by_simple: FastMap<u128, Vec<(u64, u16, u32)>> = FastMap::default();
         let mut extra_count = 0usize;
         for (i, dep) in extra.iter().enumerate() {
             let rec_id = (base_len + i) as u16;
-            for &(simple, row) in &dep.impls_by_self_rows {
-                by_simple.entry(simple).or_default().push((rec_id, row));
+            for &(simple, trait_lo, row) in &dep.impls_by_self_rows {
+                by_simple.entry(simple).or_default().push((trait_lo, rec_id, row));
                 extra_count += 1;
             }
         }
@@ -1406,7 +1408,11 @@ pub fn verify_and_prune_cold_program(built: &mut ColdProgram, crate_name: &str, 
     for (idx, &(func, _, _)) in to_verify.iter().enumerate() {
         if func.index() < built.module.funcs.len()
             && built.module.funcs[func.index()].body.is_some()
-            && let Err(error) = nanorust_ir::verify_function_scratch(&built.module, func, &mut scratch)
+            && let Err(error) = if strict {
+                nanorust_ir::verify_function_scratch(&built.module, func, &mut scratch)
+            } else {
+                nanorust_ir::verify_function_fast_scratch(&built.module, func, &mut scratch)
+            }
         {
             verify_errors.push((idx, format!("ir verify: {error:?}")));
         }
@@ -1709,7 +1715,7 @@ fn prepare_and_check_impl_with_aliases(
             idx_tasks.push(2);
         }
         let idx_next = AtomicUsize::new(0);
-        type ImplsData = (Vec<(u16, u32)>, FastMap<u128, (u32, u32)>);
+        type ImplsData = (Vec<(u64, u16, u32)>, FastMap<u128, (u32, u32)>);
         let impls_res: std::sync::Mutex<Option<ImplsData>> = std::sync::Mutex::new(None);
         let mono_res: std::sync::Mutex<Option<Vec<(u64, u16, u32)>>> = std::sync::Mutex::new(None);
         let layout_res: std::sync::Mutex<Option<Vec<(u64, u16, u32)>>> = std::sync::Mutex::new(None);
@@ -1822,7 +1828,7 @@ fn prepare_and_check_impl_with_aliases(
         collect_err = cerr;
         timings.collect_ns = cns;
         if let Some((pool, ranges)) = impls_res.into_inner().unwrap_or_else(|e| e.into_inner()) {
-            let pool_arc: std::sync::Arc<[(u16, u32)]> = std::sync::Arc::from(pool);
+            let pool_arc: std::sync::Arc<[(u64, u16, u32)]> = std::sync::Arc::from(pool);
             let ranges_arc = std::sync::Arc::new(ranges);
             impls_index = Some((std::sync::Arc::clone(&pool_arc), std::sync::Arc::clone(&ranges_arc)));
             world.install_impls_by_self_index_arc(pool_arc, ranges_arc);
@@ -2579,7 +2585,7 @@ fn lower_and_finish_impl(
         Vec<DeclTemplateEntry>,
         WorldSnapshot,
         u64,
-        Vec<WorkerIdMap>,
+        FastMap<u64, WorkerIdMap>,
         Vec<ClosureSeed>,
         LazyCheckedMap,
         usize,
@@ -2596,8 +2602,7 @@ fn lower_and_finish_impl(
         let decl_template = build_decl_template(&ctx, &module);
         let snapshot = WorldSnapshot::from_world(&mut world, dep_records.clone(), impls_index.clone());
         let session_id = NEXT_LOWER_SESSION_ID.fetch_add(1, Ordering::Relaxed);
-        let max_pool_workers = crate::pool::max_workers();
-        let mut worker_maps: Vec<WorkerIdMap> = (0..max_pool_workers).map(|_| WorkerIdMap::default()).collect();
+        let mut worker_maps: FastMap<u64, WorkerIdMap> = FastMap::default();
         let mut pending_closures: Vec<ClosureSeed> = Vec::new();
         let lazy_checked: FastMap<u32, Option<std::sync::Arc<Typeck>>> = FastMap::default();
         let synced_world_closures = world.closures.len();
@@ -2660,6 +2665,7 @@ fn lower_and_finish_impl(
                         });
                     }
                     collect_worker_wave_delta(
+                        sess.instance_id,
                         &sess.w_world,
                         &mut sess.w_module,
                         &mut sess.w_ctx,
@@ -2684,7 +2690,7 @@ fn lower_and_finish_impl(
         merge_wave_deltas(
             deltas,
             concrete_jobs.len(),
-            &mut worker_maps[..lower_workers],
+            &mut worker_maps,
             &mut world,
             &items,
             &mut module,
@@ -2863,8 +2869,7 @@ fn lower_and_finish_impl(
             let decl_template = build_decl_template(&ctx, &module);
             let snapshot = WorldSnapshot::from_world(&mut world, dep_records.clone(), impls_index.clone());
             let session_id = NEXT_LOWER_SESSION_ID.fetch_add(1, Ordering::Relaxed);
-            let max_pool_workers = crate::pool::max_workers();
-            let worker_maps: Vec<WorkerIdMap> = (0..max_pool_workers).map(|_| WorkerIdMap::default()).collect();
+            let worker_maps: FastMap<u64, WorkerIdMap> = FastMap::default();
             let mut pending_closures: Vec<ClosureSeed> = Vec::new();
             let mut cl_entries: Vec<(u32, Ty, std::rc::Rc<FnAbi>)> = ctx
                 .closure_fns
@@ -3080,7 +3085,16 @@ fn lower_and_finish_impl(
                             lazy_checked.insert(def, Some(std::sync::Arc::new(tc)));
                         }
                         Err(_) => {
-                            lazy_checked.insert(def, None);
+                            let scratch = crate::pool::take_check_scratch();
+                            let mut cx = Cx::new_with_scratch(&mut world, &items, def, scratch);
+                            let retry = cx.check_fn_nonstrict();
+                            let (t, s) = cx.into_parts();
+                            crate::pool::put_check_scratch(s);
+                            if retry.is_ok() {
+                                lazy_checked.insert(def, Some(std::sync::Arc::new(t)));
+                            } else {
+                                lazy_checked.insert(def, None);
+                            }
                         }
                     }
                 }
@@ -3231,6 +3245,7 @@ fn lower_and_finish_impl(
                         });
                     }
                     collect_worker_wave_delta(
+                        sess.instance_id,
                         &sess.w_world,
                         &mut sess.w_module,
                         &mut sess.w_ctx,
@@ -3255,7 +3270,7 @@ fn lower_and_finish_impl(
         merge_wave_deltas(
             deltas,
             total_specs,
-            &mut worker_maps[..wave_workers],
+            worker_maps,
             &mut world,
             &items,
             &mut module,
@@ -3340,7 +3355,12 @@ fn lower_and_finish_impl(
             let mut scratch = crate::pool::take_verify_scratch();
             let mut errs = Vec::new();
             for (idx, &(func, _, _)) in to_verify.iter().enumerate() {
-                if let Err(error) = nanorust_ir::verify_function_scratch(&module, func, &mut scratch) {
+                let vr = if strict {
+                    nanorust_ir::verify_function_scratch(&module, func, &mut scratch)
+                } else {
+                    nanorust_ir::verify_function_fast_scratch(&module, func, &mut scratch)
+                };
+                if let Err(error) = vr {
                     errs.push((idx, format!("ir verify: {error:?}")));
                 }
             }
@@ -3365,7 +3385,12 @@ fn lower_and_finish_impl(
                     }
                     let idx = order[pos].0;
                     let func = to_verify[idx].0;
-                    if let Err(error) = nanorust_ir::verify_function_scratch(&module, func, &mut scratch) {
+                    let vr = if strict {
+                        nanorust_ir::verify_function_scratch(&module, func, &mut scratch)
+                    } else {
+                        nanorust_ir::verify_function_fast_scratch(&module, func, &mut scratch)
+                    };
+                    if let Err(error) = vr {
                         local_errs.push((idx, format!("ir verify: {error:?}")));
                     }
                 }
@@ -3538,7 +3563,10 @@ struct CheckWorkerOut {
     const_values: Vec<(u32, crate::world::ConstVal)>,
 }
 
+static NEXT_WORKER_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
+
 struct LowerWorkerSession {
+    instance_id: u64,
     w_world: World,
     w_module: Module,
     w_ctx: Ctx,
@@ -3603,6 +3631,7 @@ fn with_lower_worker_session<R>(
                 let mut w_ctx = seed_worker_ctx(&mut w_module, decl_template, file_paths, file_line_starts, crate_name);
                 w_ctx.allow_extern_import = allow_extern_import;
                 LowerWorkerSession {
+                    instance_id: NEXT_WORKER_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
                     w_world,
                     w_module,
                     w_ctx,
@@ -4305,6 +4334,7 @@ struct WorkerMonoReq {
 }
 
 struct WorkerWaveDelta {
+    instance_id: u64,
     new_sigs: Vec<Signature>,
     new_funcs: Vec<(String, Signature, Visibility)>,
     new_datas: Vec<nanorust_ir::Data>,
@@ -4430,6 +4460,7 @@ fn seed_worker_ctx(
 
 #[allow(clippy::too_many_arguments)]
 fn collect_worker_wave_delta(
+    instance_id: u64,
     world: &World,
     module: &mut Module,
     ctx: &mut Ctx,
@@ -4520,6 +4551,7 @@ fn collect_worker_wave_delta(
     *prev_unresolved = ctx.unresolved_extern_calls;
     let unresolved_extern_counts = std::mem::take(&mut ctx.unresolved_extern_counts);
     WorkerWaveDelta {
+        instance_id,
         new_sigs,
         new_funcs,
         new_datas,
@@ -4552,7 +4584,7 @@ fn remap_body_ids(body: &mut Body, func_map: &[FuncId], data_map: &[DataId], sig
 fn merge_wave_deltas(
     mut deltas: Vec<WorkerWaveDelta>,
     total_jobs: usize,
-    worker_maps: &mut [WorkerIdMap],
+    worker_maps: &mut FastMap<u64, WorkerIdMap>,
     world: &mut World,
     items: &Items,
     module: &mut Module,
@@ -4568,7 +4600,7 @@ fn merge_wave_deltas(
     crate_name: &str,
     phase: &str,
 ) {
-    for (wi, wd) in deltas.iter_mut().enumerate() {
+    for wd in &mut deltas {
         ctx.unresolved_extern_calls += wd.unresolved_extern_calls;
         for (path, count) in std::mem::take(&mut wd.unresolved_extern_counts) {
             *ctx.unresolved_extern_counts.entry(path).or_default() += count;
@@ -4576,7 +4608,7 @@ fn merge_wave_deltas(
         for (sym, pc) in std::mem::take(&mut wd.precompiled) {
             ctx.precompiled.entry(sym).or_insert(pc);
         }
-        let maps = &mut worker_maps[wi];
+        let maps = worker_maps.entry(wd.instance_id).or_default();
         for sig in wd.new_sigs.drain(..) {
             maps.sig_map.push(module.add_sig(sig));
         }
@@ -4655,7 +4687,7 @@ fn merge_wave_deltas(
         }
     }
     for (wi, ji) in slots.into_iter().flatten() {
-        let maps = &worker_maps[wi];
+        let maps = &worker_maps[&deltas[wi].instance_id];
         let job = &mut deltas[wi].results[ji];
         let def = job.def;
         let _ = &job.symbol;
@@ -4696,7 +4728,7 @@ fn merge_wave_deltas(
         if merged_closures.contains_key(&sym) {
             continue;
         }
-        let maps = &worker_maps[wi];
+        let maps = &worker_maps[&deltas[wi].instance_id];
         let raw_key_ty = deltas[wi].closures[ci].key_ty;
         let key_ty = if let Some(ref wdelta) = deltas[wi].delta {
             world.translate_ty_from_delta(wdelta, raw_key_ty, &mut memos[wi])
@@ -4744,7 +4776,7 @@ fn merge_wave_deltas(
     }
     flat_helpers.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     for (_, wi, hi) in flat_helpers {
-        let maps = &worker_maps[wi];
+        let maps = &worker_maps[&deltas[wi].instance_id];
         let (_, fid, body) = &mut deltas[wi].local_helpers[hi];
         let main_func = maps.func_map[fid.index()];
         if module.funcs[main_func.index()].body.is_none() {

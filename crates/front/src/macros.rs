@@ -206,11 +206,27 @@ fn collect_edits(
     let ranges = only_fns.map(|set| selected_fn_ranges(source, file, set));
     let count = file.ast.kind.len();
     let tok_len = file.tokens.kind.len();
+    let pound_toks: Vec<u32> = if cfg.is_some() {
+        file.tokens
+            .kind
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &k)| (k == T::Pound).then_some(i as u32))
+            .collect()
+    } else {
+        Vec::new()
+    };
     let mut children_buf: Vec<u32> = Vec::new();
     let mut arg_children_buf: Vec<u32> = Vec::new();
     let mut attr_spans_buf: Vec<(usize, usize)> = Vec::new();
     for node in 0..count {
         let kind = file.ast.kind[node];
+        if !matches!(
+            kind,
+            N::StmtLet | N::Param | N::ClosureParam | N::ExprCall | N::ExprMethod | N::Attr | N::ExprMac | N::StmtMac | N::ItemMacCall
+        ) {
+            continue;
+        }
         if kind == N::StmtLet {
             if let Some(cfg_list) = cfg {
                 let slo = file.ast.lo[node] as usize;
@@ -300,10 +316,13 @@ fn collect_edits(
             continue;
         }
         if kind == N::ExprCall || kind == N::ExprMethod {
-            if let Some(cfg_list) = cfg {
+            if let Some(cfg_list) = cfg
+                && !pound_toks.is_empty()
+            {
                 let clo = file.ast.lo[node] as usize;
                 let chi = file.ast.hi[node] as usize;
-                if clo < chi && chi <= tok_len && file.tokens.kind[clo..chi].contains(&T::Pound) {
+                let p_idx = pound_toks.partition_point(|&p| (p as usize) < clo);
+                if clo < chi && chi <= tok_len && p_idx < pound_toks.len() && (pound_toks[p_idx] as usize) < chi {
                     children_buf.clear();
                     file.ast.children(node as u32, &mut children_buf);
                     for &arg in children_buf.iter().skip(1) {

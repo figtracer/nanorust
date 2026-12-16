@@ -1234,13 +1234,30 @@ impl<'a> Lower<'a> {
         self.construct(tup_ty, NONE, &[va, vb])
     }
 
+    #[inline]
     pub(super) fn ptr_add(&mut self, addr: Value, off: u64) -> Value {
         if off == 0 {
-            addr
-        } else {
-            let o = self.b.iconst(Type::Ptr, off as u128);
-            self.b.binary(BinaryOp::Iadd, addr, o)
+            return addr;
         }
+        if let Ok(off_i32) = i32::try_from(off)
+            && let nanorust_ir::ValueDef::Result(inst, 0) = self.b.body.values[addr.index()].def
+        {
+            match self.b.body.insts[inst.index()] {
+                nanorust_ir::InstData::StackAddr { slot, offset: base_off } => {
+                    if let Some(sum) = base_off.checked_add(off_i32) {
+                        return self.b.stack_addr(slot, sum);
+                    }
+                }
+                nanorust_ir::InstData::DataAddr { data, offset: base_off } => {
+                    if let Some(sum) = base_off.checked_add(off_i32) {
+                        return self.b.data_addr(data, sum);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let o = self.b.iconst(Type::Ptr, off as u128);
+        self.b.binary(BinaryOp::Iadd, addr, o)
     }
 
     fn int_ir_type(&self, ty: Ty) -> Type {

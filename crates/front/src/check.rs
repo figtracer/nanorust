@@ -120,18 +120,22 @@ pub struct Typeck {
 }
 
 impl Typeck {
+    #[inline(always)]
     pub fn ty(&self, node: u32) -> Ty {
         self.ty[(node - self.base) as usize]
     }
 
+    #[inline(always)]
     pub fn res(&self, node: u32) -> Res {
         self.res[(node - self.base) as usize]
     }
 
+    #[inline(always)]
     pub fn args(&self, node: u32) -> Ty {
         self.args[(node - self.base) as usize]
     }
 
+    #[inline(always)]
     pub fn adj(&self, node: u32) -> Adj {
         self.adj[(node - self.base) as usize]
     }
@@ -630,22 +634,33 @@ impl<'a> Cx<'a> {
         var
     }
 
+    #[inline(always)]
     pub fn shallow(&mut self, ty: Ty) -> Ty {
         let kind = self.world.tys.kind(ty);
         if !kind.is_infer() {
             return ty;
         }
-        let var = self.world.tys.a(ty);
-        let root = self.root(var);
-        let value = self.var_value[root as usize];
-        if value.is_none() {
-            let root_kind = self.var_kind[root as usize];
-            if root == var && root_kind == kind {
+        self.shallow_infer(ty, kind)
+    }
+
+    fn shallow_infer(&mut self, mut ty: Ty, mut kind: K) -> Ty {
+        loop {
+            let var = self.world.tys.a(ty);
+            let root = self.root(var);
+            let value = self.var_value[root as usize];
+            if value.is_none() {
+                let root_kind = self.var_kind[root as usize];
+                if root == var && root_kind == kind {
+                    return ty;
+                }
+                return self.world.tys.var(root_kind, root);
+            }
+            ty = value;
+            kind = self.world.tys.kind(ty);
+            if !kind.is_infer() {
                 return ty;
             }
-            return self.world.tys.var(root_kind, root);
         }
-        self.shallow(value)
     }
 
     fn kind_of(&mut self, ty: Ty) -> K {
@@ -1024,18 +1039,32 @@ impl<'a> Cx<'a> {
                 let (a, b) = (self.world.tys.a(ty), self.world.tys.b(ty));
                 let rebuilt = if count <= 8 {
                     let mut buf = [Ty::NONE; 8];
+                    let mut changed = false;
                     for (index, slot) in buf.iter_mut().enumerate().take(count) {
                         let arg = self.world.tys.arg(ty, index);
-                        *slot = self.zonk(arg);
+                        let z = self.zonk(arg);
+                        if z != arg {
+                            changed = true;
+                        }
+                        *slot = z;
                     }
-                    self.world.tys.intern(kind, a, b, &buf[..count])
+                    if !changed {
+                        ty
+                    } else {
+                        self.world.tys.intern(kind, a, b, &buf[..count])
+                    }
                 } else {
                     let mut out = Vec::with_capacity(count);
+                    let mut changed = false;
                     for index in 0..count {
                         let arg = self.world.tys.arg(ty, index);
-                        out.push(self.zonk(arg));
+                        let z = self.zonk(arg);
+                        if z != arg {
+                            changed = true;
+                        }
+                        out.push(z);
                     }
-                    self.world.tys.intern(kind, a, b, &out)
+                    if !changed { ty } else { self.world.tys.intern(kind, a, b, &out) }
                 };
                 if kind == K::Alias && rebuilt != ty {
                     let norm = self.normalize(rebuilt);
@@ -3128,13 +3157,15 @@ impl<'a> Cx<'a> {
         };
         if self.world.tys.kind(self_ty) == K::Adt {
             let adt = self.world.tys.a(self_ty);
-            if self.world.kind(adt) == DefKind::Enum
-                && let Some(variant) = self.world.def_variants[adt as usize]
+            if self.world.kind(adt) == DefKind::Enum {
+                self.world.load_adt(adt);
+                if let Some(variant) = self.world.def_variants[adt as usize]
                     .iter()
                     .copied()
                     .find(|variant| self.world.def_name[*variant as usize] == name)
-            {
-                return Ok(ValueRes::Def(variant, *last));
+                {
+                    return Ok(ValueRes::Def(variant, *last));
+                }
             }
             for &imp in &*self.world.inherent_owned(adt) {
                 if let Some(item) = self.world.impl_items.get(&(imp, name)) {

@@ -21,9 +21,9 @@ const MAP_PRIVATE: i32 = 0x02;
 const MAP_FIXED: i32 = 0x10;
 const MAP_ANONYMOUS: i32 = 0x20;
 const MAP_POPULATE: i32 = 0x08000;
-const RECYCLE_POOL_MAX: usize = 4;
-const RECYCLE_ARENA_MAX_BYTES: usize = 4 * 1024 * 1024;
-const RECYCLE_SLAB_MAX_BYTES: usize = 4 * 1024 * 1024;
+const RECYCLE_POOL_MAX: usize = 8;
+const RECYCLE_ARENA_MAX_BYTES: usize = 16 * 1024 * 1024;
+const RECYCLE_SLAB_MAX_BYTES: usize = 16 * 1024 * 1024;
 
 static RECYCLED_ARENAS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 static RECYCLED_SLABS: Mutex<Vec<(usize, usize, usize)>> = Mutex::new(Vec::new());
